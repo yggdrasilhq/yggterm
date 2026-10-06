@@ -19271,7 +19271,7 @@ fn refresh_restored_remote_runtime_codex_launch_command_in(
                 // re-run inside every launch request
                 // (request_terminal_launch_for_resolved_path, LiveLocal arm)
                 // — resumed the dead id straight over the minted compose
-                // (measured live on hostc, build bfe5ed19: session_not_found
+                // (measured live on the GUI host, build bfe5ed19: session_not_found
                 // painted on the PTY, rows show still wearing the absent
                 // id). The doctrine is already written at the predicate: THE
                 // DEFINITIVE-MISS GATES LIVE AT THE CONSUMERS. This consumer
@@ -19328,7 +19328,7 @@ fn refresh_restored_remote_runtime_codex_launch_command_in(
         // probe forever, so the birth arm re-normalized and re-armed a record
         // whose conversation the CLI's own store no longer holds on EVERY
         // sweep (`restored_codex_runtime_launch_repaired`, measured twice
-        // across peer rotations on the [11.162] healthgraph row) — the engine
+        // across peer rotations on the [11.162] health-data row) — the engine
         // that kept a dead runtime record answering the peer's ensure ask and
         // feeding the CLI-worded refusal loop. The vouch is three-valued and
         // this repair is local-only by construction (remote-agent schemes are
@@ -28044,7 +28044,7 @@ fn terminal_read_with_local_daemon_recovery(
     endpoint: &ServerEndpoint,
     path: &str,
     cursor: u64,
-) -> anyhow::Result<(u64, Vec<TerminalStreamChunk>, bool, bool, bool, bool, u64, bool, Option<String>)>
+) -> anyhow::Result<(u64, Vec<TerminalStreamChunk>, bool, bool, bool, bool, u64, bool, Option<String>, u64)>
 {
     let mut last_error = None::<anyhow::Error>;
     for attempt in 0..=5_u64 {
@@ -28235,6 +28235,9 @@ fn bridge_remote_runtime_session_stdio(
             // The frame-hash probe's daemon half; the raw bridge does not pair
             // frames (it has no xterm buffer), so it carries nothing.
             _screen_hash,
+            // [11.229](b)] The runtime identity — the raw bridge keeps no host
+            // state, so it carries nothing.
+            _runtime_spawn_id,
         ) = terminal_read_with_local_daemon_recovery(endpoint, path, cursor)?;
         let chunks_have_visible_text = chunks
             .iter()
@@ -40747,7 +40750,7 @@ mod tests {
         );
     }
 
-    /// ⛔ THE [11.57] VERDICT TOMBSTONE (measured live 2026-09-29, hostc row
+    /// ⛔ THE [11.57] VERDICT TOMBSTONE (measured live 2026-09-29, GUI-host row
     /// 6778336d): the memo existed and the [11.153] ensure gate spent it,
     /// but the resize forward never read its own memo — every GUI recovery
     /// re-mount replayed the full 5-retry ssh ladder against a runtime the
@@ -55040,7 +55043,7 @@ terminal_window_id: None,
             id,
             SessionKind::Antigravity,
             &crate::local_session_target(SessionKind::Antigravity, Some("/home/user/proj")),
-            Some("New hostc Antigravity".to_string()),
+            Some("New atelier Antigravity".to_string()),
             false,
             false,
         );
