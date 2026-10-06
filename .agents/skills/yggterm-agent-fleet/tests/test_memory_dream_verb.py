@@ -322,6 +322,33 @@ def test_search(module, failures, captured_stdout):
             failures.append("search: max-lines cap not applied")
 
 
+def test_self_disperse_guard(module, failures):
+    """[11.236] sync-fleet may push runner bytes only from the repo SSOT."""
+    with tempfile.TemporaryDirectory() as tmp:
+        home = Path(tmp)
+        ssot_dir = home / "gh/yggterm/.agents/skills/yggterm-agent-fleet"
+        ssot_dir.mkdir(parents=True)
+        (ssot_dir / "ygg-memory.py").write_text("SSOT BYTES\n", encoding="utf-8")
+        worktree = home / "gh/yggterm--stale"
+        worktree.mkdir()
+        stale = worktree / "ygg-memory.py"
+        stale.write_text("STALE BYTES\n", encoding="utf-8")
+        fresh_copy = home / ".local/bin"
+        fresh_copy.mkdir(parents=True)
+        twin = fresh_copy / "ygg-memory.py"
+        twin.write_text("SSOT BYTES\n", encoding="utf-8")
+
+        if module._self_disperse_source(stale.resolve(), home=home) is not None:
+            failures.append("disperse-guard: stale module would disperse (must be None)")
+        if module._self_disperse_source(twin.resolve(), home=home) != fresh_copy.resolve():
+            failures.append("disperse-guard: SSOT-identical install must disperse")
+        if module._self_disperse_source((ssot_dir / "ygg-memory.py").resolve(), home=home) != ssot_dir:
+            failures.append("disperse-guard: the SSOT itself must disperse")
+        (ssot_dir / "ygg-memory.py").unlink()
+        if module._self_disperse_source(stale.resolve(), home=home) != worktree.resolve():
+            failures.append("disperse-guard: no-SSOT fallback must keep legacy behavior")
+
+
 def main() -> int:
     default = Path(__file__).resolve().parent.parent / "ygg-memory.py"
     module = load_module(Path(sys.argv[1]) if len(sys.argv) > 1 else default)
@@ -333,6 +360,7 @@ def main() -> int:
     test_append_section_op(module, failures)
     test_owner_now(module, failures)
     test_search(module, failures, None)
+    test_self_disperse_guard(module, failures)
     if failures:
         print(f"dream-verb tests: {len(failures)} FAILURE(S)")
         for failure in failures:
