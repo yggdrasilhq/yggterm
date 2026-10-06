@@ -12854,12 +12854,12 @@ mod agy_store_candidate_tests {
         }
     }
 
-    const PELVIC: &str = "79189666-62c6-4837-ac04-f823775ae528";
+    const HEALTHNOTE: &str = "79189666-62c6-4837-ac04-f823775ae528";
     const REPAIR: &str = "e7693814-4f1d-41b8-90d9-3459d394acbe";
 
     #[test]
     fn an_exact_workspace_match_beats_a_newer_subdirectory_interloper() {
-        // THE [11.183] MEASURED SHAPE (dev 2026-09-27): the /home/user row must
+        // THE [11.183] MEASURED SHAPE (2026-09-27): the /home/user row must
         // land on the /home/user conversation even though the subdirectory
         // conversation was modified LATER — the old substring LIKE arm picked
         // the interloper.
@@ -12876,8 +12876,8 @@ mod agy_store_candidate_tests {
                     "0",
                 ),
                 (
-                    PELVIC,
-                    "Pelvic Pain And Bridge Exercise",
+                    HEALTHNOTE,
+                    "Evening Stretch And Rest Notes",
                     "[\"file:///home/user\"]",
                     "2026-09-26 11:39:00.000000000+00:00",
                     "2026-09-26 11:32:00.000000000+00:00",
@@ -12888,8 +12888,8 @@ mod agy_store_candidate_tests {
         let (id, title) =
             store_candidate_session_for_directory(&home, SessionKind::Antigravity, "/home/user")
                 .expect("candidate");
-        assert_eq!(id, PELVIC);
-        assert_eq!(title.as_deref(), Some("Pelvic Pain And Bridge Exercise"));
+        assert_eq!(id, HEALTHNOTE);
+        assert_eq!(title.as_deref(), Some("Evening Stretch And Rest Notes"));
     }
 
     #[test]

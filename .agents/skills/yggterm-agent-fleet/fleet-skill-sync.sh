@@ -7,8 +7,8 @@
 # on oc reaches dev via this host in one run.
 #
 # WHY: skills are shared fleet knowledge exactly like memory (data-fabric,
-# casegraph), and they were drifting silently — the casegraph skill lived
-# on two hosts but never reached the third, so a session there ran the casegraph
+# an evidentiary-graph skill), and they were drifting silently — that skill
+# lived on two hosts but never reached the third, so a session there ran the
 # campaign without its own doctrine.
 #
 # WHAT IS NOT SYNCED: anything gstack owns. `gstack-upgrade` installs one dir
