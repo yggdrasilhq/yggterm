@@ -2,6 +2,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import re
 import time
 from typing import Any
 
@@ -10,6 +11,7 @@ from .auth_run_lease import BeginReceipt, LeaseRecord, LeaseState, LeaseStore, R
 from .native_auth_observation import require_activation_evidence
 
 _MAX_EVIDENCE_AGE_S = 300
+_INSTANCE_DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _MAX_PACKET_BYTES = 256 * 1024
 _MAX_LIST_LEN = 256
 _MAX_ID_LEN = 256
@@ -94,6 +96,17 @@ class AdmissionController:
     def __init__(self, store: LeaseStore, *, clock=time.time):
         self._store = store
         self._clock = clock
+        # Instance binding is the DEFAULT and has no public switch: a reservation must
+        # bind the producer code and the instance digest of the exact registered
+        # producer, log and verifier objects, and a begin must present evidence issued
+        # by those same instances. A code-only reservation or challenge never admits.
+        # The only way to build a controller without it is `_test_only_unbound_admission`
+        # below, which no production module references.
+        self._require_instance_binding = True
+
+    @property
+    def require_instance_binding(self) -> bool:
+        return self._require_instance_binding is True
 
     @property
     def clock_is_wall(self) -> bool:
@@ -173,6 +186,12 @@ class AdmissionController:
         if plan is None:
             self._store.expire_if_due(attempt_id, observed_at=int(observed_at))
             return AdmissionResult(decision)
+        if self._require_instance_binding and (
+            type(producer_code) is not str or not producer_code
+            or type(producer_instance_id) is not str
+            or _INSTANCE_DIGEST_RE.fullmatch(producer_instance_id) is None
+        ):
+            return AdmissionResult(PrelaunchDecision("hold", None, "instance_binding_required"))
         return AdmissionResult(decision, self._store.reserve(
             attempt_id, job_id, producer_code=producer_code,
             producer_instance_id=producer_instance_id, **plan))
@@ -200,6 +219,8 @@ class AdmissionController:
             bound_producer = parts[0]
             if len(parts) == 3:
                 bound_instance_id = parts[1]
+        if self._require_instance_binding and (bound_producer is None or bound_instance_id is None):
+            return AdmissionResult(PrelaunchDecision("hold", None, "instance_binding_required"))
         try:
             obs = require_activation_evidence(
                 activation_evidence,
@@ -260,3 +281,14 @@ class AdmissionController:
             activation_valid_until=int(effective_activation_deadline),
         )
         return AdmissionResult(decision, receipt)
+
+
+def _test_only_unbound_admission(store: LeaseStore, *, clock=time.time) -> AdmissionController:
+    """TEST-ONLY seam: a controller that admits code-only reservations.
+
+    Production code must never reference this name; a test greps the production
+    modules to prove it.
+    """
+    controller = AdmissionController(store, clock=clock)
+    controller._require_instance_binding = False
+    return controller

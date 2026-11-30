@@ -61,6 +61,7 @@ import time
 import unicodedata
 import uuid
 from pathlib import Path
+from typing import Any
 
 try:  # package import (tools.swarmharness.*)
     from . import brain_observations as bo
@@ -875,6 +876,178 @@ class ManagedTerminalReceipt:
     lease_terminal_ref: str
 
 
+_JOURNAL_ZERO = "0" * 64
+# Written by the managed runner into its operation directory before the lease release;
+# its canonical digest is the lease terminal reference.
+_TERMINAL_EVIDENCE = "terminal-evidence.json"
+
+
+def _read_capped(path, cap):
+    """Bytes of a regular file no larger than `cap`, or None."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                return b"".join(chunks)
+            total += len(chunk)
+            if total > cap:
+                return None
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _journal_canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True, allow_nan=False).encode()
+
+
+def _journal_rows(path):
+    """Rows of a hash-chained dispatch journal, or None on any malformed history."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    rows, previous = [], _JOURNAL_ZERO
+    try:
+        for index, line in enumerate(b"".join(chunks).splitlines()):
+            record = json.loads(line)
+            if (record["seq"] != index or record["prev"] != previous
+                    or record["record_hash"] != hashlib.sha256(_journal_canonical(record["row"])).hexdigest()):
+                return None
+            rows.append(record["row"])
+            previous = record["record_hash"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return rows
+
+
+@dataclass(frozen=True)
+class ManagedReceiptAuthority:
+    """Journal and lease authorities for managed terminal receipts.
+
+    The controller builds this from its validated enrollment or configuration and
+    hands it to ``main`` next to, never through, the runner. The runner object is
+    never consulted: a receipt it issues, and any verifier it carries, are claims
+    until they are re-derived here from the controller's own dispatch evidence root
+    and its pinned lease authority."""
+
+    dispatch_root: Path
+    lease_store: Any
+
+    def __post_init__(self):
+        root = self.dispatch_root
+        if not isinstance(root, (str, os.PathLike)) or not str(os.fspath(root)):
+            raise ValueError("dispatch_root must be a path")
+        object.__setattr__(self, "dispatch_root", Path(os.fspath(root)))
+        if (not callable(getattr(self.lease_store, "get_lease", None))
+                or getattr(self.lease_store, "authority_path", None) is None):
+            raise ValueError("lease_store must be a pinned lease authority")
+
+    def verify(self, term, *, request_digest=None, stdout=None, returncode=None) -> bool:
+        """True only when the receipt matches the journal on disk, the RELEASED lease row,
+        the CURRENT request, the exact returned output and the claimed exit status.
+
+        The request digest, the output bytes and the exit status come from the caller's
+        current dispatch (never from the receipt). The sealed capture and the exit are
+        re-read from the hash-chained journal; the evidence record those join through is
+        the one whose digest the pinned lease row holds as its terminal reference."""
+        try:
+            if (not _is_sha256_hex(request_digest) or type(stdout) is not bytes
+                    or type(returncode) is not int or isinstance(returncode, bool)):
+                return False
+            if type(term) is not ManagedTerminalReceipt:
+                return False
+            if (type(term.operation_id) is not str
+                    or not term.operation_id
+                    or any(sep in term.operation_id for sep in ("/", "\\", "\0"))
+                    or term.operation_id in (".", "..")):
+                return False
+            op_dir = self.dispatch_root / term.operation_id
+            rows = _journal_rows(op_dir / "journal.jsonl")
+            if rows is None:
+                return False
+
+            def last(event):
+                for row in reversed(rows):
+                    if isinstance(row, dict) and row.get("event") == event:
+                        return row
+                return None
+
+            started, exited, outcome = last("child_started"), last("child_exited"), last("outcome")
+            if not all(isinstance(row, dict) for row in (started, exited, outcome)):
+                return False
+            if (hashlib.sha256(_journal_canonical(exited)).hexdigest() != term.child_exit_sha256
+                    or hashlib.sha256(_journal_canonical(outcome)).hexdigest() != term.journal_digest
+                    or started.get("invocation_digest") != term.invocation_sha256
+                    or (exited.get("child") or {}).get("operation_id") != term.operation_id):
+                return False
+            # The claimed exit status is the one the journal recorded for the child.
+            if (returncode != 0 or exited.get("exit") != returncode
+                    or exited.get("timed_out") is True):
+                return False
+            seal = (exited.get("capture_seal") or {}).get("stdout")
+            if (not isinstance(seal, dict) or not _is_sha256_hex(seal.get("sha256"))
+                    or type(seal.get("bytes")) is not int):
+                return False
+            # The sealed capture on disk is the one the journal sealed, and the returned
+            # output is that capture or the body it carries.
+            evidence_dir = started.get("broker_evidence")
+            if type(evidence_dir) is not str or not evidence_dir:
+                return False
+            sealed = _read_capped(Path(evidence_dir) / "stdout", _MANAGED_OUTPUT_CAP * 4)
+            if (sealed is None or len(sealed) != seal["bytes"]
+                    or hashlib.sha256(sealed).hexdigest() != seal["sha256"]
+                    or not sealed.endswith(stdout)):
+                return False
+            # The evidence record is bound to the lease terminal reference by its digest.
+            raw = _read_capped(op_dir / _TERMINAL_EVIDENCE, 1 << 20)
+            if raw is None:
+                return False
+            payload = json.loads(raw)
+            if (not isinstance(payload, dict)
+                    or hashlib.sha256(json.dumps(
+                        payload, sort_keys=True, separators=(",", ":"),
+                        allow_nan=False).encode()).hexdigest() != term.terminal_digest):
+                return False
+            if (payload.get("request_sha256") != request_digest
+                    or payload.get("stdout_sha256") != seal["sha256"]
+                    or payload.get("native_stdout_sha256") != hashlib.sha256(stdout).hexdigest()
+                    or payload.get("exit_code") != returncode
+                    or payload.get("operation_id") != term.operation_id
+                    or payload.get("attempt_id") != term.attempt_id
+                    or payload.get("job_id") != term.job_id
+                    or payload.get("child_exit_sha256") != term.child_exit_sha256
+                    or payload.get("invocation_sha256") != term.invocation_sha256
+                    or payload.get("journal_digest") != term.journal_digest):
+                return False
+            row = self.lease_store.get_lease(term.attempt_id)
+        except Exception:
+            return False
+        state = getattr(getattr(row, "state", None), "value", None)
+        return (row is not None and row.attempt_id == term.attempt_id
+                and row.job_id == term.job_id and state == "released"
+                and row.terminal_ref == term.terminal_digest)
+
+
 @dataclass(frozen=True)
 class ManagedReviewResult:
     request_sha256: str
@@ -884,7 +1057,7 @@ class ManagedReviewResult:
     terminal_receipt: ManagedTerminalReceipt | None = None
 
 
-def _run_managed_review(runner, request, selection):
+def _run_managed_review(runner, request, selection, receipt_authority=None):
     """Only a qualified local supervisor can return a native attestation."""
     try:
         payload = json.dumps({"schema": 1, "request_sha256": request.digest}).encode() + b"\n"
@@ -949,11 +1122,15 @@ def _run_managed_review(runner, request, selection):
     if term.lease_state != "released" or term.lease_terminal_ref != term.terminal_digest:
         return None, None, _hold_exit("hold:managed-lease-unreleased",
                                      "confirmed durable lease release required", request.batch)
-    # Fields alone are never enough: the runner must re-derive this receipt from the
-    # journal and lease authority it pinned when it issued the receipt.
-    verify = getattr(runner, "verify_terminal_receipt", None)
+    # Fields alone are never enough, and the runner's own verifier is not authority:
+    # the receipt is re-derived from the journal and lease authorities the controller
+    # pinned independently of the runner object.
     try:
-        pinned = callable(verify) and verify(term) is True
+        pinned = (isinstance(receipt_authority, ManagedReceiptAuthority)
+                  and receipt_authority is not runner
+                  and receipt_authority.verify(
+                      term, request_digest=request.digest, stdout=result.stdout,
+                      returncode=result.returncode) is True)
     except Exception:
         pinned = False
     if not pinned:
@@ -965,7 +1142,7 @@ def _run_managed_review(runner, request, selection):
     return result.stdout.decode("utf-8", errors="replace"), native, None
 
 
-def _dispatch(host, *, managed_review=_DIRECT_REVIEW):
+def _dispatch(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None):
     # ONE raw read binds parse and basis: rows, faults and outbox_bytes_digest
     # all derive from the same bytes, so a proposal appended between the parse
     # and the digest can never be silently stamped over (no parse/digest split).
@@ -998,6 +1175,13 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW):
                           "existing managed intent requires reconciliation", batch)
     if managed_review is not _DIRECT_REVIEW and not callable(managed_review):
         return _hold_exit("hold:managed-runner-unqualified", "invalid managed runner", batch)
+    if managed_review is not _DIRECT_REVIEW and (
+            not isinstance(receipt_authority, ManagedReceiptAuthority)
+            or receipt_authority is managed_review):
+        # Receipt authorities are pinned by the controller before any effect runs; a
+        # runner cannot supply its own.
+        return _hold_exit("hold:managed-receipt-authority-unpinned",
+                          "journal and lease authorities must be pinned independently of the runner", batch)
 
     ledger_fault = attempts_ledger_usable()
     if ledger_fault:
@@ -1065,7 +1249,8 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW):
             br.save_ledger(LEDGER, next_ledger)
         except (OSError, UnicodeError, KeyError, TypeError, ValueError):
             return _hold_exit("hold:managed-preparation", "managed request unavailable", batch)
-        stdout, native, refusal = _run_managed_review(managed_review, request, selection)
+        stdout, native, refusal = _run_managed_review(
+            managed_review, request, selection, receipt_authority)
         if refusal is not None:
             return refusal
     else:
@@ -1251,7 +1436,7 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW):
     return 0
 
 
-def main(*, managed_review=_DIRECT_REVIEW):
+def main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None):
     host = host_id()
     if not OUTBOX.exists():
         _emit({"review": "noop", "why": "outbox-absent"})
@@ -1273,7 +1458,7 @@ def main(*, managed_review=_DIRECT_REVIEW):
             _emit({"review": "busy",
                    "why": "another dispatch holds the review lock"})
             return 3
-        return _dispatch(host, managed_review=managed_review)
+        return _dispatch(host, managed_review=managed_review, receipt_authority=receipt_authority)
     finally:
         try:
             fcntl.flock(lockf, fcntl.LOCK_UN)

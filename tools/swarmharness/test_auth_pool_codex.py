@@ -1,7 +1,7 @@
 # test_auth_pool_codex.py
 import unittest
 
-from .auth_pool_codex import codex_observation
+from .auth_pool_codex import codex_observation, percent_window_observation
 
 BINDING = {
     "binding_id": "b-1",
@@ -180,6 +180,30 @@ class TestCodexObservation(unittest.TestCase):
             codex_observation(BINDING, _read(snap), required_windows=[[]])
         with self.assertRaises(ValueError):
             codex_observation(BINDING, _read(snap), required_windows=[{"a": 1}])
+
+
+class TestHarnessScope(unittest.TestCase):
+    SNAP = {"ok": True, "allowed": True, "limit_reached": False, "primary": _win(10, 600), "secondary": _win(10, 3600)}
+
+    def test_codex_observation_stays_codex_openai_only(self):
+        claude = {**BINDING, "harness": "claude", "provider": "anthropic"}
+        with self.assertRaises(ValueError):
+            codex_observation(claude, _read(self.SNAP, identity=claude))
+        mixed = {**BINDING, "provider": "anthropic"}
+        with self.assertRaises(ValueError):
+            codex_observation(mixed, _read(self.SNAP, identity=mixed))
+
+    def test_percent_window_accepts_only_the_two_known_harness_provider_pairs(self):
+        claude = {**BINDING, "harness": "claude", "provider": "anthropic"}
+        self.assertEqual(percent_window_observation(claude, _read(self.SNAP, identity=claude))["capacity"], "available")
+        self.assertEqual(percent_window_observation(BINDING, _read(self.SNAP))["capacity"], "available")
+        for bad in (
+            {**BINDING, "harness": "antigravity", "provider": "google"},
+            {**BINDING, "harness": "claude", "provider": "openai"},
+            {**BINDING, "harness": "codex", "provider": "anthropic"},
+        ):
+            with self.assertRaises(ValueError):
+                percent_window_observation(bad, _read(self.SNAP, identity=bad))
 
 
 if __name__ == "__main__":

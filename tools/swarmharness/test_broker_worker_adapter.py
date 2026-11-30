@@ -30,9 +30,15 @@ from . import swarmconfig as sc
 from . import worker_entry as entry
 from . import broker_worker_adapter as adapter
 from .review_completion import Admission
-from .auth_run_admission import AdmissionController
+from .auth_run_admission import AdmissionController, _test_only_unbound_admission
 from .auth_run_lease import LeaseState, LeaseStore
-from .native_auth_observation import TrustedAcquisitionLog, TrustedProducer, observe_native_auth, seal_report
+from .native_auth_observation import (
+    TrustedAcquisitionLog,
+    TrustedProducer,
+    observe_native_auth,
+    register_provenance_verifier,
+    seal_report,
+)
 from .test_review_jobs import envelope as base_envelope
 from .test_review_policy import fixture as policy_fixture
 
@@ -148,7 +154,7 @@ class DispatchTests(unittest.TestCase):
         state = self.store.get().state
         lease = LeaseStore(self.base / 'example-leases.sqlite', pin_authority=True)
         lease.initialize(1, 0)
-        controller = AdmissionController(lease)
+        controller = _test_only_unbound_admission(lease)
         binding = dict(binding_id='example-binding', provider='openai',
                        account_id='example-account', host_id='example-host',
                        pool_id='example-pool', harness='codex')
@@ -190,7 +196,7 @@ class DispatchTests(unittest.TestCase):
             binding,
             producer_code='codex_ro',
             trusted_producers={'codex_ro': TrustedProducer(_produce, acq_log)},
-            provenance_verifier=lambda env, c, b, *, activation=None, acquisition_log=None: (
+            provenance_verifier=register_provenance_verifier(lambda env, c, b, *, activation=None, acquisition_log=None: (
                 lambda acq_id, rec: {
                     'verified': True,
                     'report_seal': seal_report(env['identity'], env['provenance'], env['payload']),
@@ -203,7 +209,7 @@ class DispatchTests(unittest.TestCase):
             )(
                 env['provenance'].get('acquisition_id'),
                 acquisition_log.lookup(env['provenance'].get('acquisition_id')) if acquisition_log is not None else None,
-            ),
+            )),
             now=obs_now, ttl_s=30,
             lease={'lease_id': attempt, 'binding_id': binding['binding_id'],
                    'account_id': binding['account_id'], 'host_id': binding['host_id'],
@@ -237,7 +243,7 @@ class DispatchTests(unittest.TestCase):
                                        activation_evidence=self._managed_activation), first)
         self.assertEqual(self.dispatcher.recover(self.options['operation_id']), first)
         changed = {**packet, 'slots': {'example-binding': 'other-slot'}}
-        another = AdmissionController(LeaseStore(self.base / 'other-lease.sqlite', pin_authority=True))
+        another = _test_only_unbound_admission(LeaseStore(self.base / 'other-lease.sqlite', pin_authority=True))
         for values in (
             {},
             dict(admission=controller, admission_packet=changed),
@@ -256,7 +262,7 @@ class DispatchTests(unittest.TestCase):
         for values in (
             dict(admission=controller), dict(admission_packet=packet),
             dict(admission=object(), admission_packet=packet),
-            dict(admission=AdmissionController(LeaseStore(self.base / 'unpinned.sqlite')),
+            dict(admission=_test_only_unbound_admission(LeaseStore(self.base / 'unpinned.sqlite')),
                  admission_packet=packet),
             dict(admission=controller, admission_packet={'unexpected': True}),
         ):
@@ -612,11 +618,6 @@ class DispatchTests(unittest.TestCase):
     def test_recover_refuses_unknown_identity_and_reuse(self):
         own = self.identity(os.getpid(), 'unused')
         for child, expected in [
-                (self.identity(os.getpid(), 'unused', starttime='999'),
-                 'recorded_child_pid_reused'),
-                (self.identity(os.getpid(), 'unused',
-                               boot_id='invented-other-boot'),
-                 'recorded_child_boot_mismatch_pid_present'),
                 (self.identity(os.getpid(), 'unused',
                                pgid=os.getpgid(0) + 7777),
                  'recorded_child_group_mismatch')]:
@@ -626,6 +627,14 @@ class DispatchTests(unittest.TestCase):
                     self.dispatcher.recover(operation)
                 self.assertEqual(held.exception.code, expected)
                 self.assertFalse(self.marker.exists())
+        # A live process holding the recorded pid with a different start time is not the
+        # recorded child: recovery settles durably unresolved instead of holding forever.
+        reused = self.identity(os.getpid(), 'unused', starttime='999')
+        outcome = self.dispatcher.recover(self.synthetic_op(reused))
+        self.assertEqual(outcome.result_status, 'unresolved')
+        self.assertIn('recorded_child_pid_reused', outcome.reasons)
+        self.assertEqual(outcome.child['starttime'], '999')
+        self.assertFalse(outcome.review_ready)
         gone = self.identity(2147483647, 'unused',
                              boot_id='invented-other-boot')
         outcome = self.dispatcher.recover(self.synthetic_op(gone))
@@ -635,6 +644,35 @@ class DispatchTests(unittest.TestCase):
         self.assertIsNone(outcome.exit)
         self.assertFalse(outcome.review_ready)
         self.assertFalse(self.marker.exists())
+
+    def test_boot_change_settles_markerless_started_op_unresolved_even_with_pid_occupied(self):
+        # The recorded boot is gone, so the original child cannot be alive; a live
+        # process holding the pid now is a stranger. Durable unresolved outcome.
+        child = self.identity(os.getpid(), 'unused', boot_id='invented-other-boot')
+        operation = self.synthetic_op(child)
+        outcome = self.dispatcher.recover(operation)
+        self.assertEqual(outcome.result_status, 'unresolved')
+        self.assertIn('boot_changed', outcome.reasons)
+        self.assertEqual(outcome.child['boot_id'], 'invented-other-boot')
+        self.assertFalse(outcome.review_ready)
+        self.assertFalse(self.marker.exists())
+        rows = adapter.Journal(self.controller / 'ops' / operation / 'journal.jsonl').read()
+        self.assertEqual([r['event'] for r in rows].count('outcome'), 1)
+        # Replay is stable.
+        again = self.dispatcher.recover(operation)
+        self.assertEqual(again.result_status, 'unresolved')
+
+    def test_legacy_child_started_without_boot_id_keeps_current_behaviour(self):
+        child = self.identity(os.getpid(), 'unused')
+        child.pop('boot_id')
+        operation = self.synthetic_op(child)
+        with self.assertRaises(adapter.Hold) as held:
+            self.dispatcher.recover(operation, wait_timeout=0)
+        self.assertEqual(held.exception.code, 'recovery_hold')
+
+    def test_child_started_records_the_boot_id(self):
+        self.assertEqual(self.identity(os.getpid(), 'x')['boot_id'], adapter._boot_id())
+        self.assertIsNotNone(adapter._boot_id())
 
     def test_replay_uses_journaled_child_exited_after_crash(self):
         context = multiprocessing.get_context('fork')
@@ -1725,6 +1763,200 @@ class DispatchTests(unittest.TestCase):
                                    policy_refs=self.dispatcher.policy_refs,
                                    gate=self.dispatcher.gate)
         self.assertEqual(held.exception.code, 'evidence_root_unsynced')
+
+
+    def _crash_before_marker_rename(self):
+        """A controller dies after the child ran and was reaped, between creating the temp
+        unresolved marker and renaming it into place. Returns (options, lease, attempt)."""
+        options = self.prepare()
+        lease, controller, packet, attempt = self.managed_dispatch()
+        context = multiprocessing.get_context('fork')
+
+        def crash(opts, st, disp, adm, pkt, ev):
+            original_append = adapter.Journal.append
+            real_replace = adapter.os.replace
+
+            def failing_append(target, event, **data):
+                if event == 'child_exited':
+                    raise OSError('injected child_exited append failure')
+                return original_append(target, event, **data)
+
+            def die_at_rename(src, dst):
+                if os.path.basename(str(dst)) == 'journal.unresolved.json':
+                    os._exit(23)
+                return real_replace(src, dst)
+
+            adapter.Journal.append = failing_append
+            adapter.os.replace = die_at_rename
+            try:
+                disp.dispatch(st, admission=adm, admission_packet=pkt,
+                              activation_evidence=ev, **opts)
+            except adapter.Hold:
+                pass
+
+        worker = context.Process(
+            target=crash,
+            args=(options, self.store, self.dispatcher, controller, packet, self._managed_activation))
+        worker.start()
+        worker.join(60)
+        self.assertEqual(worker.exitcode, 23)
+        op_dir = self.dispatcher._op_dir(options['operation_id'])
+        self.assertFalse((op_dir / 'journal.unresolved.json').exists())
+        self.assertEqual(len(list(op_dir.glob('.journal.unresolved.json.*.tmp'))), 1)
+        return options, lease, attempt
+
+    def test_leftover_temp_marker_settles_unresolved_with_lease_starting(self):
+        options, lease, attempt = self._crash_before_marker_rename()
+        op_id = options['operation_id']
+        op_dir = self.dispatcher._op_dir(op_id)
+        journal = adapter.Journal(op_dir / 'journal.jsonl')
+        recorded_child = journal.last('child_started')['child']
+        self.assertIsNone(journal.last('child_exited'))
+        recovered = self.dispatcher.recover(op_id)
+        self.assertEqual(recovered.result_status, 'unresolved')
+        self.assertEqual(recovered.native_effect, 'UNKNOWN')
+        self.assertIn('unresolved_marker_incomplete', recovered.reasons)
+        self.assertEqual(recovered.child, recorded_child)
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+        self.assertEqual(list(op_dir.glob('.journal.unresolved.json.*.tmp')), [])
+        replayed = self.dispatcher.recover(op_id)
+        self.assertEqual(replayed.journal_digest, recovered.journal_digest)
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+
+    def test_reused_child_pid_cannot_be_confused_with_the_recorded_child(self):
+        options, lease, attempt = self._crash_before_marker_rename()
+        op_id = options['operation_id']
+        journal = adapter.Journal(self.dispatcher._op_dir(op_id) / 'journal.jsonl')
+        recorded = journal.last('child_started')['child']
+        real_stat = adapter._proc_stat
+
+        def reused(pid):
+            if pid == recorded['pid']:
+                # A different, live process now holds the recorded pid and group number.
+                return ('S', recorded['pgid'], 'reused-starttime-%s' % recorded['starttime'])
+            return real_stat(pid)
+
+        signalled = []
+        with mock.patch.object(adapter, '_proc_stat', side_effect=reused), \
+                mock.patch.object(adapter, '_group_running', return_value=True), \
+                mock.patch.object(adapter.os, 'kill', side_effect=lambda *a: signalled.append(a)), \
+                mock.patch.object(adapter.os, 'killpg', side_effect=lambda *a: signalled.append(a)):
+            recovered = self.dispatcher.recover(op_id, wait_timeout=0.2)
+        self.assertEqual(recovered.result_status, 'unresolved')
+        self.assertEqual(recovered.native_effect, 'UNKNOWN')
+        # Bound by the recorded identity (pid, starttime, boot), never the live pid holder.
+        self.assertEqual(recovered.child['pid'], recorded['pid'])
+        self.assertEqual(recovered.child['starttime'], recorded['starttime'])
+        self.assertEqual(recovered.child['boot_id'], recorded['boot_id'])
+        self.assertNotIn('reused-starttime', str(recovered.child))
+        self.assertEqual(signalled, [])
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+
+
+    def _crash_before_marker_temp(self):
+        """A controller dies after the child ran and was reaped, BEFORE the unresolved
+        marker's temp file was created: no marker and no temp file exist."""
+        options = self.prepare()
+        lease, controller, packet, attempt = self.managed_dispatch()
+        context = multiprocessing.get_context('fork')
+
+        def crash(opts, st, disp, adm, pkt, ev):
+            original_append = adapter.Journal.append
+
+            def failing_append(target, event, **data):
+                if event == 'child_exited':
+                    raise OSError('injected child_exited append failure')
+                return original_append(target, event, **data)
+
+            def die_before_temp(path, payload):
+                os._exit(23)
+
+            adapter.Journal.append = failing_append
+            adapter._write_marker_atomic = die_before_temp
+            try:
+                disp.dispatch(st, admission=adm, admission_packet=pkt,
+                              activation_evidence=ev, **opts)
+            except adapter.Hold:
+                pass
+
+        worker = context.Process(
+            target=crash,
+            args=(options, self.store, self.dispatcher, controller, packet, self._managed_activation))
+        worker.start()
+        worker.join(60)
+        self.assertEqual(worker.exitcode, 23)
+        op_dir = self.dispatcher._op_dir(options['operation_id'])
+        self.assertFalse((op_dir / 'journal.unresolved.json').exists())
+        self.assertEqual(list(op_dir.glob('.journal.unresolved.json.*.tmp')), [])
+        return options, lease, attempt
+
+    def test_reused_pid_without_any_marker_settles_unresolved_with_lease_starting(self):
+        options, lease, attempt = self._crash_before_marker_temp()
+        op_id = options['operation_id']
+        journal = adapter.Journal(self.dispatcher._op_dir(op_id) / 'journal.jsonl')
+        recorded = journal.last('child_started')['child']
+        self.assertIsNone(journal.last('child_exited'))
+        self.assertIsNotNone(recorded['starttime'])
+        real_stat = adapter._proc_stat
+
+        def reused(pid):
+            if pid == recorded['pid']:
+                # A different live process holds the recorded pid and group number.
+                return ('S', recorded['pgid'], str(int(recorded['starttime']) + 1))
+            return real_stat(pid)
+
+        signalled = []
+        with mock.patch.object(adapter, '_proc_stat', side_effect=reused), \
+                mock.patch.object(adapter, '_group_running', return_value=True), \
+                mock.patch.object(adapter.os, 'kill', side_effect=lambda *a: signalled.append(a)), \
+                mock.patch.object(adapter.os, 'killpg', side_effect=lambda *a: signalled.append(a)):
+            recovered = self.dispatcher.recover(op_id, wait_timeout=0.2)
+        self.assertEqual(recovered.result_status, 'unresolved')
+        self.assertIn('recorded_child_pid_reused', recovered.reasons)
+        # Bound to the recorded identity, never to the process that now holds the pid.
+        self.assertEqual(recovered.child['pid'], recorded['pid'])
+        self.assertEqual(recovered.child['starttime'], recorded['starttime'])
+        self.assertEqual(signalled, [])
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+        replayed = self.dispatcher.recover(op_id)
+        self.assertEqual(replayed.journal_digest, recovered.journal_digest)
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+
+    def test_crash_before_temp_creation_recovers_to_a_durable_outcome_with_lease_starting(self):
+        options, lease, attempt = self._crash_before_marker_temp()
+        op_id = options['operation_id']
+        recovered = self.dispatcher.recover(op_id, wait_timeout=1)
+        # The recorded child is gone (original identity, reaped): the recorded exit was
+        # never observed, so the outcome is a non-accepted durable record, never ok.
+        self.assertNotEqual(recovered.result_status, 'ok')
+        self.assertIsNone(recovered.exit)
+        self.assertFalse(recovered.review_ready)
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+        journal = adapter.Journal(self.dispatcher._op_dir(op_id) / 'journal.jsonl')
+        self.assertIsNotNone(journal.last('outcome'))
+
+    def test_marker_directory_entry_is_synced_after_temp_creation_and_after_rename(self):
+        events = []
+        real_sync, real_replace = adapter.storage._syncdir, adapter.os.replace
+        target = self.base / 'journal.unresolved.json'
+
+        def sync(path):
+            events.append(('sync', str(path), [p.name for p in self.base.iterdir()]))
+            return real_sync(path)
+
+        def replace(src, dst):
+            events.append(('replace',))
+            return real_replace(src, dst)
+
+        with mock.patch.object(adapter.storage, '_syncdir', side_effect=sync), \
+                mock.patch.object(adapter.os, 'replace', side_effect=replace):
+            adapter._write_marker_atomic(target, dict(schema=1))
+        kinds = [event[0] for event in events]
+        self.assertEqual(kinds, ['sync', 'replace', 'sync'])
+        # The first sync sees the temp entry; the last sees the renamed marker.
+        self.assertTrue(any(name.endswith('.tmp') for name in events[0][2]))
+        self.assertIn('journal.unresolved.json', events[2][2])
+        self.assertFalse(any(name.endswith('.tmp') for name in events[2][2]))
 
 
 if __name__ == '__main__':

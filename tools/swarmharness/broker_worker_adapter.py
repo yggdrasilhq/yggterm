@@ -274,6 +274,9 @@ def _write_marker_atomic(path, payload):
         while written < len(data):
             written += os.write(descriptor, data[written:])
         os.fsync(descriptor)
+        # The temp file's directory entry is durable before the rename, so a crash can
+        # never leave a renamed marker whose predecessor entry was never persisted.
+        storage._syncdir(str(path.parent))
     except BaseException:
         os.close(descriptor)
         _discard(temp)
@@ -1247,7 +1250,7 @@ class Dispatcher:
                               native_effect=recorded.get('native_effect'),
                               capture_seal=recorded.get('capture_seal'))
 
-    def _converge(self, journal, plan, wait_timeout):
+    def _converge(self, journal, plan, wait_timeout, *, settle_reuse=False):
         """Controller died after child_started: verify identity, converge
         without spawning and WITHOUT SIGNALLING. An unverifiable or reused
         identity refuses. A journaled child_exited row is the recorded exit:
@@ -1276,8 +1279,22 @@ class Dispatcher:
         if boot is None:
             raise Hold('child_identity_unverifiable', cause='boot_id')
         reasons = ('controller_lost_exit_unobserved',)
-        if identity['boot_id'] is not None and identity['boot_id'] != boot:
+        if identity.get('boot_id') is not None and identity['boot_id'] != boot:
             if _proc_stat(identity['pid']) is not None:
+                if settle_reuse:
+                    # Recovery with no marker: the recorded boot is gone, so the
+                    # original child cannot be alive and whoever holds the pid now is
+                    # a different process. Its exit was never observed: durable
+                    # unresolved outcome (lease STARTING retained), nothing signalled.
+                    return self._record_unresolved_outcome(
+                        journal, plan,
+                        child=dict(identity),
+                        exit_code=None,
+                        evidence_directory=str(started['broker_evidence']),
+                        reasons=('child_exited_unresolved', 'boot_changed',
+                                 'recorded_child_boot_mismatch_pid_present'),
+                        broker_cause='child_exited_unresolved',
+                    )
                 raise Hold('recorded_child_boot_mismatch_pid_present',
                            pid=identity['pid'])
             return self._evaluate(journal, plan, dict(identity, state='gone'),
@@ -1286,6 +1303,19 @@ class Dispatcher:
         info = _proc_stat(identity['pid'])
         if info is not None:
             if info[2] != identity['starttime']:
+                if settle_reuse:
+                    # Recovery with no marker: the live holder of the recorded pid is not
+                    # the recorded child (process start time differs). Its exit cannot be
+                    # observed, so the outcome is durably unresolved (lease STARTING is
+                    # retained) and nothing is signalled.
+                    return self._record_unresolved_outcome(
+                        journal, plan,
+                        child=dict(identity),
+                        exit_code=None,
+                        evidence_directory=str(started['broker_evidence']),
+                        reasons=('child_exited_unresolved', 'recorded_child_pid_reused'),
+                        broker_cause='child_exited_unresolved',
+                    )
                 raise Hold('recorded_child_pid_reused', pid=identity['pid'])
             if info[1] != identity['pgid']:
                 raise Hold('recorded_child_group_mismatch', pid=identity['pid'])
@@ -1383,7 +1413,32 @@ class Dispatcher:
                         reasons=tuple(unresolved.get('reasons') or ('child_exited_unresolved',)),
                         broker_cause=unresolved.get('broker_cause') or unresolved.get('failure') or 'child_exited_unresolved',
                     )
-            if journal.last('child_started') is None:
+            started_row = journal.last('child_started')
+            if started_row is not None and journal.last('child_exited') is None:
+                # A crash between the temp marker's creation and its rename leaves only
+                # the temp file: the exit receipt was being recorded and was never
+                # settled. It is a durable unresolved outcome (lease STARTING retained),
+                # bound to the child identity the journal recorded at start (pid,
+                # starttime, boot), never to a live process that merely holds the pid.
+                temps = sorted(journal.path.parent.glob(
+                    '.%s.*.tmp' % unresolved_path.name))
+                if temps:
+                    recorded_child = started_row.get('child')
+                    child = (dict(recorded_child) if isinstance(recorded_child, dict)
+                             else dict(operation_id=operation_id))
+                    outcome = self._record_unresolved_outcome(
+                        journal, plan,
+                        child=child,
+                        exit_code=None,
+                        evidence_directory=str(started_row.get('broker_evidence')
+                                               or self.broker.storage.root),
+                        reasons=('child_exited_unresolved', 'unresolved_marker_incomplete'),
+                        broker_cause='child_exited_unresolved',
+                    )
+                    for temp in temps:
+                        _discard(temp)
+                    return outcome
+            if started_row is None:
                 recorded = journal.last('child_exited')
                 if recorded is not None:
                     return self._replay_broker_exit(journal, plan, recorded)
@@ -1411,7 +1466,7 @@ class Dispatcher:
                     raise Hold('launch_effect_unresolved', operation=operation_id)
                 raise Hold('unknown_operation', operation=operation_id,
                            cause='no_child_started')
-            return self._converge(journal, plan, wait_timeout)
+            return self._converge(journal, plan, wait_timeout, settle_reuse=True)
         except Hold:
             raise
         except (OSError, ValueError, TypeError, KeyError, AttributeError,

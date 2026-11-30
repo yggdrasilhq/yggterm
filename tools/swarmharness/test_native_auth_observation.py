@@ -4,29 +4,46 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import datetime
+import gc
 import hashlib
 import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import time
 import unittest
+import weakref
 
 try:
     from tools.swarmharness.auth_pool import decide_prelaunch
+    from tools.swarmharness.auth_run_admission import AdmissionController, _test_only_unbound_admission
+    from tools.swarmharness.auth_run_lease import LeaseStore
     from tools.swarmharness.native_auth_observation import (
         NativeAuthObservation,
         TrustedAcquisitionLog,
         TrustedProducer,
         _freeze_value,
         observe_native_auth,
+        producer_instance_digest,
+        register_provenance_verifier,
+        registered_instance_is,
         require_activation_evidence,
         seal_report,
     )
 except ImportError:  # pragma: no cover - direct local import fallback
     from auth_pool import decide_prelaunch
+    from auth_run_admission import AdmissionController, _test_only_unbound_admission
+    from auth_run_lease import LeaseStore
     from native_auth_observation import (
         NativeAuthObservation,
         TrustedAcquisitionLog,
         TrustedProducer,
         _freeze_value,
         observe_native_auth,
+        producer_instance_digest,
+        register_provenance_verifier,
+        registered_instance_is,
         require_activation_evidence,
         seal_report,
     )
@@ -62,7 +79,7 @@ def _ag_binding():
         "harness": "antigravity",
         "provider": "google",
         "account_id": "acct-ag-1",
-        "host_id": "hostc",
+        "host_id": "host-b",
         "pool_id": "pool-main",
     }
 
@@ -190,9 +207,140 @@ def _default_trusted_producers():
 
 
 TRUSTED_PRODUCERS = _default_trusted_producers()
+# Activation evidence qualifies only for registered producer, log and verifier instances.
+# TrustedProducer and TrustedAcquisitionLog register themselves at construction.
+register_provenance_verifier(_verifier)
 
 
-class NativeAuthObservationTests(unittest.TestCase):
+class HarnessCaseMixin:
+    """Producer, log and verifier builders for every harness (codex, antigravity, claude)."""
+
+    # ---- Instance registry: one mechanism (registered instance ids), exact `is` identity ----
+
+    def _claude_case(self):
+        from tools.swarmharness.native_claude_producer import (
+            NativeClaudeProducer,
+            claude_account_fingerprint,
+        )
+
+        cfg_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(cfg_tmp.cleanup)
+        cfg = cfg_tmp.name
+        claude_fp = claude_account_fingerprint("org-ex-1", "worker1@example.test")
+
+        def runner(argv, env):
+            if argv[:3] == ["claude", "auth", "status"]:
+                return 0, json.dumps({
+                    "loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
+                    "loginExpiresAt": "2026-12-10T08:57:22.678Z", "email": "worker1@example.test",
+                    "orgId": "org-ex-1", "planTier": "pro", "configDirectory": cfg,
+                }).encode("utf-8")
+            return 0, json.dumps({
+                "type": "result", "is_error": False, "num_turns": 0, "total_cost_usd": 0,
+                "result": (
+                    "Current session: 20% used · resets Nov 30, 10:40am (Asia/Kolkata)\n"
+                    "Current week (all models): 40% used · resets Dec 3, 10:30am (Asia/Kolkata)\n"
+                ),
+            }).encode("utf-8")
+
+        def make_verifier():
+            def _v(env, c, b, *, activation=None, acquisition_log=None):
+                acq_id = env["provenance"].get("acquisition_id")
+                rec = acquisition_log.lookup(acq_id) if acquisition_log is not None else None
+                return {
+                    "verified": True,
+                    "report_seal": seal_report(env["identity"], env["provenance"], env["payload"]),
+                    "account_fingerprint": claude_fp, "host_id": b["host_id"],
+                    "trust_class": c.trust_class, "lease_id": activation["lease_id"],
+                    "lease_expires_at": activation["expires_at"], "acquisition_id": acq_id,
+                    **({"nonce": rec["nonce"], "acquired_at": rec["acquired_at"],
+                        "payload_sha256": rec["payload_sha256"]} if rec else {}),
+                }
+            return _v
+
+        binding = {"binding_id": "bind-claude-obj", "harness": "claude", "provider": "anthropic",
+                   "account_id": "acct-claude-obj", "host_id": "host-1", "pool_id": "pool-claude"}
+
+        def make_producer(log):
+            return NativeClaudeProducer(runner=runner, config_dir=cfg, acquisition_log=log,
+                                        clock=lambda: NOW)
+
+        return binding, "claude_native", "claude-default", None, make_producer, make_verifier
+
+    def _harness_cases(self):
+        def plain_verifier():
+            def _v(env, c, b, *, activation=None, acquisition_log=None):
+                return _verifier(env, c, b, activation=activation, acquisition_log=acquisition_log)
+            return _v
+
+        return [
+            ("codex", _codex_binding(), "codex_ro", "codex-default", None,
+             lambda log: TrustedProducer(_codex_envelope, log), plain_verifier),
+            ("antigravity", _ag_binding(), "ag_native", "ag-four-group", AG_BUCKETS,
+             lambda log: TrustedProducer(_ag_envelope, log), plain_verifier),
+            ("claude", *self._claude_case()),
+        ]
+
+    def _activate(self, binding, pcode, group, buckets, producer, verifier, challenge):
+        extra = {"required_buckets": buckets} if buckets is not None else {}
+        return observe_native_auth(
+            binding, producer_code=pcode, trusted_producers={pcode: producer},
+            provenance_verifier=verifier, now=NOW, lease=_active_lease(binding),
+            purpose="activation", activation_challenge=challenge,
+            requested_group=group, requested_plan="subscription", **extra,
+        )
+
+
+    # ---- Managed-path world: lease store, admission and evidence for any harness ----
+
+    def _scratch_dir(self):
+        root = Path(os.environ.get("TMPDIR") or Path.home() / ".ygg" / "scratchpad")
+        root.mkdir(parents=True, exist_ok=True)
+        scratch = tempfile.TemporaryDirectory(dir=root)
+        self.addCleanup(scratch.cleanup)
+        return Path(scratch.name)
+
+    def _managed_world(self, binding, *, require_instance_binding=True):
+        """A lease store, an admission controller and an admission packet for one binding.
+
+        The clock sits 60 s before NOW at reserve so the producer's observation and
+        acquisition (dated in 30 s and 0 s before NOW) follow the challenge issue time."""
+        clock = {"t": NOW - 60}
+        store = LeaseStore(self._scratch_dir() / "leases.sqlite", clock=lambda: clock["t"])
+        store.initialize(1, 0)
+        make = AdmissionController if require_instance_binding else _test_only_unbound_admission
+        controller = make(store, clock=lambda: float(clock["t"]))
+        packet = dict(
+            current=binding["binding_id"], candidates=[dict(binding)], pool_witnesses=[],
+            slots={binding["binding_id"]: "slot-1"}, policy_revision=1, stop_generation=0,
+            observations=[dict(binding, auth="valid", capacity="available",
+                               observed_at=NOW - 60, valid_until=NOW + 120, reset_at=None)],
+        )
+        return clock, store, controller, packet
+
+    def _managed_evidence(self, binding, pcode, group, buckets, producer, verifier, stored):
+        extra = {"required_buckets": buckets} if buckets is not None else {}
+        lease = {
+            "lease_id": stored.attempt_id, "binding_id": binding["binding_id"],
+            "account_id": binding["account_id"], "host_id": binding["host_id"],
+            "active": True, "expires_at": stored.valid_until,
+            "challenge_issued_at": stored.challenge_issued_at,
+        }
+        return observe_native_auth(
+            binding, producer_code=pcode, trusted_producers={pcode: producer},
+            provenance_verifier=verifier, now=NOW, lease=lease, purpose="activation",
+            activation_challenge=stored.activation_challenge,
+            requested_group=group, requested_plan="subscription", **extra,
+        )
+
+    def _distinct_registered_substitutes(self, make_prod, make_ver, log, prod, ver):
+        """Producer, log and verifier objects that are properly registered and distinct."""
+        yield "producer", make_prod(log), ver
+        yield "log", make_prod(TrustedAcquisitionLog(clock=lambda: NOW, log_id=log.log_id)), ver
+        yield "verifier", prod, register_provenance_verifier(make_ver())
+
+
+class NativeAuthObservationTests(HarnessCaseMixin, unittest.TestCase):
     def _obs(self, binding, *, producer_code="codex_ro", producers=None, verifier=_verifier, **kw):
         defaults = {"requested_group": "codex-default" if binding["harness"] == "codex" else "ag-four-group", "requested_plan": "subscription"}
         defaults.update(kw)
@@ -540,9 +688,11 @@ class NativeAuthObservationTests(unittest.TestCase):
             lease["expires_at"] = NOW + 99999
             return _codex_envelope(binding, activation=activation, acquisition_log=acquisition_log)
 
+        mut_log = TrustedAcquisitionLog(clock=lambda: NOW)
+        mut_prod = TrustedProducer(mutating_producer, mut_log)
         res = self._obs(
             b, lease=lease, purpose="activation",
-            producers={"codex_ro": TrustedProducer(mutating_producer, TrustedAcquisitionLog(clock=lambda: NOW))},
+            producers={"codex_ro": mut_prod},
         )
         self.assertEqual(res.evidence, "lease_bound")
         self.assertEqual(res.lease_id, "lease-1")
@@ -759,9 +909,10 @@ class NativeAuthObservationTests(unittest.TestCase):
                 )["acquisition_id"]
                 return env
 
+            tp = TrustedProducer(producer, log)
             return self._obs(
                 b, lease=_active_lease(b), purpose="activation", activation_challenge="chal-1",
-                producers={"codex_ro": TrustedProducer(producer, log)},
+                producers={"codex_ro": tp},
             )
 
         # Honest control: claimed and sealed observation times agree and do not postdate acquisition.
@@ -836,10 +987,11 @@ class NativeAuthObservationTests(unittest.TestCase):
 
             lease = _active_lease(b)
             lease["challenge_issued_at"] = issued_at
+            tp = TrustedProducer(producer, log)
             return observe_native_auth(
                 b,
                 producer_code="codex_ro",
-                trusted_producers={"codex_ro": TrustedProducer(producer, log)},
+                trusted_producers={"codex_ro": tp},
                 provenance_verifier=_verifier,
                 now=now_ts,
                 ttl_s=300,
@@ -893,6 +1045,338 @@ class NativeAuthObservationTests(unittest.TestCase):
             sym.symlink_to(log_file)
             with self.assertRaises((ValueError, OSError)):
                 TrustedAcquisitionLog(path=sym)
+
+
+    def test_exact_registered_instances_qualify_and_every_substitute_diverges_or_holds_all_harnesses(self):
+        for harness, binding, pcode, group, buckets, make_prod, make_ver in self._harness_cases():
+            with self.subTest(harness=harness):
+                log = TrustedAcquisitionLog(clock=lambda: NOW, log_id=f"shared-log-{harness}")
+                prod1 = make_prod(log)
+                ver1 = register_provenance_verifier(make_ver())
+                ver1.verifier_id = f"shared-ver-{harness}"
+                ok = self._activate(binding, pcode, group, buckets, prod1, ver1, "chal-obj-1")
+                self.assertEqual(ok.evidence, "lease_bound")
+                expected = producer_instance_digest(pcode, prod1.instance_id, log.instance_id, ver1.instance_id)
+                self.assertEqual(ok.producer_instance_id, expected)
+
+                def held(res):
+                    return (res.evidence, res.observation["capacity"]) == ("prelaunch", "unknown")
+
+                # A verifier that copies the registered verifier's instance id and label.
+                claimed_ver = make_ver()
+                claimed_ver.verifier_id = ver1.verifier_id
+                claimed_ver.instance_id = ver1.instance_id
+                self.assertTrue(held(self._activate(binding, pcode, group, buckets, prod1, claimed_ver, "chal-obj-2")))
+
+                # A producer that copies the registered producer's instance id.
+                claimed_prod = make_prod(log)
+                claimed_prod.instance_id = prod1.instance_id
+                self.assertTrue(held(self._activate(binding, pcode, group, buckets, claimed_prod, ver1, "chal-obj-3")))
+
+                # A log object that copies the registered log's id and log_id label.
+                claimed_log = TrustedAcquisitionLog(clock=lambda: NOW, log_id=log.log_id)
+                claimed_log.instance_id = log.instance_id
+                claimed_log_prod = make_prod(claimed_log)
+                self.assertTrue(held(self._activate(binding, pcode, group, buckets, claimed_log_prod, ver1, "chal-obj-4")))
+
+                # A verifier that is not registered at all, even with the same label.
+                unreg_ver = make_ver()
+                unreg_ver.verifier_id = ver1.verifier_id
+                self.assertTrue(held(self._activate(binding, pcode, group, buckets, prod1, unreg_ver, "chal-obj-5")))
+
+                # Genuinely distinct registered objects are distinct instances: their
+                # evidence carries a different instance digest, which the admission
+                # and runner bind check refuses against the configured instance.
+                other_prod = make_prod(log)
+                res_prod = self._activate(binding, pcode, group, buckets, other_prod, ver1, "chal-obj-6")
+                self.assertEqual(res_prod.evidence, "lease_bound")
+                self.assertNotEqual(res_prod.producer_instance_id, expected)
+                other_log = TrustedAcquisitionLog(clock=lambda: NOW, log_id=log.log_id)
+                res_log = self._activate(binding, pcode, group, buckets, make_prod(other_log), ver1, "chal-obj-7")
+                self.assertEqual(res_log.evidence, "lease_bound")
+                self.assertNotEqual(res_log.producer_instance_id, expected)
+                other_ver = register_provenance_verifier(make_ver())
+                other_ver.verifier_id = ver1.verifier_id
+                res_ver = self._activate(binding, pcode, group, buckets, prod1, other_ver, "chal-obj-8")
+                self.assertEqual(res_ver.evidence, "lease_bound")
+                self.assertNotEqual(res_ver.producer_instance_id, expected)
+
+    def test_unregistered_instance_holds_and_registration_survives_gc(self):
+        b = _codex_binding()
+
+        def make_ver():
+            def _v(env, c, b_arg, *, activation=None, acquisition_log=None):
+                return _verifier(env, c, b_arg, activation=activation, acquisition_log=acquisition_log)
+            return _v
+
+        def activate(prod, ver, challenge):
+            return observe_native_auth(
+                b, producer_code="codex_ro", trusted_producers={"codex_ro": prod},
+                provenance_verifier=ver, now=NOW, lease=_active_lease(b), purpose="activation",
+                activation_challenge=challenge, requested_group="codex-default",
+                requested_plan="subscription",
+            )
+
+        def held(res):
+            return (res.evidence, res.observation["capacity"]) == ("prelaunch", "unknown")
+
+        log = TrustedAcquisitionLog(clock=lambda: NOW, log_id="unreg-log-1")
+        prod = TrustedProducer(_codex_envelope, log)
+        # Never registered: a plain verifier (with or without a label) never qualifies.
+        unreg = make_ver()
+        self.assertTrue(held(activate(prod, unreg, "chal-unreg-1")))
+        unreg.verifier_id = "unreg-ver-1"
+        self.assertTrue(held(activate(prod, unreg, "chal-unreg-2")))
+        # An id that names nothing in the registry never qualifies.
+        unreg.instance_id = "f" * 64
+        self.assertTrue(held(activate(prod, unreg, "chal-unreg-3")))
+        # A plain callable producer carries no registered identity and never qualifies.
+        self.assertTrue(held(activate(_codex_envelope, register_provenance_verifier(make_ver()), "chal-unreg-4")))
+
+        # Register in a nested scope, drop every local reference, collect: the registry's
+        # strong references keep the instances alive and bound to their ids.
+        def register_and_drop():
+            l1 = TrustedAcquisitionLog(clock=lambda: NOW, log_id="gc-log-1")
+            p1 = TrustedProducer(_codex_envelope, l1)
+            v1 = register_provenance_verifier(make_ver())
+            return (weakref.ref(p1), weakref.ref(l1), weakref.ref(v1),
+                    p1.instance_id, l1.instance_id, v1.instance_id)
+
+        wp, wl, wv, pid, lid, vid = register_and_drop()
+        gc.collect()
+        for ref, iid in ((wp, pid), (wl, lid), (wv, vid)):
+            self.assertIsNotNone(ref())
+            self.assertTrue(registered_instance_is(iid, ref()))
+
+        # A distinct triple with the same labels and copied ids still holds after gc.
+        l2 = TrustedAcquisitionLog(clock=lambda: NOW, log_id="gc-log-1")
+        l2.instance_id = lid
+        p2 = TrustedProducer(_codex_envelope, l2)
+        p2.instance_id = pid
+        v2 = make_ver()
+        v2.instance_id = vid
+        self.assertTrue(held(activate(p2, v2, "chal-gc-2")))
+
+        # The surviving registered triple still issues lease-bound evidence.
+        res_ok = activate(wp(), wv(), "chal-gc-3")
+        self.assertEqual(res_ok.evidence, "lease_bound")
+        self.assertEqual(res_ok.producer_instance_id,
+                         producer_instance_digest("codex_ro", pid, lid, vid))
+
+    def test_concurrent_instance_binding_is_atomic_and_contested_id_holds(self):
+        try:
+            import tools.swarmharness.native_auth_observation as nao
+        except ImportError:  # pragma: no cover - direct local import fallback
+            import native_auth_observation as nao
+
+        b = _codex_binding()
+        target = "race-instance-" + "0" * 50
+
+        def make_triple():
+            log = TrustedAcquisitionLog(clock=lambda: NOW)
+            prod = TrustedProducer(_codex_envelope, log)
+
+            def _ver(env, c, b_arg, *, activation=None, acquisition_log=None):
+                return _verifier(env, c, b_arg, activation=activation, acquisition_log=acquisition_log)
+
+            return prod, register_provenance_verifier(_ver)
+
+        def activate(prod, ver, challenge):
+            return observe_native_auth(
+                b, producer_code="codex_ro", trusted_producers={"codex_ro": prod},
+                provenance_verifier=ver, now=NOW, lease=_active_lease(b), purpose="activation",
+                activation_challenge=challenge, requested_group="codex-default",
+                requested_plan="subscription",
+            )
+
+        def race(objs, registry_factory=None):
+            barrier = threading.Barrier(len(objs))
+            results = [None] * len(objs)
+
+            def worker(i):
+                barrier.wait(timeout=5.0)
+                results[i] = nao.bind_instance(target, objs[i])
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(len(objs))]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+                self.assertFalse(t.is_alive())
+            return results
+
+        class SlowGetDict(dict):
+            # Pauses inside the read so an unlocked check-then-set lets both threads see "unbound".
+            def get(self, key, default=None):
+                val = super().get(key, default)
+                if key == target:
+                    time.sleep(0.02)
+                return val
+
+        # 1. Deterministic race window on the module registry itself: two contenders for
+        # one id, exactly one binds. The contenders are real producers claiming the id.
+        triples = [make_triple() for _ in range(2)]
+        for prod, _ver in triples:
+            prod.instance_id = target
+        orig = nao._INSTANCE_REGISTRY
+        slow = SlowGetDict(orig)
+        nao._INSTANCE_REGISTRY = slow
+        try:
+            results = race([p for p, _ in triples])
+        finally:
+            orig.update(slow)
+            nao._INSTANCE_REGISTRY = orig
+        self.assertEqual(sorted(results), [False, True])
+        win = results.index(True)
+        lose = 1 - win
+        # The losing producer's claimed id names the winner: its evidence holds.
+        res_lose = activate(triples[lose][0], triples[lose][1], "chal-contested-1")
+        self.assertEqual((res_lose.evidence, res_lose.observation["capacity"]), ("prelaunch", "unknown"))
+        res_win = activate(triples[win][0], triples[win][1], "chal-winner-1")
+        self.assertEqual(res_win.evidence, "lease_bound")
+        # Rebinding the same id to the same object is idempotent; to another object it stays refused.
+        self.assertTrue(nao.bind_instance(target, triples[win][0]))
+        self.assertFalse(nao.bind_instance(target, triples[lose][0]))
+        self.assertTrue(nao.registered_instance_is(target, triples[win][0]))
+        self.assertFalse(nao.registered_instance_is(target, triples[lose][0]))
+
+        # 2. Barrier-synchronized contention: many contenders, exactly one winner.
+        target = "race-many-" + "0" * 54
+        many = [object() for _ in range(8)]
+        results = race(many)
+        self.assertEqual(results.count(True), 1)
+        self.assertEqual(results.count(False), 7)
+        self.assertTrue(nao.registered_instance_is(target, many[results.index(True)]))
+
+        # 3. Concurrent minting never hands out one id twice and each id names its object.
+        minted: list[tuple[str, object]] = []
+        mint_lock = threading.Lock()
+        mint_barrier = threading.Barrier(8)
+
+        def mint():
+            mint_barrier.wait(timeout=5.0)
+            for _ in range(50):
+                o = object()
+                iid = nao.register_instance(o)
+                with mint_lock:
+                    minted.append((iid, o))
+
+        threads = [threading.Thread(target=mint) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10.0)
+            self.assertFalse(t.is_alive())
+        self.assertEqual(len({iid for iid, _ in minted}), 400)
+        self.assertTrue(all(nao.registered_instance_is(iid, o) for iid, o in minted))
+
+    def test_registered_instance_is_not_rebindable_through_verifier_registration(self):
+        # Registering a verifier twice returns the same instance and keeps its id; a
+        # non-callable or attribute-less object is refused.
+        def v(env, c, b, **kw):
+            return {}
+
+        first = register_provenance_verifier(v)
+        iid = first.instance_id
+        self.assertIs(register_provenance_verifier(v), v)
+        self.assertEqual(v.instance_id, iid)
+        with self.assertRaises(ValueError):
+            register_provenance_verifier("not-callable")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            register_provenance_verifier(len)  # builtins cannot take an instance_id
+
+
+class InstanceBoundAdmissionTests(HarnessCaseMixin, unittest.TestCase):
+    """Admission refuses a distinct-but-registered producer, log or verifier, and every
+    code-only reservation, for each harness."""
+
+    def _reserved(self, binding, pcode, prod, ver, *, job="job-1", attempt="attempt-1", **world_kw):
+        clock, store, controller, packet = self._managed_world(binding, **world_kw)
+        digest = producer_instance_digest(
+            pcode, prod.instance_id, prod.acquisition_log.instance_id, ver.instance_id)
+        reserved = controller.reserve(attempt, job, packet,
+                                      producer_code=pcode, producer_instance_id=digest)
+        self.assertTrue(reserved.reservation.ok, reserved.decision)
+        clock["t"] = NOW
+        return clock, store, controller, packet, reserved.reservation.lease, digest
+
+    def test_exact_instances_admit_and_every_distinct_registered_substitute_is_refused(self):
+        for harness, binding, pcode, group, buckets, make_prod, make_ver in self._harness_cases():
+            log = TrustedAcquisitionLog(clock=lambda: NOW, log_id=f"adm-log-{harness}")
+            prod = make_prod(log)
+            ver = register_provenance_verifier(make_ver())
+            with self.subTest(harness=harness, case="exact"):
+                _c, _s, controller, packet, stored, digest = self._reserved(binding, pcode, prod, ver)
+                ev = self._managed_evidence(binding, pcode, group, buckets, prod, ver, stored)
+                self.assertEqual(ev.producer_instance_id, digest)
+                self.assertTrue(controller.begin("attempt-1", "job-1", packet,
+                                                 activation_evidence=ev).launch_granted)
+            for label, sub_prod, sub_ver in self._distinct_registered_substitutes(
+                    make_prod, make_ver, log, prod, ver):
+                with self.subTest(harness=harness, substitute=label):
+                    _c, _s, controller, packet, stored, digest = self._reserved(binding, pcode, prod, ver)
+                    ev = self._managed_evidence(binding, pcode, group, buckets, sub_prod, sub_ver, stored)
+                    # The substitute is itself qualified evidence, bound to a different instance.
+                    self.assertEqual(ev.evidence, "lease_bound")
+                    self.assertNotEqual(ev.producer_instance_id, digest)
+                    refused = controller.begin("attempt-1", "job-1", packet, activation_evidence=ev)
+                    self.assertFalse(refused.launch_granted)
+                    self.assertEqual(refused.decision.reason, "activation_binding_mismatch")
+
+    def test_code_only_reservation_and_challenge_never_admit_on_the_managed_path(self):
+        for harness, binding, pcode, group, buckets, make_prod, make_ver in self._harness_cases():
+            with self.subTest(harness=harness):
+                log = TrustedAcquisitionLog(clock=lambda: NOW, log_id=f"code-only-{harness}")
+                prod = make_prod(log)
+                ver = register_provenance_verifier(make_ver())
+                digest = producer_instance_digest(pcode, prod.instance_id, log.instance_id, ver.instance_id)
+                _clock, _store, controller, packet = self._managed_world(binding)
+                # Neither a bare reservation, a code-only one, nor a malformed digest reserves.
+                for kwargs in ({}, {"producer_code": pcode},
+                               {"producer_instance_id": digest},
+                               {"producer_code": pcode, "producer_instance_id": "not-a-digest"}):
+                    res = controller.reserve("attempt-c", "job-c", packet, **kwargs)
+                    self.assertIsNone(res.reservation)
+                    self.assertEqual(res.decision.reason, "instance_binding_required")
+                self.assertIsNone(_store.get_lease("attempt-c"))
+                # A code-only challenge issued elsewhere never begins on a binding-required controller.
+                legacy = _test_only_unbound_admission(_store, clock=lambda: float(NOW - 60))
+                self.assertTrue(legacy.reserve("attempt-l", "job-l", packet,
+                                               producer_code=pcode).reservation.ok)
+                stored = _store.get_lease("attempt-l")
+                _clock["t"] = NOW
+                ev = self._managed_evidence(binding, pcode, group, buckets, prod, ver, stored)
+                refused = controller.begin("attempt-l", "job-l", packet, activation_evidence=ev)
+                self.assertFalse(refused.launch_granted)
+                self.assertEqual(refused.decision.reason, "instance_binding_required")
+
+
+class InstanceRegistrySentinelTests(unittest.TestCase):
+    def test_none_is_never_a_stored_object_and_absent_is_not_none(self):
+        import tools.swarmharness.native_auth_observation as nao
+
+        # None cannot be bound or registered.
+        self.assertFalse(nao.bind_instance("none-bind-" + "0" * 54, None))
+        self.assertNotIn("none-bind-" + "0" * 54, nao._INSTANCE_REGISTRY)
+        with self.assertRaises(ValueError):
+            nao.register_instance(None)
+        # An unknown id does not identify None, and None never matches a bound id.
+        self.assertFalse(nao.registered_instance_is("unknown-id-" + "0" * 53, None))
+        owner = object()
+        iid = nao.register_instance(owner)
+        self.assertFalse(nao.registered_instance_is(iid, None))
+        # Even a corrupted registry entry holding None is a stored object, not an absent id:
+        # it can neither be rebound to another object nor identify None.
+        corrupt = "none-entry-" + "0" * 53
+        nao._INSTANCE_REGISTRY[corrupt] = None
+        try:
+            other = object()
+            self.assertFalse(nao.bind_instance(corrupt, other))
+            self.assertFalse(nao.registered_instance_is(corrupt, other))
+            self.assertFalse(nao.registered_instance_is(corrupt, None))
+            self.assertIsNone(nao._INSTANCE_REGISTRY[corrupt])
+        finally:
+            del nao._INSTANCE_REGISTRY[corrupt]
 
 
 if __name__ == "__main__":

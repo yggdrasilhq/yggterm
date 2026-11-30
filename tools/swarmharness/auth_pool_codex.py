@@ -17,7 +17,17 @@ def _is_num(value):
     return math.isfinite(value) if isinstance(value, float) else True
 
 
-def _validate_args(binding, native_read, ttl_s, required_windows):
+_ALLOWED_HARNESS_PROVIDERS = frozenset((("codex", "openai"), ("claude", "anthropic")))
+
+
+def _validate_args(
+    binding,
+    native_read,
+    ttl_s,
+    required_windows,
+    *,
+    allowed_pairs=_ALLOWED_HARNESS_PROVIDERS,
+):
     if not isinstance(binding, Mapping) or set(binding) != set(_BINDING_KEYS):
         raise ValueError("binding must be a mapping with exact required fields")
     for key in _BINDING_KEYS:
@@ -26,8 +36,10 @@ def _validate_args(binding, native_read, ttl_s, required_windows):
             raise ValueError(
                 "binding identifiers must be non-empty strings without leading or trailing whitespace"
             )
-    if binding["harness"] != "codex" or binding["provider"] != "openai":
-        raise ValueError("binding must have harness='codex' and provider='openai'")
+    if (binding["harness"], binding["provider"]) not in allowed_pairs:
+        if allowed_pairs == frozenset((("codex", "openai"),)):
+            raise ValueError("binding must have harness='codex' and provider='openai'")
+        raise ValueError("binding harness/provider pair is not supported")
 
     if not isinstance(native_read, Mapping) or set(native_read) != _NATIVE_READ_KEYS:
         raise ValueError(
@@ -83,22 +95,17 @@ def _result(binding, auth, capacity, observed_at, valid_until, reset_at=None):
     return out
 
 
-def codex_observation(
+def _normalize_percent_observation(
     binding,
     native_read,
     *,
     ttl_s=300,
     required_windows=("primary", "secondary"),
+    allowed_pairs=_ALLOWED_HARNESS_PROVIDERS,
 ):
-    """Validate a trusted owner native_read payload and normalize Codex capacity state.
-
-    The caller must obtain ``identity`` (the exact six binding fields from the
-    controller's qualified native observation context) and ``observed_at`` (the
-    original acquisition epoch) at the native read; cached or unknown data must
-    never be restamped. ``required_windows`` may be reduced only by qualified
-    provider or plan policy.
-    """
-    observed_at, snapshot = _validate_args(binding, native_read, ttl_s, required_windows)
+    observed_at, snapshot = _validate_args(
+        binding, native_read, ttl_s, required_windows, allowed_pairs=allowed_pairs
+    )
     fallback_until = observed_at + ttl_s
     if not isinstance(snapshot, dict) or not isinstance(snapshot.get("ok"), bool):
         return _result(binding, "unknown", "unknown", observed_at, fallback_until)
@@ -148,3 +155,44 @@ def codex_observation(
     if (allowed is True and limit_reached is False) or (allowed is None and limit_reached is None):
         return _result(binding, "valid", "available", observed_at, valid_until)
     return _result(binding, "valid", "unknown", observed_at, fallback_until)
+
+
+def percent_window_observation(
+    binding,
+    native_read,
+    *,
+    ttl_s=300,
+    required_windows=("primary", "secondary"),
+):
+    """Normalize percent-window quota capacity for Codex or Claude native reads."""
+    return _normalize_percent_observation(
+        binding,
+        native_read,
+        ttl_s=ttl_s,
+        required_windows=required_windows,
+        allowed_pairs=_ALLOWED_HARNESS_PROVIDERS,
+    )
+
+
+def codex_observation(
+    binding,
+    native_read,
+    *,
+    ttl_s=300,
+    required_windows=("primary", "secondary"),
+):
+    """Validate a trusted owner native_read payload and normalize Codex capacity state.
+
+    The caller must obtain ``identity`` (the exact six binding fields from the
+    controller's qualified native observation context) and ``observed_at`` (the
+    original acquisition epoch) at the native read; cached or unknown data must
+    never be restamped. ``required_windows`` may be reduced only by qualified
+    provider or plan policy.
+    """
+    return _normalize_percent_observation(
+        binding,
+        native_read,
+        ttl_s=ttl_s,
+        required_windows=required_windows,
+        allowed_pairs=frozenset((("codex", "openai"),)),
+    )

@@ -9,12 +9,13 @@ from contextlib import closing
 import tempfile
 import unittest
 
-from .auth_run_admission import AdmissionController
+from .auth_run_admission import AdmissionController, _test_only_unbound_admission
 from .auth_run_lease import HoldCause, LeaseState, LeaseStore
 from .native_auth_observation import (
     TrustedAcquisitionLog,
     TrustedProducer,
     observe_native_auth,
+    register_provenance_verifier,
     seal_report,
 )
 
@@ -117,10 +118,12 @@ def _activation_evidence(
             out["payload_sha256"] = rec["payload_sha256"]
         return out
 
+    tp = TrustedProducer(producer, acq_log)
+    register_provenance_verifier(verifier)
     return observe_native_auth(
         identity,
         producer_code=producer_code,
-        trusted_producers={producer_code: TrustedProducer(producer, acq_log)},
+        trusted_producers={producer_code: tp},
         provenance_verifier=verifier,
         now=now,
         ttl_s=ttl_s,
@@ -161,7 +164,7 @@ class AdmissionTests(unittest.TestCase):
         self.path = Path(scratch.name) / "leases.sqlite"
         self.store = LeaseStore(self.path, clock=lambda: self.now)
         self.store.initialize(1, 0)
-        self.controller = AdmissionController(self.store, clock=lambda: float(self.now))
+        self.controller = _test_only_unbound_admission(self.store, clock=lambda: float(self.now))
 
     def _begin(self, attempt_id, job_id, request, *, binding_num=1, expires_at=NOW + 120, observed_at=None, controller=None):
         ctrl = self.controller if controller is None else controller
@@ -235,7 +238,7 @@ class AdmissionTests(unittest.TestCase):
         self.assertFalse(self.controller.begin("attempt", "job", request).launch_granted)
         self.now = NOW
         reopened = LeaseStore(self.path, clock=lambda: self.now)
-        controller = AdmissionController(reopened, clock=lambda: self.now)
+        controller = _test_only_unbound_admission(reopened, clock=lambda: self.now)
         self.assertFalse(self._begin("attempt", "job", request, controller=controller).launch_granted)
         self.assertEqual(reopened.get_lease("attempt").state, LeaseState.EXPIRED)
 
@@ -251,7 +254,7 @@ class AdmissionTests(unittest.TestCase):
                     self.now = NOW
                     return NOW + 120
 
-                changed_clock = AdmissionController(self.store, clock=roll_back)
+                changed_clock = _test_only_unbound_admission(self.store, clock=roll_back)
                 if name == "begin":
                     refused = changed_clock.begin(name, "job", request, activation_evidence=ev)
                 else:
@@ -415,3 +418,46 @@ class AdmissionTests(unittest.TestCase):
         self.assertFalse(beg.launch_granted)
         self.assertEqual(beg.decision.reason, "missing_activation_evidence")
         self.assertEqual(self.store.get_lease("attempt-old").state, LeaseState.RESERVED)
+
+
+class DefaultInstanceBindingTests(unittest.TestCase):
+    """A default-constructed controller requires instance binding."""
+
+    setUp = AdmissionTests.setUp
+    _begin = AdmissionTests._begin
+
+    def test_default_controller_refuses_code_only_reservation_and_begin(self):
+        request = packet()
+        default = AdmissionController(self.store, clock=lambda: float(self.now))
+        self.assertTrue(default.require_instance_binding)
+        for kwargs in ({}, {"producer_code": "codex_ro"}):
+            res = default.reserve("attempt-d", "job-d", request, **kwargs)
+            self.assertIsNone(res.reservation)
+            self.assertEqual(res.decision.reason, "instance_binding_required")
+        self.assertIsNone(self.store.get_lease("attempt-d"))
+        # A code-only reservation made elsewhere never begins on the default controller.
+        self.assertTrue(self.controller.reserve("attempt-e", "job-e", request,
+                                                producer_code="codex_ro").reservation.ok)
+        refused = self._begin("attempt-e", "job-e", request, controller=default)
+        self.assertFalse(refused.launch_granted)
+        self.assertEqual(refused.decision.reason, "instance_binding_required")
+
+    def test_the_binding_flag_has_no_public_switch(self):
+        default = AdmissionController(self.store)
+        with self.assertRaises(TypeError):
+            AdmissionController(self.store, require_instance_binding=False)
+        with self.assertRaises(AttributeError):
+            default.require_instance_binding = False
+
+    def test_no_production_module_references_the_test_only_seam(self):
+        here = Path(__file__).resolve().parent
+        offenders = []
+        for path in sorted(here.rglob("*.py")):
+            if path.name.startswith("test_") or "__pycache__" in path.parts:
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            if "_test_only_unbound_admission" in text and path.name != "auth_run_admission.py":
+                offenders.append(path.name)
+            if path.name == "auth_run_admission.py":
+                self.assertEqual(text.count("def _test_only_unbound_admission"), 1)
+        self.assertEqual(offenders, [])

@@ -19,6 +19,11 @@ _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _REQUESTED_KEYS = ("model", "provider", "effort")
 _MAX_STDOUT_BYTES = getattr(cr, "_MANAGED_OUTPUT_CAP", 1024 * 1024)
 _UNATTESTED_REASONS = frozenset({"execution_identity_unattested", "requested_effort_unattested"})
+# Test-only seam. Production code has no switch for it: the constant is False, the
+# managed path never reads any other source, and only a test patching this module
+# attribute can admit a code-only (plain producer-code) registration or run against an
+# admission controller that does not require instance binding.
+_CODE_ONLY_REGISTRATIONS_ALLOWED = False
 
 
 class ManagedRunnerHold(Exception):
@@ -108,6 +113,45 @@ def _sha256(data: bytes) -> str:
 
 def _canonical_digest(payload: Any) -> str:
     return _sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode())
+
+
+def _write_terminal_evidence(record_path: Path, payload: Mapping[str, Any], expected_digest: str) -> None:
+    """Durably write the terminal evidence record, then prove it: every byte written
+    (a short write is continued, never assumed complete), the file and its directory
+    fsynced, and the bytes read BACK from disk must canonically digest to the lease
+    terminal reference. Anything else raises OSError."""
+    data = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    fd = os.open(str(record_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        view = memoryview(data)
+        while view:
+            written = os.write(fd, view)
+            if type(written) is not int or written <= 0:
+                raise OSError("terminal evidence write made no progress")
+            view = view[written:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    cr._sync_dir_path(record_path.parent)
+    if _terminal_evidence_digest(record_path) != expected_digest:
+        raise OSError("terminal evidence read-back digest mismatch")
+
+
+def _terminal_evidence_digest(record_path: Path) -> str | None:
+    """Canonical digest of the evidence record as it is on disk right now."""
+    try:
+        raw = cr._read_capped(record_path, 1 << 20)
+        if raw is None:
+            return None
+        payload = json.loads(raw)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    try:
+        return _canonical_digest(payload)
+    except (TypeError, ValueError):
+        return None
 
 
 def _coerce_dispatch_path(value: str | os.PathLike[str], field: str) -> str:
@@ -217,6 +261,8 @@ class ManagedComposerRunner:
         or QualifiedProducerRegistration this caller qualifies for it."""
         producers = {} if qualified_producers is None else dict(qualified_producers)
         for harness, entry in producers.items():
+            if not isinstance(entry, QualifiedProducerRegistration) and not _CODE_ONLY_REGISTRATIONS_ALLOWED:
+                raise ValueError("managed path requires an instance-bound QualifiedProducerRegistration")
             code = entry.producer_code if isinstance(entry, QualifiedProducerRegistration) else entry
             contract = PRODUCER_CONTRACTS.get(code) if type(code) is str else None
             if type(harness) is not str or contract is None or contract.harness != harness:
@@ -244,6 +290,10 @@ class ManagedComposerRunner:
             if (_sha256(jobs._bytes(exited)) != receipt.child_exit_sha256
                     or _sha256(jobs._bytes(outcome)) != receipt.journal_digest
                     or (exited.get("child") or {}).get("operation_id") != receipt.operation_id):
+                return False
+            # The evidence record is READ from disk and its digest recomputed; it is
+            # never reconstructed from the receipt or from in-memory state.
+            if _terminal_evidence_digest(pinned["evidence_path"]) != receipt.terminal_digest:
                 return False
             row = pinned["lease_store"].get_lease(receipt.attempt_id)
         except Exception:
@@ -324,8 +374,10 @@ class ManagedComposerRunner:
             raise ManagedRunnerHold("pre_effect_refused", reason="invalid_request_route")
         route_harness = route.get("harness")
         configured_entry = self._require_configured_harness(route_harness)
-        if (isinstance(configured_entry, QualifiedProducerRegistration)
-                and not configured_entry.verify_live_objects()):
+        if not isinstance(configured_entry, QualifiedProducerRegistration):
+            if not _CODE_ONLY_REGISTRATIONS_ALLOWED:
+                raise ManagedRunnerHold("pre_effect_refused", reason="producer_registration_unbound")
+        elif not configured_entry.verify_live_objects():
             raise ManagedRunnerHold("pre_effect_refused", reason="producer_registration_unbound")
         configured_producer = (
             configured_entry.producer_code
@@ -388,7 +440,7 @@ class ManagedComposerRunner:
         if chal_parts[0] != configured_producer:
             raise ManagedRunnerHold("pre_effect_refused", reason="producer_code_mismatch")
         if configured_instance_id is not None:
-            if len(chal_parts) < 3 or chal_parts[1] != configured_instance_id:
+            if len(chal_parts) != 3 or chal_parts[1] != configured_instance_id:
                 raise ManagedRunnerHold("pre_effect_refused", reason="producer_instance_mismatch")
         if activation_evidence is not None:
             ev_producer = (
@@ -406,6 +458,10 @@ class ManagedComposerRunner:
                 )
                 if ev_instance != configured_instance_id:
                     raise ManagedRunnerHold("pre_effect_refused", reason="producer_instance_mismatch")
+
+        if (getattr(admission, "require_instance_binding", False) is not True
+                and not _CODE_ONLY_REGISTRATIONS_ALLOWED):
+            raise ManagedRunnerHold("pre_effect_refused", reason="admission_instance_binding_required")
 
         expected_command_digest = jobs.digest(frozen_command)
         expected_env_digest = jobs.digest(dict(frozen_environment))
@@ -658,6 +714,14 @@ class ManagedComposerRunner:
                 store_revision=store_revision,
                 terminal_digest=terminal_digest,
             )
+            # The terminal evidence record is written durably BEFORE the release; its
+            # canonical digest is the lease terminal reference, so the controller's own
+            # receipt authority can re-derive request, output and exit from it.
+            record_path = Path(dispatcher._op_dir(operation_id)) / cr._TERMINAL_EVIDENCE
+            try:
+                _write_terminal_evidence(record_path, evidence_payload, terminal_digest)
+            except (OSError, ValueError):
+                raise ManagedRunnerHold("lease_release_failed", reason="terminal_evidence_unwritten") from None
             # Release barrier: the evidence root, ops and the operation directory must be
             # durable before the lease may commit RELEASED.
             try:
@@ -699,7 +763,8 @@ class ManagedComposerRunner:
                 lease_terminal_ref=durable.terminal_ref,
             )
             self._issued[terminal_digest] = dict(receipt=terminal_receipt,
-                                                 journal_path=journal.path, lease_store=lease_store)
+                                                 journal_path=journal.path, lease_store=lease_store,
+                                                 evidence_path=record_path)
             review_result = cr.ManagedReviewResult(
                 request.digest, outcome.exit, native.stdout, receipt, terminal_receipt,
             )

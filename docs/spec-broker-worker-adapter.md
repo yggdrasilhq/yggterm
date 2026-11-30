@@ -224,3 +224,8 @@ launch flow exists, driven by the real `review_invocation` APIs.
   NOT a review verdict, and NOT production activation of the join.
 - No claim that the production broker/worker join is active: qualification
   requires independent review and later activation by the owner.
+
+
+## Recovery without a marker (round 3)
+
+`recover()` identifies the child by the identity recorded in the `child_started` row (pid, process start time from `/proc/<pid>/stat` field 22, boot id), never by pid alone. When no `journal.unresolved.json` and no leftover temp marker exist (a crash before the temp file's creation, or loss of its unsynced directory entry) and a live process holds the recorded pid with a different start time on the same boot, that process is not the original: the operation settles as a durable `unresolved` outcome with reason `recorded_child_pid_reused`, nothing is signalled, and the lease stays STARTING. A recorded child that is simply gone converges through `_converge` as before. A pidfd is not recorded at start today, so none is consulted. `_write_marker_atomic` now syncs the directory after the temp file is created and written, and again after the rename.

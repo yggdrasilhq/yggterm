@@ -28,6 +28,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import threading
 import time
 from types import MappingProxyType
 from typing import Any, Literal
@@ -35,10 +36,10 @@ import uuid
 
 try:
     from .auth_pool_antigravity import antigravity_observation
-    from .auth_pool_codex import codex_observation
+    from .auth_pool_codex import codex_observation, percent_window_observation
 except ImportError:  # pragma: no cover - direct module import fallback
     from auth_pool_antigravity import antigravity_observation
-    from auth_pool_codex import codex_observation
+    from auth_pool_codex import codex_observation, percent_window_observation
 
 _BINDING_KEYS = ("binding_id", "harness", "provider", "account_id", "host_id", "pool_id")
 _ENVELOPE_KEYS = frozenset({"identity", "provenance", "payload"})
@@ -46,6 +47,7 @@ _LEASE_KEYS = frozenset({"lease_id", "binding_id", "account_id", "host_id", "act
 _ALLOWED_SOURCES = {
     "codex": frozenset({"codex_readonly_status", "codex_native_status"}),
     "antigravity": frozenset({"antigravity_native_meter"}),
+    "claude": frozenset({"claude_native_usage"}),
 }
 _DISALLOWED_SOURCES = frozenset({
     "statusline", "statusline_callback", "agy_usage_json", "cached_status", "display_status",
@@ -53,6 +55,7 @@ _DISALLOWED_SOURCES = frozenset({
 _ALLOWED_GROUPS = {
     "codex": frozenset({"codex-default"}),
     "antigravity": frozenset({"ag-four-group"}),
+    "claude": frozenset({"claude-default"}),
 }
 _ALLOWED_PLANS = frozenset({"subscription"})
 _PAID_3P_TIERS = frozenset({"paid_3p", "third_party", "api_key", "metered_3p"})
@@ -88,29 +91,65 @@ PRODUCER_CONTRACTS: Mapping[str, ProducerContract] = MappingProxyType({
     "codex_ro": ProducerContract("codex_ro", "codex", "codex_readonly_status", "codex-default", "subscription", "native_readonly"),
     "codex_native": ProducerContract("codex_native", "codex", "codex_native_status", "codex-default", "subscription", "native_readonly"),
     "ag_native": ProducerContract("ag_native", "antigravity", "antigravity_native_meter", "ag-four-group", "subscription", "attested_native"),
+    "claude_native": ProducerContract("claude_native", "claude", "claude_native_usage", "claude-default", "subscription", "native_readonly"),
 })
 
 
 # Live producer, log and verifier objects, each under a random instance id minted at
 # construction. Identity is the object the id names, never a caller-chosen label.
+# The registry holds strong references (an entry survives gc of every other reference,
+# so an id can never be re-bound to a later object) and every check-and-set runs under
+# one lock, so two objects cannot both bind one id.
 _INSTANCE_REGISTRY: dict[str, object] = {}
+_INSTANCE_LOCK = threading.Lock()
+# "Absent" is a private sentinel, never None: an id bound to None must be
+# distinguishable from an id that names nothing, and None is never bound at all.
+_ABSENT = object()
+
+
+def bind_instance(instance_id: str, obj: object) -> bool:
+    """Atomically bind instance_id to obj. First binder wins; a contested id is refused.
+
+    Returns True when the id is (now or already) bound to this exact object and False
+    when it is bound to a different one. Bindings are never replaced or released.
+    """
+    if not _is_nonempty_str(instance_id) or obj is None:
+        return False
+    with _INSTANCE_LOCK:
+        bound = _INSTANCE_REGISTRY.get(instance_id, _ABSENT)
+        if bound is _ABSENT:
+            _INSTANCE_REGISTRY[instance_id] = obj
+            return True
+        return bound is obj
 
 
 def register_instance(obj: object) -> str:
-    instance_id = secrets.token_hex(32)
-    _INSTANCE_REGISTRY[instance_id] = obj
-    return instance_id
+    if obj is None:
+        raise ValueError("None cannot be registered as an instance")
+    while True:
+        instance_id = secrets.token_hex(32)
+        with _INSTANCE_LOCK:
+            if instance_id in _INSTANCE_REGISTRY:
+                continue
+            _INSTANCE_REGISTRY[instance_id] = obj
+            return instance_id
 
 
 def registered_instance_is(instance_id: object, obj: object) -> bool:
     """True only when instance_id names this exact object. Claimed attributes never qualify."""
-    return _is_nonempty_str(instance_id) and _INSTANCE_REGISTRY.get(instance_id) is obj
+    if not _is_nonempty_str(instance_id) or obj is None:
+        return False
+    with _INSTANCE_LOCK:
+        bound = _INSTANCE_REGISTRY.get(instance_id, _ABSENT)
+        return bound is not _ABSENT and bound is obj
 
 
 def register_provenance_verifier(verifier: Callable[..., Any]) -> Callable[..., Any]:
     """Register a verifier instance at construction; returns it with instance_id set."""
     if not callable(verifier):
         raise ValueError("provenance verifier must be callable")
+    if registered_instance_is(getattr(verifier, "instance_id", None), verifier):
+        return verifier
     try:
         verifier.instance_id = register_instance(verifier)
     except AttributeError:
@@ -130,6 +169,23 @@ def producer_instance_digest(producer_code: str, producer_instance: str,
         sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=True,
     ).encode("utf-8")
     return hashlib.sha256(payload).hexdigest()
+
+
+def live_producer_instance(producer_code: str, producer_obj: object, producer_log: object,
+                           provenance_verifier: object) -> str | None:
+    """Instance digest of the exact registered (producer, log, verifier) objects, else None.
+
+    Each object must be the very object its own instance id is bound to: a claimed id,
+    a matching log_id, a verifier_id label or an unregistered object never qualifies.
+    """
+    producer_iid = getattr(producer_obj, "instance_id", None)
+    log_iid = getattr(producer_log, "instance_id", None)
+    verifier_iid = getattr(provenance_verifier, "instance_id", None)
+    if (registered_instance_is(producer_iid, producer_obj)
+            and registered_instance_is(log_iid, producer_log)
+            and registered_instance_is(verifier_iid, provenance_verifier)):
+        return producer_instance_digest(producer_code, producer_iid, log_iid, verifier_iid)
+    return None
 
 
 def _validate_private_dir(directory: Path) -> None:
@@ -608,8 +664,10 @@ def _validate_binding(binding: object) -> dict[str, str]:
         raise ValueError("codex binding must have provider='openai'")
     if out["harness"] == "antigravity" and out["provider"] != "google":
         raise ValueError("antigravity binding must have provider='google'")
-    if out["harness"] not in ("codex", "antigravity"):
-        raise ValueError("binding.harness must be 'codex' or 'antigravity'")
+    if out["harness"] == "claude" and out["provider"] != "anthropic":
+        raise ValueError("claude binding must have provider='anthropic'")
+    if out["harness"] not in ("codex", "antigravity", "claude"):
+        raise ValueError("binding.harness must be 'codex', 'antigravity', or 'claude'")
     return out
 
 
@@ -886,6 +944,12 @@ def observe_native_auth(
             _attestation=att,
         )
 
+    def _instance_drifted() -> bool:
+        # The registered objects must still be exactly the ones that produced and
+        # verified this evidence when the observation is sealed.
+        return live_producer_instance(
+            resolved_producer, producer_obj, producer_log, provenance_verifier) != resolved_instance
+
     if not isinstance(producer_code, str) or producer_code not in PRODUCER_CONTRACTS or producer_code not in producers:
         return _finish(_hold(b))
     contract = PRODUCER_CONTRACTS[producer_code]
@@ -1003,16 +1067,11 @@ def observe_native_auth(
             return _finish(_hold(b))
         acquired_at_val = log_acq
         # Identity is the registered objects the evidence was actually produced and
-        # verified by: a claimed instance_id, a matching log_id or a label never
-        # qualifies. Unregistered objects leave the evidence instance-less.
-        producer_iid = getattr(producer_obj, "instance_id", None)
-        log_iid = getattr(producer_log, "instance_id", None)
-        verifier_iid = getattr(provenance_verifier, "instance_id", None)
-        if (registered_instance_is(producer_iid, producer_obj)
-                and registered_instance_is(log_iid, producer_log)
-                and registered_instance_is(verifier_iid, provenance_verifier)):
-            resolved_instance = producer_instance_digest(
-                contract.producer_code, producer_iid, log_iid, verifier_iid)
+        # verified by. Unregistered, claimed or contested objects never qualify.
+        resolved_instance = live_producer_instance(
+            contract.producer_code, producer_obj, producer_log, provenance_verifier)
+        if resolved_instance is None:
+            return _finish(_hold(b))
 
     if any(not _is_nonempty_str(prov.get(k)) or prov[k] != b[k] for k in ("account_id", "host_id", "pool_id")):
         return _finish(_hold(b))
@@ -1044,19 +1103,29 @@ def observe_native_auth(
     if auth not in _AUTH_STATES or ("auth" in prov and prov["auth"] != auth):
         return _finish(_hold(b))
     if auth != "valid":
+        if activation_ctx is not None and _instance_drifted():
+            return _finish(_hold(b))
         return _finish(_hold(b, ep, auth=auth, valid_until=ep + ttl_s), seal=digest)
 
-    if b["harness"] == "codex":
+    if b["harness"] in ("codex", "claude"):
         parsed_snap = _normalize_codex_snapshot(payload, ep)
         if parsed_snap is None:
             return _finish(_hold(b))
         snap, expiries = parsed_snap
-        obs = codex_observation(b, {"identity": b, "observed_at": int(ep), "snapshot": snap}, ttl_s=ttl_s, required_windows=required_windows)
+        normalizer = codex_observation if b["harness"] == "codex" else percent_window_observation
+        obs = normalizer(b, {"identity": b, "observed_at": int(ep), "snapshot": snap}, ttl_s=ttl_s, required_windows=required_windows)
         obs["observed_at"] = ep
         if obs["auth"] == "valid" and obs["capacity"] in ("available", "exhausted") and expiries:
             obs["valid_until"] = min(ep + ttl_s, *expiries)
         else:
             obs["valid_until"] = ep + ttl_s
+        if "login_expires_at" in prov:
+            login_exp = prov["login_expires_at"]
+            if not _is_pos_num(login_exp) or login_exp <= ep:
+                return _finish(_hold(b))
+            obs["valid_until"] = min(obs["valid_until"], login_exp)
+        if activation_ctx is not None and _instance_drifted():
+            return _finish(_hold(b))
         return _finish(obs, seal=digest)
 
     if contract.trust_class != "attested_native" or prov.get("independently_attested") is not True:
@@ -1068,4 +1137,6 @@ def observe_native_auth(
     obs["observed_at"] = ep
     if obs["valid_until"] == int(ep) + ttl_s:
         obs["valid_until"] = ep + ttl_s
+    if activation_ctx is not None and _instance_drifted():
+        return _finish(_hold(b))
     return _finish(obs, seal=digest)

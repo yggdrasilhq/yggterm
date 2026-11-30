@@ -18,9 +18,15 @@ import uuid
 
 from . import review_jobs as jobs
 from . import review_invocation as invocation
-from .auth_run_admission import AdmissionController
+from .auth_run_admission import AdmissionController, _test_only_unbound_admission
 from .auth_run_lease import LeaseState, LeaseStore
-from .native_auth_observation import TrustedAcquisitionLog, TrustedProducer, observe_native_auth, seal_report
+from .native_auth_observation import (
+    TrustedAcquisitionLog,
+    TrustedProducer,
+    observe_native_auth,
+    register_provenance_verifier,
+    seal_report,
+)
 from .test_review_jobs import envelope
 from .review_stage import PROTOCOL
 
@@ -100,7 +106,7 @@ class InvocationTests(unittest.TestCase):
         state = self.store.get().state
         lease = LeaseStore(self.base / "run-leases.sqlite", clock=active_clock)
         lease.initialize(1, 0)
-        controller = AdmissionController(lease, clock=active_clock)
+        controller = _test_only_unbound_admission(lease, clock=active_clock)
         binding = dict(binding_id="example", provider="openai", account_id="example-account",
                        host_id="example-host", pool_id="example-pool", harness="codex")
         packet = dict(
@@ -142,7 +148,7 @@ class InvocationTests(unittest.TestCase):
             binding,
             producer_code="codex_ro",
             trusted_producers={"codex_ro": TrustedProducer(_produce, acq_log)},
-            provenance_verifier=lambda env, c, b, *, activation=None, acquisition_log=None: (
+            provenance_verifier=register_provenance_verifier(lambda env, c, b, *, activation=None, acquisition_log=None: (
                 lambda acq_id, rec: {
                     "verified": True,
                     "report_seal": seal_report(env["identity"], env["provenance"], env["payload"]),
@@ -155,7 +161,7 @@ class InvocationTests(unittest.TestCase):
             )(
                 env["provenance"].get("acquisition_id"),
                 acquisition_log.lookup(env["provenance"].get("acquisition_id")) if acquisition_log is not None else None,
-            ),
+            )),
             now=self.now, ttl_s=ttl_s,
             lease={"lease_id": attempt, "binding_id": binding["binding_id"],
                    "account_id": binding["account_id"], "host_id": binding["host_id"],
@@ -746,7 +752,7 @@ class InvocationTests(unittest.TestCase):
         injected_now = int(time.time()) + 100
         lease = LeaseStore(self.base / "injected-leases.sqlite", clock=lambda: injected_now)
         lease.initialize(1, 0)
-        controller = AdmissionController(lease, clock=lambda: injected_now)
+        controller = _test_only_unbound_admission(lease, clock=lambda: injected_now)
         binding = dict(binding_id="example", provider="openai", account_id="example-account",
                        host_id="example-host", pool_id="example-pool", harness="codex")
         packet = dict(
