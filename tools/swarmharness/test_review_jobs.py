@@ -960,6 +960,89 @@ class JobsTest(unittest.TestCase):
         self.assertEqual(s2['state'], 'staged')
         self.assertEqual(store.get().state['state'], 'staged')
 
+    def test_apply_intent_sqlite_full_with_sealed_exit_surfaces_reserve_unavailable(self):
+        from . import review_jobs as rj
+        root = Path(self.tmp.name) / 'sealed-exit-full'
+        store = Store(root, clock=lambda: self.now)
+        env = dict(self.e, parent_ref='parent-' + ('x' * 900))
+        s = store.admit(env).state
+        with store._locked() as (db, _):
+            start_pages = db.execute('PRAGMA page_count').fetchone()[0]
+        while True:
+            s = store.change('stop', operation_id=uid(), expected_revision=s['revision'],
+                             generation=s['generation']).state
+            s = store.change('resume', operation_id=uid(), expected_revision=s['revision'],
+                             generation=s['generation']).state
+            with store._locked() as (db, _):
+                if db.execute('PRAGMA page_count').fetchone()[0] > start_pages:
+                    break
+        exit_rec = self.exit_data()
+        self.assertEqual(
+            set(exit_rec),
+            {'dispatch_operation_id', 'invocation_sha256', 'start_receipt_sha256',
+             'child_exit_sha256', 'exit_code', 'stdout_bytes', 'stdout_sha256',
+             'stderr_bytes', 'stderr_sha256'},
+        )
+        for action, data in (
+            ('claim', {'lease_seconds': 1000}),
+            ('stage', {'local_subject_digest': '7' * 64}),
+            ('intent', {'intent_sha256': '8' * 64}),
+            ('authorize', None),
+            ('record_start', {'receipt_sha256': '9' * 64}),
+            ('record_exit', exit_rec),
+        ):
+            kwargs = dict(operation_id=uid(), expected_revision=s['revision'],
+                          generation=s['generation'], data=data)
+            if action != 'claim':
+                kwargs['token'] = s['attempt']['token']
+            s = store.change(action, **kwargs).state
+
+        with store._locked() as (db, _):
+            before_pages = db.execute('PRAGMA page_count').fetchone()[0]
+
+        orig_connect = rj.sqlite3.connect
+        cap_pages = [before_pages]
+
+        class _CappedConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, sql, *args, **kwargs):
+                if sql == 'PRAGMA max_page_count=1024':
+                    return self._inner.execute(f'PRAGMA max_page_count={cap_pages[0]}')
+                return self._inner.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._inner, name)
+
+        apply_op = uid()
+        rec_op = uid()
+        intent = dict(decision_sha256='b' * 64, review_head='c' * 64,
+                      subject_digest='7' * 64, apply_operation_id=apply_op,
+                      record_operation_id=rec_op,
+                      snapshot_dir=f"{apply_op}.{'0' * 32}")
+        calls = []
+        with patch.object(rj.sqlite3, 'connect', side_effect=lambda *a, **kw: _CappedConn(orig_connect(*a, **kw))):
+            with self.assertRaisesRegex(Hold, '^storage_reserve_unavailable$'):
+                store._apply_intent(
+                    operation_id=apply_op, expected_revision=s['revision'],
+                    generation=s['generation'], token=s['attempt']['token'],
+                    data=intent, verify=lambda x: calls.append(x) or True)
+            self.assertEqual(calls, [])
+            self.assertEqual(store.get().state['state'], 'invocation-started')
+            cap_pages[0] = before_pages + 1
+            st = store._apply_intent(
+                operation_id=apply_op, expected_revision=s['revision'],
+                generation=s['generation'], token=s['attempt']['token'],
+                data=intent, verify=lambda x: calls.append(x) or True).state
+            self.assertEqual(st['state'], 'apply-intent')
+            self.assertEqual(len(calls), 1)
+            st = store._record_applied(
+                operation_id=rec_op, expected_revision=st['revision'],
+                generation=st['generation'], token=st['attempt']['token'],
+                data={'apply_receipt_sha256': 'd' * 64, 'apply_operation_id': apply_op}).state
+            self.assertEqual(st['state'], 'applied')
+
 
 if __name__ == '__main__':
     unittest.main()

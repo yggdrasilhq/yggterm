@@ -899,8 +899,11 @@ class Store:
                 if page_count > max_pages or page_count * page_size > byte_cap:
                     raise Hold('storage_reserve_unavailable')
             finally:
-                db.execute('ROLLBACK TO _apply_capacity_check')
-                db.execute('RELEASE _apply_capacity_check')
+                # SQLITE_FULL rolls back the active transaction automatically,
+                # destroying the savepoint before this finally block runs.
+                if db.in_transaction:
+                    db.execute('ROLLBACK TO _apply_capacity_check')
+                    db.execute('RELEASE _apply_capacity_check')
             if verify(s) is not True:
                 raise Hold('verification_refused')
             self._commit(db, n, prev, intent_record)
