@@ -160,9 +160,10 @@ class DispatchTests(unittest.TestCase):
         attempt = state['attempt']['attempt_id']
         reserved = controller.reserve(attempt, state['job_id'], packet)
         self.assertTrue(reserved.reservation.ok)
+        obs_now = reserved.reservation.lease.challenge_issued_at
         chal = reserved.reservation.lease.activation_challenge
         fp = hashlib.sha256(f"sub:{binding['account_id']}".encode()).hexdigest()[:16]
-        acq_log = TrustedAcquisitionLog(clock=lambda: now)
+        acq_log = TrustedAcquisitionLog(clock=lambda: obs_now)
 
         def _produce(b, *, activation=None, acquisition_log=None):
             payload = {
@@ -174,7 +175,7 @@ class DispatchTests(unittest.TestCase):
             }
             prov = {
                 'producer_code': 'codex_ro', 'source': 'codex_readonly_status',
-                'observed_at': now, 'scope': 'account', 'status_only': False,
+                'observed_at': obs_now, 'scope': 'account', 'status_only': False,
                 'billing_tier': 'subscription', 'group': 'codex-default',
                 'account_id': b['account_id'], 'host_id': b['host_id'], 'pool_id': b['pool_id'],
                 'account_fingerprint': fp,
@@ -203,7 +204,7 @@ class DispatchTests(unittest.TestCase):
                 env['provenance'].get('acquisition_id'),
                 acquisition_log.lookup(env['provenance'].get('acquisition_id')) if acquisition_log is not None else None,
             ),
-            now=now, ttl_s=30,
+            now=obs_now, ttl_s=30,
             lease={'lease_id': attempt, 'binding_id': binding['binding_id'],
                    'account_id': binding['account_id'], 'host_id': binding['host_id'],
                    'active': True, 'expires_at': now + 30},
@@ -457,8 +458,13 @@ class DispatchTests(unittest.TestCase):
                     self.assertEqual(self.marker.read_bytes(), b'one\n')
                 else:
                     self.assertFalse(self.marker.exists())
-                with self.assertRaises(adapter.Hold):
-                    self.dispatcher.recover(fresh['operation_id'])
+                if phase == 'before_intent':
+                    with self.assertRaises(adapter.Hold):
+                        self.dispatcher.recover(fresh['operation_id'])
+                else:
+                    recovered = self.dispatcher.recover(fresh['operation_id'])
+                    self.assertEqual(recovered.result_status, 'unresolved')
+                    self.assertEqual(recovered.native_effect, 'UNKNOWN')
 
     # ------------------------------------------------------------ evaluation
 
@@ -1512,6 +1518,213 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'capture_unreadable')
         self.assertTrue(tampered)
         self.assertNotIn('reaped_exit', self.store.get().state['attempt'])
+
+    def test_post_grant_crash_recover_records_unresolved_and_retains_starting_lease(self):
+        options = self.prepare()
+        lease, controller, packet, attempt = self.managed_dispatch()
+        context = multiprocessing.get_context('fork')
+
+        def crash_after_grant(opts, st, disp, adm, pkt, ev):
+            def crash_at(phase):
+                if phase == 'after_grant_write':
+                    os._exit(23)
+            disp.broker._checkpoint = crash_at
+            try:
+                disp.dispatch(st, admission=adm, admission_packet=pkt, activation_evidence=ev, **opts)
+            except adapter.Hold:
+                pass
+
+        worker = context.Process(
+            target=crash_after_grant,
+            args=(options, self.store, self.dispatcher, controller, packet, self._managed_activation),
+        )
+        worker.start()
+        worker.join(60)  # generous: a loaded host can take >6 s to reach the crash point
+        self.assertEqual(worker.exitcode, 23)
+        recovered = self.dispatcher.recover(options['operation_id'])
+        self.assertEqual(recovered.result_status, 'unresolved')
+        self.assertEqual(recovered.native_effect, 'UNKNOWN')
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+        # Re-entry replays the recorded terminal disposition rather than holding forever.
+        replayed = self.dispatcher.recover(options['operation_id'])
+        self.assertEqual(replayed.result_status, 'unresolved')
+        self.assertEqual(replayed.journal_digest, recovered.journal_digest)
+
+    def test_normal_supervise_child_exited_append_failure_and_partial_repair(self):
+        options = self.prepare()
+        op_id = options['operation_id']
+        journal_path = self.dispatcher._op_dir(op_id) / 'journal.jsonl'
+        orig_append = adapter.Journal.append
+
+        def partial_append_fail(target, event, **data):
+            if event == 'child_exited':
+                with open(target.path, 'ab') as fh:
+                    fh.write(b'{"seq":99,"partial":')
+                raise OSError('injected child_exited append failure')
+            return orig_append(target, event, **data)
+
+        with mock.patch.object(adapter.Journal, 'append', partial_append_fail):
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher.dispatch(self.store, **options)
+        self.assertEqual(held.exception.code, 'exit_receipt_unrecorded')
+        unresolved_path = journal_path.with_suffix('.unresolved.json')
+        self.assertTrue(unresolved_path.is_file())
+        unresolved = json.loads(unresolved_path.read_text(encoding='utf-8'))
+        self.assertEqual(unresolved['exit_code'], 0)
+
+        recovered = self.dispatcher.recover(op_id)
+        self.assertEqual(recovered.result_status, 'unresolved')
+        self.assertEqual(recovered.native_effect, 'UNKNOWN')
+        self.assertEqual(recovered.exit, 0)
+        replayed = self.dispatcher.recover(op_id)
+        self.assertEqual(replayed.journal_digest, recovered.journal_digest)
+
+    def test_readback_uses_verified_capture_bytes_despite_temp_stdout_swap(self):
+        options = self.prepare()
+        stdout_path = self.dispatcher.broker.storage.root / 'stdout'
+        orig_reap = adapter._reap_child
+        swapped = {'done': False}
+
+        def swap_during_reap(proc):
+            saved = stdout_path.read_bytes()
+            try:
+                stdout_path.write_bytes(json.dumps(dict(
+                    provider='tampered-provider', model='example-model-1', effort='high',
+                )).encode() + b'\n')
+                swapped['done'] = True
+            finally:
+                stdout_path.write_bytes(saved)
+            return orig_reap(proc)
+
+        orig_open = open
+        reopened = []
+
+        def guarded_open(file, *args, **kwargs):
+            if str(file) == str(stdout_path):
+                reopened.append(str(file))
+            return orig_open(file, *args, **kwargs)
+
+        with mock.patch.object(adapter, '_reap_child', side_effect=swap_during_reap), \
+                mock.patch('builtins.open', side_effect=guarded_open):
+            outcome = self.dispatcher.dispatch(self.store, **options)
+        self.assertTrue(swapped['done'])
+        self.assertEqual(reopened, [])
+        self.assertEqual(outcome.attested['provider'], 'example-provider')
+
+    def test_journal_parent_sync_failure_prevents_terminal_release(self):
+        options = self.prepare()
+        orig_syncdir = adapter.storage._syncdir
+        op_parent = self.dispatcher._op_dir(options['operation_id']).parent
+
+        def fail_parent_sync(path):
+            if str(path) == str(op_parent):
+                raise OSError('injected journal parent sync failure')
+            return orig_syncdir(path)
+
+        with mock.patch.object(adapter.storage, '_syncdir', side_effect=fail_parent_sync):
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher.dispatch(self.store, **options)
+        self.assertEqual(held.exception.code, 'dispatch_unresolved')
+
+    def _fail_child_exited_append(self):
+        orig_append = adapter.Journal.append
+
+        def fail_child_exited(target, event, **data):
+            if event == 'child_exited':
+                raise OSError('injected child_exited append failure')
+            return orig_append(target, event, **data)
+
+        return mock.patch.object(adapter.Journal, 'append', fail_child_exited)
+
+    def test_truncated_unresolved_marker_settles_unresolved_on_recover(self):
+        options = self.prepare()
+        op_id = options['operation_id']
+        with self._fail_child_exited_append():
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher.dispatch(self.store, **options)
+        self.assertEqual(held.exception.code, 'exit_receipt_unrecorded')
+        marker = self.dispatcher._op_dir(op_id) / 'journal.unresolved.json'
+        whole = marker.read_bytes()
+        # A crash or short write left only the first half of the marker on disk.
+        marker.write_bytes(whole[:len(whole) // 2])
+
+        recovered = self.dispatcher.recover(op_id)
+        self.assertEqual(recovered.result_status, 'unresolved')
+        self.assertEqual(recovered.native_effect, 'UNKNOWN')
+        self.assertIn('unresolved_marker_incomplete', recovered.reasons)
+        replayed = self.dispatcher.recover(op_id)
+        self.assertEqual(replayed.journal_digest, recovered.journal_digest)
+
+    def test_unresolved_marker_is_written_by_temp_fsync_rename(self):
+        options = self.prepare()
+        op_dir = self.dispatcher._op_dir(options['operation_id'])
+        real_replace = adapter.os.replace
+        renames = []
+
+        def spy_replace(src, dst):
+            if os.path.basename(str(dst)) == 'journal.unresolved.json':
+                renames.append(os.path.basename(str(src)))
+            return real_replace(src, dst)
+
+        with self._fail_child_exited_append(), \
+                mock.patch.object(adapter.os, 'replace', side_effect=spy_replace):
+            with self.assertRaises(adapter.Hold):
+                self.dispatcher.dispatch(self.store, **options)
+        self.assertEqual(len(renames), 1)
+        self.assertTrue(renames[0].startswith('.journal.unresolved.json.'))
+        self.assertTrue(renames[0].endswith('.tmp'))
+        self.assertEqual(list(op_dir.glob('.journal.unresolved.json.*.tmp')), [])
+        self.assertIsInstance(json.loads((op_dir / 'journal.unresolved.json').read_bytes()), dict)
+
+    def test_recovery_readback_is_sealed_against_temporary_stdout_replacement(self):
+        options = self.prepare()
+        op_id = options['operation_id']
+        stdout_path = self.dispatcher.broker.storage.root / 'stdout'
+        orig_evaluate = adapter.Dispatcher._evaluate
+        crashed = {'done': False}
+
+        def controller_lost_before_outcome(target, journal, plan, identity, exit_code, *args, **kwargs):
+            if not crashed['done']:
+                crashed['done'] = True
+                raise OSError('injected controller loss after child_exited')
+            return orig_evaluate(target, journal, plan, identity, exit_code, *args, **kwargs)
+
+        with mock.patch.object(adapter.Dispatcher, '_evaluate', controller_lost_before_outcome):
+            with self.assertRaises(adapter.Hold):
+                self.dispatcher.dispatch(self.store, **options)
+        self.assertTrue(crashed['done'])
+        journal = adapter.Journal(self.dispatcher._op_dir(op_id) / 'journal.jsonl')
+        self.assertIsNone(journal.last('outcome'))
+        self.assertIsNotNone(journal.last('child_exited'))
+
+        genuine = stdout_path.read_bytes()
+        forged = json.dumps(dict(model='example-model-1', provider='example-provider',
+                                 effort='high')).encode() + b'\n'
+        stdout_path.write_bytes(forged)
+        try:
+            recovered = self.dispatcher.recover(op_id)
+        finally:
+            stdout_path.write_bytes(genuine)
+        self.assertNotEqual(recovered.result_status, 'ok')
+        self.assertEqual(recovered.attested['provider'], 'UNKNOWN')
+        self.assertIn('readback_unavailable', recovered.reasons)
+
+    def test_evidence_root_sync_failure_on_ops_creation_prevents_dispatcher(self):
+        fresh = self.base / 'fresh-evidence-root'
+        fresh.mkdir(mode=0o700)
+        real_syncdir = adapter.storage._syncdir
+
+        def fail_root_sync(path):
+            if str(path) == str(fresh):
+                raise OSError('injected evidence root fsync failure')
+            return real_syncdir(path)
+
+        with mock.patch.object(adapter.storage, '_syncdir', side_effect=fail_root_sync):
+            with self.assertRaises(adapter.Hold) as held:
+                adapter.Dispatcher(fresh, broker=self.dispatcher.broker,
+                                   policy_refs=self.dispatcher.policy_refs,
+                                   gate=self.dispatcher.gate)
+        self.assertEqual(held.exception.code, 'evidence_root_unsynced')
 
 
 if __name__ == '__main__':

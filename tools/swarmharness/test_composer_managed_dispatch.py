@@ -1,13 +1,22 @@
 """Exercise Composer entry with a local supervised child and fictional identity."""
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 from dataclasses import asdict, replace
 import hashlib
+import io
 import json
+import os
+import stat
 import sys
 import time
+from types import SimpleNamespace
 from unittest import TestCase, mock
 
+from . import broker_worker_adapter as bwa
+from . import composer_managed_runner as cmr
 from . import composer_review as cr
+
+_REAL_POST_BOARD = cr.post_board
+_REAL_EMIT = cr._emit
 from . import test_broker_worker_adapter as fixtures
 from . import review_jobs as jobs
 from .review_completion import Admission
@@ -18,6 +27,30 @@ from .native_auth_observation import TrustedAcquisitionLog, TrustedProducer, obs
 # Fixture native session: the fake native harness reports it in the readback line
 # and in the receipt. The request never carries a session expectation.
 FIXTURE_NATIVE_SESSION = "native-dispatch-fixture"
+
+
+class _PinnedFixtureRunner:
+    """Fixture stand-in for a pinned runner. It accepts only terminal receipts it
+    returned itself, or those its verify callable re-derives. The journal- and
+    lease-backed check is ManagedComposerRunner.verify_terminal_receipt, exercised
+    where a real journal and lease exist. A plain callable's receipt is refused by
+    the entry (test_managed_entry_holds_fabricated_released_receipt)."""
+
+    def __init__(self, run, verify=None):
+        self._run = run
+        self._verify = verify
+        self._issued = set()
+
+    def __call__(self, request):
+        result = self._run(request)
+        if type(result) is cr.ManagedReviewResult and result.terminal_receipt is not None:
+            self._issued.add(result.terminal_receipt)
+        return result
+
+    def verify_terminal_receipt(self, receipt):
+        if self._verify is not None:
+            return self._verify(receipt)
+        return receipt in self._issued
 
 
 class ManagedComposerTests(TestCase):
@@ -63,9 +96,22 @@ class ManagedComposerTests(TestCase):
         attestation = cr.br.Attestation(
             self.selection["native_source"], self.selection["model"], self.selection["native_effort"],
         )
+        term_digest = hashlib.sha256(f"term:{request.digest}".encode()).hexdigest()
+        terminal_receipt = cr.ManagedTerminalReceipt(
+            terminal_digest=term_digest,
+            journal_digest=hashlib.sha256(b"journal").hexdigest(),
+            invocation_sha256=hashlib.sha256(b"invocation").hexdigest(),
+            child_exit_sha256=hashlib.sha256(b"exit").hexdigest(),
+            start_receipt_sha256=hashlib.sha256(b"start").hexdigest(),
+            job_id="fixture-job",
+            attempt_id="fixture-attempt",
+            operation_id="fixture-op",
+            lease_state="released",
+            lease_terminal_ref=term_digest,
+        )
         return cr.ManagedReviewResult(request.digest, 0, output, cr.ManagedNativeReceipt(
             FIXTURE_NATIVE_SESSION, self.selection["account_id"], self.selection["host_id"], attestation,
-        ))
+        ), terminal_receipt)
 
     def last_hold(self):
         return json.loads(cr.HOLDS.read_text().splitlines()[-1])["status"]
@@ -73,10 +119,16 @@ class ManagedComposerTests(TestCase):
     def test_main_uses_a_managed_supervised_child_for_unreviewed_batch(self):
         # Wall-clock epoch: the start barrier enforces the activation deadline with time.time().
         now = int(time.time())
-        lease = LeaseStore(self.paths / "review-lease.sqlite", pin_authority=True)
+        terminal_refs = []
+        lease = LeaseStore(
+            self.paths / "review-lease.sqlite",
+            pin_authority=True,
+            terminal_verifier=lambda _rec, ref: ref in terminal_refs,
+        )
         lease.initialize(1, 0)
         controller = AdmissionController(lease)
         attempts = []
+        pinned_state = {}
 
         def run(request):
             self.assertFalse(cr.MARKER.exists())
@@ -114,8 +166,9 @@ class ManagedComposerTests(TestCase):
             reserved = controller.reserve(attempt, staged["job_id"], packet)
             self.assertTrue(reserved.reservation.ok)
             chal = reserved.reservation.lease.activation_challenge
+            obs_now = time.time()
             fp = hashlib.sha256(f"sub:{binding['account_id']}".encode()).hexdigest()[:16]
-            acq_log = TrustedAcquisitionLog(clock=lambda: now)
+            acq_log = TrustedAcquisitionLog(clock=lambda: obs_now)
 
             def _produce(b, *, activation=None, acquisition_log=None):
                 payload = {
@@ -127,7 +180,7 @@ class ManagedComposerTests(TestCase):
                 }
                 prov = {
                     "producer_code": "codex_ro", "source": "codex_readonly_status",
-                    "observed_at": now, "scope": "account", "status_only": False,
+                    "observed_at": obs_now, "scope": "account", "status_only": False,
                     "billing_tier": "subscription", "group": "codex-default",
                     "account_id": b["account_id"], "host_id": b["host_id"], "pool_id": b["pool_id"],
                     "account_fingerprint": fp,
@@ -156,7 +209,7 @@ class ManagedComposerTests(TestCase):
                     env["provenance"].get("acquisition_id"),
                     acquisition_log.lookup(env["provenance"].get("acquisition_id")) if acquisition_log is not None else None,
                 ),
-                now=now, ttl_s=30,
+                now=obs_now, ttl_s=30,
                 lease={"lease_id": attempt, "binding_id": binding["binding_id"],
                        "account_id": binding["account_id"], "host_id": binding["host_id"],
                        "active": True, "expires_at": now + 30},
@@ -202,18 +255,59 @@ class ManagedComposerTests(TestCase):
             self.assertEqual(outcome.result_status, "ok", outcome.reasons)
             data = (self.worker.dispatcher.broker.storage.root / "stdout").read_bytes()
             native = readback(data)
+            journal = bwa.Journal(self.worker.dispatcher._op_dir(outcome.operation_id) / "journal.jsonl")
+            journal.read()
+            exited_row = journal.last("child_exited")
+            job_state = store.get().state
+            reaped_exit = job_state["attempt"]["reaped_exit"]
+            terminal_digest = hashlib.sha256(jobs._bytes(dict(
+                job_id=staged["job_id"], attempt_id=attempt,
+                operation_id=outcome.operation_id,
+                journal_digest=outcome.journal_digest,
+                child_exit_sha256=hashlib.sha256(jobs._bytes(exited_row)).hexdigest(),
+                start_receipt_sha256=job_state["attempt"]["receipt_sha256"],
+                invocation_sha256=reaped_exit["invocation_sha256"],
+                request_sha256=request.digest,
+            ))).hexdigest()
+            terminal_refs.append(terminal_digest)
+            release_receipt = lease.release(attempt, terminal_ref=terminal_digest)
+            self.assertTrue(release_receipt.ok)
+            durable_lease = lease.get_lease(attempt)
+            self.assertEqual(durable_lease.state, LeaseState.RELEASED)
+            self.assertEqual(durable_lease.terminal_ref, terminal_digest)
+            term_receipt = cr.ManagedTerminalReceipt(
+                terminal_digest=terminal_digest,
+                journal_digest=outcome.journal_digest,
+                invocation_sha256=reaped_exit["invocation_sha256"],
+                child_exit_sha256=hashlib.sha256(jobs._bytes(exited_row)).hexdigest(),
+                start_receipt_sha256=job_state["attempt"]["receipt_sha256"],
+                job_id=staged["job_id"],
+                attempt_id=attempt,
+                operation_id=outcome.operation_id,
+                lease_state=durable_lease.state.value,
+                lease_terminal_ref=durable_lease.terminal_ref,
+            )
+            # The pinned authority for this receipt: the journal it came from and the lease row.
+            pinned_state[terminal_digest] = dict(receipt=term_receipt, journal_path=journal.path,
+                                                 lease_store=lease)
             receipt = cr.ManagedNativeReceipt(
                 native["session"], native["account_id"], native["host_id"],
                 cr.br.Attestation(native["source"], outcome.attested["model"], outcome.attested["effort"]),
             )
-            return cr.ManagedReviewResult(request.digest, outcome.exit, data.split(b"\n", 1)[1], receipt)
+            return cr.ManagedReviewResult(request.digest, outcome.exit, data.split(b"\n", 1)[1], receipt, term_receipt)
 
-        self.assertEqual(cr.main(managed_review=run), 0)
+        # The entry accepts this receipt only because the real verification re-derives it
+        # from the journal and lease authority pinned in pinned_state.
+        real_pin = _PinnedFixtureRunner(run, verify=lambda receipt: cmr.ManagedComposerRunner.verify_terminal_receipt(
+            SimpleNamespace(_issued=pinned_state), receipt))
+        self.assertEqual(cr.main(managed_review=real_pin), 0)
         self.assertEqual(cr.read_marker()["status"], "advisory-ok")
         # The batch is bound to the verified native session carried in its route record.
         self.assertEqual(cr.read_marker()["route"]["native"]["session"], FIXTURE_NATIVE_SESSION)
         self.assertEqual(len(attempts), 1)
-        self.assertEqual(lease.get_lease(attempts[0]).state, LeaseState.STARTING)
+        released_lease = lease.get_lease(attempts[0])
+        self.assertEqual(released_lease.state, LeaseState.RELEASED)
+        self.assertEqual(released_lease.terminal_ref, terminal_refs[0])
         self.assertTrue(self.worker.marker.is_file())
         self.assertEqual(cr.main(), 0)
 
@@ -221,11 +315,11 @@ class ManagedComposerTests(TestCase):
         def suspended(request):
             raise OSError("unobserved launch reply")
 
-        self.assertNotEqual(cr.main(managed_review=suspended), 0)
+        self.assertNotEqual(cr.main(managed_review=_PinnedFixtureRunner(suspended)), 0)
         self.assertEqual(self.last_hold(), "hold:managed-effect-unknown")
         self.assertFalse(cr.MARKER.exists())
         attempted = mock.Mock(side_effect=AssertionError("managed intent replay"))
-        self.assertNotEqual(cr.main(managed_review=attempted), 0)
+        self.assertNotEqual(cr.main(managed_review=_PinnedFixtureRunner(attempted)), 0)
         self.assertEqual(self.last_hold(), "hold:managed-reconciliation")
         self.assertNotEqual(cr.main(), 0)
         self.assertEqual(self.last_hold(), "hold:managed-reconciliation")
@@ -237,7 +331,7 @@ class ManagedComposerTests(TestCase):
             output = self.valid_result(request)
             return cr.ManagedReviewResult("0" * 64, output.returncode, output.stdout, output.native)
 
-        self.assertNotEqual(cr.main(managed_review=mismatched), 0)
+        self.assertNotEqual(cr.main(managed_review=_PinnedFixtureRunner(mismatched)), 0)
         self.assertEqual(self.last_hold(), "hold:managed-receipt-unverified")
         self.assertFalse(cr.MARKER.exists())
         self.proposal["pattern_id"] = "another-example"
@@ -249,7 +343,7 @@ class ManagedComposerTests(TestCase):
                 output.native, attestation=replace(output.native.attestation, effort="low"),
             ))
 
-        self.assertNotEqual(cr.main(managed_review=wrong_effort), 0)
+        self.assertNotEqual(cr.main(managed_review=_PinnedFixtureRunner(wrong_effort)), 0)
         self.assertEqual(self.last_hold(), "hold:native_effort_mismatch")
         self.assertFalse(cr.MARKER.exists())
 
@@ -262,7 +356,7 @@ class ManagedComposerTests(TestCase):
                 cr.br.Attestation(route["native_source"], route["model"], route["native_effort"]),
             )
 
-        self.assertNotEqual(cr.main(managed_review=unmanaged_receipt), 0)
+        self.assertNotEqual(cr.main(managed_review=_PinnedFixtureRunner(unmanaged_receipt)), 0)
         self.assertEqual(self.last_hold(), "hold:managed-attestation-unverified")
         self.assertFalse(cr.MARKER.exists())
 
@@ -276,7 +370,7 @@ class ManagedComposerTests(TestCase):
                     result = self.valid_result(request)
                     return replace(result, native=replace(result.native, **{_field: _bad_val}))
 
-                self.assertNotEqual(cr.main(managed_review=unrelated), 0)
+                self.assertNotEqual(cr.main(managed_review=_PinnedFixtureRunner(unrelated)), 0)
                 self.assertEqual(self.last_hold(), "hold:managed-native-binding-mismatch")
                 self.assertFalse(cr.MARKER.exists())
 
@@ -292,7 +386,7 @@ class ManagedComposerTests(TestCase):
                     result = self.valid_result(request)
                     return replace(result, native=replace(result.native, session=_session))
 
-                self.assertNotEqual(cr.main(managed_review=unvalidated), 0)
+                self.assertNotEqual(cr.main(managed_review=_PinnedFixtureRunner(unvalidated)), 0)
                 self.assertEqual(self.last_hold(), "hold:managed-native-binding-mismatch")
                 self.assertFalse(cr.MARKER.exists())
 
@@ -308,6 +402,136 @@ class ManagedComposerTests(TestCase):
                 out.write(json.dumps({**self.proposal, "pattern_id": "later-example"}).encode() + b"\n")
             return verdict
 
-        self.assertNotEqual(cr.main(managed_review=stale), 0)
+        self.assertNotEqual(cr.main(managed_review=_PinnedFixtureRunner(stale)), 0)
         self.assertEqual(self.last_hold(), "stale-basis")
         self.assertFalse(cr.MARKER.exists())
+
+    def test_managed_entry_refuses_unreleased_lease_or_missing_terminal_receipt(self):
+        for index, (case, expected_hold) in enumerate((
+            ("missing", "hold:managed-terminal-unverified"),
+            ("starting", "hold:managed-lease-unreleased"),
+            ("wrong_ref", "hold:managed-lease-unreleased"),
+        )):
+            with self.subTest(case=case):
+                self.proposal["pattern_id"] = f"term-gate-{index}"
+                cr.OUTBOX.write_bytes(json.dumps(self.proposal).encode() + b"\n")
+
+                def runner(request, _case=case):
+                    res = self.valid_result(request)
+                    if _case == "missing":
+                        return replace(res, terminal_receipt=None)
+                    if _case == "starting":
+                        return replace(res, terminal_receipt=replace(res.terminal_receipt, lease_state="STARTING"))
+                    return replace(res, terminal_receipt=replace(res.terminal_receipt, lease_terminal_ref="f" * 64))
+
+                self.assertNotEqual(cr.main(managed_review=_PinnedFixtureRunner(runner)), 0)
+                self.assertEqual(self.last_hold(), expected_hold)
+                self.assertFalse(cr.MARKER.exists())
+
+    def test_managed_entry_holds_fabricated_released_receipt(self):
+        # A plain callable issues a self-consistent "released" receipt that no journal
+        # or lease authority backs. The fields pass; the pinned verification must refuse.
+        self.proposal["pattern_id"] = "fabricated-released"
+        cr.OUTBOX.write_bytes(json.dumps(self.proposal).encode() + b"\n")
+        self.assertNotEqual(cr.main(managed_review=lambda request: self.valid_result(request)), 0)
+        self.assertEqual(self.last_hold(), "hold:managed-terminal-unverified")
+        self.assertFalse(cr.MARKER.exists())
+
+    def test_managed_review_redacts_board_stdout_and_holds_and_stores_private_evidence(self):
+        fake_home = self.worker.base / "home"
+        board = fake_home / "data/msggraph/boards/infra/meta/board.jsonl"
+        board.parent.mkdir(parents=True, exist_ok=True)
+        board.write_text("", encoding="utf-8")
+        secret_reason = "SECRET_RAW_REVIEWER_TEXT_TOKEN"
+        self.addCleanup(os.umask, os.umask(0o022))
+        buf = io.StringIO()
+        with (
+            mock.patch.object(cr, "SILENT", False),
+            mock.patch.object(cr.Path, "home", return_value=fake_home),
+            mock.patch.object(cr, "post_board", side_effect=_REAL_POST_BOARD),
+            mock.patch.object(cr, "_emit", side_effect=_REAL_EMIT),
+            redirect_stdout(buf),
+        ):
+            def run_with_secret(request):
+                identifier = cr.proposal_identity(self.proposal)
+                output = (f"VERDICT {identifier} defer - {secret_reason} needs second check\n"
+                          f"BATCH {request.batch} reviewed=1 accepts=0 rebut=0 defers=1\n").encode()
+                return replace(self.valid_result(request), stdout=output)
+
+            self.assertEqual(cr.main(managed_review=_PinnedFixtureRunner(run_with_secret)), 0)
+
+        board_text = board.read_text(encoding="utf-8")
+        stdout_text = buf.getvalue()
+        holds_text = cr.HOLDS.read_text(encoding="utf-8") if cr.HOLDS.exists() else ""
+        self.assertIn("posted", stdout_text)
+        self.assertNotIn(secret_reason, board_text)
+        self.assertNotIn(secret_reason, stdout_text)
+        self.assertNotIn(secret_reason, holds_text)
+        batch_dir = next(cr.REVIEWS.glob("batch-*"))
+        self.assertFalse((batch_dir / "verdict.md").exists())
+        priv_dir = batch_dir / "private-evidence"
+        priv_file = priv_dir / "verdict.md"
+        self.assertTrue(priv_file.is_file())
+        self.assertIn(secret_reason, priv_file.read_text(encoding="utf-8"))
+        self.assertEqual(stat.S_IMODE(priv_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(priv_file.stat().st_mode), 0o600)
+
+    def test_managed_malformed_verdict_redacts_stdout_and_hold_log(self):
+        secret_malformed = "SECRET_MALFORMED_LINE_TOKEN"
+        self.addCleanup(os.umask, os.umask(0o022))
+        buf = io.StringIO()
+        with mock.patch.object(cr, "_emit", side_effect=_REAL_EMIT), redirect_stdout(buf):
+            def run_malformed(request):
+                bad = f"VERDICT bad {secret_malformed}\n".encode()
+                return replace(self.valid_result(request), stdout=bad)
+
+            self.assertNotEqual(cr.main(managed_review=_PinnedFixtureRunner(run_malformed)), 0)
+        stdout_text = buf.getvalue()
+        holds_text = cr.HOLDS.read_text(encoding="utf-8")
+        self.assertNotIn(secret_malformed, stdout_text)
+        self.assertNotIn(secret_malformed, holds_text)
+        self.assertEqual(self.last_hold(), "review-rejected:verdict-schema")
+        batch_dir = next(cr.REVIEWS.glob("batch-*"))
+        priv_dir = batch_dir / "private-evidence"
+        priv_rej = priv_dir / "verdict-rejected.txt"
+        self.assertTrue(priv_rej.is_file())
+        self.assertIn(secret_malformed, priv_rej.read_text(encoding="utf-8"))
+        self.assertEqual(stat.S_IMODE(priv_dir.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(priv_rej.stat().st_mode), 0o600)
+
+    def test_managed_intent_syncs_parent_dir_and_restart_refuses_redispatch(self):
+        synced_paths = []
+        orig_sync = cr._sync_dir_path
+        runner = mock.Mock(side_effect=AssertionError("runner called despite parent sync failure"))
+
+        def fail_reviews_parent_sync(path):
+            synced_paths.append(str(path))
+            if str(path) == str(cr.REVIEWS) and list(cr.REVIEWS.glob("*/managed-review-intent.json")):
+                raise OSError("injected parent dir fsync failure")
+            return orig_sync(path)
+
+        with mock.patch.object(cr, "_sync_dir_path", side_effect=fail_reviews_parent_sync):
+            self.assertNotEqual(cr.main(managed_review=_PinnedFixtureRunner(runner)), 0)
+        self.assertEqual(self.last_hold(), "hold:managed-intent-unavailable")
+        runner.assert_not_called()
+        self.assertIn(str(cr.REVIEWS), synced_paths)
+
+        # Now allow sync to succeed, crash in runner, and verify restart refuses re-dispatch.
+        self.proposal["pattern_id"] = "restart-fence"
+        cr.OUTBOX.write_bytes(json.dumps(self.proposal).encode() + b"\n")
+        synced_paths.clear()
+
+        def track_sync(path):
+            synced_paths.append(str(path))
+            return orig_sync(path)
+
+        def crash_runner(_request):
+            raise RuntimeError("simulated power loss after intent")
+
+        with mock.patch.object(cr, "_sync_dir_path", side_effect=track_sync):
+            self.assertNotEqual(cr.main(managed_review=_PinnedFixtureRunner(crash_runner)), 0)
+        self.assertIn(str(cr.REVIEWS), synced_paths)
+        replayed = mock.Mock(side_effect=AssertionError("re-dispatch after restart"))
+        self.assertNotEqual(cr.main(managed_review=_PinnedFixtureRunner(replayed)), 0)
+        self.assertEqual(self.last_hold(), "hold:managed-reconciliation")
+        replayed.assert_not_called()

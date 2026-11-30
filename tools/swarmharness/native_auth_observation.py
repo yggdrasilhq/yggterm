@@ -23,9 +23,11 @@ import hmac
 import inspect
 import json
 import math
+import os
 from pathlib import Path
 import re
 import secrets
+import stat
 import time
 from types import MappingProxyType
 from typing import Any, Literal
@@ -89,6 +91,93 @@ PRODUCER_CONTRACTS: Mapping[str, ProducerContract] = MappingProxyType({
 })
 
 
+# Live producer, log and verifier objects, each under a random instance id minted at
+# construction. Identity is the object the id names, never a caller-chosen label.
+_INSTANCE_REGISTRY: dict[str, object] = {}
+
+
+def register_instance(obj: object) -> str:
+    instance_id = secrets.token_hex(32)
+    _INSTANCE_REGISTRY[instance_id] = obj
+    return instance_id
+
+
+def registered_instance_is(instance_id: object, obj: object) -> bool:
+    """True only when instance_id names this exact object. Claimed attributes never qualify."""
+    return _is_nonempty_str(instance_id) and _INSTANCE_REGISTRY.get(instance_id) is obj
+
+
+def register_provenance_verifier(verifier: Callable[..., Any]) -> Callable[..., Any]:
+    """Register a verifier instance at construction; returns it with instance_id set."""
+    if not callable(verifier):
+        raise ValueError("provenance verifier must be callable")
+    try:
+        verifier.instance_id = register_instance(verifier)
+    except AttributeError:
+        raise ValueError("provenance verifier must accept an instance_id attribute") from None
+    return verifier
+
+
+def producer_instance_digest(producer_code: str, producer_instance: str,
+                             log_instance: str, verifier_instance: str) -> str:
+    payload = json.dumps(
+        {
+            "producer_code": producer_code,
+            "producer_instance": producer_instance,
+            "log_instance": log_instance,
+            "verifier_instance": verifier_instance,
+        },
+        sort_keys=True, separators=(",", ":"), allow_nan=False, ensure_ascii=True,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _validate_private_dir(directory: Path) -> None:
+    st = os.lstat(directory)
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError("acquisition log directory must not be a symlink")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError("acquisition log directory is not a directory")
+    if st.st_uid != os.geteuid():
+        raise ValueError("acquisition log directory owner mismatch")
+    if stat.S_IMODE(st.st_mode) & 0o077 != 0:
+        raise ValueError("acquisition log directory permissions too permissive")
+
+
+def _ensure_private_dir(directory: Path) -> None:
+    missing: list[Path] = []
+    cur = directory
+    while not os.path.lexists(cur) and cur != cur.parent:
+        missing.append(cur)
+        cur = cur.parent
+    for target in reversed(missing):
+        os.mkdir(target, 0o700)
+        os.chmod(target, 0o700)
+    _validate_private_dir(directory)
+
+
+def _read_private_log_lines(path: Path) -> list[str]:
+    _validate_private_dir(path.parent)
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("acquisition log path is not a regular file")
+        if st.st_uid != os.geteuid():
+            raise ValueError("acquisition log file owner mismatch")
+        if stat.S_IMODE(st.st_mode) & 0o077 != 0:
+            raise ValueError("acquisition log file permissions too permissive")
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks).decode("utf-8").splitlines()
+
+
 class TrustedAcquisitionLog:
     """Append-only acquisition log owned by a trusted native producer."""
 
@@ -96,27 +185,38 @@ class TrustedAcquisitionLog:
         self,
         path: str | Path | None = None,
         *,
-        clock: Callable[[], int] = lambda: int(time.time()),
+        clock: Callable[[], float | int] = time.time,
+        log_id: str | None = None,
     ) -> None:
         self._path = Path(path) if path is not None else None
         self._clock = clock
+        self.instance_id = register_instance(self)
+        self._log_id = (
+            log_id
+            if _is_nonempty_str(log_id)
+            else (str(self._path.resolve()) if self._path is not None else f"mem:{uuid.uuid4()}")
+        )
         self._records: dict[str, dict[str, Any]] = {}
-        if self._path is not None and self._path.exists():
-            for line in self._path.read_text(encoding="utf-8").splitlines():
+        if self._path is not None and os.path.lexists(self._path):
+            for line in _read_private_log_lines(self._path):
                 if not line.strip():
                     continue
                 rec = json.loads(line)
                 if isinstance(rec, dict) and _is_nonempty_str(rec.get("acquisition_id")):
                     self._records[rec["acquisition_id"]] = rec
 
+    @property
+    def log_id(self) -> str:
+        return self._log_id
+
     def append(
         self,
         *,
         nonce: str,
         payload: Mapping[str, Any],
-        acquired_at: int | None = None,
+        acquired_at: float | int | None = None,
         acquisition_id: str | None = None,
-        observed_at: int | None = None,
+        observed_at: float | int | None = None,
         binding_id: str | None = None,
         account_fingerprint: str | None = None,
     ) -> dict[str, Any]:
@@ -126,8 +226,8 @@ class TrustedAcquisitionLog:
         accepted only when its claims match this sealed record."""
         if not _is_nonempty_str(nonce):
             raise ValueError("nonce must be a non-empty string")
-        if observed_at is not None and not _is_pos_int(observed_at):
-            raise ValueError("observed_at must be a positive int")
+        if observed_at is not None and not _is_pos_num(observed_at):
+            raise ValueError("observed_at must be a positive number")
         if binding_id is not None and not _is_nonempty_str(binding_id):
             raise ValueError("binding_id must be a non-empty string")
         if account_fingerprint is not None and not _is_nonempty_str(account_fingerprint):
@@ -137,9 +237,9 @@ class TrustedAcquisitionLog:
             raise ValueError("acquisition_id must be a non-empty string")
         if self.lookup(acq_id) is not None:
             raise ValueError("duplicate acquisition_id in append-only log")
-        ts = int(self._clock()) if acquired_at is None else acquired_at
-        if not _is_pos_int(ts):
-            raise ValueError("acquired_at must be a positive int")
+        ts = self._clock() if acquired_at is None else acquired_at
+        if not _is_pos_num(ts):
+            raise ValueError("acquired_at must be a positive number")
         payload_sha256 = hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
         rec = {
             "acquisition_id": acq_id,
@@ -154,9 +254,24 @@ class TrustedAcquisitionLog:
         if account_fingerprint is not None:
             rec["account_fingerprint"] = account_fingerprint
         if self._path is not None:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            with self._path.open("a", encoding="utf-8") as fh:
-                fh.write(
+            _ensure_private_dir(self._path.parent)
+            existed = os.path.lexists(self._path)
+            fd = os.open(
+                str(self._path),
+                os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+                0o600,
+            )
+            try:
+                if not existed:
+                    os.fchmod(fd, 0o600)
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError("acquisition log path is not a regular file")
+                if st.st_uid != os.geteuid():
+                    raise ValueError("acquisition log file owner mismatch")
+                if stat.S_IMODE(st.st_mode) & 0o077 != 0:
+                    raise ValueError("acquisition log file permissions too permissive")
+                line = (
                     json.dumps(
                         rec,
                         sort_keys=True,
@@ -165,16 +280,21 @@ class TrustedAcquisitionLog:
                         ensure_ascii=True,
                     )
                     + "\n"
-                )
-                fh.flush()
+                ).encode("utf-8")
+                written = 0
+                while written < len(line):
+                    written += os.write(fd, line[written:])
+                os.fsync(fd)
+            finally:
+                os.close(fd)
         self._records[acq_id] = rec
         return dict(rec)
 
     def lookup(self, acquisition_id: str) -> dict[str, Any] | None:
         if not _is_nonempty_str(acquisition_id):
             return None
-        if self._path is not None and self._path.exists():
-            for line in self._path.read_text(encoding="utf-8").splitlines():
+        if self._path is not None and os.path.lexists(self._path):
+            for line in _read_private_log_lines(self._path):
                 if not line.strip():
                     continue
                 rec = json.loads(line)
@@ -199,6 +319,7 @@ class TrustedProducer:
             raise ValueError("acquisition_log must be a TrustedAcquisitionLog")
         self._acquire_fn = acquire_fn
         self.acquisition_log = acquisition_log
+        self.instance_id = register_instance(self)
 
     def acquire(
         self,
@@ -218,8 +339,26 @@ def _is_pos_int(v: object) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v > 0
 
 
+def _is_pos_num(v: object) -> bool:
+    return (
+        isinstance(v, (int, float))
+        and not isinstance(v, bool)
+        and (math.isfinite(v) if isinstance(v, float) else True)
+        and v > 0
+    )
+
+
+def _is_nonneg_num(v: object) -> bool:
+    return (
+        isinstance(v, (int, float))
+        and not isinstance(v, bool)
+        and (math.isfinite(v) if isinstance(v, float) else True)
+        and v >= 0
+    )
+
+
 def _sealed_observation_matches(log_rec: Mapping[str, Any], prov: Mapping[str, Any],
-                                binding: Mapping[str, str], log_acq: int) -> bool:
+                                binding: Mapping[str, str], log_acq: float | int) -> bool:
     """The acquisition record seals the observation time and binding.
 
     The claimed observation must equal the sealed one, the sealed observation
@@ -230,7 +369,7 @@ def _sealed_observation_matches(log_rec: Mapping[str, Any], prov: Mapping[str, A
     sealed_fp = log_rec.get("account_fingerprint")
     claimed_fp = prov.get("account_fingerprint")
     return (
-        _is_pos_int(sealed_obs)
+        _is_pos_num(sealed_obs)
         and sealed_obs <= log_acq
         and _extract_source_epoch(prov) == sealed_obs
         and _is_nonempty_str(sealed_bind) and sealed_bind == binding["binding_id"]
@@ -295,12 +434,13 @@ def _compute_attestation(
     observation: Mapping[str, Any],
     evidence: str,
     lease_id: str | None,
-    lease_expires_at: int | None,
+    lease_expires_at: float | int | None,
     report_seal: str | None,
     producer_code: str | None,
     purpose: str,
     activation_challenge: str | None = None,
-    acquired_at: int | None = None,
+    acquired_at: float | int | None = None,
+    producer_instance_id: str | None = None,
 ) -> str:
     payload = _canonical_json_bytes({
         "observation": observation,
@@ -312,6 +452,7 @@ def _compute_attestation(
         "purpose": purpose,
         "activation_challenge": activation_challenge,
         "acquired_at": acquired_at,
+        "producer_instance_id": producer_instance_id,
     })
     return hmac.new(_ATTESTATION_KEY, payload, hashlib.sha256).hexdigest()
 
@@ -326,10 +467,11 @@ class NativeAuthObservation:
     report_seal: str | None
     producer_code: str | None
     purpose: Literal["planning", "activation"]
-    lease_expires_at: int | None = None
+    lease_expires_at: float | int | None = None
     activation_challenge: str | None = None
-    acquired_at: int | None = None
+    acquired_at: float | int | None = None
     hold_reason: str | None = None
+    producer_instance_id: str | None = None
     _attestation: str = field(default="", repr=False, compare=False)
 
 
@@ -337,10 +479,10 @@ def require_activation_evidence(
     result: object,
     *,
     lease_id: str,
-    lease_expires_at: int,
-    now: int,
+    lease_expires_at: float | int,
+    now: float | int,
     expected_challenge: str | None = None,
-    challenge_issued_at: int | None = None,
+    challenge_issued_at: float | int | None = None,
     expected_producer_code: str | None = None,
     max_age_s: int = _MAX_AGE_S,
 ) -> Mapping[str, Any]:
@@ -355,6 +497,7 @@ def require_activation_evidence(
     res_challenge = result.activation_challenge
     res_seal = result.report_seal
     res_producer = result.producer_code
+    res_instance = result.producer_instance_id
     res_acquired_at = result.acquired_at
     raw_obs = result.observation
     res_attestation = result._attestation
@@ -363,7 +506,7 @@ def require_activation_evidence(
         raise ValueError("activation requires lease-bound evidence")
     if not _is_nonempty_str(lease_id) or not _is_nonempty_str(res_lease_id) or res_lease_id != lease_id:
         raise ValueError("activation lease_id mismatch")
-    if not _is_pos_int(lease_expires_at) or not _is_nonneg_int(now) or now >= lease_expires_at:
+    if not _is_pos_num(lease_expires_at) or not _is_nonneg_num(now) or now >= lease_expires_at:
         raise ValueError("activation lease is expired or invalid")
     if res_lease_expires_at != lease_expires_at:
         raise ValueError("activation lease_expires_at mismatch")
@@ -376,10 +519,10 @@ def require_activation_evidence(
             raise ValueError("activation challenge mismatch")
     if not _is_pos_int(max_age_s) or max_age_s > _MAX_AGE_S:
         raise ValueError("activation max_age_s invalid")
-    if not _is_pos_int(res_acquired_at) or res_acquired_at > now or (now - res_acquired_at) > max_age_s:
+    if not _is_pos_num(res_acquired_at) or res_acquired_at > now or (now - res_acquired_at) > max_age_s:
         raise ValueError("activation acquired_at is stale or invalid")
     if challenge_issued_at is not None:
-        if not _is_nonneg_int(challenge_issued_at) or res_acquired_at < challenge_issued_at:
+        if not _is_nonneg_num(challenge_issued_at) or res_acquired_at < challenge_issued_at:
             raise ValueError("activation acquired_at predates challenge")
     if not _is_nonempty_str(res_seal) or _SHA256_RE.fullmatch(res_seal) is None:
         raise ValueError("activation requires a valid report_seal")
@@ -396,13 +539,13 @@ def require_activation_evidence(
     frozen_obs = _freeze_value(obs_snapshot)
     observed_at = obs_snapshot.get("observed_at")
     valid_until = obs_snapshot.get("valid_until")
-    if not _is_pos_int(observed_at) or observed_at > now:
+    if not _is_pos_num(observed_at) or observed_at > now:
         raise ValueError("activation observation observed_at is invalid or in the future")
     if challenge_issued_at is not None and observed_at < challenge_issued_at:
         raise ValueError("activation observation observed_at predates challenge")
     if observed_at > res_acquired_at:
         raise ValueError("activation observation observed_at exceeds acquired_at")
-    if not _is_pos_int(valid_until) or now >= valid_until or valid_until > lease_expires_at:
+    if not _is_pos_num(valid_until) or now >= valid_until or valid_until > lease_expires_at:
         raise ValueError("activation observation valid_until is expired or exceeds lease")
     try:
         expected = _compute_attestation(
@@ -415,6 +558,7 @@ def require_activation_evidence(
             purpose=purpose,
             activation_challenge=res_challenge,
             acquired_at=res_acquired_at,
+            producer_instance_id=res_instance,
         )
     except (TypeError, ValueError, RecursionError):
         raise ValueError("activation observation is not attested") from None
@@ -513,9 +657,9 @@ def _hold(binding: dict[str, str], observed_at: int = 0, *, auth: str = "unknown
     }
 
 
-def _extract_source_epoch(provenance: Mapping[str, Any]) -> int | None:
+def _extract_source_epoch(provenance: Mapping[str, Any]) -> float | int | None:
     raw_epoch, raw_utc = provenance.get("observed_at"), provenance.get("observed_at_utc")
-    ep = raw_epoch if _is_pos_int(raw_epoch) else None
+    ep = raw_epoch if _is_pos_num(raw_epoch) else None
     utc = _parse_utc_rfc3339_epoch(raw_utc) if raw_utc is not None else None
     if (raw_epoch is not None and ep is None) or (raw_utc is not None and utc is None):
         return None
@@ -560,7 +704,7 @@ def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
     return any(p.kind is inspect.Parameter.VAR_KEYWORD or p.name == name for p in params)
 
 
-def _lease_valid(lease: Mapping[str, Any] | None, binding: dict[str, str], now: int, purpose: str) -> bool:
+def _lease_valid(lease: Mapping[str, Any] | None, binding: dict[str, str], now: float | int, purpose: str) -> bool:
     if lease is None:
         return purpose == "planning"
     if (
@@ -570,14 +714,14 @@ def _lease_valid(lease: Mapping[str, Any] | None, binding: dict[str, str], now: 
         or _is_display_only(lease)
     ):
         return False
-    if "challenge_issued_at" in lease and not _is_nonneg_int(lease["challenge_issued_at"]):
+    if "challenge_issued_at" in lease and not _is_nonneg_num(lease["challenge_issued_at"]):
         return False
     if lease["active"] is not True or not _is_nonempty_str(lease["lease_id"]):
         return False
     if any(lease[k] != binding[k] for k in ("binding_id", "account_id", "host_id")):
         return False
     exp = lease["expires_at"]
-    return _is_pos_int(exp) and now < exp <= now + _MAX_LEASE_TTL_S
+    return _is_pos_num(exp) and now < exp <= now + _MAX_LEASE_TTL_S
 
 
 def _matches_group_and_plan(
@@ -619,12 +763,12 @@ def _normalize_codex_window(raw: object, ep: int) -> tuple[dict[str, Any], int] 
     r_ep = raw["reset_at"] if has_ep else None
     utc_floor = _parse_utc_rfc3339_epoch(raw["reset_at_utc"], round_up=False) if has_utc else None
     utc_ceil = _parse_utc_rfc3339_epoch(raw["reset_at_utc"], round_up=True) if has_utc else None
-    if (has_ep and not _is_pos_int(r_ep)) or (has_utc and (utc_floor is None or utc_ceil is None)):
+    if (has_ep and not _is_pos_num(r_ep)) or (has_utc and (utc_floor is None or utc_ceil is None)):
         return None
     if r_ep is not None and utc_floor is not None and (r_ep != utc_floor or r_ep != utc_ceil):
         return None
     expiry = r_ep if r_ep is not None else utc_floor
-    retry = r_ep if r_ep is not None else utc_ceil
+    retry = int(r_ep) if r_ep is not None else utc_ceil
     if expiry is None or retry is None or expiry <= ep:
         return None
     return {"used_percent": pcts[0], "reset_at": retry}, expiry
@@ -671,7 +815,7 @@ def observe_native_auth(
     producer_code: str,
     trusted_producers: Mapping[str, Callable[..., Mapping[str, Any]]],
     provenance_verifier: Callable[..., Mapping[str, Any]],
-    now: int,
+    now: float | int,
     max_age_s: int = 300,
     ttl_s: int = 300,
     lease: Mapping[str, Any] | None = None,
@@ -687,7 +831,7 @@ def observe_native_auth(
     producers = _validate_trusted_producers(trusted_producers)
     if not callable(provenance_verifier):
         raise ValueError("provenance_verifier must be callable")
-    if not _is_nonneg_int(now) or not _is_pos_int(max_age_s) or max_age_s > _MAX_AGE_S or not _is_pos_int(ttl_s) or ttl_s > _MAX_TTL_S:
+    if not _is_nonneg_num(now) or not _is_pos_int(max_age_s) or max_age_s > _MAX_AGE_S or not _is_pos_int(ttl_s) or ttl_s > _MAX_TTL_S:
         raise ValueError("now must be >= 0 and max_age_s/ttl_s must be bounded positive ints")
     if purpose not in ("planning", "activation"):
         raise ValueError("purpose must be 'planning' or 'activation'")
@@ -700,7 +844,8 @@ def observe_native_auth(
     lease_snap = _snapshot_lease(lease)
     lease_ok = False
     resolved_producer: str | None = None
-    acquired_at_val: int | None = None
+    resolved_instance: str | None = None
+    acquired_at_val: float | int | None = None
 
     def _finish(obs: dict[str, Any], *, seal: str | None = None,
                 reason: str | None = None) -> NativeAuthObservation:
@@ -713,6 +858,7 @@ def observe_native_auth(
         lexp = lease_snap["expires_at"] if is_lease_bound else None
         chal = activation_challenge if is_lease_bound else None
         acq = acquired_at_val if is_lease_bound else None
+        p_inst = resolved_instance if is_lease_bound else None
         att = _compute_attestation(
             observation=frozen_obs,
             evidence=evidence,
@@ -723,6 +869,7 @@ def observe_native_auth(
             purpose=purpose,
             activation_challenge=chal,
             acquired_at=acq,
+            producer_instance_id=p_inst,
         )
         return NativeAuthObservation(
             observation=frozen_obs,
@@ -735,6 +882,7 @@ def observe_native_auth(
             activation_challenge=chal,
             acquired_at=acq,
             hold_reason=reason,
+            producer_instance_id=p_inst,
             _attestation=att,
         )
 
@@ -818,7 +966,10 @@ def observe_native_auth(
         acq_id = prov.get("acquisition_id")
         if not _is_nonempty_str(acq_id) or not isinstance(producer_log, TrustedAcquisitionLog):
             return _finish(_hold(b), reason=ACQUISITION_UNRECORDED)
-        log_rec = producer_log.lookup(acq_id)
+        try:
+            log_rec = producer_log.lookup(acq_id)
+        except (OSError, ValueError):
+            return _finish(_hold(b), reason=ACQUISITION_UNRECORDED)
         if not isinstance(log_rec, Mapping):
             return _finish(_hold(b), reason=ACQUISITION_UNRECORDED)
         payload_sha = hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
@@ -828,7 +979,7 @@ def observe_native_auth(
         if (
             not _is_nonempty_str(log_nonce)
             or not hmac.compare_digest(log_nonce, activation_ctx["challenge"])
-            or not _is_pos_int(log_acq)
+            or not _is_pos_num(log_acq)
             or log_acq > now
             or (now - log_acq) > max_age_s
             or not _is_nonempty_str(log_sha)
@@ -851,6 +1002,17 @@ def observe_native_auth(
         ):
             return _finish(_hold(b))
         acquired_at_val = log_acq
+        # Identity is the registered objects the evidence was actually produced and
+        # verified by: a claimed instance_id, a matching log_id or a label never
+        # qualifies. Unregistered objects leave the evidence instance-less.
+        producer_iid = getattr(producer_obj, "instance_id", None)
+        log_iid = getattr(producer_log, "instance_id", None)
+        verifier_iid = getattr(provenance_verifier, "instance_id", None)
+        if (registered_instance_is(producer_iid, producer_obj)
+                and registered_instance_is(log_iid, producer_log)
+                and registered_instance_is(verifier_iid, provenance_verifier)):
+            resolved_instance = producer_instance_digest(
+                contract.producer_code, producer_iid, log_iid, verifier_iid)
 
     if any(not _is_nonempty_str(prov.get(k)) or prov[k] != b[k] for k in ("account_id", "host_id", "pool_id")):
         return _finish(_hold(b))
@@ -864,7 +1026,7 @@ def observe_native_auth(
     if ep is None or ep > now or (now - ep) > max_age_s:
         return _finish(_hold(b))
     if ("restamped" in prov and prov["restamped"] is not False) or any(
-        k in prov and (not _is_pos_int(prov[k]) or prov[k] != ep) for k in ("collected_at", "stamped_at")
+        k in prov and (not _is_pos_num(prov[k]) or prov[k] != ep) for k in ("collected_at", "stamped_at")
     ):
         return _finish(_hold(b))
     if prov.get("producer_code") != contract.producer_code or prov.get("source") != contract.source:
@@ -889,9 +1051,12 @@ def observe_native_auth(
         if parsed_snap is None:
             return _finish(_hold(b))
         snap, expiries = parsed_snap
-        obs = codex_observation(b, {"identity": b, "observed_at": ep, "snapshot": snap}, ttl_s=ttl_s, required_windows=required_windows)
+        obs = codex_observation(b, {"identity": b, "observed_at": int(ep), "snapshot": snap}, ttl_s=ttl_s, required_windows=required_windows)
+        obs["observed_at"] = ep
         if obs["auth"] == "valid" and obs["capacity"] in ("available", "exhausted") and expiries:
-            obs["valid_until"] = min(obs["valid_until"], *expiries)
+            obs["valid_until"] = min(ep + ttl_s, *expiries)
+        else:
+            obs["valid_until"] = ep + ttl_s
         return _finish(obs, seal=digest)
 
     if contract.trust_class != "attested_native" or prov.get("independently_attested") is not True:
@@ -899,7 +1064,8 @@ def observe_native_auth(
     quota = payload.get("quota")
     if not isinstance(quota, Mapping) or _has_disallowed_markers(quota):
         return _finish(_hold(b))
-    return _finish(
-        antigravity_observation(b, {"identity": b, "observed_at": ep, "auth": auth, "quota": quota}, required_buckets=required_buckets, ttl_s=ttl_s),
-        seal=digest,
-    )
+    obs = antigravity_observation(b, {"identity": b, "observed_at": int(ep), "auth": auth, "quota": quota}, required_buckets=required_buckets, ttl_s=ttl_s)
+    obs["observed_at"] = ep
+    if obs["valid_until"] == int(ep) + ttl_s:
+        obs["valid_until"] = ep + ttl_s
+    return _finish(obs, seal=digest)

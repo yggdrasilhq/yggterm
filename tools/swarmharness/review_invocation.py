@@ -17,6 +17,7 @@ HOLDs for reconciliation, even if no process-start receipt was written. There
 is no automated replay/recovery/succession. Process handles on post-release
 holds are retained; absence of a receipt NEVER authorizes another launch.
 """
+from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import json
@@ -26,8 +27,33 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 
 from . import review_jobs as jobs
+
+_CRITICAL_SIGNALS = tuple(
+    sig for sig in (
+        getattr(signal, "SIGINT", None),
+        getattr(signal, "SIGTERM", None),
+        getattr(signal, "SIGHUP", None),
+        getattr(signal, "SIGQUIT", None),
+    )
+    if sig is not None
+)
+
+
+@contextmanager
+def _mask_signals():
+    """Block async termination/interrupt signals across critical settlement/cleanup
+    sections on the main thread; no-op off the main thread (R2)."""
+    if threading.current_thread() is not threading.main_thread() or not _CRITICAL_SIGNALS:
+        yield
+        return
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, _CRITICAL_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 from . import review_snapshot as storage
 from .auth_run_admission import AdmissionController
 from .auth_run_lease import StartRefused
@@ -278,84 +304,96 @@ class Broker:
             # G and EOF are then written while both guards are held.
             if admission is not None:
                 try:
-                    with job_guard, lease_guard:
+                    with _mask_signals(), job_guard, lease_guard:
                         if os.write(write_fd, b'P') != 1:
                             raise Hold('managed_prepare_unresolved')
                         self._checkpoint('after_managed_prepare')
                 except (jobs.Hold, StartRefused):
                     raise Hold('managed_release_held') from None
                 grant = b'G' + _grant_deadline(lease)
-                try:
-                    with store.guard_authorized_start(current), admission.guard_start(accepted):
-                        released = True  # An attempted G write leaves ambiguous effect.
-                        # The release is classified while both fences are held. Any
-                        # failure after the write was attempted stays ambiguous (never
-                        # proof of non-delivery), and EOF is published before unwinding.
-                        grant_written = False
-                        try:
-                            grant_written = os.write(write_fd, grant) == len(grant)
-                            if grant_written:
-                                self._checkpoint('after_grant_write')
-                        except Exception:
+                with _mask_signals():
+                    try:
+                        with store.guard_authorized_start(current), admission.guard_start(accepted):
+                            released = True  # An attempted G write leaves ambiguous effect.
+                            # The release is classified while both fences are held. Any
+                            # failure after the write was attempted stays ambiguous (never
+                            # proof of non-delivery), and EOF is published before unwinding.
                             grant_written = False
-                        finally:
                             try:
-                                os.close(write_fd)
+                                grant_written = os.write(write_fd, grant) == len(grant)
+                                if grant_written:
+                                    self._checkpoint('after_grant_write')
+                            except Exception:
+                                grant_written = False
                             finally:
-                                write_fd = None
-                    if not grant_written:
-                        raise Hold('barrier_release_unresolved')
-                except (jobs.Hold, StartRefused):
-                    if released:
-                        raise Hold('barrier_release_unresolved') from None
-                    raise Hold('managed_release_held') from None
+                                try:
+                                    os.close(write_fd)
+                                finally:
+                                    write_fd = None
+                        if not grant_written:
+                            raise Hold('barrier_release_unresolved')
+                    except (jobs.Hold, StartRefused):
+                        if released:
+                            raise Hold('barrier_release_unresolved') from None
+                        raise Hold('managed_release_held') from None
+                    self._checkpoint('after_release')
+                    started_receipt = store.change('record_start', operation_id=ids['start'],
+                        expected_revision=expected_revision+2, token=token, generation=generation,
+                        data=dict(receipt_sha256=jobs.digest(started)))
+                    if started_receipt.reconciled:
+                        raise Hold('start_receipt_requires_reconciliation')
+                    current=started_receipt.state
+                    self._checkpoint('after_start')
+                    return Receipt(process, digest, current, str(root))
             else:
-                released = True  # An attempted G write leaves ambiguous effect.
-                if os.write(write_fd, b'G') != 1:
-                    raise Hold('barrier_release_unresolved')
-                os.close(write_fd)
-                write_fd = None
-            self._checkpoint('after_release')
-            started_receipt = store.change('record_start', operation_id=ids['start'],
-                expected_revision=expected_revision+2, token=token, generation=generation,
-                data=dict(receipt_sha256=jobs.digest(started)))
-            if started_receipt.reconciled:
-                raise Hold('start_receipt_requires_reconciliation')
-            current=started_receipt.state
-            self._checkpoint('after_start')
-            return Receipt(process, digest, current, str(root))
+                with _mask_signals():
+                    released = True  # An attempted G write leaves ambiguous effect.
+                    if os.write(write_fd, b'G') != 1:
+                        raise Hold('barrier_release_unresolved')
+                    os.close(write_fd)
+                    write_fd = None
+                    self._checkpoint('after_release')
+                    started_receipt = store.change('record_start', operation_id=ids['start'],
+                        expected_revision=expected_revision+2, token=token, generation=generation,
+                        data=dict(receipt_sha256=jobs.digest(started)))
+                    if started_receipt.reconciled:
+                        raise Hold('start_receipt_requires_reconciliation')
+                    current=started_receipt.state
+                    self._checkpoint('after_start')
+                    return Receipt(process, digest, current, str(root))
         except Exception as error:
             code = error.code if isinstance(error, Hold) else 'invocation_unresolved'
             raise Hold(code, process, released) from None
         finally:
-            active_error = sys.exc_info()[1]
-            for fd in (read_fd, write_fd, input_fd, environment_fd):
-                if fd is not None:
+            with _mask_signals():
+                active_error = sys.exc_info()[1]
+                for fd in (read_fd, write_fd, input_fd, environment_fd):
+                    if fd is not None:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            if isinstance(active_error, Hold):
+                                active_error.cleanup_unresolved = True
+                if process is not None and not released:
                     try:
-                        os.close(fd)
+                        try:
+                            process.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            if pidfd is not None:
+                                signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+                            process.wait(timeout=2)
+                    except (OSError, subprocess.TimeoutExpired):
+                        if isinstance(active_error, Hold):
+                            active_error.cleanup_unresolved = True
+                    for stream in (process.stdout, process.stderr):
+                        if stream is not None:
+                            try:
+                                stream.close()
+                            except OSError:
+                                pass
+                if pidfd is not None:
+                    try:
+                        os.close(pidfd)
                     except OSError:
                         if isinstance(active_error, Hold):
                             active_error.cleanup_unresolved = True
-            if process is not None and not released:
-                try:
-                    try:
-                        process.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        if pidfd is not None:
-                            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
-                        process.wait(timeout=2)
-                except (OSError, subprocess.TimeoutExpired):
-                    if isinstance(active_error, Hold):
-                        active_error.cleanup_unresolved = True
-                for stream in (process.stdout, process.stderr):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except OSError:
-                            pass
-            if pidfd is not None:
-                try:
-                    os.close(pidfd)
-                except OSError:
-                    if isinstance(active_error, Hold):
-                        active_error.cleanup_unresolved = True

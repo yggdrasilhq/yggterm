@@ -393,6 +393,46 @@ def snapshot_digest(batch_dir):
     return hashlib.sha256(p.read_bytes()).hexdigest()
 
 
+def _sync_dir_path(path):
+    directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _mkdir_synced(path):
+    missing = []
+    cur = Path(path)
+    while not cur.exists() and cur != cur.parent:
+        missing.append(cur)
+        cur = cur.parent
+    Path(path).mkdir(parents=True, exist_ok=True)
+    for created in reversed(missing):
+        _sync_dir_path(created)
+    if missing and cur.exists():
+        _sync_dir_path(cur)
+
+
+def _write_private_evidence(batch_dir, filename, text):
+    evidence_dir = Path(batch_dir) / "private-evidence"
+    os.makedirs(evidence_dir, mode=0o700, exist_ok=True)
+    os.chmod(evidence_dir, 0o700)
+    target = evidence_dir / filename
+    data = text.encode("utf-8")
+    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        written = 0
+        while written < len(data):
+            written += os.write(fd, data[written:])
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _sync_dir_path(evidence_dir)
+    return target
+
+
 def stage_snapshot(batch_dir, entries):
     """Write once; an existing snapshot for this batch dir must match byte
     for byte — batch records are immutable. Returns the digest or None on
@@ -402,7 +442,7 @@ def stage_snapshot(batch_dir, entries):
     existing = snapshot_digest(batch_dir)
     if existing is not None:
         return digest if existing == digest else None
-    batch_dir.mkdir(parents=True, exist_ok=True)
+    _mkdir_synced(batch_dir)
     (batch_dir / SNAPSHOT_NAME).write_text(payload, encoding="utf-8")
     return digest
 
@@ -808,6 +848,11 @@ def native_session_valid(session) -> bool:
 _TYPED_RUNNER_HOLDS = frozenset({"activation_route_unqualified"})
 
 
+def _is_sha256_hex(value):
+    return (type(value) is str and len(value) == 64
+            and all(ch in "0123456789abcdef" for ch in value))
+
+
 @dataclass(frozen=True)
 class ManagedNativeReceipt:
     session: str
@@ -817,11 +862,26 @@ class ManagedNativeReceipt:
 
 
 @dataclass(frozen=True)
+class ManagedTerminalReceipt:
+    terminal_digest: str
+    journal_digest: str
+    invocation_sha256: str
+    child_exit_sha256: str
+    start_receipt_sha256: str
+    job_id: str
+    attempt_id: str
+    operation_id: str
+    lease_state: str
+    lease_terminal_ref: str
+
+
+@dataclass(frozen=True)
 class ManagedReviewResult:
     request_sha256: str
     returncode: int | None
     stdout: bytes = b""
     native: ManagedNativeReceipt | None = None
+    terminal_receipt: ManagedTerminalReceipt | None = None
 
 
 def _run_managed_review(runner, request, selection):
@@ -832,11 +892,8 @@ def _run_managed_review(runner, request, selection):
             out.write(payload)
             out.flush()
             os.fsync(out.fileno())
-        directory = os.open(request.batch_dir, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _sync_dir_path(request.batch_dir)
+        _sync_dir_path(request.batch_dir.parent)
     except OSError:
         return None, None, _hold_exit("hold:managed-intent-unavailable",
                                      "managed start not recorded", request.batch)
@@ -878,6 +935,30 @@ def _run_managed_review(runner, request, selection):
     except br.BrainHold as held:
         return None, None, _hold_exit(f"hold:{held.code}",
                                      "native attestation mismatch", request.batch)
+    term = result.terminal_receipt
+    if (
+        type(term) is not ManagedTerminalReceipt
+        or not all(_is_sha256_hex(v) for v in (
+            term.terminal_digest, term.journal_digest, term.invocation_sha256,
+            term.child_exit_sha256, term.start_receipt_sha256, term.lease_terminal_ref,
+        ))
+        or not all(type(v) is str and bool(v) for v in (term.job_id, term.attempt_id, term.operation_id))
+    ):
+        return None, None, _hold_exit("hold:managed-terminal-unverified",
+                                     "journal-joined terminal receipt required", request.batch)
+    if term.lease_state != "released" or term.lease_terminal_ref != term.terminal_digest:
+        return None, None, _hold_exit("hold:managed-lease-unreleased",
+                                     "confirmed durable lease release required", request.batch)
+    # Fields alone are never enough: the runner must re-derive this receipt from the
+    # journal and lease authority it pinned when it issued the receipt.
+    verify = getattr(runner, "verify_terminal_receipt", None)
+    try:
+        pinned = callable(verify) and verify(term) is True
+    except Exception:
+        pinned = False
+    if not pinned:
+        return None, None, _hold_exit("hold:managed-terminal-unverified",
+                                     "terminal receipt not bound to the pinned journal and lease", request.batch)
     # The verified session is carried into the batch's route record, binding the
     # batch to the native session the runner matched to this launched invocation.
     native = {"session": receipt.session, "source": att.source, "model": att.model, "effort": att.effort}
@@ -964,8 +1045,9 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW):
         return _hold_exit("hold:storage-failure",
                           f"brief write failed: {e}", batch)
 
+    managed = managed_review is not _DIRECT_REVIEW
     session = str(uuid.uuid4())
-    if managed_review is not _DIRECT_REVIEW:
+    if managed:
         try:
             snapshot = (batch_dir / SNAPSHOT_NAME).read_bytes()
             if hashlib.sha256(snapshot).hexdigest() != digest:
@@ -1060,6 +1142,14 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW):
     try:
         verdicts, counts = parse_verdict(stdout, set(ids), batch)
     except ValueError as e:
+        if managed:
+            record_failure("verdict-schema: managed verdict schema rejected", batch)
+            try:
+                _write_private_evidence(batch_dir, "verdict-rejected.txt", stdout)
+            except (OSError, UnicodeError):
+                pass
+            return _hold_exit("review-rejected:verdict-schema",
+                              "managed verdict schema rejected", batch)
         record_failure(f"verdict-schema: {e}", batch)
         try:
             (batch_dir / "verdict-rejected.txt").write_text(
@@ -1074,13 +1164,16 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW):
     except OSError as e:
         # post-invocation storage fault: typed hold AND retry accounting,
         # so a persistent write fault cannot trigger repeated paid calls
-        record_failure(f"basis-re-read: {e}", batch)
-        return _hold_exit("hold:storage-failure",
-                          f"basis re-read failed after review: {e}", batch)
+        detail = "basis re-read failed after managed review" if managed else f"basis re-read failed after review: {e}"
+        record_failure(f"basis-re-read: {e}" if not managed else "basis-re-read: storage-failure", batch)
+        return _hold_exit("hold:storage-failure", detail, batch)
     if changed:
         try:
-            (batch_dir / "verdict-stale.txt").write_text(
-                stdout, encoding="utf-8")
+            if managed:
+                _write_private_evidence(batch_dir, "verdict-stale.txt", stdout)
+            else:
+                (batch_dir / "verdict-stale.txt").write_text(
+                    stdout, encoding="utf-8")
         except (OSError, UnicodeError):
             pass
         return _hold_exit("stale-basis",
@@ -1089,16 +1182,31 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW):
                           batch)
 
     try:
-        (batch_dir / "verdict.md").write_text(stdout, encoding="utf-8")
-        (batch_dir / "verdict.json").write_text(json.dumps(
-            {"protocol": REVIEW_PROTOCOL, "batch": batch,
-             "snapshot_sha256": digest,
-             "outbox_sha256": outbox_bytes_digest,
-             "proposal_ids": ids,
-             "verdicts": {pid: verdicts[pid] for pid in ids},
-             "counts": counts, "route": route_record,
-             "advisory": True, "at": _now()}, indent=1) + "\n",
-            encoding="utf-8")
+        if managed:
+            _write_private_evidence(batch_dir, "verdict.md", stdout)
+            _write_private_evidence(
+                batch_dir,
+                "verdict.json",
+                json.dumps(
+                    {"protocol": REVIEW_PROTOCOL, "batch": batch,
+                     "snapshot_sha256": digest,
+                     "outbox_sha256": outbox_bytes_digest,
+                     "proposal_ids": ids,
+                     "verdicts": {pid: verdicts[pid] for pid in ids},
+                     "counts": counts, "route": route_record,
+                     "advisory": True, "at": _now()}, indent=1) + "\n",
+            )
+        else:
+            (batch_dir / "verdict.md").write_text(stdout, encoding="utf-8")
+            (batch_dir / "verdict.json").write_text(json.dumps(
+                {"protocol": REVIEW_PROTOCOL, "batch": batch,
+                 "snapshot_sha256": digest,
+                 "outbox_sha256": outbox_bytes_digest,
+                 "proposal_ids": ids,
+                 "verdicts": {pid: verdicts[pid] for pid in ids},
+                 "counts": counts, "route": route_record,
+                 "advisory": True, "at": _now()}, indent=1) + "\n",
+                encoding="utf-8")
         write_marker({
             "protocol": REVIEW_PROTOCOL, "batch": batch,
             "snapshot_sha256": digest, "outbox_sha256": outbox_bytes_digest,
@@ -1113,21 +1221,33 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW):
         # happened, so this failure MUST enter the retry accounting — a
         # persistent write fault otherwise re-invokes the reviewer every
         # tick with no cooldown (editor finding F-3, round-3 review).
-        record_failure(f"storage-write: {e}", batch)
+        record_failure("storage-write: managed storage failure" if managed else f"storage-write: {e}", batch)
         return _hold_exit("hold:storage-failure",
-                          f"verdict/marker write failed: {e}", batch)
+                          "verdict/marker write failed" if managed else f"verdict/marker write failed: {e}", batch)
     record_success()
 
-    tail = "\n".join(stdout.strip().splitlines()[-6:])[:1500]
+    if managed:
+        board_body = (
+            f"composer-review {host}: batch {batch} reviewed advisorially"
+            f" ({len(entries)} proposals, {observation_count()} "
+            f"observations, counts={json.dumps(counts, sort_keys=True)},"
+            f" snapshot={digest[:12]}). Repairs are PROPOSED, not "
+            f"executed — owning campaigns pick them up. This is triage, "
+            f"not completion acceptance."
+        )
+    else:
+        tail = "\n".join(stdout.strip().splitlines()[-6:])[:1500]
+        board_body = (
+            f"composer-review {host}: batch {batch} reviewed advisorially"
+            f" ({len(entries)} proposals, {observation_count()} "
+            f"observations). Verdict tail:\n{tail}\n"
+            f"Full: {batch_dir}/verdict.md. Repairs are PROPOSED, not "
+            f"executed — owning campaigns pick them up. This is triage, "
+            f"not completion acceptance."
+        )
     _emit({"review": "advisory-ok", "batch": batch, "counts": counts,
            "snapshot_sha256": digest, "advisory": True,
-           "board": post_board(
-               f"composer-review {host}: batch {batch} reviewed advisorially"
-               f" ({len(entries)} proposals, {observation_count()} "
-               f"observations). Verdict tail:\n{tail}\n"
-               f"Full: {batch_dir}/verdict.md. Repairs are PROPOSED, not "
-               f"executed — owning campaigns pick them up. This is triage, "
-               f"not completion acceptance.", host)})
+           "board": post_board(board_body, host)})
     return 0
 
 

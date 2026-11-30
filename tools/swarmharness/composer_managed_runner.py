@@ -1,6 +1,6 @@
 """Managed Composer runner bridging composer_review, Dispatcher, and AdmissionController."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 import hashlib
 import json
 import os
@@ -13,7 +13,7 @@ from . import broker_worker_adapter as bwa
 from . import composer_review as cr
 from . import review_jobs as jobs
 from .auth_run_lease import LeaseState, ReleaseReceipt
-from .native_auth_observation import PRODUCER_CONTRACTS
+from .native_auth_observation import PRODUCER_CONTRACTS, producer_instance_digest, registered_instance_is
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _REQUESTED_KEYS = ("model", "provider", "effort")
@@ -170,25 +170,89 @@ def _build_requested(route: dict[str, Any], lease_provider: str,
     return {k: merged[k] for k in _REQUESTED_KEYS}
 
 
+@dataclass(frozen=True)
+class QualifiedProducerRegistration:
+    """Instance-bound qualification: the live TrustedProducer (with its registered
+    acquisition log) and the registered provenance verifier. String labels are
+    refused at construction, and a registration whose objects are no longer the
+    registered instances is refused at run."""
+
+    producer_code: str
+    producer: Any
+    verifier: Any
+    instance_id: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        if not self.verify_live_objects():
+            raise ValueError("qualified producer must bind registered producer, log and verifier instances")
+        object.__setattr__(self, "instance_id", self._digest())
+
+    def _digest(self) -> str:
+        log = self.producer.acquisition_log
+        return producer_instance_digest(self.producer_code, self.producer.instance_id,
+                                        log.instance_id, self.verifier.instance_id)
+
+    def verify_live_objects(self) -> bool:
+        log = getattr(self.producer, "acquisition_log", None)
+        return (registered_instance_is(getattr(self.producer, "instance_id", None), self.producer)
+                and registered_instance_is(getattr(log, "instance_id", None), log)
+                and registered_instance_is(getattr(self.verifier, "instance_id", None), self.verifier))
+
+
+def _freeze_value(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_value(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_value(v) for v in value)
+    return value
+
+
 class ManagedComposerRunner:
     """Executes a ManagedReviewRequest through Dispatcher and verifies native proof."""
 
     def __init__(self, *, prepare: Callable[[cr.ManagedReviewRequest], dict[str, Any]] | None = None,
                  native_decoder: Callable[[bytes], QualifiedNativeEvidence] | None = None,
-                 qualified_producers: Mapping[str, str] | None = None) -> None:
+                 qualified_producers: Mapping[str, str | QualifiedProducerRegistration] | None = None) -> None:
         """qualified_producers maps a route harness to the configured producer code
-        this caller qualifies for it. A harness with no configured producer is
-        unqualified, whatever the producer contract list says."""
+        or QualifiedProducerRegistration this caller qualifies for it."""
         producers = {} if qualified_producers is None else dict(qualified_producers)
-        for harness, code in producers.items():
+        for harness, entry in producers.items():
+            code = entry.producer_code if isinstance(entry, QualifiedProducerRegistration) else entry
             contract = PRODUCER_CONTRACTS.get(code) if type(code) is str else None
             if type(harness) is not str or contract is None or contract.harness != harness:
                 raise ValueError("qualified producer must name a PRODUCER_CONTRACTS entry for its harness")
-        self.qualified_producers: Mapping[str, str] = MappingProxyType(producers)
+        self.qualified_producers: Mapping[str, str | QualifiedProducerRegistration] = MappingProxyType(producers)
         self.prepare = prepare
         self.native_decoder = native_decoder
+        # Receipts this runner issued, each pinned with the journal path and the
+        # lease authority it was verified against.
+        self._issued: dict[str, dict[str, Any]] = {}
 
-    def _require_configured_harness(self, harness: Any) -> str:
+    def verify_terminal_receipt(self, receipt: Any) -> bool:
+        """Re-derive a receipt this runner issued from its pinned journal (reaped exit
+        row and outcome) and its pinned lease authority row (RELEASED, exact terminal
+        reference). Any receipt this runner did not issue is refused."""
+        pinned = self._issued.get(getattr(receipt, "terminal_digest", None))
+        if pinned is None or pinned["receipt"] != receipt:
+            return False
+        try:
+            journal = bwa.Journal(pinned["journal_path"])
+            exited = journal.last("child_exited")
+            outcome = journal.last("outcome")
+            if not isinstance(exited, dict) or not isinstance(outcome, dict):
+                return False
+            if (_sha256(jobs._bytes(exited)) != receipt.child_exit_sha256
+                    or _sha256(jobs._bytes(outcome)) != receipt.journal_digest
+                    or (exited.get("child") or {}).get("operation_id") != receipt.operation_id):
+                return False
+            row = pinned["lease_store"].get_lease(receipt.attempt_id)
+        except Exception:
+            return False
+        return (row is not None and row.attempt_id == receipt.attempt_id
+                and row.job_id == receipt.job_id and row.state == LeaseState.RELEASED
+                and row.terminal_ref == receipt.terminal_digest)
+
+    def _require_configured_harness(self, harness: Any) -> str | QualifiedProducerRegistration:
         if not _nonempty_str(harness) or harness not in self.qualified_producers:
             raise ManagedRunnerHold("activation_route_unqualified", harness=harness)
         return self.qualified_producers[harness]
@@ -259,7 +323,23 @@ class ManagedComposerRunner:
         if not isinstance(route, dict):
             raise ManagedRunnerHold("pre_effect_refused", reason="invalid_request_route")
         route_harness = route.get("harness")
-        configured_producer = self._require_configured_harness(route_harness)
+        configured_entry = self._require_configured_harness(route_harness)
+        if (isinstance(configured_entry, QualifiedProducerRegistration)
+                and not configured_entry.verify_live_objects()):
+            raise ManagedRunnerHold("pre_effect_refused", reason="producer_registration_unbound")
+        configured_producer = (
+            configured_entry.producer_code
+            if isinstance(configured_entry, QualifiedProducerRegistration)
+            else configured_entry
+        )
+        configured_instance_id = (
+            configured_entry.instance_id
+            if isinstance(configured_entry, QualifiedProducerRegistration)
+            else None
+        )
+        frozen_command = tuple(command)
+        frozen_environment = MappingProxyType(dict(environment))
+        frozen_route = _freeze_value(route)
         native_source = route.get("native_source")
         route_account_id = route.get("account_id")
         route_host_id = route.get("host_id")
@@ -298,13 +378,18 @@ class ManagedComposerRunner:
             if not callable(activation_observer):
                 raise ManagedRunnerHold("pre_effect_refused", reason="invalid_activation_observer")
             activation_evidence = activation_observer(lease_rec, binding)
-        # The configured producer must have been bound into the challenge at reserve.
-        # An unbound challenge cannot prove which producer the evidence must come from.
+        # The configured producer (and instance when registered) must have been bound into the
+        # challenge at reserve. An unbound challenge cannot prove which producer the evidence
+        # must come from.
         challenge = lease_rec.activation_challenge
         if not (_nonempty_str(challenge) and ":" in challenge):
             raise ManagedRunnerHold("pre_effect_refused", reason="producer_code_unbound")
-        if challenge.split(":", 1)[0] != configured_producer:
+        chal_parts = challenge.split(":")
+        if chal_parts[0] != configured_producer:
             raise ManagedRunnerHold("pre_effect_refused", reason="producer_code_mismatch")
+        if configured_instance_id is not None:
+            if len(chal_parts) < 3 or chal_parts[1] != configured_instance_id:
+                raise ManagedRunnerHold("pre_effect_refused", reason="producer_instance_mismatch")
         if activation_evidence is not None:
             ev_producer = (
                 activation_evidence.get("producer_code")
@@ -313,9 +398,17 @@ class ManagedComposerRunner:
             )
             if ev_producer != configured_producer:
                 raise ManagedRunnerHold("pre_effect_refused", reason="producer_code_mismatch")
+            if configured_instance_id is not None:
+                ev_instance = (
+                    activation_evidence.get("producer_instance_id")
+                    if isinstance(activation_evidence, Mapping)
+                    else getattr(activation_evidence, "producer_instance_id", None)
+                )
+                if ev_instance != configured_instance_id:
+                    raise ManagedRunnerHold("pre_effect_refused", reason="producer_instance_mismatch")
 
-        expected_command_digest = jobs.digest(tuple(command))
-        expected_env_digest = jobs.digest(dict(environment))
+        expected_command_digest = jobs.digest(frozen_command)
+        expected_env_digest = jobs.digest(dict(frozen_environment))
 
         def _authorize(plan: dict[str, Any], state: dict[str, Any]) -> bool:
             env = state.get("envelope") or {}
@@ -340,16 +433,16 @@ class ManagedComposerRunner:
                 return False
             if expected_job_id is not None and plan.get("job_id") != expected_job_id:
                 return False
-            auth_plan = dict(plan)
-            auth_plan.update(
-                argv=list(command),
-                env=dict(environment),
-                cwd=str(dispatch_cwd),
-                stdin_digest=brief_sha,
-                route=dict(route),
+            frozen_plan = {k: _freeze_value(v) for k, v in plan.items()}
+            frozen_plan.update(
+                argv=frozen_command,
+                env=frozen_environment,
+                cwd=tuple(plan_cwd),
+                stdin_digest=plan["stdin_digest"],
+                route=frozen_route,
             )
             # Only a literal True from the supplied authorizer approves; a truthy refusal does not.
-            return authorize(auth_plan, state) is True
+            return authorize(MappingProxyType(frozen_plan), _freeze_value(state)) is True
 
         def _verify_and_release(outcome: Any) -> ManagedRunnerResult:
             broker_cause = getattr(outcome, "broker_cause", None)
@@ -535,7 +628,6 @@ class ManagedComposerRunner:
                 )
 
             receipt = cr.ManagedNativeReceipt(native.session, native.account_id, native.host_id, native.attestation)
-            review_result = cr.ManagedReviewResult(request.digest, outcome.exit, native.stdout, receipt)
 
             attestation_sha256 = _canonical_digest(asdict(native.attestation))
             evidence_payload = dict(
@@ -566,6 +658,12 @@ class ManagedComposerRunner:
                 store_revision=store_revision,
                 terminal_digest=terminal_digest,
             )
+            # Release barrier: the evidence root, ops and the operation directory must be
+            # durable before the lease may commit RELEASED.
+            try:
+                dispatcher.confirm_durable(operation_id)
+            except (OSError, bwa.Hold):
+                raise ManagedRunnerHold("lease_release_failed", reason="evidence_ancestry_unsynced") from None
             try:
                 release_receipt = lease_release(attempt_id, terminal_ref=terminal_digest)
             except Exception as exc:
@@ -588,6 +686,23 @@ class ManagedComposerRunner:
                     or durable.state != LeaseState.RELEASED
                     or durable.terminal_ref != terminal_digest):
                 raise ManagedRunnerHold("lease_release_failed", reason="authority_row_unreleased")
+            terminal_receipt = cr.ManagedTerminalReceipt(
+                terminal_digest=terminal_digest,
+                journal_digest=outcome.journal_digest,
+                invocation_sha256=invocation_sha256,
+                child_exit_sha256=child_exit_sha256,
+                start_receipt_sha256=start_receipt_sha256,
+                job_id=job_id,
+                attempt_id=attempt_id,
+                operation_id=operation_id,
+                lease_state=durable.state.value,
+                lease_terminal_ref=durable.terminal_ref,
+            )
+            self._issued[terminal_digest] = dict(receipt=terminal_receipt,
+                                                 journal_path=journal.path, lease_store=lease_store)
+            review_result = cr.ManagedReviewResult(
+                request.digest, outcome.exit, native.stdout, receipt, terminal_receipt,
+            )
             return ManagedRunnerResult(review_result, outcome, evidence, terminal_digest, release_receipt)
 
         try:
@@ -597,8 +712,8 @@ class ManagedComposerRunner:
                 expected_revision=expected_revision,
                 token=token,
                 generation=generation,
-                command=command,
-                environment=environment,
+                command=list(frozen_command),
+                environment=dict(frozen_environment),
                 cwd=dispatch_cwd,
                 stdin_path=dispatch_stdin,
                 requested=dispatch_requested,

@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import time
 from typing import Any
 
@@ -116,15 +117,15 @@ class AdmissionController:
         _opaque_str(job_id, "job_id")
         packet, raw = _validate_packet(packet)
         now = self._clock()
-        if type(now) not in (int, float) or not 1 <= now < 2**63:
+        if type(now) not in (int, float) or not math.isfinite(now) or not 1 <= now < 2**63:
             raise ValueError("invalid admission clock")
-        now = int(now)
+        now_int = int(now)
         candidates = packet["candidates"]
         witnesses = packet["pool_witnesses"]
         observations = packet["observations"]
         decision = decide_prelaunch(
             packet["current"], candidates, observations,
-            pool_witnesses=witnesses, now_epoch=now, max_age_s=_MAX_EVIDENCE_AGE_S,
+            pool_witnesses=witnesses, now_epoch=now_int, max_age_s=_MAX_EVIDENCE_AGE_S,
         )
         slots = packet["slots"]
         if set(slots) != {item["binding_id"] for item in candidates}:
@@ -166,12 +167,15 @@ class AdmissionController:
             policy_revision=packet["policy_revision"], stop_generation=packet["stop_generation"],
         ), selected, now
 
-    def reserve(self, attempt_id, job_id, packet, *, producer_code: str | None = None) -> AdmissionResult:
+    def reserve(self, attempt_id, job_id, packet, *, producer_code: str | None = None,
+                producer_instance_id: str | None = None) -> AdmissionResult:
         decision, plan, _selected, observed_at = self._plan(attempt_id, job_id, packet)
         if plan is None:
-            self._store.expire_if_due(attempt_id, observed_at=observed_at)
+            self._store.expire_if_due(attempt_id, observed_at=int(observed_at))
             return AdmissionResult(decision)
-        return AdmissionResult(decision, self._store.reserve(attempt_id, job_id, producer_code=producer_code, **plan))
+        return AdmissionResult(decision, self._store.reserve(
+            attempt_id, job_id, producer_code=producer_code,
+            producer_instance_id=producer_instance_id, **plan))
 
     def guard_start(self, result: AdmissionResult):
         """Guard the one-byte local barrier of the same accepted attempt."""
@@ -182,7 +186,7 @@ class AdmissionController:
     def begin(self, attempt_id, job_id, packet, *, activation_evidence=None) -> AdmissionResult:
         decision, plan, selected, observed_at = self._plan(attempt_id, job_id, packet)
         if plan is None or selected is None:
-            self._store.expire_if_due(attempt_id, observed_at=observed_at)
+            self._store.expire_if_due(attempt_id, observed_at=int(observed_at))
             return AdmissionResult(decision)
         stored = self._store.get_lease(attempt_id)
         if stored is None:
@@ -190,8 +194,12 @@ class AdmissionController:
         if stored.challenge_consumed:
             return AdmissionResult(PrelaunchDecision("hold", None, "activation_challenge_replayed"))
         bound_producer = None
+        bound_instance_id = None
         if stored.activation_challenge and ":" in stored.activation_challenge:
-            bound_producer = stored.activation_challenge.split(":", 1)[0]
+            parts = stored.activation_challenge.split(":", 2)
+            bound_producer = parts[0]
+            if len(parts) == 3:
+                bound_instance_id = parts[1]
         try:
             obs = require_activation_evidence(
                 activation_evidence,
@@ -204,9 +212,11 @@ class AdmissionController:
                 max_age_s=_MAX_EVIDENCE_AGE_S,
             )
         except ValueError:
-            self._store.expire_if_due(attempt_id, observed_at=observed_at)
+            self._store.expire_if_due(attempt_id, observed_at=int(observed_at))
             return AdmissionResult(PrelaunchDecision("hold", None, "missing_activation_evidence"))
         if bound_producer is not None and getattr(activation_evidence, "producer_code", None) != bound_producer:
+            return AdmissionResult(PrelaunchDecision("hold", None, "activation_binding_mismatch"))
+        if bound_instance_id is not None and getattr(activation_evidence, "producer_instance_id", None) != bound_instance_id:
             return AdmissionResult(PrelaunchDecision("hold", None, "activation_binding_mismatch"))
         if (
             obs.get("binding_id") != selected["binding_id"]
@@ -218,11 +228,16 @@ class AdmissionController:
         ):
             return AdmissionResult(PrelaunchDecision("hold", None, "activation_binding_mismatch"))
         try:
+            obs_for_pool = dict(
+                obs,
+                observed_at=int(obs["observed_at"]),
+                valid_until=int(obs["valid_until"]),
+            )
             act_decision = decide_prelaunch(
                 selected["binding_id"],
                 [dict(selected)],
-                [dict(obs)],
-                now_epoch=observed_at,
+                [obs_for_pool],
+                now_epoch=int(observed_at),
                 max_age_s=_MAX_EVIDENCE_AGE_S,
             )
         except ValueError:
@@ -242,6 +257,6 @@ class AdmissionController:
                 challenge_issued_at=stored.challenge_issued_at, **plan,
             ),
             activation_challenge=stored.activation_challenge,
-            activation_valid_until=effective_activation_deadline,
+            activation_valid_until=int(effective_activation_deadline),
         )
         return AdmissionResult(decision, receipt)

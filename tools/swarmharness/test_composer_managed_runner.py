@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import sys
 import time
+from types import MappingProxyType
 from unittest import TestCase, mock
 
 from . import broker_worker_adapter as bwa
@@ -16,12 +17,19 @@ from . import review_jobs as jobs
 from . import test_broker_worker_adapter as fixtures
 from .auth_run_admission import AdmissionController
 from .auth_run_lease import HoldCause, LeaseState, LeaseStore, ReleaseReceipt
-from .native_auth_observation import TrustedAcquisitionLog, TrustedProducer, observe_native_auth, seal_report
+from .native_auth_observation import (
+    TrustedAcquisitionLog,
+    TrustedProducer,
+    observe_native_auth,
+    register_provenance_verifier,
+    seal_report,
+)
 from .composer_managed_runner import (
     ExpectedNativeIdentity,
     ManagedComposerRunner,
     ManagedRunnerHold,
     QualifiedNativeEvidence,
+    QualifiedProducerRegistration,
     _canonical_digest,
 )
 from .review_completion import Admission
@@ -150,14 +158,15 @@ class ComposerManagedRunnerTests(TestCase):
 
     def _activation_evidence(self, binding: dict, *, lease_id: str, expires_at: int,
                              purpose: str = "activation", challenge: str | None = None):
+        obs_now = time.time()
         fp = hashlib.sha256(f"sub:{binding['account_id']}".encode()).hexdigest()[:16]
 
         def producer(b, *, activation=None, acquisition_log=None):
             prov = {
                 "producer_code": "codex_ro",
                 "source": "codex_readonly_status",
-                "observed_at": self.now,
-                "acquired_at": self.now,
+                "observed_at": obs_now,
+                "acquired_at": obs_now,
                 "scope": "account",
                 "status_only": False,
                 "billing_tier": "subscription",
@@ -191,7 +200,7 @@ class ComposerManagedRunnerTests(TestCase):
                 "payload": payload,
             }
 
-        acq_log = TrustedAcquisitionLog(clock=lambda: self.now)
+        acq_log = TrustedAcquisitionLog(clock=lambda: obs_now)
 
         def verifier(env, contract, b, *, activation=None, acquisition_log=None):
             out = {
@@ -217,7 +226,7 @@ class ComposerManagedRunnerTests(TestCase):
             producer_code="codex_ro",
             trusted_producers={"codex_ro": TrustedProducer(producer, acq_log)},
             provenance_verifier=verifier,
-            now=self.now,
+            now=obs_now,
             ttl_s=30,
             requested_group="codex-default",
             requested_plan="subscription",
@@ -1119,11 +1128,13 @@ class ComposerManagedRunnerTests(TestCase):
         self.assertEqual(result.review_result.returncode, 0)
         self.assertTrue(seen)
         for plan in seen:
-            self.assertEqual(plan["argv"], ctx["command"])
-            self.assertEqual(plan["env"], ctx["environment"])
-            self.assertEqual(plan["cwd"], str(ctx["cwd"]))
+            self.assertEqual(plan["argv"], tuple(ctx["command"]))
+            self.assertEqual(dict(plan["env"]), ctx["environment"])
+            self.assertIsInstance(plan["cwd"], tuple)
+            self.assertEqual(len(plan["cwd"]), 3)
+            self.assertEqual(plan["cwd"][0], str(ctx["cwd"]))
             self.assertEqual(plan["stdin_digest"], hashlib.sha256(req.brief).hexdigest())
-            self.assertEqual(plan["route"], json.loads(req.route))
+            self.assertEqual(dict(plan["route"], skipped=list(plan["route"]["skipped"])), json.loads(req.route))
 
     def test_replay_with_different_decoder_output_holds(self) -> None:
         req = self._request("b-replay-dec")
@@ -1148,4 +1159,244 @@ class ComposerManagedRunnerTests(TestCase):
         self.assertEqual(raised.exception.code, "pre_effect_refused")
         self.assertEqual(raised.exception.detail.get("reason"), "producer_code_unbound")
         self.assertFalse(self.worker.marker.exists())
+
+    def test_mutating_caller_containers_after_dispatch_cannot_alter_authorized_plan(self) -> None:
+        req = self._request("b-frozen-plan")
+        seen = []
+
+        def inspect_immutable(plan, state):
+            self.assertIsInstance(plan, MappingProxyType)
+            self.assertIsInstance(plan["argv"], tuple)
+            self.assertIsInstance(plan["env"], MappingProxyType)
+            self.assertIsInstance(plan["cwd"], tuple)
+            self.assertEqual(len(plan["cwd"]), 3)
+            self.assertIsInstance(plan["route"], MappingProxyType)
+            with self.assertRaises(TypeError):
+                plan["argv"] = ()
+            with self.assertRaises(TypeError):
+                plan["env"]["TAMPER"] = "1"
+            seen.append(plan)
+            return True
+
+        ctx = self._prepare_context(req, authorize=inspect_immutable)
+        orig_command = list(ctx["command"])
+        orig_env = dict(ctx["environment"])
+        saved_ev = ctx.pop("activation_evidence")
+
+        def mutating_observer(_lease_rec, _binding):
+            # Mutate the caller's containers after run() has been entered.
+            ctx["command"].append("TAMPERED_ARG")
+            ctx["environment"]["TAMPERED_ENV"] = "1"
+            return saved_ev
+
+        result = _runner(native_decoder=self._decode_native).run(
+            request=req, activation_observer=mutating_observer, **ctx,
+        )
+        self.assertEqual(result.review_result.returncode, 0)
+        self.assertTrue(seen)
+        self.assertEqual(seen[0]["argv"], tuple(orig_command))
+        self.assertEqual(dict(seen[0]["env"]), orig_env)
+
+    def test_same_code_substitution_with_different_log_or_verifier_holds(self) -> None:
+        # Producer, log and verifier are registered instances. The challenge binds the
+        # registered instance id, and evidence qualifies only when registry[id] is the
+        # very object that produced and verified it. Labels and claimed ids never do.
+        box: dict[str, float] = {}
+        fp = hashlib.sha256(f"sub:{self.selection['account_id']}".encode()).hexdigest()[:16]
+        binding_base = dict(
+            binding_id=self.selection["binding_ref"], provider="openai",
+            account_id=self.selection["account_id"], host_id=self.selection["host_id"],
+            harness=self.selection["harness"], pool_id="example-pool",
+        )
+
+        def produce(b, *, activation=None, acquisition_log=None):
+            obs_now = box["obs_now"]
+            payload = {
+                "ok": True, "auth": "valid",
+                "windows": {
+                    "five_hour": {"used_fraction": 0.1, "reset_at": self.now + 18000},
+                    "weekly": {"used_percent": 10.0, "reset_at": self.now + 604800},
+                },
+            }
+            prov = {
+                "producer_code": "codex_ro", "source": "codex_readonly_status",
+                "observed_at": obs_now, "scope": "account", "status_only": False,
+                "billing_tier": "subscription", "group": "codex-default",
+                "account_id": b["account_id"], "host_id": b["host_id"], "pool_id": b["pool_id"],
+                "account_fingerprint": fp,
+            }
+            if activation is not None and acquisition_log is not None:
+                prov["acquisition_id"] = acquisition_log.append(
+                    nonce=activation["challenge"], payload=payload,
+                    observed_at=prov["observed_at"], binding_id=b["binding_id"],
+                    account_fingerprint=prov["account_fingerprint"],
+                )["acquisition_id"]
+            return {"identity": dict(b), "provenance": prov, "payload": payload}
+
+        def verify(env, c, b, *, activation=None, acquisition_log=None):
+            acq_id = env["provenance"].get("acquisition_id")
+            rec = acquisition_log.lookup(acq_id) if acquisition_log is not None else None
+            return {
+                "verified": True,
+                "report_seal": seal_report(env["identity"], env["provenance"], env["payload"]),
+                "account_fingerprint": fp, "host_id": b["host_id"], "trust_class": c.trust_class,
+                "lease_id": activation["lease_id"], "lease_expires_at": activation["expires_at"],
+                "acquisition_id": acq_id,
+                **({"nonce": rec["nonce"], "acquired_at": rec["acquired_at"],
+                    "payload_sha256": rec["payload_sha256"]} if rec else {}),
+            }
+
+        def make_log(label):
+            return TrustedAcquisitionLog(clock=lambda: box["obs_now"], log_id=label)
+
+        log_a = make_log("log-a")
+        producer_a = TrustedProducer(produce, log_a)
+        verifier_a = register_provenance_verifier(verify)
+        reg = QualifiedProducerRegistration("codex_ro", producer_a, verifier_a)
+
+        def make_ev(chal, *, producer, verifier, expires_at):
+            box["obs_now"] = time.time()
+            return observe_native_auth(
+                binding_base,
+                producer_code="codex_ro",
+                trusted_producers={"codex_ro": producer},
+                provenance_verifier=verifier,
+                now=box["obs_now"], ttl_s=30,
+                lease={"lease_id": self.last_attempt, "binding_id": binding_base["binding_id"],
+                       "account_id": binding_base["account_id"], "host_id": binding_base["host_id"],
+                       "active": True, "expires_at": expires_at},
+                purpose="activation", activation_challenge=chal,
+                requested_group="codex-default", requested_plan="subscription",
+            )
+
+        # Strings are labels, not registered instances: refused at construction.
+        with self.assertRaises(ValueError):
+            QualifiedProducerRegistration("codex_ro", "log-a", "verifier-a")
+
+        def substitutes():
+            # Same log_id label, different log object.
+            yield "different-log", TrustedProducer(produce, make_log("log-a")), verifier_a
+
+            # A different verifier object that claims the registered verifier id.
+            def claimed_verify(*args, **kwargs):
+                return verify(*args, **kwargs)
+            claimed_verify.instance_id = verifier_a.instance_id
+            yield "claimed-verifier-id", producer_a, claimed_verify
+
+            # A producer and log that claim the registered producer and log ids.
+            claimed_log = make_log("log-a")
+            claimed_log.instance_id = log_a.instance_id
+            claimed_producer = TrustedProducer(produce, claimed_log)
+            claimed_producer.instance_id = producer_a.instance_id
+            yield "claimed-producer-and-log-ids", claimed_producer, verifier_a
+
+        for label, producer, verifier in substitutes():
+            with self.subTest(case=label):
+                req = self._request(f"b-inst-{label}")
+                ctx = self._prepare_context(req, reserve_producer=None)
+                store_state = ctx["store"].get().state
+                attempt = store_state["attempt"]["attempt_id"]
+                lease_store = LeaseStore(
+                    self.worker.base / f"inst-lease-{label}.sqlite",
+                    pin_authority=True,
+                    terminal_verifier=lambda _r, _ref: True,
+                )
+                lease_store.initialize(1, 0)
+                controller = AdmissionController(lease_store)
+                res = controller.reserve(
+                    attempt, store_state["job_id"], ctx["admission_packet"],
+                    producer_code="codex_ro", producer_instance_id=reg.instance_id,
+                )
+                self.assertTrue(res.reservation.ok)
+                self.last_attempt = attempt
+                ctx["admission"] = controller
+                ctx["activation_evidence"] = make_ev(
+                    res.reservation.lease.activation_challenge,
+                    producer=producer, verifier=verifier,
+                    expires_at=res.reservation.lease.valid_until,
+                )
+                runner = ManagedComposerRunner(
+                    native_decoder=self._decode_native,
+                    qualified_producers={"codex": reg},
+                )
+                with self.assertRaises(ManagedRunnerHold) as raised:
+                    runner.run(request=req, **ctx)
+                self.assertEqual(raised.exception.code, "pre_effect_refused")
+                self.assertEqual(raised.exception.detail.get("reason"), "producer_instance_mismatch")
+
+        # The registered instances themselves qualify.
+        req_ok = self._request("b-inst-ok")
+        ctx_ok = self._prepare_context(req_ok, reserve_producer=None)
+        store_state = ctx_ok["store"].get().state
+        attempt_ok = store_state["attempt"]["attempt_id"]
+        lease_ok = LeaseStore(
+            self.worker.base / "inst-lease-ok.sqlite",
+            pin_authority=True,
+            terminal_verifier=lambda _r, _ref: True,
+        )
+        lease_ok.initialize(1, 0)
+        ctrl_ok = AdmissionController(lease_ok)
+        res_ok = ctrl_ok.reserve(
+            attempt_ok, store_state["job_id"], ctx_ok["admission_packet"],
+            producer_code="codex_ro", producer_instance_id=reg.instance_id,
+        )
+        self.assertTrue(res_ok.reservation.ok)
+        self.last_attempt = attempt_ok
+        self.last_lease = lease_ok
+        ctx_ok["admission"] = ctrl_ok
+        ctx_ok["lease_release"] = lease_ok.release
+        ctx_ok["activation_evidence"] = make_ev(
+            res_ok.reservation.lease.activation_challenge,
+            producer=producer_a, verifier=verifier_a,
+            expires_at=res_ok.reservation.lease.valid_until,
+        )
+        runner_ok = ManagedComposerRunner(
+            native_decoder=self._decode_native,
+            qualified_producers={"codex": reg},
+        )
+        out = runner_ok.run(request=req_ok, **ctx_ok)
+        self.assertEqual(out.review_result.returncode, 0)
+
+    def test_release_barrier_sync_failure_holds_without_release(self) -> None:
+        req = self._request("b-release-barrier")
+        ctx = self._prepare_context(req)
+        evidence_root = ctx["dispatcher"].root.parent
+        real_syncdir = bwa.storage._syncdir
+
+        def fail_evidence_root_sync(path):
+            if str(path) == str(evidence_root):
+                raise OSError("injected evidence root fsync failure")
+            return real_syncdir(path)
+
+        with mock.patch.object(bwa.storage, "_syncdir", side_effect=fail_evidence_root_sync):
+            with self.assertRaises(ManagedRunnerHold) as raised:
+                _runner(native_decoder=self._decode_native).run(request=req, **ctx)
+        self.assertEqual(raised.exception.code, "lease_release_failed")
+        self.assertEqual(raised.exception.detail.get("reason"), "evidence_ancestry_unsynced")
+        self.assertEqual(self.last_lease.get_lease(self.last_attempt).state, LeaseState.STARTING)
+
+    def test_verify_terminal_receipt_only_accepts_what_this_runner_issued(self) -> None:
+        req = self._request("b-verify-issued")
+        ctx = self._prepare_context(req)
+        runner = _runner(native_decoder=self._decode_native)
+        term = runner.run(request=req, **ctx).review_result.terminal_receipt
+        self.assertTrue(runner.verify_terminal_receipt(term))
+        self.assertFalse(runner.verify_terminal_receipt(replace(term, journal_digest="0" * 64)))
+        self.assertFalse(runner.verify_terminal_receipt(replace(term, child_exit_sha256="1" * 64)))
+        self.assertFalse(_runner(native_decoder=self._decode_native).verify_terminal_receipt(term))
+        # The identical receipt is refused once the pinned journal path holds a different
+        # journal with the same operation: the reaped exit row and outcome must match.
+        pinned = runner._issued[term.terminal_digest]
+        original_path = pinned["journal_path"]
+        foreign_dir = self.worker.base / "foreign-journal"
+        foreign_dir.mkdir(mode=0o700)
+        foreign = bwa.Journal(foreign_dir / "journal.jsonl")
+        foreign.append("child_exited", child=dict(operation_id=term.operation_id, pid=1),
+                       exit=1, timed_out=False, reasons=[], broker_cause=None,
+                       native_effect=None, capture_seal=None)
+        foreign.append("outcome", outcome=dict(exit=1))
+        pinned["journal_path"] = foreign.path
+        self.assertFalse(runner.verify_terminal_receipt(term))
+        pinned["journal_path"] = original_path
+        self.assertTrue(runner.verify_terminal_receipt(term))
 

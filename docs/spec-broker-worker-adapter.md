@@ -53,6 +53,18 @@ output never supplies command, environment, gate, policy or authorization.
 6. **Evaluation** — child stdout (bounded) is decoded by the readback
    callable (default: one JSON object; replaceable by native CLI adapters).
    Attested values start `UNKNOWN`; only readback data can overwrite them.
+   Readback bytes come only from `_sealed_stdout`: they must match the size
+   and sha256 of the capture seal recorded in the exit's `child_exited` row.
+   Live capture and recovery (`_converge`, replay of a broker-reaped exit)
+   take the same path. An exit without a seal yields no readback, so its
+   attested values stay `UNKNOWN` and the outcome is not accepted.
+7. **Unresolved marker** — a controller that cannot journal a reaped exit
+   writes `journal.unresolved.json` via temp file, fsync, rename and directory
+   fsync. Recovery treats a partial or corrupt marker as present-but-incomplete
+   and settles it as `unresolved` (`native_effect` `UNKNOWN`), so the lease
+   stays `STARTING`. Creating `ops`, an operation directory or a gate stage
+   syncs its parent. The managed runner's release barrier re-syncs the evidence
+   root, `ops` and the operation directory before the lease may release.
 
 ## Managed admission
 

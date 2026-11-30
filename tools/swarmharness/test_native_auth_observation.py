@@ -811,6 +811,89 @@ class NativeAuthObservationTests(unittest.TestCase):
         )
         self.assertEqual((res.evidence, res.observation["capacity"]), ("prelaunch", "unknown"))
 
+    def test_same_second_subsecond_observation_before_challenge_holds(self):
+        b = _codex_binding()
+        issued_at = NOW + 0.5
+        observed_before = NOW + 0.2
+        observed_after = NOW + 0.6
+        logged_at = NOW + 0.7
+        now_ts = NOW + 0.8
+
+        def run_at(obs_ts):
+            log = TrustedAcquisitionLog(clock=lambda: logged_at)
+
+            def producer(x, *, activation=None, acquisition_log=None):
+                env = _codex_envelope(x)
+                env["provenance"].pop("observed_at_utc", None)
+                env["provenance"]["observed_at"] = obs_ts
+                env["provenance"]["acquisition_id"] = acquisition_log.append(
+                    nonce=activation["challenge"], payload=env["payload"],
+                    observed_at=obs_ts,
+                    binding_id=x["binding_id"],
+                    account_fingerprint=_fp(x["account_id"]),
+                )["acquisition_id"]
+                return env
+
+            lease = _active_lease(b)
+            lease["challenge_issued_at"] = issued_at
+            return observe_native_auth(
+                b,
+                producer_code="codex_ro",
+                trusted_producers={"codex_ro": TrustedProducer(producer, log)},
+                provenance_verifier=_verifier,
+                now=now_ts,
+                ttl_s=300,
+                lease=lease,
+                purpose="activation",
+                activation_challenge="chal-subsec",
+                requested_group="codex-default",
+                requested_plan="subscription",
+            )
+
+        held = run_at(observed_before)
+        self.assertEqual((held.evidence, held.observation["capacity"]), ("prelaunch", "unknown"))
+        ok = run_at(observed_after)
+        self.assertEqual(ok.evidence, "lease_bound")
+
+    def test_file_backed_acquisition_log_enforces_private_modes_and_rejects_insecure(self):
+        import os
+        import stat
+        import tempfile
+        from pathlib import Path
+
+        self.addCleanup(os.umask, os.umask(0o022))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            priv_dir = root / "priv-acq"
+            log_file = priv_dir / "acq.jsonl"
+            log = TrustedAcquisitionLog(path=log_file, clock=lambda: NOW)
+            rec = log.append(nonce="n1", payload={"ok": True}, observed_at=NOW)
+            self.assertEqual(stat.S_IMODE(priv_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(log_file.stat().st_mode), 0o600)
+            self.assertEqual(log.lookup(rec["acquisition_id"])["nonce"], "n1")
+
+            # Permissive file mode (0o644) is rejected on open/lookup/append.
+            log_file.chmod(0o644)
+            with self.assertRaises(ValueError):
+                TrustedAcquisitionLog(path=log_file)
+            with self.assertRaises(ValueError):
+                log.lookup(rec["acquisition_id"])
+            log_file.chmod(0o600)
+
+            # Permissive directory mode (0o755) is rejected.
+            priv_dir.chmod(0o755)
+            with self.assertRaises(ValueError):
+                TrustedAcquisitionLog(path=log_file)
+            with self.assertRaises(ValueError):
+                log.append(nonce="n2", payload={"ok": True}, observed_at=NOW)
+            priv_dir.chmod(0o700)
+
+            # Symlink file is rejected.
+            sym = priv_dir / "sym.jsonl"
+            sym.symlink_to(log_file)
+            with self.assertRaises((ValueError, OSError)):
+                TrustedAcquisitionLog(path=sym)
+
 
 if __name__ == "__main__":
     unittest.main()

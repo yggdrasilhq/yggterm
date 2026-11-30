@@ -6,6 +6,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -158,7 +159,7 @@ class InvocationTests(unittest.TestCase):
             now=self.now, ttl_s=ttl_s,
             lease={"lease_id": attempt, "binding_id": binding["binding_id"],
                    "account_id": binding["account_id"], "host_id": binding["host_id"],
-                   "active": True, "expires_at": self.now + lease_ttl_s},
+                   "active": True, "expires_at": result.reservation.lease.valid_until},
             purpose="activation", activation_challenge=chal,
             requested_group="codex-default", requested_plan="subscription",
         )
@@ -766,6 +767,43 @@ class InvocationTests(unittest.TestCase):
         self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
         self.assertIsNone(caught.exception.process)
         self.assertFalse(self.marker.exists())
+
+    def test_real_sigint_deferred_around_managed_grant_until_settlement(self):
+        lease, controller, packet, attempt = self.managed_admission()
+        phases = []
+        sigint_sent = {'sent': False}
+        orig_handler = signal.getsignal(signal.SIGINT)
+        delivered = []
+
+        def record_sigint(signum, frame):
+            delivered.append(phases[-1] if phases else 'none')
+            raise KeyboardInterrupt
+
+        def checkpoint(phase):
+            phases.append(phase)
+            if phase == 'after_grant_write' and not sigint_sent['sent']:
+                sigint_sent['sent'] = True
+                os.kill(os.getpid(), signal.SIGINT)
+                # Still inside masked section: SIGINT must not have been delivered yet.
+                self.assertEqual(delivered, [])
+
+        self.broker._checkpoint = checkpoint
+        signal.signal(signal.SIGINT, record_sigint)
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                self.launch(
+                    admission=controller, admission_packet=packet,
+                    activation_evidence=self._managed_activation,
+                )
+        finally:
+            signal.signal(signal.SIGINT, orig_handler)
+        self.assertTrue(sigint_sent['sent'])
+        self.assertEqual(delivered, ['after_start'])
+        attempt_state = self.store.get().state['attempt']
+        self.assertIn('receipt_sha256', attempt_state)
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+        broker_meta = json.loads((self.base / 'invocation' / 'broker.json').read_text())
+        _, _ = os.waitpid(broker_meta['broker_pid'], 0)
 
 
 if __name__=='__main__':unittest.main()

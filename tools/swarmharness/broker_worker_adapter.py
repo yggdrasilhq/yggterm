@@ -260,6 +260,66 @@ def _stream_record(path, max_bytes=OUTPUT_CAP):
     return size, digest.hexdigest()
 
 
+def _write_marker_atomic(path, payload):
+    """Durable unresolved marker: temp file in the same directory, fsync,
+    rename over the final name, then fsync the directory. A crash or short
+    write leaves no marker at the final name, or a complete one, never a
+    partial file under the name recovery reads."""
+    path = Path(path)
+    temp = path.with_name('.%s.%s.tmp' % (path.name, uuid.uuid4().hex))
+    data = jobs._bytes(payload) + b'\n'
+    descriptor = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        written = 0
+        while written < len(data):
+            written += os.write(descriptor, data[written:])
+        os.fsync(descriptor)
+    except BaseException:
+        os.close(descriptor)
+        _discard(temp)
+        raise
+    os.close(descriptor)
+    try:
+        os.replace(str(temp), str(path))
+    except BaseException:
+        _discard(temp)
+        raise
+    storage._syncdir(str(path.parent))
+
+
+def _discard(path):
+    try:
+        os.unlink(str(path))
+    except OSError:
+        pass
+
+
+def _mkdir_durable(path, mode=0o700):
+    """mkdir whose new directory entry is synced in its parent before use."""
+    created = not os.path.lexists(str(path))
+    path.mkdir(mode=mode, exist_ok=True)
+    if created:
+        storage._syncdir(str(path.parent))
+
+
+def _sealed_stdout(evidence_directory, capture_seal, captured=None):
+    """The only readback source: stdout bytes whose size and sha256 equal the
+    capture seal recorded with this exit. Live buffers and recovery reads alike
+    are verified here, so a replaced file cannot supply the readback."""
+    record = capture_seal.get('stdout') if isinstance(capture_seal, dict) else None
+    if (not isinstance(record, dict) or type(record.get('bytes')) is not int
+            or not isinstance(record.get('sha256'), str)):
+        raise Hold('readback_unavailable', cause='unsealed_capture')
+    if captured is None:
+        with open(Path(evidence_directory) / 'stdout', 'rb') as source:
+            captured = source.read(READBACK_CAP + 1)
+    if len(captured) > READBACK_CAP:
+        raise Hold('readback_unavailable', cause='output_cap')
+    if len(captured) != record['bytes'] or _sha(captured) != record['sha256']:
+        raise Hold('readback_unavailable', cause='capture_seal_mismatch')
+    return captured
+
+
 class Journal:
     """Append-only, hash-chained op record; single-flight writers hold the
     operation flock. Malformed history is held, never reset or rewritten."""
@@ -282,7 +342,45 @@ class Journal:
             os.fsync(descriptor)
         finally:
             os.close(descriptor)
+        storage._syncdir(self.path.parent)
+        if self.path.parent.parent.exists():
+            storage._syncdir(self.path.parent.parent)
         return digest
+
+    def repair_trailing_partial(self):
+        """Truncate a single partial trailing journal line under the operation lock.
+        Never truncates earlier corrupt lines."""
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
+            return False
+        lines = raw.splitlines(keepends=True)
+        if not lines:
+            return False
+        previous = '0' * 64
+        valid_end = 0
+        for index, line_bytes in enumerate(lines):
+            try:
+                if not line_bytes.endswith(b'\n'):
+                    raise ValueError('unterminated')
+                record = json.loads(line_bytes)
+                if (record['seq'] != index or record['prev'] != previous
+                        or record['record_hash'] != _sha(jobs._bytes(record['row']))):
+                    raise ValueError('chain_mismatch')
+                previous = record['record_hash']
+                valid_end += len(line_bytes)
+            except (ValueError, KeyError, TypeError):
+                if index == len(lines) - 1:
+                    fd = os.open(str(self.path), os.O_WRONLY | os.O_NOFOLLOW)
+                    try:
+                        os.ftruncate(fd, valid_end)
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                    storage._syncdir(self.path.parent)
+                    return True
+                raise Hold('journal_unreadable', at=index) from None
+        return False
 
     def _read_raw(self):
         """(rows, chain head digest) with chain and sequence verification."""
@@ -349,7 +447,12 @@ class Dispatcher:
                 or info.st_mode & 0o077):
             raise Hold('unsafe_evidence_root')
         self.root = root / 'ops'
-        self.root.mkdir(mode=0o700, exist_ok=True)
+        try:
+            # Creating ops syncs the evidence root: the ops entry itself must be
+            # durable before any journal under it can back a terminal release.
+            _mkdir_durable(self.root)
+        except OSError:
+            raise Hold('evidence_root_unsynced') from None
         if type(broker) is not broker_module.Broker:
             raise Hold('invalid_dispatch_input', field='broker')
         self.broker = broker
@@ -368,8 +471,19 @@ class Dispatcher:
     def _op_dir(self, operation_id):
         self._check_uuid(operation_id)
         path = self.root / operation_id
-        path.mkdir(mode=0o700, exist_ok=True)
+        try:
+            _mkdir_durable(path)
+        except OSError:
+            raise Hold('evidence_root_unsynced') from None
         return path
+
+    def confirm_durable(self, operation_id):
+        """Terminal release barrier: the evidence root, ops and the operation
+        directory are synced before the lease may be released. Raises OSError
+        when any sync fails, and the caller must not release."""
+        self._check_uuid(operation_id)
+        for directory in (self.root.parent, self.root, self.root / operation_id):
+            storage._syncdir(str(directory))
 
     @staticmethod
     def _check_uuid(operation_id):
@@ -450,9 +564,10 @@ class Dispatcher:
 
     def _gate_stage(self, operation_id):
         base = self._op_dir(operation_id) / 'gate'
-        base.mkdir(mode=0o700, exist_ok=True)
+        _mkdir_durable(base)
         stage = base / ('%02d' % (len(list(base.iterdir())) + 1))
         stage.mkdir(mode=0o700)
+        storage._syncdir(str(base))
         return stage
 
     def dispatch(self, store, *, operation_id, expected_revision, token,
@@ -761,6 +876,7 @@ class Dispatcher:
         stream_files = {}
         stream_digests = {'stdout': hashlib.sha256(), 'stderr': hashlib.sha256()}
         stream_counts = {'stdout': 0, 'stderr': 0}
+        stdout_readback_buf = bytearray()
         eof_seen = {}
         _drain_pass_bytes = 262144
         _drain_pass_seconds = 0.02
@@ -803,6 +919,8 @@ class Dispatcher:
                             return 'error', pass_bytes
                         stream_digests[name].update(part)
                         stream_counts[name] += len(part)
+                        if name == 'stdout' and len(stdout_readback_buf) <= READBACK_CAP:
+                            stdout_readback_buf.extend(part[:READBACK_CAP + 1 - len(stdout_readback_buf)])
                     total_bytes = OUTPUT_CAP + 1
                     overflow = True
                     if 'output_cap_exceeded' not in reasons:
@@ -815,6 +933,8 @@ class Dispatcher:
                     return 'error', pass_bytes
                 stream_digests[name].update(chunk)
                 stream_counts[name] += len(chunk)
+                if name == 'stdout' and len(stdout_readback_buf) <= READBACK_CAP:
+                    stdout_readback_buf.extend(chunk[:READBACK_CAP + 1 - len(stdout_readback_buf)])
                 total_bytes += len(chunk)
 
         try:
@@ -951,10 +1071,34 @@ class Dispatcher:
         if info is None or info[0] != 'Z' or info[2] != identity['starttime']:
             raise Hold('child_identity_unverifiable', cause='leader_not_exited')
         exit_code = _reap_child(process)
-        exit_digest = journal.append('child_exited', child=identity, exit=exit_code,
-                                     timed_out=timed_out, reasons=list(reasons),
-                                     broker_cause=broker_cause,
-                                     native_effect=native_effect)
+        # The sealed capture of this exit: size and sha256 per stream, recorded in
+        # the child_exited row so every later readback is verified against it.
+        capture_seal = None if streams is None else {
+            name: dict(bytes=streams[name][0], sha256=streams[name][1])
+            for name in ('stdout', 'stderr')}
+        try:
+            exit_digest = journal.append('child_exited', child=identity, exit=exit_code,
+                                         timed_out=timed_out, reasons=list(reasons),
+                                         broker_cause=broker_cause,
+                                         native_effect=native_effect,
+                                         capture_seal=capture_seal)
+        except Exception:
+            unresolved_path = journal.path.with_suffix('.unresolved.json')
+            payload = dict(
+                schema=1,
+                operation_id=plan.operation_id,
+                pid=process.pid,
+                child=identity,
+                exit_code=exit_code,
+                timed_out=timed_out,
+                failure='child_exited_append_failed',
+                broker_cause=broker_cause,
+                native_effect=native_effect,
+                reasons=list(reasons) + ['child_exited_append_failed'],
+                evidence_directory=str(evidence_directory),
+            )
+            _write_marker_atomic(unresolved_path, payload)
+            raise Hold('exit_receipt_unrecorded', pid=process.pid, exit_code=exit_code) from None
         if record_exit is not None:
             if streams is None:
                 raise Hold('capture_unreadable', pid=process.pid)
@@ -962,7 +1106,9 @@ class Dispatcher:
         return self._evaluate(journal, plan, identity, exit_code,
                               evidence_directory, reasons,
                               broker_cause=broker_cause,
-                              native_effect=native_effect)
+                              native_effect=native_effect,
+                              captured_stdout=bytes(stdout_readback_buf),
+                              capture_seal=capture_seal)
 
     def _retain_released_child(self, journal, plan, process, evidence_directory,
                                failure, *, reasons=(), broker_cause=None,
@@ -1019,27 +1165,22 @@ class Dispatcher:
                 native_effect=native_effect,
                 reasons=list(final_reasons),
             )
-            fd = os.open(str(unresolved_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-            try:
-                os.write(fd, jobs._bytes(payload) + b'\n')
-                os.fsync(fd)
-            finally:
-                os.close(fd)
-            storage._syncdir(unresolved_path.parent)
+            _write_marker_atomic(unresolved_path, payload)
             raise Hold('released_child_unresolved', pid=process.pid, cause=failure) from None
 
     def _evaluate(self, journal, plan, identity, exit_code, evidence_directory,
-                  reasons, *, broker_cause=None, native_effect=None):
+                  reasons, *, broker_cause=None, native_effect=None,
+                  captured_stdout=None, capture_seal=None):
+        """Every evaluation path, recovery included, reads the readback only
+        through _sealed_stdout: bytes verified against the capture seal of the
+        recorded exit. An unsealed exit yields no readback at all."""
         reasons = list(reasons)
         warnings = []
         attested = {key: 'UNKNOWN' for key in plan.requested}
         report = None
         if 'capture_incomplete' not in reasons:
             try:
-                with open(Path(evidence_directory) / 'stdout', 'rb') as source:
-                    data = source.read(READBACK_CAP + 1)
-                if len(data) > READBACK_CAP:
-                    raise Hold('readback_unavailable', cause='output_cap')
+                data = _sealed_stdout(evidence_directory, capture_seal, captured_stdout)
                 report = self.readback(data)
             except OSError:
                 report = None
@@ -1103,7 +1244,8 @@ class Dispatcher:
                               str(self.broker.storage.root),
                               tuple(recorded.get('reasons') or ()),
                               broker_cause=recorded.get('broker_cause'),
-                              native_effect=recorded.get('native_effect'))
+                              native_effect=recorded.get('native_effect'),
+                              capture_seal=recorded.get('capture_seal'))
 
     def _converge(self, journal, plan, wait_timeout):
         """Controller died after child_started: verify identity, converge
@@ -1128,7 +1270,8 @@ class Dispatcher:
                                   exited['exit'], started['broker_evidence'],
                                   tuple(row_reasons),
                                   broker_cause=exited.get('broker_cause'),
-                                  native_effect=exited.get('native_effect'))
+                                  native_effect=exited.get('native_effect'),
+                                  capture_seal=exited.get('capture_seal'))
         boot = _boot_id()
         if boot is None:
             raise Hold('child_identity_unverifiable', cause='boot_id')
@@ -1167,17 +1310,44 @@ class Dispatcher:
         raise Hold('recovery_hold', reason=NONCHILD_HOLD_REASON,
                    leader_present=leader_present, pgid=identity['pgid'])
 
+    def _record_unresolved_outcome(self, journal, plan, *, child, exit_code,
+                                 evidence_directory, reasons, broker_cause):
+        outcome = dict(
+            requested=plan.requested,
+            attested={key: 'UNKNOWN' for key in plan.requested},
+            child=child,
+            exit=exit_code,
+            result_status='unresolved',
+            reasons=list(reasons),
+            warnings=[],
+            task_acceptance='PENDING',
+            review_ready=False,
+            evidence_directory=str(evidence_directory),
+            broker_cause=broker_cause,
+            native_effect='UNKNOWN',
+        )
+        digest = journal.append('outcome', outcome=outcome)
+        return Outcome(
+            operation_id=plan.operation_id,
+            journal_digest=digest,
+            reasons=tuple(outcome['reasons']),
+            warnings=(),
+            **{k: v for k, v in outcome.items() if k not in ('reasons', 'warnings')},
+        )
+
     def recover(self, operation_id, *, wait_timeout=900):
         """Re-entry after controller loss for a started dispatch; never spawns.
 
         A finished operation replays its recorded outcome. An ambiguous
-        launch (opened, no child_started, broker storage in use) holds for
-        authoritative reconciliation. Recovery never signals: a live group
-        that does not empty within the bound holds with a durable record."""
+        launch (opened, no child_started, broker storage in use) settles to a
+        durable unresolved disposition when broker.json exists, or holds if
+        pre-intent. Recovery never signals: a live group that does not empty
+        within the bound holds with a durable record."""
         self._check_uuid(operation_id)
         lock = self._op_lock(operation_id)
         try:
             journal = Journal(self._op_dir(operation_id) / 'journal.jsonl')
+            journal.repair_trailing_partial()
             rows = journal.read()
             if not rows or rows[0]['event'] != 'opened':
                 raise Hold('unknown_operation', operation=operation_id)
@@ -1187,10 +1357,56 @@ class Dispatcher:
                 return self._outcome_from(finished)
             plan = _Plan(operation_id, 0, '', 0, (), {}, '', '',
                          dict(rows[0]['requested']), rows[0]['fingerprint'])
+            unresolved_path = journal.path.with_suffix('.unresolved.json')
+            if unresolved_path.exists():
+                try:
+                    unresolved = json.loads(unresolved_path.read_bytes())
+                except (OSError, ValueError):
+                    unresolved = None
+                if not isinstance(unresolved, dict):
+                    # Present but partial or corrupt: a completed effect is settled
+                    # as unresolved (lease STARTING retained), never a parse failure.
+                    return self._record_unresolved_outcome(
+                        journal, plan,
+                        child=dict(operation_id=operation_id),
+                        exit_code=None,
+                        evidence_directory=str(self.broker.storage.root),
+                        reasons=('child_exited_unresolved', 'unresolved_marker_incomplete'),
+                        broker_cause='child_exited_unresolved',
+                    )
+                if unresolved.get('operation_id') == operation_id:
+                    return self._record_unresolved_outcome(
+                        journal, plan,
+                        child=unresolved.get('child') or dict(operation_id=operation_id, pid=unresolved.get('pid')),
+                        exit_code=unresolved.get('exit_code'),
+                        evidence_directory=unresolved.get('evidence_directory') or str(self.broker.storage.root),
+                        reasons=tuple(unresolved.get('reasons') or ('child_exited_unresolved',)),
+                        broker_cause=unresolved.get('broker_cause') or unresolved.get('failure') or 'child_exited_unresolved',
+                    )
             if journal.last('child_started') is None:
                 recorded = journal.last('child_exited')
                 if recorded is not None:
                     return self._replay_broker_exit(journal, plan, recorded)
+                broker_json = self.broker.storage.root / 'broker.json'
+                if broker_json.is_file():
+                    child = dict(operation_id=operation_id)
+                    try:
+                        meta = json.loads(broker_json.read_bytes())
+                        if isinstance(meta, dict):
+                            if 'broker_pid' in meta:
+                                child['pid'] = meta['broker_pid']
+                            if 'process_start_token' in meta:
+                                child['starttime'] = meta['process_start_token']
+                    except Exception:
+                        pass
+                    return self._record_unresolved_outcome(
+                        journal, plan,
+                        child=child,
+                        exit_code=None,
+                        evidence_directory=str(self.broker.storage.root),
+                        reasons=('launch_effect_unresolved',),
+                        broker_cause='launch_effect_unresolved',
+                    )
                 if self._broker_storage_used():
                     raise Hold('launch_effect_unresolved', operation=operation_id)
                 raise Hold('unknown_operation', operation=operation_id,

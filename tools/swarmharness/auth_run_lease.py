@@ -123,7 +123,7 @@ class LeaseRecord:
     state: LeaseState
     terminal_ref: str | None = None
     activation_challenge: str | None = None
-    challenge_issued_at: int = 0
+    challenge_issued_at: float | int = 0
     challenge_consumed: bool = False
     activation_valid_until: int | None = None
 
@@ -199,6 +199,15 @@ class LeaseStore:
     def authority_path(self) -> Path | None:
         """The fixed local store path for explicitly managed callers."""
         return self._authority_path
+
+    def _now_precise(self) -> float:
+        now = self._clock()
+        if isinstance(now, bool) or not isinstance(now, (int, float)):
+            raise ValueError("clock must return finite non-negative numeric seconds")
+        ts = float(now)
+        if not math.isfinite(ts) or ts < 0 or ts > _SQLITE_MAX_INT:
+            raise ValueError("clock epoch out of SQLite 64-bit range")
+        return ts
 
     def _now(self) -> int:
         now = self._clock()
@@ -350,6 +359,7 @@ class LeaseStore:
         host_id: str, slot_id: str, binding_id: str, evidence_digest: str,
         valid_until: int, policy_revision: int, stop_generation: int,
         producer_code: str | None = None,
+        producer_instance_id: str | None = None,
     ) -> ReserveReceipt:
         _req_str(attempt_id, "attempt_id")
         _req_str(job_id, "job_id")
@@ -366,9 +376,14 @@ class LeaseStore:
             _req_str(producer_code, "producer_code")
             if ":" in producer_code:
                 raise ValueError("producer_code cannot contain ':'")
+        if producer_instance_id is not None:
+            _req_str(producer_instance_id, "producer_instance_id")
+            if ":" in producer_instance_id:
+                raise ValueError("producer_instance_id cannot contain ':'")
 
         with self._tx(immediate=True) as conn:
-            now = self._now()
+            issued_at = self._now_precise()
+            now = int(issued_at)
             meta = self._read_meta(conn)
             existing = conn.execute("SELECT * FROM leases WHERE attempt_id = ?", (attempt_id,)).fetchone()
             if existing is not None:
@@ -413,14 +428,15 @@ class LeaseStore:
                 if clash is not None:
                     return ReserveReceipt(False, False, False, None, Hold(HoldCause.CONFLICT, "resource_in_use"))
 
-                challenge = (
-                    f"{producer_code}:{secrets.token_hex(16)}"
-                    if producer_code is not None
-                    else secrets.token_hex(16)
-                )
+                if producer_code is not None and producer_instance_id is not None:
+                    challenge = f"{producer_code}:{producer_instance_id}:{secrets.token_hex(16)}"
+                elif producer_code is not None:
+                    challenge = f"{producer_code}:{secrets.token_hex(16)}"
+                else:
+                    challenge = secrets.token_hex(16)
                 conn.execute(
                     "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,'reserved',NULL,?,?,0,NULL)",
-                    (attempt_id, job_id, provider, pool_id, host_id, slot_id, binding_id, evidence_digest, vu, pol, stop, challenge, now),
+                    (attempt_id, job_id, provider, pool_id, host_id, slot_id, binding_id, evidence_digest, vu, pol, stop, challenge, issued_at),
                 )
                 reserved = self._row_to_lease(
                     conn.execute("SELECT * FROM leases WHERE attempt_id = ?", (attempt_id,)).fetchone()
