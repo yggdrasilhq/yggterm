@@ -270,3 +270,10 @@ stateDiagram-v2
     before the deadline, ends `settlement_pending` with the snapshot kept for `recover()`. A storage
     failure never yields success, and the exact suspension CAS is still attempted at least once
     whenever readback confirms an intent (R16 item 2).
+13. **Traceback frame-locals exposure in `capture_locals` / debugger (N3, R5):** Three bounded
+    frame-locals windows remain reachable only via `traceback` with `capture_locals=True` or a
+    debugger (never emitted to logs, stdout/stderr, exception messages, or default tracebacks):
+    (a) post-callback `effect_receipt` during `after_effect` / snapshot rehash (cleared in
+    `finally`), (b) `verify_hold` (stores only `exc.code`), and (c) parsed Bridge `plan` inside
+    `_verify_staged_review_binding` during `recover()` (cleared in `finally`, `recover()`
+    re-raises a fresh `Hold(code)`).

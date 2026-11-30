@@ -929,6 +929,37 @@ class JobsTest(unittest.TestCase):
                                 self.assertEqual(st['state'], 'suspended')
                             break
 
+    def test_r17_store_reentry_during_before_commit_rejected(self):
+        reentry_errors = []
+
+        def fault(point):
+            if point == 'before_commit':
+                try:
+                    store.get()
+                except Hold as exc:
+                    reentry_errors.append(str(exc))
+
+        store = Store(Path(self.tmp.name) / 'reentry', fault=fault)
+        s = store.admit(self.e).state
+        reentry_errors.clear()
+        s = store.change(
+            'claim', operation_id=uid(), expected_revision=s['revision'],
+            generation=s['generation'], data={'lease_seconds': 1000}).state
+        self.assertEqual(reentry_errors, ['store_reentry'])
+        self.assertEqual(s['state'], 'claimed')
+        self.assertEqual(store.get().state['state'], 'claimed')
+
+        # Also verify public reentry is rejected when _hold_fence is active.
+        reentry_errors.clear()
+        with store._hold_fence():
+            s2 = store._change(
+                'stage', operation_id=uid(), expected_revision=s['revision'],
+                generation=s['generation'], token=s['attempt']['token'],
+                data={'local_subject_digest': '7' * 64}).state
+        self.assertEqual(reentry_errors, ['store_reentry'])
+        self.assertEqual(s2['state'], 'staged')
+        self.assertEqual(store.get().state['state'], 'staged')
+
 
 if __name__ == '__main__':
     unittest.main()

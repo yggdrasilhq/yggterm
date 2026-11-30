@@ -4034,7 +4034,7 @@ class ReviewApplyTests(unittest.TestCase):
     def test_callback_system_exit_drops_a_non_int_code(self):
         exc = self._callback_raises(lambda: SystemExit('SYNTHETIC_SECRET_VALUE_EXIT_909'))
         self.assertIs(type(exc), SystemExit)
-        self.assertIsNone(exc.code)
+        self.assertEqual(exc.code, 1)
         self.assertNotIn('SYNTHETIC_SECRET_VALUE_EXIT_909', ''.join(traceback.format_exception(exc)))
 
     def test_callback_other_base_exception_holds_callback_interrupted(self):
@@ -4778,3 +4778,120 @@ class ReviewApplyTests(unittest.TestCase):
             type(caught), caught, caught.__traceback__, capture_locals=True).format())
         self.assertNotIn('SYNTHETIC_RECEIPT_LOCAL_924', rendered)
         self.assertEqual(len(calls), 1)
+
+    def test_r17_one_shot_sync_failure_at_exhausted_deadline_attempts_suspend(self):
+        self._advance_to_started(exit_code=0)
+        decision = self._eligible_decision()
+        op_ids = self._op_ids()
+        orig_sync = self.store._sync_committed
+        sync_calls = [0]
+
+        def flaky_sync():
+            sync_calls[0] += 1
+            # Fail once on the readback sync inside _suspend_unresolved (after apply_intent sync).
+            if sync_calls[0] == 2:
+                raise JobsHold('durability_unconfirmed')
+            return orig_sync()
+
+        def failing_effect(intent):
+            try:
+                raise RuntimeError('boom')
+            finally:
+                os.close(intent['snapshot_dir_fd'])
+
+        with patch.object(self.store, '_sync_committed', side_effect=flaky_sync):
+            with self.assertRaises(Hold) as ctx:
+                apply(
+                    self.store, decision, review=self.review,
+                    subject_root=self.subject_dir,
+                    expected_revision=self.state['revision'],
+                    generation=self.state['generation'],
+                    operation_ids=op_ids, verifier=self.apply_verifier,
+                    effect=failing_effect, settle_timeout=0)
+        self.assertEqual(ctx.exception.code, 'effect_failed')
+        durable = self.store.get().state
+        self.assertEqual(durable['state'], 'suspended')
+        self.assertTrue(durable['unresolved'])
+
+    def test_r17_after_settled_error_preserves_settlement_pending(self):
+        self._advance_to_started(exit_code=0)
+        decision = self._eligible_decision()
+        calls = []
+        orig_sync = self.store._sync_committed
+
+        def cp(phase):
+            if phase == 'after_settled':
+                raise RuntimeError('injected after_settled failure')
+
+        def fail_sync_after_effect():
+            if calls:
+                raise JobsHold('durability_unconfirmed')
+            return orig_sync()
+
+        with patch.object(self.store, '_record_applied', side_effect=JobsHold('store_busy')):
+            with patch.object(self.store, '_sync_committed', side_effect=fail_sync_after_effect):
+                with self.assertRaises(Hold) as ctx:
+                    apply(
+                        self.store, decision, review=self.review,
+                        subject_root=self.subject_dir,
+                        expected_revision=self.state['revision'],
+                        generation=self.state['generation'],
+                        operation_ids=self._op_ids(), verifier=self.apply_verifier,
+                        effect=_recording_effect(calls), checkpoint=cp, settle_timeout=0)
+        self.assertEqual(ctx.exception.code, 'settlement_pending')
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(self.store.get().state['state'], 'suspended')
+
+    def test_r17_transient_close_error_during_settlement_acquisition(self):
+        from . import review_jobs as rj
+        self._advance_to_started(exit_code=0)
+        decision = self._eligible_decision()
+        calls = []
+        orig_close = rj.os.close
+        orig_flock = __import__('fcntl').flock
+        armed = [False]
+        fired = [False]
+
+        def cp(phase):
+            if phase == 'before_record':
+                armed[0] = True
+
+        def flaky_flock(fd, op):
+            if armed[0] and not fired[0]:
+                raise BlockingIOError('transient busy')
+            return orig_flock(fd, op)
+
+        def flaky_close(fd):
+            if armed[0] and not fired[0]:
+                fired[0] = True
+                orig_close(fd)
+                raise OSError('transient close failure')
+            return orig_close(fd)
+
+        with patch('fcntl.flock', side_effect=flaky_flock), patch.object(rj.os, 'close', side_effect=flaky_close):
+            receipt = apply(
+                self.store, decision, review=self.review,
+                subject_root=self.subject_dir,
+                expected_revision=self.state['revision'],
+                generation=self.state['generation'],
+                operation_ids=self._op_ids(), verifier=self.apply_verifier,
+                effect=_recording_effect(calls), checkpoint=cp, settle_timeout=1.0)
+        self.assertTrue(fired[0])
+        self.assertEqual(receipt.job_state['state'], 'applied')
+        self.assertEqual(len(calls), 1)
+
+    def test_r17_callback_system_exit_large_int(self):
+        exc = self._callback_raises(lambda: SystemExit(10**20))
+        self.assertIs(type(exc), SystemExit)
+        self.assertEqual(exc.code, 1)
+
+    def test_r17_callback_system_exit_negative_int(self):
+        exc = self._callback_raises(lambda: SystemExit(-5))
+        self.assertIs(type(exc), SystemExit)
+        self.assertEqual(exc.code, 1)
+
+    def test_r17_callback_system_exit_bounds_0_255(self):
+        from .review_apply import _sanitized_interrupt
+        self.assertEqual(_sanitized_interrupt(SystemExit(0)).code, 0)
+        self.assertEqual(_sanitized_interrupt(SystemExit(255)).code, 255)
+        self.assertEqual(_sanitized_interrupt(SystemExit(256)).code, 1)

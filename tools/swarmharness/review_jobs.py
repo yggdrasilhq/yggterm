@@ -392,6 +392,7 @@ class Store:
         self._root_identity = None
         self._snapshot_parent_identity = None
         self._held = None  # DB handle of a settlement's single fence acquisition (see _hold_fence)
+        self._in_tx = False
         if os.path.lexists(self.root):
             try:
                 info = self._private(self.root, True)
@@ -426,9 +427,12 @@ class Store:
             db = self._held
             if not db.in_transaction:
                 db.execute('BEGIN IMMEDIATE')
+            prev_tx = self._in_tx
+            self._in_tx = True
             try:
                 yield db, False
             finally:
+                self._in_tx = prev_tx
                 if db.in_transaction:
                     db.execute('ROLLBACK')
             return
@@ -506,7 +510,11 @@ class Store:
                 if schema != [('table', 'records', _SQL)]:
                     raise Hold('unknown_schema')
                 db.execute('BEGIN IMMEDIATE')
-            yield db, fresh
+            self._in_tx = True
+            try:
+                yield db, fresh
+            finally:
+                self._in_tx = False
         except Hold:
             raise
         except Exception:
@@ -531,7 +539,10 @@ class Store:
         # unchanged, not pass through _locked's storage-error mapping.
         cm = self._locked()
         db, _ = cm.__enter__()
+        if db.in_transaction:
+            db.execute('ROLLBACK')
         self._held = db
+        self._in_tx = False
         try:
             yield db
         finally:
@@ -719,6 +730,8 @@ class Store:
 
     def admit(self, envelope):
         """Identical envelope is idempotent; contradictory input never overwrites."""
+        if self._in_tx:
+            raise Hold('store_reentry')
         try:
             envelope = json.loads(_bytes(envelope))
             state = _initial(envelope)
@@ -735,6 +748,8 @@ class Store:
             return Receipt(current, True)
 
     def get(self):
+        if self._in_tx:
+            raise Hold('store_reentry')
         with self._locked() as (db, _):
             current = self._read(db)[0]
             # An apply-terminal state is returned only once its durability is confirmed (R15).
@@ -760,6 +775,14 @@ class Store:
         apply_intent and record_applied must use _apply_intent()/_record_applied().
         Every attempt mutation needs its token, revision and stop generation.
         """
+        if self._in_tx:
+            raise Hold('store_reentry')
+        return self._change(
+            action, operation_id=operation_id, expected_revision=expected_revision,
+            generation=generation, token=token, data=data, _intent_binding=_intent_binding)
+
+    def _change(self, action, *, operation_id, expected_revision, generation,
+                token=None, data=None, _intent_binding=None):
         if action in ('apply_intent', 'record_applied'):
             raise Hold('unsupported_transition')
         if _intent_binding is not None and action != 'suspend':

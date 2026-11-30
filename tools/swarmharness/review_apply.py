@@ -832,7 +832,7 @@ def _sanitized_interrupt(exc):
     if type(exc) is SystemExit:
         # Read the slot directly: a callback subclass may override `code` with a property.
         code = SystemExit.code.__get__(exc, SystemExit)
-        return SystemExit(code if type(code) is int else None)
+        return SystemExit(code if type(code) is int and 0 <= code <= 255 else 1)
     if type(exc) is GeneratorExit:
         return GeneratorExit()
     return Hold('callback_interrupted')
@@ -857,8 +857,17 @@ def _settlement_fence(store, deadline):
                     break
                 if time.monotonic() >= deadline:
                     raise _FenceDeadline() from None
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise _FenceDeadline() from None
             time.sleep(min(_FENCE_POLL, max(0.0, deadline - time.monotonic())))
-        yield
+        try:
+            yield
+        finally:
+            try:
+                stack.close()
+            except OSError:
+                pass
 
 
 def _settle_outcome(fn, *args, **kwargs):
@@ -902,16 +911,22 @@ def _durable_view_status(store, *, sync=False):
 
 
 def _synced_view(store):
-    """((state, operations) | None, code | None): read and synced under the held fence."""
+    """((state, operations) | None, code | None): read and synced under the held fence.
+
+    When _read_full succeeds and _sync_committed fails, the read view is still returned
+    alongside the failure code so _suspend_unresolved can carry a confirmed intent to one CAS.
+    """
+    view = None
     try:
         with store._locked() as (db, _):
             s, operations, _, _, _ = store._read_full(db)
+            view = (s, operations)
             store._sync_committed()
-        return (s, operations), None
+        return view, None
     except jobs.Hold as exc:
-        return None, str(exc)
+        return view, str(exc)
     except Exception:
-        return None, None
+        return view, 'storage_or_contract_failure' if view is not None else None
 
 
 def _durable_view(store, *, sync=False):
@@ -949,22 +964,32 @@ def _suspend_unresolved(store, revision, generation, token, *,
             attempted = False
             while True:
                 view, last_code = _synced_view(store)
+                synced = last_code is None
                 if view is not None:
                     state, operations = view
-                    if terminal is not None:
-                        decided = terminal(state, operations)
-                        if decided is not None:
-                            return decided
                     attempt = state.get('attempt') or {}
-                    if (state.get('state') == 'suspended' and state.get('unresolved') is True
-                            and attempt.get('token') == token and 'apply_intent' in attempt):
-                        return state
-                    if not (state.get('state') == 'apply-intent' and state.get('unresolved') is False
-                            and attempt.get('token') == token and 'apply_intent' in attempt):
-                        raise Hold('unresolved_unconfirmed')
-                # R16 item 2: a confirmed active intent always earns one exact CAS, even past the
-                # deadline or with settle_timeout=0. The deadline bounds the retries only.
-                if (attempted or view is None) and time.monotonic() >= deadline:
+                    if synced:
+                        if terminal is not None:
+                            decided = terminal(state, operations)
+                            if decided is not None:
+                                return decided
+                        if (state.get('state') == 'suspended' and state.get('unresolved') is True
+                                and attempt.get('token') == token and 'apply_intent' in attempt):
+                            return state
+                        if not (state.get('state') == 'apply-intent' and state.get('unresolved') is False
+                                and attempt.get('token') == token and 'apply_intent' in attempt):
+                            raise Hold('unresolved_unconfirmed')
+                        confirmed_intent = True
+                    else:
+                        confirmed_intent = (
+                            state.get('state') == 'apply-intent' and state.get('unresolved') is False
+                            and attempt.get('token') == token and 'apply_intent' in attempt
+                        )
+                else:
+                    confirmed_intent = False
+                # R16/R17 item 2: a confirmed active intent always earns one exact CAS, even past
+                # the deadline or after a readback sync fault. The deadline bounds retries only.
+                if (attempted or not confirmed_intent) and time.monotonic() >= deadline:
                     break
                 attempted = True
                 try:
@@ -1089,7 +1114,7 @@ def _settle_failed_record(store, ids, expected_revision, generation, token,
 
 def _settle_record(store, deadline, ids, expected_revision, generation, token,
                    apply_receipt_sha256, snap_base_fd, snap_base_ident, snap_name,
-                   record_kwargs, checkpoint):
+                   record_kwargs, checkpoint, settled_holder=None):
     """record_applied and its settlement under ONE fence acquisition bounded by deadline.
 
     Returns (receipt, snapshot name for the caller to clean). A committed record names its
@@ -1100,16 +1125,33 @@ def _settle_record(store, deadline, ids, expected_revision, generation, token,
         with _settlement_fence(store, deadline):
             try:
                 rec = store._record_applied(**record_kwargs)
+                if settled_holder is not None:
+                    settled_holder[0] = True
             except BaseException as exc:
+                pending = None
                 try:
                     reconciled = _settle_failed_record(
                         store, ids, expected_revision, generation, token,
                         apply_receipt_sha256, snap_base_fd, snap_base_ident, snap_name, exc, deadline)
+                    if settled_holder is not None:
+                        settled_holder[0] = True
+                except Hold as settle_exc:
+                    if settled_holder is not None:
+                        settled_holder[0] = True
+                    if settle_exc.code == 'settlement_pending':
+                        pending = settle_exc
+                    raise
                 finally:
                     # R16 item 4: the seam runs only after the settlement has completed, so an
                     # error raised here cannot bypass the reconciliation above.
                     if checkpoint is not None:
-                        checkpoint('after_settled')
+                        try:
+                            checkpoint('after_settled')
+                        except Exception as cp_exc:
+                            if pending is not None:
+                                pending.checkpoint_error = cp_exc
+                            else:
+                                raise
                 if not issubclass(type(exc), Exception):
                     raise
                 return reconciled, None
@@ -1148,32 +1190,36 @@ def _verify_staged_review_binding(review, store, s, operations):
         _owned_dir(store_info)
     except (Hold, OSError):
         raise Hold('missing_staging_binding') from None
-    raw_plan, plan = _read_safe_json(bridge_root / 'intent.json')
-    if (type(plan) is not dict
-            or raw_plan != jobs._bytes(plan)
-            or plan.get('job_id') != s.get('job_id')
-            or plan.get('admission_digest') != (s.get('envelope') or {}).get('admission_digest')
-            or plan.get('token') != attempt.get('token')):
-        raise Hold('missing_staging_binding')
-    stage_ops = [
-        op for op in operations.values()
-        if isinstance(op, dict)
-        and op.get('action') == 'stage'
-        and op.get('operation_id') == plan.get('operation_id')
-        and op.get('token') == attempt.get('token')
-        and op.get('generation') == plan.get('generation')
-    ]
-    if len(stage_ops) != 1:
-        raise Hold('missing_staging_binding')
-    roots = plan.get('roots')
-    if (not isinstance(roots, list) or len(roots) != 3
-            or roots[0] != [str(bridge_root), bridge_info.st_dev, bridge_info.st_ino]
-            or roots[2] != [str(store.root), store_info.st_dev, store_info.st_ino]):
-        raise Hold('missing_staging_binding')
-    stage_data = stage_ops[0].get('data') or {}
-    if (stage_data.get('bridge_root') != roots[0]
-            or stage_data.get('plan_digest') != jobs.digest(plan)):
-        raise Hold('missing_staging_binding')
+    raw_plan = plan = roots = stage_data = None
+    try:
+        raw_plan, plan = _read_safe_json(bridge_root / 'intent.json')
+        if (type(plan) is not dict
+                or raw_plan != jobs._bytes(plan)
+                or plan.get('job_id') != s.get('job_id')
+                or plan.get('admission_digest') != (s.get('envelope') or {}).get('admission_digest')
+                or plan.get('token') != attempt.get('token')):
+            raise Hold('missing_staging_binding')
+        stage_ops = [
+            op for op in operations.values()
+            if isinstance(op, dict)
+            and op.get('action') == 'stage'
+            and op.get('operation_id') == plan.get('operation_id')
+            and op.get('token') == attempt.get('token')
+            and op.get('generation') == plan.get('generation')
+        ]
+        if len(stage_ops) != 1:
+            raise Hold('missing_staging_binding')
+        roots = plan.get('roots')
+        if (not isinstance(roots, list) or len(roots) != 3
+                or roots[0] != [str(bridge_root), bridge_info.st_dev, bridge_info.st_ino]
+                or roots[2] != [str(store.root), store_info.st_dev, store_info.st_ino]):
+            raise Hold('missing_staging_binding')
+        stage_data = stage_ops[0].get('data') or {}
+        if (stage_data.get('bridge_root') != roots[0]
+                or stage_data.get('plan_digest') != jobs.digest(plan)):
+            raise Hold('missing_staging_binding')
+    finally:
+        raw_plan = plan = roots = stage_data = None
 
 
 def recover(store, operation_ids, *, review):
@@ -1202,7 +1248,7 @@ def recover(store, operation_ids, *, review):
                 suspend_target = None
                 recovered_journal = False
                 for attempt_idx in range(_VIEW_ATTEMPTS):
-                    hold_exc = None
+                    hold_code = None
                     try:
                         while True:
                             try:
@@ -1247,7 +1293,7 @@ def recover(store, operation_ids, *, review):
                                             (ids['apply_intent'], ids['record_applied'], data.get('snapshot_dir')),
                                         )
                                     except Hold as exc:
-                                        hold_exc = exc
+                                        hold_code = exc.code
                                 break
                             except jobs.Hold as exc:
                                 if str(exc) == 'durability_unconfirmed':
@@ -1257,8 +1303,8 @@ def recover(store, operation_ids, *, review):
                                     store._recover_interrupted_transaction()
                                     continue
                                 raise
-                        if hold_exc is not None:
-                            raise hold_exc
+                        if hold_code is not None:
+                            raise Hold(hold_code) from None
                         break
                     except jobs.Hold as exc:
                         if str(exc) != 'store_busy' or attempt_idx == _VIEW_ATTEMPTS - 1:
@@ -1745,7 +1791,7 @@ def apply(store, decision, *, review, subject_root, expected_revision,
                                 snap_base_fd, snap_base_ident, liveness_name)
                             return True
                         except Hold as exc:
-                            verify_hold[0] = exc
+                            verify_hold[0] = exc.code
                             raise jobs.Hold(exc.code) from None
 
                     intent_attempted = True
@@ -1767,7 +1813,7 @@ def apply(store, decision, *, review, subject_root, expected_revision,
                     if intent_held is not None:
                         if verify_hold[0] is not None:
                             # A fresh Hold, never the captured one: its chain may hold a parse error.
-                            raise Hold(verify_hold[0].code) from None
+                            raise Hold(verify_hold[0]) from None
                         raise Hold(intent_held) from None
                     # The store answered: the outcome is known, not an unknown attempt.
                     intent_attempted = False
@@ -1873,45 +1919,46 @@ def apply(store, decision, *, review, subject_root, expected_revision,
                 in_effect = True
                 # Signals are unmasked only around the call itself. An interrupt inside the callback
                 # is settled below under the mask.
-                with jobs._unmasked_signals():
-                    snap_holder[3] = None
-                    effect_receipt = effect(intent_arg)
-                in_effect = False
-                effect_returned = True
-                # One settlement budget, started when the callback returns (not while it runs).
-                settle_deadline = time.monotonic() + settle_timeout
-                if checkpoint is not None:
-                    checkpoint('after_effect')
-                snap_fd_to_hash = snap_holder[2]
-                snap_holder[2] = None
+                effect_receipt = None
                 try:
-                    if _hash_snapshot(
-                            snap, snap_fd_to_hash, root_path,
-                            close_root=True) != pre.subject_digest:
-                        raise Hold('subject_digest_mismatch')
-                except Hold:
-                    raise
-                except Exception:
-                    raise Hold('subject_digest_mismatch') from None
-                if checkpoint is not None:
-                    checkpoint('after_post_hash')
-                if type(effect_receipt) is not dict:
-                    # R16 item 8: no frame local keeps the raw callback result across a raise.
+                    with jobs._unmasked_signals():
+                        snap_holder[3] = None
+                        effect_receipt = effect(intent_arg)
+                    in_effect = False
+                    effect_returned = True
+                    # One settlement budget, started when the callback returns (not while it runs).
+                    settle_deadline = time.monotonic() + settle_timeout
+                    if checkpoint is not None:
+                        checkpoint('after_effect')
+                    snap_fd_to_hash = snap_holder[2]
+                    snap_holder[2] = None
+                    try:
+                        if _hash_snapshot(
+                                snap, snap_fd_to_hash, root_path,
+                                close_root=True) != pre.subject_digest:
+                            raise Hold('subject_digest_mismatch')
+                    except Hold:
+                        raise
+                    except Exception:
+                        raise Hold('subject_digest_mismatch') from None
+                    if checkpoint is not None:
+                        checkpoint('after_post_hash')
+                    if type(effect_receipt) is not dict:
+                        raise Hold('invalid_effect_receipt')
+                    serial_fault = None
+                    receipt_error = False
+                    try:
+                        apply_receipt_sha256 = jobs.digest(effect_receipt)
+                    except Exception:
+                        receipt_error = True
+                    except BaseException as exc:
+                        serial_fault = _sanitized_interrupt(exc)
+                    if receipt_error:
+                        raise Hold('invalid_effect_receipt') from None
+                    if serial_fault is not None:
+                        raise serial_fault from None
+                finally:
                     effect_receipt = None
-                    raise Hold('invalid_effect_receipt')
-                serial_fault = None
-                receipt_error = False
-                try:
-                    apply_receipt_sha256 = jobs.digest(effect_receipt)
-                except Exception:
-                    receipt_error = True
-                except BaseException as exc:
-                    serial_fault = _sanitized_interrupt(exc)
-                effect_receipt = None  # only the digest is needed from here on (R16 item 8)
-                if receipt_error:
-                    raise Hold('invalid_effect_receipt') from None
-                if serial_fault is not None:
-                    raise serial_fault from None
                 if checkpoint is not None:
                     checkpoint('before_record')
                 record_kwargs = dict(
@@ -1924,18 +1971,20 @@ def apply(store, decision, *, review, subject_root, expected_revision,
                         'apply_operation_id': ids['apply_intent'],
                     },
                 )
-                settled = True
+                settled_holder = [False]
                 try:
                     settled_value, settle_code = _settle_outcome(
                         _settle_record,
                         store, settle_deadline, ids, expected_revision, generation, token,
                         apply_receipt_sha256, snap_base_fd, snap_base_ident, snap_name,
-                        record_kwargs, checkpoint)
+                        record_kwargs, checkpoint, settled_holder)
                 except BaseException:
+                    settled = settled_holder[0]
                     _release_liveness(
                         snap_base_fd, snap_base_ident, liveness_name, liveness_fd_holder[0])
                     liveness_fd_holder[0] = None
                     raise
+                settled = True
                 if settle_code is not None:
                     if settle_code not in ('unresolved_unconfirmed', 'settlement_pending',
                                            'durability_unconfirmed', 'contradictory_operation'):
