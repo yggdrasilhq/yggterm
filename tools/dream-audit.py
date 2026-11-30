@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dream-audit — the 1.0.0 release gate (owner directive 2026-10-24).
+"""dream-audit — the 1.0.0 release gate (established 2026-10-24).
 
 Per orchestrator wake:
   1. log EVERY dream session of the last 48h (all harnesses/routes) into
@@ -19,7 +19,7 @@ Per orchestrator wake:
 zcode-tui 1.0.0 gate: every dream audited PASS, every fault root-caused+fixed,
 and newer dreams free of those faults — only then 1.0.0.
 """
-import json, random, sqlite3, sys, time
+import json, os, random, re, sqlite3, sys, time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -30,7 +30,40 @@ CFG_FLOORS = HOME / ".yggterm/config/dream/floors.json"
 LEDGER_DIR = Path("/tmp/dreamer")
 DREAM_LEDGER = LEDGER_DIR / "dream-ledger.jsonl"
 AUDIT_LEDGER = LEDGER_DIR / "audit-ledger.jsonl"
-IST = timezone(timedelta(hours=5, minutes=30))
+
+
+_DREAM_TZ_RE = re.compile(r"^[+-]\d{2}:\d{2}$")
+
+
+def _audit_tz_from_env() -> timezone:
+    """Audit timestamps default to UTC. A deployment may set DREAM_AUDIT_TZ
+    as an explicitly signed "+HH:MM"/"-HH:MM" offset — existing deployments
+    set DREAM_AUDIT_TZ=+05:30 to keep their pre-UTC wake buckets. Any other
+    value (an unsigned "05:30", a zone name like "Asia/Kolkata", garbage)
+    is REFUSED and UTC is used with a stderr note: the old parser silently
+    negated an unsigned offset ("05:30" became -05:30), so refusing is the
+    only safe reading. Wake bucketing compares only records this tool wrote,
+    so ledger logic stays internally consistent under any single offset; a
+    one-off transition window (offset change) may re-audit or skip a task
+    once — self-healing, and downstream readers parse tz-aware epochs."""
+    raw = os.environ.get("DREAM_AUDIT_TZ", "").strip()
+    if not raw:
+        return timezone.utc
+    if not _DREAM_TZ_RE.match(raw):
+        print(f"dream-audit: DREAM_AUDIT_TZ={raw!r} is not [+|-]HH:MM; "
+              f"using UTC (set an explicitly signed offset)", file=sys.stderr)
+        return timezone.utc
+    try:
+        sign = 1 if raw[0] == "+" else -1
+        hh, mm = raw[1:].split(":")
+        return timezone(sign * timedelta(hours=int(hh), minutes=int(mm)))
+    except ValueError:  # e.g. +24:00 — outside the tz range: refuse to UTC
+        print(f"dream-audit: DREAM_AUDIT_TZ={raw!r} is out of range; "
+              f"using UTC", file=sys.stderr)
+        return timezone.utc
+
+
+AUDIT_TZ = _audit_tz_from_env()
 
 # route law: (expected model prefix, reasoning expected?)
 ROUTE_LAW = {
@@ -42,7 +75,7 @@ ROUTE_LAW = {
 }
 EXPERIMENT = ("CANARY", "FALSIFIER", "PROBE", "TEST", "SMOKE")
 
-# Plane-starvation law (owner 2026-10-25, after the autoclaw 48h starve):
+# Plane-starvation law (2026-10-25, after the autoclaw 48h starve):
 # the spawner rotates routes by design — a plane receiving far under its
 # expected share is a FAULT of the system, not weather. Checked over the
 # whole 48h ledger, appended to the wake report, and FAILs any wake whose
@@ -189,7 +222,7 @@ def audit_task(t):
     checks, issues = {}, []
 
     # ---- graceful end (only meaningful for tasks that ended) ---------------
-    # sol turn-1 finding 1: an in-flight task must grade UNKNOWN, never PASS on
+    # consultant turn-1 finding 1: an in-flight task must grade UNKNOWN, never PASS on
     # the omitted-conjunction, and must stay eligible for a terminal re-audit.
     ran_or_ended = status in ("completed", "failed", "cancelled")
     if not ran_or_ended:
@@ -305,7 +338,7 @@ def audit_task(t):
         "terminal": terminal, "repair_ref": repair_ref,
         "model_expected": expected, "model_found": model_found,
         "checks": checks, "issues": issues, "verdict": verdict,
-        "audited_at": datetime.now(IST).isoformat(timespec="seconds"),
+        "audited_at": datetime.now(AUDIT_TZ).isoformat(timespec="seconds"),
     }
 
 
@@ -352,11 +385,11 @@ def main():
         sample = pool  # release-gate mode: ALL dreams checked (1.0.0 gate)
     else:
         n = max(1, round(len(pool) * 0.10))
-        random.seed(datetime.now(IST).strftime("%F%H"))  # reproducible per wake
+        random.seed(datetime.now(AUDIT_TZ).strftime("%F%H"))  # reproducible per wake
         sample = random.sample(pool, min(n, len(pool)))
 
     fails, unknowns = [], 0
-    wake_hour = datetime.now(IST).strftime("%FT%H")  # isoformat has the T
+    wake_hour = datetime.now(AUDIT_TZ).strftime("%FT%H")  # isoformat has the T
     already_this_wake = set()
     if AUDIT_LEDGER.exists():
         for line in AUDIT_LEDGER.read_text().splitlines():
@@ -392,7 +425,7 @@ def main():
         for i in v["issues"]:
             print(f"        - {i}")
 
-    # swarm-harness2 Phase-1 wire (sol turn-2 schema, DreamAuditFeedbackV1):
+    # Phase-1 wire (DreamAuditFeedbackV1, consultant turn-2 schema):
     # an atomically-replaced observation snapshot the orchestrator validates
     # before any overlay. Findings are id-stable per (code, scope) so re-
     # serializing old evidence cannot advance last_seen or renew a TTL.
@@ -404,7 +437,7 @@ def main():
 
 
 # --------------------------------------------------------------- wire ----
-# DreamAuditFeedbackV1 producer (sol turn-2 §2). WAKE_MINUTES must match the
+# DreamAuditFeedbackV1 producer (consultant turn-2 §2). WAKE_MINUTES must match the
 # dream-spawner timer interval; snapshot validity is min(2W, 30m).
 WAKE_MINUTES = 15
 AUDIT_STATE = HOME / ".yggterm/dream/audit-state.json"
@@ -425,7 +458,7 @@ def _load_audit_state():
 
 
 def emit_feedback(bal, fails, unknowns, sampled, tasks):
-    now = datetime.now(IST)
+    now = datetime.now(AUDIT_TZ)
     st = _load_audit_state()
     terminal = [t for t in tasks if t.get("status") in ("completed", "failed", "cancelled")]
     nonterminal = len(tasks) - len(terminal)

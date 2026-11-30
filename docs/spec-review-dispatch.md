@@ -203,6 +203,43 @@ Accepted work emits a bounded evidence/outcome record for the experience library
 A variant or rubric is not credited as an improvement without its declared
 prospective/held-out outcome comparison. Missing automation stays visible.
 
+## Review tip intake (publication anchors, write-ahead redo)
+
+Every genuine SessionReview chain append (create, stage, verdict, disposition,
+debt, suspend, stop_owner, resolve) also appends a tip entry to an intake ledger
+kept outside the review store, keyed by the store path:
+`<tips root>/<sha256 of the store path>/<review_id>.tips.jsonl`, where the tips root
+defaults to `~/.yggterm/swarm/review-tips`. The entry is written ahead of the chain line under
+the same per-review lock (write-ahead), and it carries the full prepared chain
+record with its chain_seq and record_hash, so it can be replayed byte-identically.
+
+At the start of every serialized operation the intake tip is reconciled with the
+chain (`_recover_intake`, under the per-review lock, before rows are read for any
+decision): in step means nothing to do; the intake exactly one ahead, with a stored
+record that re-hashes to its record_hash and chains onto the chain tip, is replayed
+into the chain (roll forward — a crash between the two writes loses nothing). Any
+other divergence — a rollback below the tip, the intake behind the chain, more than
+one ahead, a stored record that fails its hash, or a non-contiguous intake seq
+chain — raises inconsistent: every writer refuses and every verifier holds. A
+writer refuses unless the intake tip is exactly the new record's predecessor, and
+create() refuses a review id whose intake already exists.
+
+Verifiers obtain a tip only through `SessionReview(rid).tip_from_intake()` (or
+`review_tip_from_intake`); they verify that the whole intake history is a
+contiguous seq chain, never only the last entry, and they never repair anything —
+recovery belongs to writers. The result is absent, corrupt or inconsistent, never a
+silent pass. Computing the tip from the review file being verified is a self-anchor,
+and it passes on a file truncated back to an accepted prefix. A chain without an
+intake holds for verification until an owner-receipted, single-locked adoption
+pass backfills the intake to mirror that chain; each backfilled entry is marked
+as adopted, adopted history is never publication-eligible, a partial adoption
+pass holds, and the default with no verifier configured refuses. Recovery
+replays a prepared record into the chain only under the chain reader's admission
+rules: the row kind equals the recorded record_kind, the opened record is
+exactly seq 0, a seq 0 record opens the review id it is written under, and the
+seq order stays contiguous. Stage recovery runs inside the bounded bridge lock
+fence, before any row is read for a decision.
+
 ## Falsifiers and rollout
 
 Test forged or stale worker approval, self-review under a different role name,

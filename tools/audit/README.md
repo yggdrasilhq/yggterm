@@ -1,7 +1,7 @@
 # tools/audit — independent completion-audit instruments
 
-Swarm-harness2 turn-6 unit 1 (chain
-`msgGraph/lores/chain-of-thought/swarm-harness2/2026-10-26-sol-high-turn6.md`,
+Consultant-review turn-6 unit 1 (chain
+`docs/audit/consult-chain/2026-10-26-turn6.md`,
 board infra/yggterm ACK-48dde30521): make product-level completion evidence
 independent of the implementer's claim.
 
@@ -17,7 +17,7 @@ startup evidence, and emits an immutable evidence bundle with a
 - `trace-excerpt.jsonl` — the trace lines the verdict relied on
 - `screenshot.png` — the visual leg (required for PASS)
 
-### Verdict semantics (sol turn-6 Q3 law)
+### Verdict semantics (consultant turn-6 Q3 law)
 
 - **PASS**: daemon ready, zero panic signatures, `component_window` events
   present (the F11 DOM-empty signature absent), artifact identity proven from
@@ -38,7 +38,7 @@ owner's real production profile is `yggterm-deeptest` territory —
 owner-present). The production panic witness remains the owner's
 screenshot until a deeptest pass replays it.
 
-### Identity law ([11.231], hardened per sol turn-6 Q3)
+### Identity law ([11.231], hardened per consultant turn-6 Q3)
 
 The launcher may silently hand off to `~/.local/share/yggterm/direct/builds/<sha>`
 when the real user state is visible. The bundle therefore records the trace's

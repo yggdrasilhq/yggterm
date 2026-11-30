@@ -1,0 +1,837 @@
+"""Thin production-caller adapter joining three accepted planes for ONE
+durable worker dispatch: the review-invocation broker (exactly-once launch,
+durable intent/authorize/start CAS), the worker-entry memory gate, and the
+read-only default-editor policy observation.
+
+This module owns no policy, quota, budget, privacy, denial or acceptance
+authority. The caller remains a trusted controller: it admits, claims and
+stages the job through the accepted store/bridge APIs and supplies the
+harness command. Worker JSON never supplies command, environment, gate,
+policy or the controller verifier here. No model, network, credential,
+queue or verdict-intake operation exists in this module; the attempt stays
+`invocation-started` in the job store and `task_acceptance` stays PENDING
+for the separate independent reviewer.
+
+One durable launch flow: the broker executes the harness behind its pipe
+barrier; this adapter binds the worker-entry gate and the admitted editor
+policy into the broker's local authorize verifier, so the memory gate runs
+before durable intent and again immediately before authorization commits,
+and the harness starts only after the broker releases. The gate execution
+is the accepted worker_entry code path (the same runner its detached-spawn
+half uses); native CLI adapters remain an explicit extension point through
+the caller's command and readback callable.
+
+Post-release supervision is the adapter's bounded exclusive waiter: review
+evidence becomes ready only after the actual child exit is reaped, never
+from a hook, ticket or timer, and `review_ready` is False while the exit
+stays unobserved. Requested execution identity is compared with the
+child's native readback; an unattested requested dimension — including
+effort — is a recorded reason, not an ok outcome. Controller death,
+unknown child identity, PID reuse or boot change HOLD and never authorize
+a second spawn. A replay after controller loss reproduces the outcome of
+an already-journaled exit; a finished operation replays its recorded
+outcome without a new child.
+
+Group signalling has exactly one owner. Only the controller that spawned
+the child signals its process group, and only while it still holds the
+child's unreaped Popen object (not yet reaped): the child's pid,
+and with it the group number, stays reserved while the child is alive or
+an unreaped zombie. Once the child is reaped the group is never signalled
+again. A controller that lost its child never signals at all: an open
+pidfd does not reserve the numeric pid or group of a non-child, so after
+the real parent reaps the leader and the group empties, the same numbers
+can name a different group. Recovery therefore only observes the recorded
+group; if it does not empty within the bound, the dispatch holds durably
+(`recovery_hold`, reason `nonchild_group_lifetime_unprovable`) and records
+no outcome. Unknown procfs or group visibility holds with no outcome, and
+a broker-reaped journaled exit replays without a launch.
+"""
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import time
+import uuid
+
+from . import review_invocation as broker_module
+from . import review_jobs as jobs
+from . import review_policy as policy_module
+from . import worker_entry as entry
+from .auth_run_admission import AdmissionController
+
+GATE_TIMEOUT_LIMIT = 120
+GATE_OUTPUT_CAP_LIMIT = 1024 * 1024
+READBACK_CAP = 1024 * 1024
+WAIT_LIMIT = 3600
+EXIT_STORE_BACKOFF = (0.02, 0.04, 0.08, 0.16)
+REQUESTED_KEYS = ('model', 'provider', 'effort')
+_IDENTITY_KEYS = ('model', 'provider')
+NONCHILD_HOLD_REASON = 'nonchild_group_lifetime_unprovable'
+
+
+class Hold(Exception):
+    """Retained unresolved dispatch state; never permission to spawn again."""
+    def __init__(self, code, **detail):
+        self.code = code
+        self.detail = detail
+        self.no_retry_authorized = True
+        super().__init__(code)
+
+
+@dataclass(frozen=True)
+class Outcome:
+    operation_id: str
+    requested: dict
+    attested: dict
+    child: dict
+    exit: object
+    result_status: str
+    reasons: tuple
+    warnings: tuple
+    task_acceptance: str
+    review_ready: bool
+    evidence_directory: str
+    # Digest of the durable outcome record itself; stable across replays.
+    journal_digest: str
+
+
+def json_readback(data):
+    """Default readback contract: one bounded JSON object from child stdout.
+
+    Native CLI adapters may replace this callable; whatever it returns is
+    treated as ATTESTED data, never as authorization. Returns None when no
+    object can be read; the adapter then records UNKNOWN, never a claim.
+    """
+    try:
+        text = data.decode('utf-8', 'strict').strip()
+    except (UnicodeError, AttributeError):
+        return None
+    if not text:
+        return None
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return None
+    return value if type(value) is dict else None
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat(timespec='microseconds')
+
+
+def _sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def _boot_id():
+    try:
+        return Path('/proc/sys/kernel/random/boot_id').read_text().strip() or None
+    except OSError:
+        return None
+
+
+def _proc_stat(pid):
+    """(state, pgid, starttime) for pid, or None when absent/unreadable."""
+    try:
+        text = (Path('/proc') / str(pid) / 'stat').read_text()
+        fields = text.rsplit(')', 1)[1].split()
+        return fields[0], int(fields[2]), fields[19]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _bounded(value, limit=200):
+    if type(value) is not str or not value or len(value) > limit or '\0' in value:
+        raise Hold('invalid_dispatch_input', field=str(value)[:16])
+
+
+def _group_running(pgid):
+    """True, False, or None when group visibility is unknown.
+
+    Only a pid that vanished between listing and reading is skipped
+    (FileNotFoundError or ProcessLookupError). Any other read failure,
+    PermissionError included, makes visibility unknown: never empty."""
+    try:
+        names = os.listdir('/proc')
+    except OSError:
+        return None
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            text = (Path('/proc') / name / 'stat').read_text()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            return None
+        try:
+            fields = text.rsplit(')', 1)[1].split()
+            state, group = fields[0], int(fields[2])
+        except (IndexError, ValueError):
+            return None
+        if group == pgid and state not in ('Z', 'X', 'x'):
+            return True
+    return False
+
+
+def _confirm_wait_ownership(process):
+    """Non-consuming check that this controller is still the child's waiter.
+
+    ChildProcessError means the child was reaped by someone else, or was
+    never this process's child (SIGCHLD auto-reaping). Neither its group
+    number nor any exit status is ours to act on then."""
+    try:
+        os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError:
+        raise Hold('wait_ownership_lost', pid=process.pid) from None
+
+
+def _reap_child(process):
+    """Reap the exited child this controller owns and return its exit code.
+
+    The code is read from this waitid call, which consumes the zombie.
+    Popen.wait() is not used: it maps ChildProcessError to returncode 0,
+    which would report success for a reap this controller did not perform."""
+    try:
+        info = os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOHANG)
+    except ChildProcessError:
+        raise Hold('wait_ownership_lost', pid=process.pid) from None
+    if info is None:
+        raise Hold('child_identity_unverifiable', cause='leader_not_exited')
+    code = info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
+    process.returncode = code
+    return code
+
+
+class Journal:
+    """Append-only, hash-chained op record; single-flight writers hold the
+    operation flock. Malformed history is held, never reset or rewritten."""
+
+    def __init__(self, path):
+        self.path = Path(path)
+
+    def append(self, event, **data):
+        rows, previous = self._read_raw()
+        row = dict(at=_now(), event=event, **data)
+        digest = _sha(jobs._bytes(row))
+        record = dict(seq=len(rows), prev=previous, row=row, record_hash=digest)
+        raw = jobs._bytes(record) + b'\n'
+        descriptor = os.open(str(self.path), os.O_WRONLY | os.O_APPEND | os.O_CREAT
+                             | os.O_NOFOLLOW, 0o600)
+        try:
+            written = 0
+            while written < len(raw):
+                written += os.write(descriptor, raw[written:])
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        return digest
+
+    def _read_raw(self):
+        """(rows, chain head digest) with chain and sequence verification."""
+        try:
+            raw = self.path.read_bytes()
+        except FileNotFoundError:
+            return [], '0' * 64
+        rows = []
+        previous = '0' * 64
+        for index, line in enumerate(raw.splitlines()):
+            try:
+                record = json.loads(line)
+                if (record['seq'] != index or record['prev'] != previous
+                        or record['record_hash'] != _sha(jobs._bytes(record['row']))):
+                    raise Hold('journal_unreadable', at=index)
+                rows.append(record['row'])
+                previous = record['record_hash']
+            except (ValueError, KeyError, TypeError):
+                raise Hold('journal_unreadable', at=index) from None
+        return rows, previous
+
+    def read(self):
+        return self._read_raw()[0]
+
+    def digest(self):
+        try:
+            return _sha(self.path.read_bytes())
+        except FileNotFoundError:
+            return _sha(b'')
+
+    def last(self, event):
+        for row in reversed(self.read()):
+            if row['event'] == event:
+                return row
+        return None
+
+
+@dataclass(frozen=True)
+class _Plan:
+    """Frozen trusted-controller dispatch inputs; compared on every retry."""
+    operation_id: str
+    expected_revision: int
+    token: str
+    generation: int
+    command: tuple
+    environment: dict
+    cwd: str
+    stdin_path: str
+    requested: dict
+    fingerprint: str
+
+
+class Dispatcher:
+    """Serves many operations; each operation is single-flight through its
+    journal flock and admits exactly one broker launch."""
+
+    def __init__(self, evidence_root, *, broker, policy_refs, gate, readback=None):
+        root = Path(evidence_root)
+        try:
+            info = root.lstat()
+        except OSError:
+            raise Hold('missing_evidence_root') from None
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077):
+            raise Hold('unsafe_evidence_root')
+        self.root = root / 'ops'
+        self.root.mkdir(mode=0o700, exist_ok=True)
+        if type(broker) is not broker_module.Broker:
+            raise Hold('invalid_dispatch_input', field='broker')
+        self.broker = broker
+        if (type(policy_refs) is not dict
+                or set(policy_refs) != {'state_dir', 'live_yaml', 'host_ref'}
+                or any(type(v) is not str or not v for v in policy_refs.values())):
+            raise Hold('invalid_dispatch_input', field='policy_refs')
+        self.policy_refs = dict(policy_refs)
+        if type(gate) is not entry.Gate:
+            raise Hold('invalid_dispatch_input', field='gate')
+        self.gate = gate
+        if readback is not None and not callable(readback):
+            raise Hold('invalid_dispatch_input', field='readback')
+        self.readback = readback or json_readback
+
+    def _op_dir(self, operation_id):
+        self._check_uuid(operation_id)
+        path = self.root / operation_id
+        path.mkdir(mode=0o700, exist_ok=True)
+        return path
+
+    @staticmethod
+    def _check_uuid(operation_id):
+        try:
+            jobs._uuid(operation_id)
+        except jobs.Hold:
+            raise Hold('invalid_dispatch_input', field='operation_id') from None
+
+    def _op_lock(self, operation_id):
+        path = self._op_dir(operation_id) / '.lock'
+        descriptor = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                             0o600)
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(descriptor)
+            raise Hold('dispatch_in_progress', operation=operation_id) from None
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_mode & 0o077):
+            os.close(descriptor)
+            raise Hold('unsafe_operation_lock')
+        return descriptor
+
+    def _plan(self, operation_id, expected_revision, token, generation, command,
+              environment, cwd, stdin_path, requested, managed_digest=None):
+        if (type(expected_revision) is not int or type(generation) is not int
+                or type(token) is not str or not token):
+            raise Hold('invalid_dispatch_input', field='identity')
+        if (type(command) not in (list, tuple) or not command
+                or any(type(x) is not str for x in command)):
+            raise Hold('invalid_dispatch_input', field='command')
+        if type(environment) is not dict:
+            raise Hold('invalid_dispatch_input', field='environment')
+        _bounded(cwd, 4096)
+        _bounded(stdin_path, 4096)
+        if (type(requested) is not dict or set(requested) != set(REQUESTED_KEYS)):
+            raise Hold('invalid_dispatch_input', field='requested')
+        for value in requested.values():
+            _bounded(value)
+        try:
+            inputs = dict(schema=1, operation_id=operation_id,
+                requested=requested, command=jobs.digest(list(command)),
+                environment=jobs.digest(environment), cwd=str(Path(cwd).resolve()),
+                stdin=str(Path(stdin_path).resolve()), gate=dict(
+                    harness=self.gate.harness, namespace=self.gate.namespace),
+                policy=jobs.digest(self.policy_refs),
+                broker_root=str(self.broker.storage.root))
+            if managed_digest is not None:
+                inputs['managed_admission'] = managed_digest
+                inputs['expected_revision'] = expected_revision
+                inputs['stop_generation'] = generation
+            fingerprint = jobs.digest(inputs)
+        except (OSError, RuntimeError, ValueError):
+            raise Hold('invalid_dispatch_input', field='paths') from None
+        return _Plan(operation_id, expected_revision, token, generation,
+                     tuple(command), dict(environment), cwd, stdin_path,
+                     dict(requested), fingerprint)
+
+    def _bind_policy(self, store):
+        """Fresh default-editor observation compared with the sealed admission."""
+        state = store.get().state
+        try:
+            return policy_module.check_admitted_editor(
+                state['envelope']['admission'], self.policy_refs['state_dir'],
+                self.policy_refs['live_yaml'], self.policy_refs['host_ref'])
+        except policy_module.Hold as held:
+            raise Hold('precondition_policy_held', policy_code=held.code) from None
+
+    @staticmethod
+    def _selection_fields(selection):
+        return dict(editor_identity=selection.editor_identity,
+                    editor_binding_digest=selection.editor_binding_digest,
+                    config_digest=selection.config_digest,
+                    control_digest=selection.control_digest,
+                    account_ref=selection.account_ref, plan_ref=selection.plan_ref,
+                    authority_ref=selection.authority_ref, host_ref=selection.host_ref)
+
+    def _gate_stage(self, operation_id):
+        base = self._op_dir(operation_id) / 'gate'
+        base.mkdir(mode=0o700, exist_ok=True)
+        stage = base / ('%02d' % (len(list(base.iterdir())) + 1))
+        stage.mkdir(mode=0o700)
+        return stage
+
+    def dispatch(self, store, *, operation_id, expected_revision, token,
+                 generation, command, environment, cwd, stdin_path, requested,
+                 authorize=None, gate_timeout=30, gate_output_cap=65536,
+                 wait_timeout=900, admission=None, admission_packet=None):
+        """Launch once, retaining the exact managed packet for this call."""
+        managed_digest = None
+        if admission is not None or admission_packet is not None:
+            if not isinstance(admission, AdmissionController) or admission_packet is None:
+                raise Hold('invalid_dispatch_input', field='admission')
+            try:
+                admission_packet, managed_digest = admission.freeze_for_dispatch(admission_packet)
+            except (TypeError, ValueError, OSError):
+                raise Hold('invalid_dispatch_input', field='admission') from None
+        if (authorize is not None and not callable(authorize)
+                or type(gate_timeout) not in (int, float)
+                or not 0 < gate_timeout <= GATE_TIMEOUT_LIMIT
+                or type(gate_output_cap) is not int
+                or not 0 < gate_output_cap <= GATE_OUTPUT_CAP_LIMIT
+                or type(wait_timeout) not in (int, float)
+                or not 0 < wait_timeout <= WAIT_LIMIT):
+            raise Hold('invalid_dispatch_input', field='bounds')
+        # Refused before any plan, lock, journal or launch. Under SIG_IGN the
+        # kernel reaps children itself, so no exit could be observed. SA_NOCLDWAIT
+        # is not visible through the signal module; _confirm_wait_ownership covers it.
+        if signal.getsignal(signal.SIGCHLD) is signal.SIG_IGN:
+            raise Hold('sigchld_ignored')
+        plan = self._plan(operation_id, expected_revision, token, generation,
+                          command, environment, cwd, stdin_path, requested, managed_digest)
+        lock = self._op_lock(operation_id)
+        try:
+            return self._dispatch(store, plan, authorize, gate_timeout,
+                                  gate_output_cap, wait_timeout, admission, admission_packet)
+        except Hold:
+            raise
+        except jobs.Hold as held:
+            raise Hold('job_store_held', store_code=held.code) from None
+        except (OSError, ValueError, TypeError, KeyError, AttributeError,
+                RuntimeError) as error:
+            raise Hold('dispatch_unresolved', error=type(error).__name__) from None
+        finally:
+            os.close(lock)
+
+    def _dispatch(self, store, plan, authorize, gate_timeout, gate_output_cap,
+                  wait_timeout, admission=None, admission_packet=None):
+        journal = Journal(self._op_dir(plan.operation_id) / 'journal.jsonl')
+        rows = journal.read()
+        operation_ids = None
+        if rows:
+            opened = rows[0]
+            if opened['event'] != 'opened' or opened['fingerprint'] != plan.fingerprint:
+                raise Hold('conflicting_operation', operation=plan.operation_id)
+            finished = journal.last('outcome')
+            if finished is not None:
+                journal.append('replay', outcome_digest=jobs.digest(finished))
+                return self._outcome_from(finished)
+            if journal.last('child_started') is not None:
+                return self._converge(journal, plan, wait_timeout)
+            recorded = journal.last('child_exited')
+            if recorded is not None:
+                return self._replay_broker_exit(journal, plan, recorded)
+            if self._broker_storage_used():
+                raise Hold('launch_effect_unresolved', operation=plan.operation_id)
+            operation_ids = opened['operation_ids']
+            journal.append('retry', fingerprint=plan.fingerprint,
+                           gate_source_sha256=self.gate.source_sha256)
+        selection = self._bind_policy(store)
+        if operation_ids is None:
+            operation_ids = {name: str(uuid.uuid4())
+                             for name in ('intent', 'authorize', 'start')}
+        journal.append('opened', fingerprint=plan.fingerprint,
+                       requested=plan.requested, operation_ids=operation_ids,
+                       selection=self._selection_fields(selection),
+                       gate=dict(harness=self.gate.harness,
+                                 namespace=self.gate.namespace,
+                                 source_sha256=self.gate.source_sha256))
+        runs = []
+
+        def verifier(command_plan, state):
+            fresh = self._bind_policy(store)
+            if self._selection_fields(fresh) != self._selection_fields(selection):
+                journal.append('held', code='admitted_policy_mismatch',
+                               phase='authorize')
+                raise Hold('admitted_policy_mismatch')
+            try:
+                receipt = entry._gate(self.gate, self._gate_stage(plan.operation_id),
+                                      plan.environment, gate_timeout,
+                                      gate_output_cap)
+            except entry.Held as held:
+                journal.append('held', code='entry_gate_held',
+                               gate_code=held.code, phase='authorize')
+                raise Hold('entry_gate_held', gate_code=held.code) from None
+            runs.append(dict(harness=receipt.harness, namespace=receipt.namespace,
+                             report_sha256=receipt.report_sha256,
+                             source_sha256=receipt.source_sha256,
+                             observed_at=receipt.observed_at))
+            journal.append('gate', run=runs[-1])
+            if authorize is not None and authorize(command_plan, state) is not True:
+                journal.append('held', code='controller_verifier_refused',
+                               phase='authorize')
+                raise Hold('controller_verifier_refused')
+            return True
+
+        try:
+            receipt = self.broker.launch(store,
+                expected_revision=plan.expected_revision, token=plan.token,
+                generation=plan.generation, operation_ids=operation_ids,
+                command=list(plan.command), environment=plan.environment,
+                cwd=plan.cwd, stdin_path=plan.stdin_path, authorize=verifier,
+                admission=admission, admission_packet=admission_packet)
+        except broker_module.Hold as held:
+            journal.append('held', code=held.code,
+                           native_effect=held.native_effect,
+                           broker_evidence=str(self.broker.storage.root))
+            if held.process is None:
+                raise Hold('launch_reconciliation_required',
+                           broker_code=held.code) from None
+            if held.process.returncode is not None:
+                # The broker already reaped its blocked or unknown child.
+                child = dict(pid=held.process.pid, state='R', pgid=held.process.pid,
+                             starttime=None, boot_id=None,
+                             operation_id=plan.operation_id, reaped_by='broker')
+                broker_reasons = ('submission_authorization_unresolved:'
+                                  + held.code,)
+                journal.append('child_exited', child=child,
+                               exit=held.process.returncode, timed_out=False,
+                               reasons=list(broker_reasons))
+                return self._evaluate(journal, plan, child,
+                                      held.process.returncode,
+                                      str(self.broker.storage.root),
+                                      broker_reasons)
+            identity = self._child_identity(held.process.pid, plan.operation_id)
+            return self._supervise(journal, plan, identity, held.process,
+                                   str(self.broker.storage.root),
+                                   reasons=('submission_authorization_unresolved:'
+                                            + held.code,),
+                                   wait_timeout=wait_timeout)
+        identity = self._child_identity(receipt.process.pid, plan.operation_id)
+        journal.append('child_started', child=identity,
+                       invocation_digest=receipt.invocation_digest,
+                       job_state=jobs.digest(receipt.job_state),
+                       broker_evidence=receipt.evidence_directory,
+                       gate_runs=runs)
+        def record_exit(exit_code, exit_digest):
+            attempt = receipt.job_state['attempt']
+            request = dict(
+                operation_id=str(uuid.uuid5(uuid.UUID(plan.operation_id), 'reaped-exit')),
+                expected_revision=receipt.job_state['revision'],
+                generation=plan.generation, token=plan.token,
+                data=dict(dispatch_operation_id=plan.operation_id,
+                          invocation_sha256=receipt.invocation_digest,
+                          start_receipt_sha256=attempt['receipt_sha256'],
+                          child_exit_sha256=exit_digest, exit_code=exit_code))
+            for delay in (*EXIT_STORE_BACKOFF, None):
+                try:
+                    store.change('record_exit', **request)
+                    return
+                except jobs.Hold as held:
+                    if str(held) != 'store_busy' or delay is None:
+                        raise Hold('exit_receipt_unrecorded', store_code=str(held)) from None
+                    time.sleep(delay)
+
+        return self._supervise(journal, plan, identity, receipt.process,
+                               receipt.evidence_directory, reasons=(),
+                               wait_timeout=wait_timeout, record_exit=record_exit)
+
+    def _broker_storage_used(self):
+        try:
+            names = {p.name for p in self.broker.storage.root.iterdir()}
+        except OSError:
+            raise Hold('launch_effect_unresolved', probe='storage') from None
+        return names - {'.lock'}
+
+    def _child_identity(self, pid, operation_id):
+        info = _proc_stat(pid)
+        if info is None:
+            raise Hold('child_identity_unverifiable', pid=pid)
+        return dict(pid=pid, state=info[0], pgid=info[1], starttime=info[2],
+                    boot_id=_boot_id(), operation_id=operation_id,
+                    reaped_by=None)
+
+    @staticmethod
+    def _drain_group(pgid, seconds=10.0):
+        """SIGTERM, then SIGKILL, the group until no live member remains.
+
+        Returns 'empty' only when emptiness is observed, 'running' when
+        members survive the bound, and 'unknown' when group visibility is
+        unreadable. Only 'empty' may finalize anything. The only caller is
+        supervision of the child this controller spawned and has not reaped,
+        so the leader's pid and the group number are reserved throughout.
+        Visibility is read before any signal, so an empty or unknown group is
+        never signalled."""
+        first = _group_running(pgid)
+        if first is False:
+            return 'empty'
+        if first is None:
+            return 'unknown'
+        for number in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.killpg(pgid, number)
+            except ProcessLookupError:
+                return 'empty'
+            except PermissionError:
+                pass
+            stop = time.monotonic() + seconds / 2
+            while time.monotonic() < stop:
+                running = _group_running(pgid)
+                if running is False:
+                    return 'empty'
+                if running is None:
+                    return 'unknown'
+                time.sleep(.05)
+        return {False: 'empty', True: 'running', None: 'unknown'}[
+            _group_running(pgid)]
+
+    def _supervise(self, journal, plan, identity, process, evidence_directory,
+                   reasons, wait_timeout, *, record_exit=None):
+        """Exclusive bounded waiter; review readiness requires a real exit.
+
+        The child is this controller's own: the Popen object is held and
+        the reap has not run, so the child's pid, and with it the group number,
+        stays reserved while the child is alive or an unreaped zombie. The
+        group is signalled only in that state. Once the child is reaped the
+        group is never signalled again, so a recycled number can never take
+        a kill."""
+        timed_out = False
+        deadline = time.monotonic() + wait_timeout
+        while True:
+            # Our own unreaped child reserves its pid and group. Unreadable
+            # procfs is unknown state, never an exit: hold, unreaped.
+            info = _proc_stat(process.pid)
+            if info is None:
+                raise Hold('child_identity_unverifiable', cause='proc_unreadable')
+            if info[2] != identity['starttime']:
+                raise Hold('recorded_child_pid_reused', pid=process.pid)
+            # Only Z is an exit. X is teardown in progress, never a reapable exit.
+            if info[0] == 'Z':
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                reasons = tuple(reasons) + ('supervision_timeout',)
+                break
+            time.sleep(.02)
+        # Exclusive-waiter check BEFORE any group signal: a child this process
+        # no longer waits for cannot anchor the group number.
+        _confirm_wait_ownership(process)
+        # Drain BEFORE reap: a reaped leader is not descendant convergence,
+        # and reaping releases the reservation of the group number.
+        drained = self._drain_group(identity['pgid'])
+        if drained != 'empty':
+            raise Hold('child_identity_unverifiable',
+                       cause='unkillable' if drained == 'running'
+                       else 'group_unreadable')
+        info = _proc_stat(process.pid)
+        if info is None or info[0] != 'Z' or info[2] != identity['starttime']:
+            raise Hold('child_identity_unverifiable', cause='leader_not_exited')
+        exit_code = _reap_child(process)
+        exit_digest = journal.append('child_exited', child=identity, exit=exit_code,
+                                     timed_out=timed_out, reasons=list(reasons))
+        if record_exit is not None:
+            record_exit(exit_code, exit_digest)
+        return self._evaluate(journal, plan, identity, exit_code,
+                              evidence_directory, reasons)
+
+    def _evaluate(self, journal, plan, identity, exit_code, evidence_directory,
+                  reasons):
+        reasons = list(reasons)
+        warnings = []
+        attested = {key: 'UNKNOWN' for key in plan.requested}
+        report = None
+        try:
+            with open(Path(evidence_directory) / 'stdout', 'rb') as source:
+                data = source.read(READBACK_CAP + 1)
+            if len(data) > READBACK_CAP:
+                raise Hold('readback_unavailable', cause='output_cap')
+            report = self.readback(data)
+        except OSError:
+            report = None
+        except Hold as held:
+            reasons.append(held.code)
+            report = None
+        if type(report) is dict:
+            for key, value in report.items():
+                if key in attested and type(value) is str:
+                    attested[key] = value
+        if any(attested[key] == 'UNKNOWN' for key in _IDENTITY_KEYS):
+            reasons.append('execution_identity_unattested')
+        if attested['effort'] == 'UNKNOWN':
+            # An unattested requested dimension is a reason: result_status
+            # alone must never read ok over an unverified effort.
+            reasons.append('requested_effort_unattested')
+        for key in plan.requested:
+            if attested[key] != 'UNKNOWN' and attested[key] != plan.requested[key]:
+                reasons.append('attested_%s_mismatch' % key)
+        if exit_code is None:
+            reasons.append('exit_unobserved')
+        elif exit_code < 0:
+            try:
+                reasons.append('child_signal_' + signal.Signals(-exit_code).name)
+            except ValueError:
+                reasons.append('child_signal_%d' % -exit_code)
+        elif exit_code != 0:
+            reasons.append('child_exit_%d' % exit_code)
+        outcome = dict(requested=plan.requested, attested=attested, child=identity,
+                       exit=exit_code,
+                       result_status='ok' if not reasons else 'not_accepted',
+                       reasons=reasons, warnings=warnings,
+                       # Exit evidence exists only past a recorded reaped exit
+                       # or a journaled child_exited row; converge paths with
+                       # an unobserved exit stay review_ready=False.
+                       task_acceptance='PENDING',
+                       review_ready=exit_code is not None,
+                       evidence_directory=evidence_directory)
+        digest = journal.append('outcome', outcome=outcome)
+        return Outcome(operation_id=plan.operation_id,
+                       journal_digest=digest,
+                       reasons=tuple(reasons), warnings=tuple(warnings),
+                       **{key: value for key, value in outcome.items()
+                          if key not in ('reasons', 'warnings')})
+
+    def _outcome_from(self, row):
+        outcome = dict(row['outcome'])
+        outcome['reasons'] = tuple(outcome['reasons'])
+        outcome['warnings'] = tuple(outcome['warnings'])
+        return Outcome(operation_id=outcome['child']['operation_id'],
+                       journal_digest=jobs.digest(row), **outcome)
+
+    def _replay_broker_exit(self, journal, plan, recorded):
+        """Reproduce a journaled exit of a child the broker reaped before
+        release (no child_started). Nothing is launched or signalled; the
+        recorded rejection reasons are kept, and the result is review
+        evidence only, never task acceptance."""
+        return self._evaluate(journal, plan, recorded['child'], recorded['exit'],
+                              str(self.broker.storage.root),
+                              tuple(recorded.get('reasons') or ()))
+
+    def _converge(self, journal, plan, wait_timeout):
+        """Controller died after child_started: verify identity, converge
+        without spawning and WITHOUT SIGNALLING. An unverifiable or reused
+        identity refuses. A journaled child_exited row is the recorded exit:
+        converge reproduces its outcome instead of discarding it.
+
+        The recorded child is no longer this controller's child, so nothing
+        structural reserves its pid or group number, and no descriptor can
+        stand in for that reservation. The group is therefore only observed:
+        it may empty on its own within the bound and converge with the exit
+        unobserved, or the dispatch holds durably with no outcome."""
+        started = journal.last('child_started')
+        identity = started['child']
+        exited = journal.last('child_exited')
+        if exited is not None:
+            row_reasons = exited.get('reasons')
+            if row_reasons is None:
+                row_reasons = (['supervision_timeout']
+                               if exited.get('timed_out') else [])
+            return self._evaluate(journal, plan, exited['child'],
+                                  exited['exit'], started['broker_evidence'],
+                                  tuple(row_reasons))
+        boot = _boot_id()
+        if boot is None:
+            raise Hold('child_identity_unverifiable', cause='boot_id')
+        reasons = ('controller_lost_exit_unobserved',)
+        if identity['boot_id'] is not None and identity['boot_id'] != boot:
+            if _proc_stat(identity['pid']) is not None:
+                raise Hold('recorded_child_boot_mismatch_pid_present',
+                           pid=identity['pid'])
+            return self._evaluate(journal, plan, dict(identity, state='gone'),
+                                  None, started['broker_evidence'],
+                                  reasons + ('boot_changed',))
+        info = _proc_stat(identity['pid'])
+        if info is not None:
+            if info[2] != identity['starttime']:
+                raise Hold('recorded_child_pid_reused', pid=identity['pid'])
+            if info[1] != identity['pgid']:
+                raise Hold('recorded_child_group_mismatch', pid=identity['pid'])
+        deadline = time.monotonic() + wait_timeout
+        while True:
+            # Read-only observation. Unknown visibility is not an empty group.
+            running = _group_running(identity['pgid'])
+            if running is None:
+                raise Hold('child_identity_unverifiable', cause='group_unreadable')
+            if running is False:
+                return self._evaluate(journal, plan, dict(identity, state='gone'),
+                                      None, started['broker_evidence'], reasons)
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(.05)
+        # Members survive the bound. Nothing is signalled, and nothing is
+        # journaled as an outcome: the durable hold is the only record.
+        leader_present = _proc_stat(identity['pid']) is not None
+        journal.append('held', code='recovery_hold', phase='recover',
+                       reason=NONCHILD_HOLD_REASON, child=identity,
+                       leader_present=leader_present)
+        raise Hold('recovery_hold', reason=NONCHILD_HOLD_REASON,
+                   leader_present=leader_present, pgid=identity['pgid'])
+
+    def recover(self, operation_id, *, wait_timeout=900):
+        """Re-entry after controller loss for a started dispatch; never spawns.
+
+        A finished operation replays its recorded outcome. An ambiguous
+        launch (opened, no child_started, broker storage in use) holds for
+        authoritative reconciliation. Recovery never signals: a live group
+        that does not empty within the bound holds with a durable record."""
+        self._check_uuid(operation_id)
+        lock = self._op_lock(operation_id)
+        try:
+            journal = Journal(self._op_dir(operation_id) / 'journal.jsonl')
+            rows = journal.read()
+            if not rows or rows[0]['event'] != 'opened':
+                raise Hold('unknown_operation', operation=operation_id)
+            finished = journal.last('outcome')
+            if finished is not None:
+                journal.append('replay', outcome_digest=jobs.digest(finished))
+                return self._outcome_from(finished)
+            plan = _Plan(operation_id, 0, '', 0, (), {}, '', '',
+                         dict(rows[0]['requested']), rows[0]['fingerprint'])
+            if journal.last('child_started') is None:
+                recorded = journal.last('child_exited')
+                if recorded is not None:
+                    return self._replay_broker_exit(journal, plan, recorded)
+                if self._broker_storage_used():
+                    raise Hold('launch_effect_unresolved', operation=operation_id)
+                raise Hold('unknown_operation', operation=operation_id,
+                           cause='no_child_started')
+            return self._converge(journal, plan, wait_timeout)
+        except Hold:
+            raise
+        except (OSError, ValueError, TypeError, KeyError, AttributeError,
+                RuntimeError) as error:
+            raise Hold('recover_unresolved', error=type(error).__name__) from None
+        finally:
+            os.close(lock)

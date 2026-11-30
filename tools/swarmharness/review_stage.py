@@ -180,6 +180,11 @@ class Bridge:
             # Public create/stage helpers reacquire a blocking lock. Use the
             # canonical appender under this already-held, bounded fence for
             # these two trusted controller events only; never editor verdicts.
+            # WAL redo before any row is read for a decision (PUB-R7-02): a
+            # crash between the intake write and the chain write rolls forward
+            # here exactly as on the serialized paths; deeper divergence
+            # refuses via the recovery error and holds as staging_unresolved.
+            review._recover_intake()
             if not os.path.lexists(review.path):
                 if s['state'] != 'claimed':
                     raise Hold('missing_canonical_review')

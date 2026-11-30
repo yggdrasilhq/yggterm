@@ -7,7 +7,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from . import session_review
 from .session_review import (SessionReview, editor_receipt, verdict_payload,
     hmac_provenance_verifier, hmac_debt_verifier, debt_receipt, _canonical, _sha)
 from .review_completion import (Admission, Job, Observation, Status, Fault,
@@ -21,6 +23,12 @@ class CompletionTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=scratch)
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
+        # PUB-R7-06: intakes stay under the fixture root, never the production
+        # ~/.yggterm/swarm/review-tips.
+        tips_patch = patch.object(session_review, 'TIP_INTAKE_ROOT',
+                                  self.root / 'review-tips')
+        tips_patch.start()
+        self.addCleanup(tips_patch.stop)
         self.file = self.root / 'subject.txt'
         self.file.write_text('invented fixture content')
         self.key = b'isolated-fixture-editor-key'

@@ -1,0 +1,1115 @@
+"""Real multiprocess/disk falsifiers for the broker-worker dispatch adapter.
+
+Every case uses a fake gate script, a fake short-lived child executable and
+real job stores, invocation storage, journals and procfs identity reads. No
+model, network, credential, queue or real harness operation. Scratch stays
+on the disk-backed user scratchpad, never the platform /tmp.
+"""
+from dataclasses import asdict
+import gc
+import hashlib
+import json
+import multiprocessing
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from unittest import mock
+import unittest
+import uuid
+import warnings
+
+from . import review_invocation as invocation
+from . import review_jobs as jobs
+from . import review_policy as policy_module
+from . import review_stage
+from . import swarmconfig as sc
+from . import worker_entry as entry
+from . import broker_worker_adapter as adapter
+from .review_completion import Admission
+from .auth_run_admission import AdmissionController
+from .auth_run_lease import LeaseState, LeaseStore
+from .test_review_jobs import envelope as base_envelope
+from .test_review_policy import fixture as policy_fixture
+
+READBACK = json.dumps(dict(model='example-model-1', provider='example-provider',
+                           effort='high')).encode()
+
+CHILD = ('import json,sys\n'
+         'from pathlib import Path\n'
+         'Path(sys.argv[1]).open("ab").write(b"one\\n")\n'
+         'Path(sys.argv[2]).open("wb").write(sys.stdin.buffer.read())\n'
+         'sys.stdout.write(sys.argv[3])\n')
+
+
+def uid():
+    return str(uuid.uuid4())
+
+
+def reap(process):
+    process.kill()
+    process.wait()
+
+
+class DispatchTests(unittest.TestCase):
+    def setUp(self):
+        base = Path.home() / '.yggterm/scratchpad/broker-join-tests'
+        base.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(dir=base)
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.workspace = self.base / 'workspace'
+        self.workspace.mkdir(mode=0o700)
+        self.marker = self.base / 'marker'
+        self.stdin = self.base / 'stdin'
+        self.stdin.write_bytes(b'invented review input')
+        self.stdin.chmod(0o400)
+        self.policy_state = self.base / 'policy-state'
+        self.live = self.base / 'unused.yaml'
+        self.activate(policy_fixture())
+        self.gate = self.base / 'memory-gate.py'
+        self.gate.write_text('import sys\n'
+            'sys.stdout.write(\'{"status":"ok","harness":"example",'
+            '"namespace":"-example","conflicts":0,"missing_objects":0}\')\n')
+        self.gate.chmod(0o600)
+        self.controller = self.base / 'controller'
+        self.controller.mkdir(mode=0o700)
+        (self.base / 'invocation').mkdir(mode=0o700)
+        self.options = self.prepare()
+
+    def activate(self, cfg):
+        receipt = sc.accept(cfg, proposed_by='owner', state_dir=self.policy_state,
+                            change_id=cfg['identity']['change_id'])
+        assert receipt['decision'] == 'accepted', receipt
+
+    def prepare(self, readback=READBACK, requested=None):
+        selection = policy_module.observe_default_editor(
+            self.policy_state, self.live, 'example-host')
+        admitted = Admission(1, 'example-task', uid(), '1' * 64,
+            ('source only',), 'example-worker', uid(), selection.editor_identity,
+            selection.editor_binding_digest, selection.config_digest, 0)
+        admitted_dict = asdict(admitted)
+        job = base_envelope()
+        job['admission'] = admitted_dict
+        job['admission_digest'] = admitted.digest
+        job['protocol'] = review_stage.PROTOCOL
+        unique = uid()[:8]
+        store = jobs.Store(self.base / ('job-' + unique))
+        store.admit(job)
+        state = store.change('claim', operation_id=uid(), expected_revision=0,
+            generation=0, data=dict(lease_seconds=300)).state
+        store.change('stage', operation_id=uid(), expected_revision=1,
+            token=state['attempt']['token'], generation=0,
+            data=dict(local_subject_digest='7' * 64))
+        gate = entry.Gate('example', '-example', str(self.gate),
+                          hashlib.sha256(self.gate.read_bytes()).hexdigest())
+        (self.base / ('invocation-' + unique)).mkdir(mode=0o700)
+        dispatcher = adapter.Dispatcher(self.controller,
+            broker=invocation.Broker(self.base / ('invocation-' + unique),
+                worker_workspace=self.workspace, qualified_local=True),
+            policy_refs=dict(state_dir=str(self.policy_state),
+                             live_yaml=str(self.live), host_ref='example-host'),
+            gate=gate)
+        self.store, self.dispatcher, self.selection = store, dispatcher, selection
+        command = [sys.executable, '-I', '-c', CHILD, str(self.marker),
+                   str(self.base / 'stdin-echo'), readback.decode()]
+        return dict(operation_id=uid(), expected_revision=2,
+                    token=state['attempt']['token'], generation=0, command=command,
+                    environment=dict(PATH='/usr/bin:/bin'), cwd=str(self.workspace),
+                    stdin_path=str(self.stdin),
+                    requested=requested or dict(model='example-model-1',
+                        provider='example-provider', effort='high'))
+
+    def dispatch(self, **changes):
+        values = dict(self.options)
+        values.update(changes)
+        return self.dispatcher.dispatch(self.store, **values)
+
+    def stop(self):
+        state = self.store.get().state
+        return self.store.change('stop', operation_id=uid(),
+            expected_revision=state['revision'], generation=state['generation'])
+
+    def set_gate(self, body):
+        self.gate.write_text(body)
+        self.gate.chmod(0o600)
+        self.dispatcher.gate = entry.Gate('example', '-example', str(self.gate),
+            hashlib.sha256(self.gate.read_bytes()).hexdigest())
+
+    # ------------------------------------------------------------------ flow
+
+    def managed_dispatch(self):
+        now = 1_700_000_000
+        state = self.store.get().state
+        lease = LeaseStore(self.base / 'example-leases.sqlite', clock=lambda: now, pin_authority=True)
+        lease.initialize(1, 0)
+        controller = AdmissionController(lease, clock=lambda: now)
+        binding = dict(binding_id='example-binding', provider='example-provider',
+                       account_id='example-account', host_id='example-host',
+                       pool_id='example-pool', harness='example-harness')
+        packet = dict(current=binding['binding_id'], candidates=[binding], pool_witnesses=[],
+                      observations=[dict(binding, auth='valid', capacity='available',
+                                          observed_at=now, valid_until=now + 30, reset_at=None)],
+                      slots={binding['binding_id']: 'example-private-slot'},
+                      policy_revision=1, stop_generation=0)
+        attempt = state['attempt']['attempt_id']
+        self.assertTrue(controller.reserve(attempt, state['job_id'], packet).reservation.ok)
+        return lease, controller, packet, attempt
+
+    def test_managed_authority_pin_preserves_legacy_path_resolution(self):
+        first = self.base / 'authority-a.sqlite'
+        second = self.base / 'authority-b.sqlite'
+        LeaseStore(first).initialize(1, 0)
+        LeaseStore(second).initialize(2, 0)
+        alias = self.base / 'authority-alias'
+        alias.symlink_to(first)
+        legacy = LeaseStore(alias)
+        managed = LeaseStore(alias, pin_authority=True)
+        alias.unlink()
+        alias.symlink_to(second)
+        self.assertEqual(legacy.get_metadata().policy_revision, 2)
+        self.assertEqual(managed.get_metadata().policy_revision, 1)
+
+    def test_managed_dispatch_binds_replays_to_packet_and_authority(self):
+        lease, controller, packet, attempt = self.managed_dispatch()
+        first = self.dispatch(admission=controller, admission_packet=packet)
+        self.assertEqual(first.exit, 0)
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+        self.assertEqual(self.dispatch(admission=controller, admission_packet=packet), first)
+        self.assertEqual(self.dispatcher.recover(self.options['operation_id']), first)
+        changed = {**packet, 'slots': {'example-binding': 'other-slot'}}
+        another = AdmissionController(LeaseStore(self.base / 'other-lease.sqlite', pin_authority=True))
+        for values in (
+            {},
+            dict(admission=controller, admission_packet=changed),
+            dict(admission=another, admission_packet=packet),
+        ):
+            with self.subTest(keys=values.keys()), self.assertRaises(adapter.Hold) as held:
+                self.dispatch(**values)
+            self.assertEqual(held.exception.code, 'conflicting_operation')
+        journal = (self.controller / 'ops' / self.options['operation_id'] / 'journal.jsonl').read_text()
+        self.assertNotIn('example-private-slot', journal)
+        self.assertNotIn('example-leases.sqlite', journal)
+        self.assertEqual(self.marker.read_bytes(), b'one\n')
+
+    def test_managed_dispatch_invalid_pair_has_no_effect(self):
+        _, controller, packet, _ = self.managed_dispatch()
+        for values in (
+            dict(admission=controller), dict(admission_packet=packet),
+            dict(admission=object(), admission_packet=packet),
+            dict(admission=AdmissionController(LeaseStore(self.base / 'unpinned.sqlite')),
+                 admission_packet=packet),
+            dict(admission=controller, admission_packet={'unexpected': True}),
+        ):
+            with self.subTest(keys=values.keys()), self.assertRaises(adapter.Hold) as held:
+                self.dispatch(**values)
+            self.assertEqual(held.exception.detail, {'field': 'admission'})
+        self.assertFalse(self.marker.exists())
+        self.assertFalse((self.controller / 'ops' / self.options['operation_id']).exists())
+
+    def test_managed_dispatch_uses_snapshot_despite_mutation_in_gate(self):
+        _, controller, packet, _ = self.managed_dispatch()
+
+        def authorize(plan, state):
+            packet['slots']['example-binding'] = 'changed-after-snapshot'
+            return True
+
+        result = self.dispatch(admission=controller, admission_packet=packet, authorize=authorize)
+        self.assertEqual(result.exit, 0)
+        self.assertEqual(self.marker.read_bytes(), b'one\n')
+
+    def test_one_dispatch_attests_identity_and_never_accepts(self):
+        outcome = self.dispatch()
+        self.assertEqual(outcome.exit, 0)
+        self.assertEqual(self.marker.read_bytes(), b'one\n')
+        self.assertEqual((self.base / 'stdin-echo').read_bytes(),
+                         b'invented review input')
+        self.assertIn(b'"native_session_identity":"UNVERIFIED"',
+                      (self.dispatcher.broker.storage.root
+                       / 'broker.json').read_bytes())
+        result = self.dispatcher.dispatch(self.store, **self.options)
+        self.assertEqual(result.result_status, 'ok')
+        self.assertEqual(result.attested, self.options['requested'])
+        self.assertEqual(result.task_acceptance, 'PENDING')
+        self.assertTrue(result.review_ready)
+        self.assertEqual(self.store.get().state['state'], 'invocation-started')
+        replay = self.dispatcher.recover(self.options['operation_id'])
+        self.assertEqual(asdict(replay), asdict(result))
+        self.assertEqual(self.marker.read_bytes(), b'one\n')
+
+    def test_waiter_retries_same_exit_receipt_after_transient_store_busy(self):
+        changes = []
+        change = self.store.change
+
+        def congested(action, **request):
+            if action == 'record_exit':
+                changes.append(request)
+                if len(changes) == 1:
+                    raise jobs.Hold('store_busy')
+            return change(action, **request)
+
+        with mock.patch.object(self.store, 'change', side_effect=congested):
+            outcome = self.dispatch()
+        self.assertEqual(outcome.exit, 0)
+        self.assertEqual(len(changes), 2)
+        self.assertEqual(changes[0], changes[1])
+        self.assertEqual(self.marker.read_bytes(), b'one\n')
+        attempt = self.store.get().state['attempt']
+        self.assertEqual(attempt['reaped_exit'], changes[0]['data'])
+
+    def test_duplicate_call_after_lost_ack_replays_exactly_one_child(self):
+        first = self.dispatch()
+        second = self.dispatch()
+        self.assertEqual(asdict(second), asdict(first))
+        rows = adapter.Journal(self.controller / 'ops'
+                               / self.options['operation_id']
+                               / 'journal.jsonl').read()
+        self.assertEqual([row['event'] for row in rows][-1], 'replay')
+        self.assertEqual(self.marker.read_bytes(), b'one\n')
+        with self.assertRaises(adapter.Hold):
+            self.dispatcher.dispatch(self.store, **dict(
+                self.options, operation_id=uid()))
+
+    def test_competing_controllers_produce_one_launch_identity(self):
+        context = multiprocessing.get_context('fork')
+        barrier, output = context.Barrier(2), context.Queue()
+
+        def contender(options, store, dispatcher):
+            barrier.wait()
+            try:
+                outcome = dispatcher.dispatch(store, **options)
+                output.put('launched')
+            except adapter.Hold as held:
+                output.put(held.code)
+
+        workers = [context.Process(target=contender,
+                                   args=(self.options, self.store, self.dispatcher))
+                   for _ in range(2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(10)
+            self.assertEqual(worker.exitcode, 0)
+        self.assertEqual(sorted(output.get(timeout=2) for _ in workers),
+                         ['dispatch_in_progress', 'launched'])
+        self.assertEqual(self.marker.read_bytes(), b'one\n')
+        rows = adapter.Journal(self.controller / 'ops'
+                               / self.options['operation_id']
+                               / 'journal.jsonl').read()
+        self.assertEqual(sum(row['event'] == 'child_started' for row in rows), 1)
+
+    def test_policy_hold_or_drift_never_opens_or_spawns(self):
+        with self.assertRaises(adapter.Hold) as held:
+            self.dispatcher.dispatch(self.store, **dict(
+                self.options, operation_id=uid()),
+                gate_timeout='slow')
+        self.assertEqual(held.exception.code, 'invalid_dispatch_input')
+        foreign = adapter.Dispatcher(self.controller,
+            broker=self.dispatcher.broker,
+            policy_refs=dict(state_dir=str(self.policy_state),
+                             live_yaml=str(self.live), host_ref='guessed-host'),
+            gate=self.dispatcher.gate)
+        operation = uid()
+        with self.assertRaises(adapter.Hold) as held:
+            foreign.dispatch(self.store, **dict(self.options,
+                                                operation_id=operation))
+        self.assertEqual(held.exception.code, 'precondition_policy_held')
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.store.get().state['state'], 'staged')
+        self.assertFalse((self.controller / 'ops' / operation
+                          / 'journal.jsonl').exists())
+        cfg = policy_fixture()
+        cfg['identity'].update(revision=2, parent_hash=sc.content_hash(cfg),
+                               change_id=uid())
+        cfg['catalog']['bindings']['b1']['model'] = 'invented-new-model'
+        self.activate(cfg)
+        with self.assertRaises(adapter.Hold) as held:
+            self.dispatcher.dispatch(self.store, **dict(
+                self.options, operation_id=uid()))
+        self.assertEqual(held.exception.code, 'precondition_policy_held')
+        self.assertFalse(self.marker.exists())
+
+    def test_failed_entry_gate_or_verifier_holds_before_any_child(self):
+        for body in ['import sys\nsys.exit(1)\n',
+                     'import sys\nsys.stdout.write("not json")\n',
+                     'import sys\nsys.stdout.write(\'{"status":"ok",'
+                     '"harness":"other","namespace":"-example",'
+                     '"conflicts":0,"missing_objects":0}\')\n']:
+            self.set_gate(body)
+            with self.subTest(gate=body[:20]):
+                with self.assertRaises(adapter.Hold) as held:
+                    self.dispatch()
+                self.assertEqual(held.exception.code,
+                                 'launch_reconciliation_required')
+                self.assertFalse(self.marker.exists())
+                self.assertEqual(self.store.get().state['state'], 'staged')
+            rows = adapter.Journal(self.controller / 'ops'
+                                   / self.options['operation_id']
+                                   / 'journal.jsonl').read()
+            self.assertTrue(any(row.get('code') == 'entry_gate_held'
+                                for row in rows), rows)
+        self.prepare_gate_restored()
+        with self.assertRaises(adapter.Hold) as held:
+            self.dispatch(authorize=lambda plan, state: False)
+        self.assertEqual(held.exception.code, 'launch_reconciliation_required')
+        self.assertFalse(self.marker.exists())
+
+    def prepare_gate_restored(self):
+        self.gate.write_text('import sys\n'
+            'sys.stdout.write(\'{"status":"ok","harness":"example",'
+            '"namespace":"-example","conflicts":0,"missing_objects":0}\')\n')
+        self.gate.chmod(0o600)
+        self.dispatcher.gate = entry.Gate('example', '-example', str(self.gate),
+            hashlib.sha256(self.gate.read_bytes()).hexdigest())
+
+    def test_crash_boundaries_ambiguously_never_spawn_twice(self):
+        context = multiprocessing.get_context('fork')
+
+        def crash_dispatch(options, store, dispatcher, phase):
+            def crash(at):
+                if at == phase:
+                    os._exit(23)
+            dispatcher.broker._checkpoint = crash
+            try:
+                outcome = dispatcher.dispatch(store, **options)
+            except adapter.Hold:
+                pass
+
+        for phase in ('before_intent', 'after_authorize', 'after_release'):
+            with self.subTest(phase=phase):
+                fresh = self.prepare()
+                worker = context.Process(target=crash_dispatch,
+                    args=(fresh, self.store, self.dispatcher, phase))
+                worker.start()
+                worker.join(6)
+                self.assertEqual(worker.exitcode, 23, phase)
+                if phase == 'after_release':
+                    deadline = time.monotonic() + 3
+                    while not self.marker.exists() and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    self.assertEqual(self.marker.read_bytes(), b'one\n', phase)
+                else:
+                    time.sleep(.08)
+                    self.assertFalse(self.marker.exists(), phase)
+                with self.assertRaises(adapter.Hold) as held:
+                    self.dispatcher.dispatch(self.store, **fresh)
+                self.assertEqual(held.exception.code, 'launch_effect_unresolved')
+                if phase == 'after_release':
+                    self.assertEqual(self.marker.read_bytes(), b'one\n')
+                else:
+                    self.assertFalse(self.marker.exists())
+                with self.assertRaises(adapter.Hold):
+                    self.dispatcher.recover(fresh['operation_id'])
+
+    # ------------------------------------------------------------ evaluation
+
+    def test_missing_or_mismatched_readback_is_unknown_and_not_accepted(self):
+        mismatch = self.prepare(readback=json.dumps(dict(
+            model='invented-wrong-model', effort='high')).encode())
+        outcome = self.dispatcher.dispatch(self.store, **mismatch)
+        result = self.dispatcher.dispatch(self.store, **mismatch)
+        self.assertEqual(result.result_status, 'not_accepted')
+        self.assertEqual(asdict(result), asdict(outcome))
+        self.assertIn('attested_model_mismatch', result.reasons)
+        self.assertIn('execution_identity_unattested', result.reasons)
+        self.assertEqual(result.attested['provider'], 'UNKNOWN')
+        self.assertEqual(result.attested['model'], 'invented-wrong-model')
+        silent = self.prepare(readback=b'')
+        silent_outcome = self.dispatcher.dispatch(self.store, **silent)
+        replayed = self.dispatcher.dispatch(self.store, **silent)
+        self.assertEqual(replayed.result_status, 'not_accepted')
+        self.assertEqual(replayed.attested, dict.fromkeys(
+            ('model', 'provider', 'effort'), 'UNKNOWN'))
+        self.assertIn('execution_identity_unattested', replayed.reasons)
+        self.assertIn('requested_effort_unattested', replayed.reasons)
+
+    def test_unattested_effort_is_a_reason_and_never_ok(self):
+        partial = self.prepare(readback=json.dumps(dict(
+            model='example-model-1', provider='example-provider')).encode())
+        outcome = self.dispatcher.dispatch(self.store, **partial)
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertEqual(outcome.attested['effort'], 'UNKNOWN')
+        self.assertIn('requested_effort_unattested', outcome.reasons)
+        self.assertNotIn('requested_effort_unattested', outcome.warnings)
+        replay = self.dispatcher.dispatch(self.store, **partial)
+        self.assertEqual(asdict(replay), asdict(outcome))
+
+    def test_nonzero_and_killed_children_are_not_accepted(self):
+        script = ('import sys\n'
+                  'sys.stdout.write(\'{"model":"example-model-1",'
+                  '"provider":"example-provider","effort":"high"}\')\n'
+                  'raise SystemExit(3)\n')
+        command = [sys.executable, '-I', '-c', script]
+        outcome = self.dispatcher.dispatch(self.store, **dict(
+            self.options, command=command))
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertIn('child_exit_3', outcome.reasons)
+        self.assertEqual(outcome.attested, self.options['requested'])
+        replay = self.dispatcher.dispatch(self.store, **dict(
+            self.options, command=command))
+        self.assertEqual(asdict(replay), asdict(outcome))
+        sleeper = ('import sys,time\n'
+                   'sys.stdout.write(\'{"model":"example-model-1",'
+                   '"provider":"example-provider","effort":"high"}\')\n'
+                   'time.sleep(30)\n')
+        slow = self.prepare()
+        slow['wait_timeout'] = 1
+        slow['command'] = [sys.executable, '-I', '-c', sleeper]
+        outcome = self.dispatcher.dispatch(self.store, **slow)
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertIn('supervision_timeout', outcome.reasons)
+        self.assertTrue(any(name.startswith('child_signal_')
+                            for name in outcome.reasons))
+
+    def test_stop_wins_before_authorization_yields_reaped_blocked_child(self):
+        def stop_wins(phase):
+            if phase == 'before_authorize':
+                self.stop()
+        self.dispatcher.broker._checkpoint = stop_wins
+        outcome = self.dispatch()
+        self.assertIsInstance(outcome, adapter.Outcome)
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertIn('child_exit_125', outcome.reasons)
+        self.assertFalse(self.marker.exists())
+        self.assertTrue(self.store.get().state['stopped'])
+        replay = self.dispatcher.recover(self.options['operation_id'])
+        self.assertEqual(asdict(replay), asdict(outcome))
+
+    def test_authorization_then_stop_keeps_one_child_and_records_unresolved(self):
+        def stop_late(phase):
+            if phase == 'after_authorize':
+                self.stop()
+        self.dispatcher.broker._checkpoint = stop_late
+        outcome = self.dispatch()
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertTrue(any(name.startswith(
+            'submission_authorization_unresolved') for name in outcome.reasons))
+        self.assertEqual(self.marker.read_bytes(), b'one\n')
+        state = self.store.get().state
+        self.assertTrue(state['stopped'])
+        self.assertTrue(state['unresolved'])
+        replay = self.dispatcher.dispatch(self.store, **self.options)
+        self.assertEqual(asdict(replay), asdict(outcome))
+        self.assertEqual(self.marker.read_bytes(), b'one\n')
+
+    def test_requested_environment_never_reaches_durable_records(self):
+        self.options['environment'] = dict(PATH='/usr/bin:/bin',
+                                           EXAMPLE_EPHEMERAL='invented-secret')
+        outcome = self.dispatch()
+        op_dir = self.controller / 'ops' / self.options['operation_id']
+        root = self.dispatcher.broker.storage.root
+        for path in [op_dir / 'journal.jsonl', root / 'intent.json',
+                     root / 'broker.json']:
+            self.assertNotIn(b'invented-secret', path.read_bytes())
+    # -------------------------------------------------------------- recovery
+
+    def synthetic_op(self, child, operation=None):
+        operation = operation or uid()
+        op_dir = self.controller / 'ops' / operation
+        op_dir.mkdir(mode=0o700)
+        journal = adapter.Journal(op_dir / 'journal.jsonl')
+        journal.append('opened', fingerprint='invented-fingerprint',
+                       requested=dict(model='example-model-1',
+                                      provider='example-provider',
+                                      effort='high'),
+                       operation_ids=dict(intent=uid(), authorize=uid(),
+                                          start=uid()),
+                       selection=dict(editor_identity='b1'),
+                       gate=dict(harness='example', namespace='-example',
+                                 source_sha256='2' * 64))
+        journal.append('child_started', child=child,
+                       invocation_digest='3' * 64,
+                       job_state='4' * 64,
+                       broker_evidence=str(self.base / 'invocation'),
+                       gate_runs=[])
+        return operation
+
+    def identity(self, pid, operation, **changes):
+        info = adapter._proc_stat(pid) or (None, None, None)
+        values = dict(pid=pid, state=info[0], pgid=info[1], starttime=info[2],
+                      boot_id=adapter._boot_id(), operation_id=operation,
+                      reaped_by=None)
+        values.update(changes)
+        return values
+
+    def assert_nonchild_hold_recorded(self, operation):
+        """The hold is durable: a recovery_hold row, and no outcome exists."""
+        rows = adapter.Journal(self.controller / 'ops' / operation
+                               / 'journal.jsonl').read()
+        events = [row['event'] for row in rows]
+        self.assertNotIn('outcome', events)
+        self.assertNotIn('child_exited', events)
+        held = [row for row in rows if row['event'] == 'held']
+        self.assertTrue(held)
+        self.assertEqual(held[-1]['code'], 'recovery_hold')
+        self.assertEqual(held[-1]['reason'], 'nonchild_group_lifetime_unprovable')
+
+    def test_recover_refuses_unknown_identity_and_reuse(self):
+        own = self.identity(os.getpid(), 'unused')
+        for child, expected in [
+                (self.identity(os.getpid(), 'unused', starttime='999'),
+                 'recorded_child_pid_reused'),
+                (self.identity(os.getpid(), 'unused',
+                               boot_id='invented-other-boot'),
+                 'recorded_child_boot_mismatch_pid_present'),
+                (self.identity(os.getpid(), 'unused',
+                               pgid=os.getpgid(0) + 7777),
+                 'recorded_child_group_mismatch')]:
+            operation = self.synthetic_op(child)
+            with self.subTest(expected=expected):
+                with self.assertRaises(adapter.Hold) as held:
+                    self.dispatcher.recover(operation)
+                self.assertEqual(held.exception.code, expected)
+                self.assertFalse(self.marker.exists())
+        gone = self.identity(2147483647, 'unused',
+                             boot_id='invented-other-boot')
+        outcome = self.dispatcher.recover(self.synthetic_op(gone))
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertIn('controller_lost_exit_unobserved', outcome.reasons)
+        self.assertIn('boot_changed', outcome.reasons)
+        self.assertIsNone(outcome.exit)
+        self.assertFalse(outcome.review_ready)
+        self.assertFalse(self.marker.exists())
+
+    def test_replay_uses_journaled_child_exited_after_crash(self):
+        context = multiprocessing.get_context('fork')
+
+        def crash_before_outcome(options, store, dispatcher):
+            original = adapter.Journal.append
+
+            def patched(target, event, **data):
+                if event == 'outcome':
+                    os._exit(23)
+                return original(target, event, **data)
+            adapter.Journal.append = patched
+            try:
+                dispatcher.dispatch(store, **options)
+            finally:
+                adapter.Journal.append = original
+
+        worker = context.Process(target=crash_before_outcome,
+                                 args=(self.options, self.store,
+                                       self.dispatcher))
+        worker.start()
+        worker.join(10)
+        self.assertEqual(worker.exitcode, 23)
+        self.assertEqual(self.marker.read_bytes(), b'one\n')
+        rows = adapter.Journal(self.controller / 'ops'
+                               / self.options['operation_id']
+                               / 'journal.jsonl').read()
+        events = [row['event'] for row in rows]
+        self.assertEqual(events[-1], 'child_exited')
+        self.assertNotIn('outcome', events)
+        self.assertEqual(events.count('child_started'), 1)
+        receipt = self.store.get().state['attempt']['reaped_exit']
+        self.assertEqual(receipt['dispatch_operation_id'], self.options['operation_id'])
+        self.assertEqual(receipt['child_exit_sha256'], jobs.digest(rows[-1]))
+        self.assertEqual(receipt['exit_code'], 0)
+        outcome = self.dispatcher.recover(self.options['operation_id'])
+        self.assertEqual(outcome.exit, 0)
+        self.assertEqual(outcome.result_status, 'ok')
+        self.assertNotIn('controller_lost_exit_unobserved', outcome.reasons)
+        self.assertNotIn('exit_unobserved', outcome.reasons)
+        self.assertTrue(outcome.review_ready)
+        replay = self.dispatcher.recover(self.options['operation_id'])
+        self.assertEqual(asdict(replay), asdict(outcome))
+
+    def test_recover_holds_surviving_members_after_leader_gone_without_signal(self):
+        # With the recorded leader gone, members that merely carry the pgid
+        # are not proof of the recorded group's lifetime, so recovery holds
+        # and signals nothing. The test then removes its own owned group.
+        spawner = subprocess.Popen(
+            [sys.executable, '-I', '-c',
+             'import subprocess, sys, time\n'
+             'subprocess.Popen([sys.executable, "-I", "-c", '
+             '"import time;time.sleep(30)"])\n'
+             'time.sleep(2)\n'],
+            start_new_session=True)
+        time.sleep(.5)
+        operation = uid()
+        identity = self.identity(spawner.pid, operation)
+        pgid = identity['pgid']
+        spawner.wait()
+        self.assertIsNone(adapter._proc_stat(spawner.pid))
+        self.assertTrue(adapter._group_running(pgid))
+        self.synthetic_op(identity, operation=operation)
+        with mock.patch.object(adapter.os, 'killpg') as kill, \
+                mock.patch.object(adapter.os, 'kill') as plain_kill:
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher.recover(operation, wait_timeout=1)
+        self.assertFalse(kill.called)
+        self.assertFalse(plain_kill.called)
+        self.assertEqual(held.exception.code, 'recovery_hold')
+        self.assertEqual(held.exception.detail.get('reason'),
+                         'nonchild_group_lifetime_unprovable')
+        self.assertFalse(held.exception.detail.get('leader_present'))
+        self.assert_nonchild_hold_recorded(operation)
+        self.assertTrue(adapter._group_running(pgid))
+        os.killpg(pgid, signal.SIGKILL)
+        deadline = time.monotonic() + 5
+        while adapter._group_running(pgid) and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertFalse(adapter._group_running(pgid))
+
+    def test_recover_leader_gone_and_group_empty_converges_without_signal(self):
+        spawner = subprocess.Popen([sys.executable, '-I', '-c', 'pass'],
+                                   start_new_session=True)
+        spawner.wait()
+        operation = uid()
+        identity = dict(pid=spawner.pid, state='gone', pgid=spawner.pid,
+                        starttime='1', boot_id=adapter._boot_id(),
+                        operation_id=operation, reaped_by=None)
+        self.synthetic_op(identity, operation=operation)
+        with mock.patch.object(adapter.os, 'killpg') as kill:
+            outcome = self.dispatcher.recover(operation, wait_timeout=1)
+        self.assertFalse(kill.called)
+        self.assertIn('controller_lost_exit_unobserved', outcome.reasons)
+        self.assertNotIn('recovered_killed_after_controller_loss', outcome.reasons)
+        self.assertFalse(outcome.review_ready)
+        self.assertIsNone(outcome.exit)
+
+    def test_recover_holds_when_group_leader_slot_is_not_the_recorded_child(self):
+        sleeper = subprocess.Popen([sys.executable, '-I', '-c',
+                                    'import time;time.sleep(30)'],
+                                   start_new_session=True)
+        self.addCleanup(reap, sleeper)
+        gone = self.identity(2147483647, 'unused', pgid=sleeper.pid)
+        operation = self.synthetic_op(gone)
+        with mock.patch.object(adapter.os, 'killpg') as kill:
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher.recover(operation, wait_timeout=.05)
+        self.assertEqual(held.exception.code, 'recovery_hold')
+        self.assertFalse(held.exception.detail.get('leader_present'))
+        self.assertFalse(kill.called)
+        self.assertTrue(adapter._group_running(sleeper.pid))
+        self.assert_nonchild_hold_recorded(operation)
+
+    def test_supervise_refuses_mismatched_leader_and_never_signals_group(self):
+        sleeper = subprocess.Popen([sys.executable, '-I', '-c',
+                                    'import time;time.sleep(30)'],
+                                   start_new_session=True)
+        self.addCleanup(reap, sleeper)
+        operation = uid()
+        journal = adapter.Journal(self.controller / 'ops' / operation
+                                  / 'journal.jsonl')
+        forged = self.identity(sleeper.pid, operation, starttime='999')
+        with self.assertRaises(adapter.Hold) as held:
+            self.dispatcher._supervise(journal, None, forged, sleeper,
+                                       str(self.base / 'invocation'), (), 1)
+        self.assertEqual(held.exception.code, 'recorded_child_pid_reused')
+        time.sleep(.2)
+        self.assertTrue(adapter._group_running(sleeper.pid))
+
+    def test_group_members_are_drained_while_leader_identity_is_pinned(self):
+        spawner = ('import subprocess, sys\n'
+                   'sys.stdout.write(\'{"model":"example-model-1",'
+                   '"provider":"example-provider","effort":"high"}\')\n'
+                   'subprocess.Popen([sys.executable, "-I", "-c", '
+                   '"import time;time.sleep(30)"])\n')
+        command = [sys.executable, '-I', '-c', spawner]
+        outcome = self.dispatcher.dispatch(self.store, **dict(
+            self.options, command=command))
+        self.assertEqual(outcome.exit, 0)
+        self.assertEqual(outcome.result_status, 'ok')
+        deadline = time.monotonic() + 5
+        while adapter._group_running(outcome.child['pgid']) \
+                and time.monotonic() < deadline:
+            time.sleep(.02)
+        self.assertFalse(adapter._group_running(outcome.child['pgid']))
+
+    def test_recover_live_nonchild_group_holds_with_zero_numeric_signals(self):
+        # The recorded leader is alive, but the controller that spawned it is
+        # gone. An open pidfd does not reserve the numeric pid or group for a
+        # non-child, so recovery observes and holds; it never signals.
+        sleeper = subprocess.Popen([sys.executable, '-I', '-c',
+                                    'import time;time.sleep(30)'],
+                                   start_new_session=True)
+        self.addCleanup(reap, sleeper)
+        operation = uid()
+        operation = self.synthetic_op(self.identity(sleeper.pid, operation),
+                                      operation=operation)
+        with mock.patch.object(adapter.os, 'killpg') as kill, \
+                mock.patch.object(adapter.os, 'kill') as plain_kill:
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher.recover(operation, wait_timeout=.2)
+        self.assertFalse(kill.called)
+        self.assertFalse(plain_kill.called)
+        self.assertEqual(held.exception.code, 'recovery_hold')
+        self.assertEqual(held.exception.detail.get('reason'),
+                         'nonchild_group_lifetime_unprovable')
+        self.assertTrue(held.exception.detail.get('leader_present'))
+        self.assertIsNone(sleeper.poll())
+        self.assert_nonchild_hold_recorded(operation)
+        self.assertFalse(self.marker.exists())
+
+    def test_nonchild_group_that_empties_on_its_own_converges_without_signal(self):
+        # Observation without signals: a group that ends by itself within the
+        # bound converges, with the exit still unobserved and not review-ready.
+        sleeper = subprocess.Popen([sys.executable, '-I', '-c',
+                                    'import time;time.sleep(.5)'],
+                                   start_new_session=True)
+        self.addCleanup(reap, sleeper)
+        operation = self.synthetic_op(self.identity(sleeper.pid, uid()))
+        with mock.patch.object(adapter.os, 'killpg') as kill, \
+                mock.patch.object(adapter.os, 'kill') as plain_kill:
+            outcome = self.dispatcher.recover(operation, wait_timeout=10)
+        self.assertFalse(kill.called)
+        self.assertFalse(plain_kill.called)
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertIn('controller_lost_exit_unobserved', outcome.reasons)
+        self.assertFalse(outcome.review_ready)
+        self.assertIsNone(outcome.exit)
+        self.assertFalse(self.marker.exists())
+
+    def test_recover_holds_ambiguous_launch_without_child_record(self):
+        fresh = self.prepare()
+        context = multiprocessing.get_context('fork')
+
+        def crash(options, store, dispatcher):
+            def crash_point(at):
+                if at == 'before_intent':
+                    os._exit(23)
+            dispatcher.broker._checkpoint = crash_point
+            try:
+                dispatcher.dispatch(store, **options)
+            except adapter.Hold:
+                pass
+
+        worker = context.Process(target=crash,
+                                 args=(fresh, self.store, self.dispatcher))
+        worker.start()
+        worker.join(6)
+        self.assertEqual(worker.exitcode, 23)
+        with self.assertRaises(adapter.Hold) as held:
+            self.dispatcher.recover(fresh['operation_id'])
+        self.assertEqual(held.exception.code, 'launch_effect_unresolved')
+        self.assertFalse(self.marker.exists())
+
+
+    def test_recover_replays_broker_reaped_exit_without_child_started(self):
+        context = multiprocessing.get_context('fork')
+
+        def crash_after_blocked_exit(options, store, dispatcher):
+            def stop_wins(phase):
+                if phase == 'before_authorize':
+                    self.stop()
+            dispatcher.broker._checkpoint = stop_wins
+            original = adapter.Journal.append
+
+            def patched(target, event, **data):
+                if event == 'outcome':
+                    os._exit(23)
+                return original(target, event, **data)
+            adapter.Journal.append = patched
+            dispatcher.dispatch(store, **options)
+
+        worker = context.Process(target=crash_after_blocked_exit,
+                                 args=(self.options, self.store, self.dispatcher))
+        worker.start()
+        worker.join(10)
+        self.assertEqual(worker.exitcode, 23)
+        journal = adapter.Journal(self.controller / 'ops'
+                                  / self.options['operation_id'] / 'journal.jsonl')
+        events = [row['event'] for row in journal.read()]
+        self.assertIn('child_exited', events)
+        self.assertNotIn('child_started', events)
+        self.assertNotIn('outcome', events)
+        self.assertFalse(self.marker.exists())
+        outcome = self.dispatcher.recover(self.options['operation_id'])
+        self.assertEqual(outcome.exit, 125)
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertTrue(outcome.review_ready)
+        self.assertEqual(outcome.task_acceptance, 'PENDING')
+        self.assertIn('child_exit_125', outcome.reasons)
+        self.assertTrue(any(name.startswith('submission_authorization_unresolved:')
+                            for name in outcome.reasons))
+        replay = self.dispatcher.dispatch(self.store, **self.options)
+        self.assertEqual(asdict(replay), asdict(outcome))
+        self.assertFalse(self.marker.exists())
+
+    def test_recover_never_signals_numeric_group_without_recorded_origin(self):
+        # Mocked: an unrelated replacement group whose leader is absent.
+        identity = dict(pid=2147483647, state='gone', pgid=424242, starttime='7',
+                        boot_id=adapter._boot_id(), operation_id=uid(),
+                        reaped_by=None)
+        operation = self.synthetic_op(identity)
+        with mock.patch.object(adapter, '_group_running', return_value=True), \
+                mock.patch.object(adapter.os, 'killpg') as kill, \
+                mock.patch.object(adapter.os, 'kill') as plain_kill:
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher.recover(operation, wait_timeout=.01)
+        self.assertEqual(held.exception.detail.get('reason'),
+                         'nonchild_group_lifetime_unprovable')
+        self.assertFalse(kill.called)
+        self.assertFalse(plain_kill.called)
+        self.assertFalse(self.marker.exists())
+
+    def test_recover_reaped_and_reused_nonchild_group_holds_without_signal(self):
+        # Mocked reuse: after the first read the recorded leader's number
+        # reports a different start time, and its group number is occupied by
+        # a replacement group. Recovery must hold and signal nothing.
+        sleeper = subprocess.Popen([sys.executable, '-I', '-c',
+                                    'import time;time.sleep(30)'],
+                                   start_new_session=True)
+        self.addCleanup(reap, sleeper)
+        operation = uid()
+        self.synthetic_op(self.identity(sleeper.pid, operation), operation=operation)
+        real = adapter._proc_stat
+        calls = {'n': 0}
+
+        def reused_stat(pid):
+            calls['n'] += 1
+            info = real(pid)
+            if pid != sleeper.pid or info is None or calls['n'] == 1:
+                return info
+            return (info[0], info[1], '999')
+
+        with mock.patch.object(adapter, '_proc_stat', side_effect=reused_stat), \
+                mock.patch.object(adapter, '_group_running', return_value=True), \
+                mock.patch.object(adapter.os, 'killpg') as kill, \
+                mock.patch.object(adapter.os, 'kill') as plain_kill:
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher.recover(operation, wait_timeout=.2)
+        self.assertFalse(kill.called)
+        self.assertFalse(plain_kill.called)
+        self.assertEqual(held.exception.code, 'recovery_hold')
+        self.assert_nonchild_hold_recorded(operation)
+
+    def test_leader_exit_without_group_convergence_is_never_success(self):
+        # Leader-only evidence is not descendant convergence: when the group
+        # cannot be observed empty after the drain, the child is not reaped
+        # into an outcome and no ok result is produced.
+        script = ('import sys\n'
+                  'sys.stdout.write(\'{"model":"example-model-1",'
+                  '"provider":"example-provider","effort":"high"}\')\n'
+                  'sys.stdout.flush()\n')
+        command = [sys.executable, '-I', '-c', script]
+        with warnings.catch_warnings():
+            # A held child is deliberately left unreaped, so its Popen is
+            # collected without wait(); that ResourceWarning is the intended
+            # state here, not a leak to fix.
+            warnings.simplefilter('ignore', ResourceWarning)
+            with mock.patch.object(adapter.Dispatcher, '_drain_group',
+                                   return_value='running'):
+                with self.assertRaises(adapter.Hold) as held:
+                    self.dispatcher.dispatch(self.store, **dict(
+                        self.options, command=command))
+            self.assertEqual(held.exception.code, 'child_identity_unverifiable')
+            self.assertEqual(held.exception.detail.get('cause'), 'unkillable')
+            del held
+            gc.collect()
+        events = [row['event'] for row in adapter.Journal(
+            self.controller / 'ops' / self.options['operation_id']
+            / 'journal.jsonl').read()]
+        self.assertNotIn('child_exited', events)
+        self.assertNotIn('outcome', events)
+
+    def test_own_child_timeout_drains_descendants_before_reap(self):
+        # Positive control, unchanged by the repair: the controller's own
+        # unreaped child is drained as a group (leader and a descendant)
+        # before it is reaped, and the timed-out outcome is journaled.
+        script = ('import subprocess, sys, time\n'
+                  'sys.stdout.write(\'{"model":"example-model-1",'
+                  '"provider":"example-provider","effort":"high"}\')\n'
+                  'sys.stdout.flush()\n'
+                  'subprocess.Popen([sys.executable, "-I", "-c",'
+                  ' "import time;time.sleep(60)"])\n'
+                  'time.sleep(60)\n')
+        command = [sys.executable, '-I', '-c', script]
+        outcome = self.dispatcher.dispatch(self.store, **dict(
+            self.options, command=command, wait_timeout=1))
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertIn('supervision_timeout', outcome.reasons)
+        self.assertTrue(any(name.startswith('child_signal_')
+                            for name in outcome.reasons))
+        self.assertTrue(outcome.review_ready)
+        self.assertFalse(adapter._group_running(outcome.child['pgid']))
+
+    def test_recover_unknown_group_visibility_holds_without_outcome(self):
+        sleeper = subprocess.Popen([sys.executable, '-I', '-c',
+                                    'import time;time.sleep(30)'],
+                                   start_new_session=True)
+        self.addCleanup(reap, sleeper)
+        operation = uid()
+        self.synthetic_op(self.identity(sleeper.pid, operation), operation=operation)
+        with mock.patch.object(adapter, '_group_running', return_value=None), \
+                mock.patch.object(adapter.os, 'killpg') as kill:
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher.recover(operation, wait_timeout=.01)
+        self.assertEqual(held.exception.detail.get('cause'), 'group_unreadable')
+        self.assertFalse(kill.called)
+        events = [row['event'] for row in adapter.Journal(
+            self.controller / 'ops' / operation / 'journal.jsonl').read()]
+        self.assertNotIn('outcome', events)
+        self.assertNotIn('child_exited', events)
+
+    def test_supervise_unreadable_leader_holds_without_outcome(self):
+        sleeper = subprocess.Popen([sys.executable, '-I', '-c',
+                                    'import time;time.sleep(30)'],
+                                   start_new_session=True)
+        self.addCleanup(reap, sleeper)
+        operation = uid()
+        journal = adapter.Journal(self.controller / 'ops' / operation
+                                  / 'journal.jsonl')
+        identity = self.identity(sleeper.pid, operation)
+        with mock.patch.object(adapter, '_proc_stat', return_value=None), \
+                mock.patch.object(adapter.os, 'killpg') as kill:
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher._supervise(journal, None, identity, sleeper,
+                                           str(self.base / 'invocation'), (), 1)
+        self.assertEqual(held.exception.detail.get('cause'), 'proc_unreadable')
+        self.assertFalse(kill.called)
+        self.assertEqual(journal.read(), [])
+        self.assertIsNone(sleeper.poll())
+
+    def test_supervise_group_unreadable_after_exit_holds_without_outcome(self):
+        child = subprocess.Popen([sys.executable, '-I', '-c', 'pass'],
+                                 start_new_session=True)
+        time.sleep(.5)
+        operation = uid()
+        journal = adapter.Journal(self.controller / 'ops' / operation
+                                  / 'journal.jsonl')
+        identity = self.identity(child.pid, operation)
+        with mock.patch.object(adapter, '_group_running', return_value=None), \
+                mock.patch.object(adapter.os, 'killpg') as kill:
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher._supervise(journal, None, identity, child,
+                                           str(self.base / 'invocation'), (), 1)
+        self.assertEqual(held.exception.detail.get('cause'), 'group_unreadable')
+        self.assertFalse(kill.called)
+        self.assertEqual(journal.read(), [])
+        child.wait()
+
+    # ------------------------------------------------ R3 non-blocking closures
+
+    def plan_for(self, operation):
+        """Frozen plan for a direct _supervise call: only requested identity."""
+        return adapter._Plan(operation, 0, '', 0, (), {}, '', '',
+                             dict(self.options['requested']), 'invented-fingerprint')
+
+    def test_dispatch_holds_before_launch_when_sigchld_is_ignored(self):
+        # Mocked disposition: under SIG_IGN the kernel reaps children itself,
+        # so no exit could be observed. Dispatch must refuse before any record
+        # or launch.
+        operation = uid()
+        with mock.patch.object(adapter.signal, 'getsignal',
+                               return_value=adapter.signal.SIG_IGN):
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher.dispatch(self.store, **dict(
+                    self.options, operation_id=operation))
+        self.assertEqual(held.exception.code, 'sigchld_ignored')
+        self.assertFalse(self.marker.exists())
+        self.assertFalse((self.controller / 'ops' / operation).exists())
+        self.assertEqual(self.store.get().state['state'], 'staged')
+
+    def test_supervise_refuses_exit_when_wait_ownership_is_lost(self):
+        child = subprocess.Popen([sys.executable, '-I', '-c', 'pass'],
+                                 start_new_session=True)
+        time.sleep(.5)
+        operation = uid()
+        (self.controller / 'ops' / operation).mkdir(mode=0o700)
+        journal = adapter.Journal(self.controller / 'ops' / operation
+                                  / 'journal.jsonl')
+        identity = self.identity(child.pid, operation)
+        with mock.patch.object(adapter.os, 'waitid',
+                               side_effect=ChildProcessError), \
+                mock.patch.object(adapter.os, 'killpg') as kill:
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher._supervise(journal, self.plan_for(operation),
+                                           identity, child,
+                                           str(self.base / 'invocation'), (), 1)
+        self.assertEqual(held.exception.code, 'wait_ownership_lost')
+        self.assertFalse(kill.called)
+        self.assertEqual(journal.read(), [])
+        child.wait()
+
+    def test_supervise_never_derives_an_exit_from_a_reap_it_did_not_perform(self):
+        # The non-consuming ownership probe sees the zombie; the reap that
+        # would consume it finds the child already gone. Popen.wait() would
+        # report 0 here, so no exit may be journaled.
+        child = subprocess.Popen([sys.executable, '-I', '-c', 'pass'],
+                                 start_new_session=True)
+        time.sleep(.5)
+        operation = uid()
+        (self.controller / 'ops' / operation).mkdir(mode=0o700)
+        journal = adapter.Journal(self.controller / 'ops' / operation
+                                  / 'journal.jsonl')
+        identity = self.identity(child.pid, operation)
+        real_waitid = adapter.os.waitid
+
+        def probe_then_lose(idtype, ident, options):
+            if options & adapter.os.WNOWAIT:
+                return real_waitid(idtype, ident, options)
+            raise ChildProcessError
+
+        with mock.patch.object(adapter.os, 'waitid',
+                               side_effect=probe_then_lose):
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher._supervise(journal, self.plan_for(operation),
+                                           identity, child,
+                                           str(self.base / 'invocation'), (), 1)
+        self.assertEqual(held.exception.code, 'wait_ownership_lost')
+        self.assertEqual(journal.read(), [])
+        child.wait()
+
+    def test_supervise_treats_state_x_as_unexited_never_as_an_exit(self):
+        # The real child is a zombie; only the reported state is forced to X.
+        # X is teardown in progress, so it must never be accepted as exited.
+        child = subprocess.Popen([sys.executable, '-I', '-c', 'pass'],
+                                 start_new_session=True)
+        time.sleep(.5)
+        operation = uid()
+        (self.controller / 'ops' / operation).mkdir(mode=0o700)
+        journal = adapter.Journal(self.controller / 'ops' / operation
+                                  / 'journal.jsonl')
+        identity = self.identity(child.pid, operation)
+        real = adapter._proc_stat
+
+        def as_dying(pid):
+            info = real(pid)
+            if pid == child.pid and info is not None:
+                return ('X',) + info[1:]
+            return info
+
+        with mock.patch.object(adapter, '_proc_stat', side_effect=as_dying):
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher._supervise(journal, self.plan_for(operation),
+                                           identity, child,
+                                           str(self.base / 'invocation'), (), .05)
+        self.assertEqual(held.exception.code, 'child_identity_unverifiable')
+        self.assertEqual(held.exception.detail.get('cause'), 'leader_not_exited')
+        self.assertEqual(journal.read(), [])
+        child.wait()
+
+    def test_group_visibility_read_failures_are_unknown_not_empty(self):
+        # Only a pid that vanished (ENOENT, ESRCH) is skipped. Any other read
+        # failure, PermissionError included, must read as unknown, not empty.
+        sleeper = subprocess.Popen([sys.executable, '-I', '-c',
+                                    'import time;time.sleep(30)'],
+                                   start_new_session=True)
+        self.addCleanup(reap, sleeper)
+        victim = '/proc/%d/stat' % sleeper.pid
+        real_read = Path.read_text
+
+        def failing(path, *args, **kwargs):
+            if str(path) == victim:
+                raise current['failure']
+            return real_read(path, *args, **kwargs)
+
+        current = {}
+        for failure, expected in [
+                (PermissionError(13, 'Permission denied'), None),
+                (FileNotFoundError(2, 'vanished'), False),
+                (ProcessLookupError(3, 'vanished'), False)]:
+            current['failure'] = failure
+            with self.subTest(failure=type(failure).__name__):
+                with mock.patch.object(Path, 'read_text', autospec=True,
+                                       side_effect=failing):
+                    self.assertIs(adapter._group_running(sleeper.pid), expected)
+
+
+if __name__ == '__main__':
+    unittest.main()

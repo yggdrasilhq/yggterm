@@ -25,6 +25,11 @@ LOG = Path.home() / ".yggterm/log/composer-tick.jsonl"
 
 sys.path.insert(0, str(KERNEL_DIR))
 import composer  # noqa: E402
+# Install-order dependency (review B-04): this import is UNCONDITIONAL —
+# composer_discovery.py must be installed BEFORE this wrapper goes live,
+# and rollback means restoring the PREVIOUS wrapper, not deleting the
+# sibling (see docs/composer-directory-discovery.md Adoption).
+import composer_discovery  # noqa: E402  — sibling adapter, this directory
 
 
 def enrolled_sources(sources):
@@ -42,12 +47,20 @@ def enrolled_sources(sources):
 
 def main():
     m = json.loads(MANIFEST.read_text())
+    bounds = m.get("bounds", {})
+    # Directory discovery adapter (observed-bug repair proposal): fulfill
+    # the manifest's directory enrollments as bounded fair cohorts of
+    # regular .jsonl files BEFORE the kernel sees the sources. The kernel
+    # keeps its strict regular-file census; it never sees a directory.
+    expanded, discovery = composer_discovery.expand_enrollments(
+        m.get("sources"), state_dir=str(STATE), bounds=bounds)
     rep = composer.tick(
-        enrolled_sources(m.get("sources")), state_dir=str(STATE),
-        max_bytes_per_source=m.get("bounds", {}).get("max_bytes_per_source", 262144),
-        claim_cap=m.get("bounds", {}).get("claim_cap", 5),
-        max_pages=m.get("bounds", {}).get("max_pages", 10),
-        max_outbox=m.get("bounds", {}).get("max_outbox", 200))
+        enrolled_sources(expanded), state_dir=str(STATE),
+        max_bytes_per_source=bounds.get("max_bytes_per_source", 262144),
+        claim_cap=bounds.get("claim_cap", 5),
+        max_pages=bounds.get("max_pages", 10),
+        max_outbox=bounds.get("max_outbox", 200))
+    rep["discovery"] = discovery
     rep["enrolled_by"] = "owner directive 2026-10-26"
     LOG.parent.mkdir(parents=True, exist_ok=True)
     with LOG.open("a") as f:
@@ -56,6 +69,13 @@ def main():
                       ("census_sources", "gaps", "pages_read", "observations",
                        "patterns", "proposals", "scanned_lineages",
                        "enrolled_lineages", "backlog_remaining")}))
+    d = discovery
+    print("  discovery: files_known={files_known_total} "
+          "enrolled={files_enrolled_total} newly={newly_discovered_total} "
+          "coverage={coverage}".format(**d))
+    for r in d.get("roots", [])[:4]:
+        print(f"  root[{r['kind']}] {r['status']}: known={r['files_known']} "
+              f"enrolled={r['files_enrolled']} sweep_done={r['walk_complete']}")
     for n in rep.get("notes", [])[:5]:
         print("  note:", n)
     # loop-closure trigger: if the outbox gained new proposals, the

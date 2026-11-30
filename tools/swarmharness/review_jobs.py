@@ -176,6 +176,20 @@ def _apply(s, request, generated):
                     raise Hold('invalid_transition')
                 s['attempt'].update(data)
                 s['state'] = target
+            elif action == 'record_exit':
+                _keys(data, 'dispatch_operation_id invocation_sha256 start_receipt_sha256 child_exit_sha256 exit_code')
+                _uuid(data['dispatch_operation_id'])
+                for field in ('invocation_sha256', 'start_receipt_sha256', 'child_exit_sha256'):
+                    _hash(data[field])
+                if type(data['exit_code']) is not int:
+                    raise Hold('invalid_exit_code')
+                if (s['state'] != 'invocation-started' or s['unresolved']
+                        or 'reaped_exit' in s['attempt']):
+                    raise Hold('invalid_transition')
+                if (data['invocation_sha256'] != s['attempt']['intent_sha256']
+                        or data['start_receipt_sha256'] != s['attempt']['receipt_sha256']):
+                    raise Hold('receipt_mismatch')
+                s['attempt']['reaped_exit'] = data
             elif action == 'suspend':
                 _keys(data, '')
                 s['unresolved'] = s['unresolved'] or s['state'] in (
@@ -359,10 +373,22 @@ class Store:
         with self._locked() as (db, _):
             return Receipt(self._read(db)[0])
 
+    @contextmanager
+    def guard_authorized_start(self, expected_state):
+        """Hold the job fence around the local barrier grant."""
+        with self._locked() as (db, _):
+            current = self._read(db)[0]
+            if (current != expected_state or current['state'] != 'submission-authorized'
+                    or current['stopped'] or current['unresolved']):
+                raise Hold('authorized_state_changed')
+            yield
+
     def change(self, action, *, operation_id, expected_revision, generation,
                token=None, data=None):
         """CAS mutation. data: claim/recover={lease_seconds}; stage={local_subject_digest};
-        intent={intent_sha256}; record_start={receipt_sha256}; others={}.
+        intent={intent_sha256}; record_start={receipt_sha256}; record_exit=
+        {dispatch_operation_id, invocation_sha256, start_receipt_sha256,
+        child_exit_sha256, exit_code}; others={}.
         Every attempt mutation needs its token, revision and stop generation.
         """
         with self._locked() as (db, _):

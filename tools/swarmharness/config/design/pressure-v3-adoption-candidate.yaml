@@ -1,5 +1,5 @@
 campaign_policies:
-  exploration-yggterm-mackvm:
+  exploration-campaign-a:
     allocation:
       budget_ref: b-exploration
       editor_review_reserve:
@@ -10,9 +10,9 @@ campaign_policies:
     authorization:
       scope:
         campaign_refs:
-        - yggterm
-        - mackvm
-      source_ref: owner-directive-2026-10-25
+        - campaign-a
+        - campaign-b
+      source_ref: policy-2026-10-25
       valid_until: null
     directions:
       max_active: 3
@@ -41,23 +41,29 @@ campaign_policies:
     - owner_stop
 catalog:
   accounts:
-    google-bundled:
-      credential_ref: keyring/agy-jio
+    anthropic-account-a:
+      credential_ref: keyring/placeholder-anthropic
       permitted_hosts:
-      - dev
-      - hostc
+      - host-a
+      - host-b
+      provider: anthropic
+    google-account-a:
+      credential_ref: keyring/placeholder-google
+      permitted_hosts:
+      - host-a
+      - host-b
       provider: google
-    openai-sol:
-      credential_ref: keyring/codex-primary
+    openai-account-a:
+      credential_ref: keyring/placeholder-openai
       permitted_hosts:
-      - dev
-      - hostc
+      - host-a
+      - host-b
       provider: openai
-    zai-primary:
-      credential_ref: keyring/zai-coding-plan
+    zai-account-a:
+      credential_ref: keyring/placeholder-zai
       permitted_hosts:
-      - dev
-      - hostc
+      - host-a
+      - host-b
       provider: zai
   bindings:
     autoclaw-chat:
@@ -65,11 +71,11 @@ catalog:
       - execution
       - dreamer
       harness: autoclaw
-      note: BUG-005 fixed 2026-10-25 by the owning agent; plan stable fleet-wide
+      note: BUG-005 fixed 2026-10-25; plan stable fleet-wide
       provider: zai
       status: declared
     gemini-reviewer:
-      account: google-bundled
+      account: google-account-a
       capabilities:
       - review
       - knowledge
@@ -82,7 +88,7 @@ catalog:
       status: admitted
       task_restrictions: []
     glm-offpeak:
-      account: zai-primary
+      account: zai-account-a
       capabilities:
       - implementation
       - execution
@@ -96,7 +102,7 @@ catalog:
       task_restrictions:
       - offpeak-only
     glm-workhorse:
-      account: zai-primary
+      account: zai-account-a
       capabilities:
       - implementation
       - execution
@@ -104,8 +110,7 @@ catalog:
       - dreamer
       harness: zcode-tui
       model: GLM-5.3-Flash
-      note: the agentic workhorse; peak window Mon-Fri 11:30-15:30 IST [owner-edit-capture-test
-        2026-10-25]
+      note: the agentic workhorse; peak window Mon-Fri 09:00-17:00 UTC [edit-capture-test 2026-10-25]
       plan: zai-coding-plan
       provider: zai
       reasoning: max
@@ -114,7 +119,7 @@ catalog:
     kimi-editor:
       capabilities:
       - editorial
-      note: 'logical editor profile ONLY (sol turn-5): exact harness/provider/model/account/metering
+      note: 'logical editor profile ONLY: exact harness/provider/model/account/metering
         unverified; cannot receive work until admitted'
       status: declared
     opencode-free-dreamer:
@@ -124,15 +129,27 @@ catalog:
       note: free-tier quota exhausted 2026-10-23; remedy pending
       provider: opencode
       status: declared
+    opus-reviewer:
+      account: anthropic-account-a
+      capabilities:
+      - review
+      - editorial
+      harness: claude
+      model: claude-opus-5-5
+      plan: anthropic-plan-placeholder
+      provider: anthropic
+      reasoning: high
+      status: admitted
+      task_restrictions: []
     sol-editor:
-      account: openai-sol
+      account: openai-account-a
       capabilities:
       - editorial
       - review
       - architecture
       - planning
       harness: codex
-      model: gpt-6.1-sol
+      model: gpt-6.2-sol
       plan: openai-paid
       provider: openai
       reasoning: high
@@ -147,6 +164,10 @@ catalog:
       binding_ref: glm-workhorse
       default_for_binding: true
       reasoning_override: max
+    opus-high-reviewer:
+      binding_ref: opus-reviewer
+      default_for_binding: true
+      reasoning_override: high
     sol-high:
       binding_ref: sol-editor
       default_for_binding: true
@@ -165,6 +186,9 @@ catalog:
     codex:
       adapter_ref: consult-codex-v1
       kind: consult-cli
+    claude:
+      adapter_ref: consult-claude-v1
+      kind: consult-cli
     deterministic-python:
       adapter_ref: none
       kind: none
@@ -175,22 +199,29 @@ catalog:
       adapter_ref: queue-serve-v2
       kind: dispatch-queue
   plans:
+    anthropic-plan-placeholder:
+      account: anthropic-account-a
+      kind: subscription
+      metering_source: measured-local
+      provider: anthropic
+      quota_dimensions:
+      - requests
     autoclaw-legacy:
-      account: zai-primary
+      account: zai-account-a
       kind: managed-plane
       metering_source: unmeasured
       provider: zai
       quota_dimensions:
       - tokens
     gemini-bundled:
-      account: google-bundled
+      account: google-account-a
       kind: subscription
       metering_source: unmeasured
       provider: google
       quota_dimensions:
       - requests
     openai-paid:
-      account: openai-sol
+      account: openai-account-a
       kind: subscription
       metering_source: measured-local
       provider: openai
@@ -203,7 +234,7 @@ catalog:
       quota_dimensions:
       - requests
     zai-coding-plan:
-      account: zai-primary
+      account: zai-account-a
       kind: subscription
       metering_source: measured-local
       provider: zai
@@ -211,13 +242,15 @@ catalog:
       - requests
       - tokens
     zai-offpeak:
-      account: zai-primary
+      account: zai-account-a
       kind: privilege
       metering_source: measured-local
       provider: zai
       quota_dimensions:
       - requests
   providers:
+    anthropic:
+      id: anthropic
     google:
       id: google
     moonshot:
@@ -245,35 +278,35 @@ editor_scenarios:
     - confirmed_editor_classification_block
     scope:
       campaign_refs:
-      - reverse-eng
-      - bookshelf
+      - campaign-c
+      - campaign-d
       task_classes:
       - reverse_engineering
 fleet:
-  authority_host: dev
-  dispatch_host: dev
+  authority_host: host-a
+  dispatch_host: host-a
   failover: owner-authorized-epoch-transfer
   hosts:
-  - dev
-  - oc
-  - hostc
-  - practice
+  - host-a
+  - host-c
+  - host-b
+  - host-d
 identity:
   authority_epoch: 1
   change_id: 99e3b754-daf3-4e59-974c-048f31dbfb47
   config_id: fleet-swarm
   parent_hash: 5fd4d1d6780915987ce895d2ca9bad2ab2515240b5fbbd3af69d50cde217732d
   proposed_by: owner
-  reason: 'owner directive 2026-10-25: BUG-005 fixed, re-enable autoclaw-chat (rebased)'
+  reason: 're-enabled after fix BUG-005 2026-10-25 (rebased)'
   revision: 4
 intent:
   authority_class: owner
-  canonical: ~/git/journal-papers/swarm-harness2/00-intent.md
+  canonical: ~/.yggterm/swarm/intent/00-intent.md
   hash: null
-  hub_door: owner-model-portfolio-intent
+  hub_door: intent-hub-placeholder
   kasten_ref: null
   registry_ref: ~/.yggterm/swarm/registry
-  research: ~/git/journal-papers/swarm-harness2
+  research: ~/.yggterm/swarm/intent
   revision: 5
 kernel:
   contract_version: '2.0'
@@ -282,7 +315,7 @@ kernel:
   minimum_consumer_version: '2.0'
   on_no_usable_config: containment-only
   policy_dir: ~/.yggterm/dream/policy
-  repo: ~/gh/yggterm
+  repo: ~/.yggterm/kernel-src
   state_dir: ~/.yggterm/swarm
   wake_interval_min: 20
 maintenance:
@@ -311,15 +344,15 @@ maintenance:
     - 10
     - 60
     - 300
-    controller_host: dev
+    controller_host: host-a
     dependency_timeout_seconds: 30
     harness: deterministic-python
     model: null
     poll_seconds: 30
     replica_hosts:
-    - oc
-    - hostc
-    - practice
+    - host-c
+    - host-b
+    - host-d
     restart_limit:
       attempts: 3
       window_seconds: 900
@@ -334,8 +367,7 @@ planes:
     health_contract:
       source_ref: autoclaw-probe
       ttl_seconds: 300
-    note: re-enabled by owner directive 2026-10-25 (BUG-005 fixed by the owning agent;
-      plan stable fleet-wide)
+    note: re-enabled 2026-10-25 after fix BUG-005; plan stable fleet-wide
     owner_policy: enabled
   intelligence-consult:
     allowed_task_classes:
@@ -410,7 +442,7 @@ roles:
         binding_ref: glm-workhorse
         max_attempts: 3
         prompt_file: ~/.yggterm/config/dream/ux-parity-prompt.md
-        workspace: ~/gh/zcode-tui--ux-sol-2
+        workspace: ~/.yggterm/workspaces/ux-parity
   editor:
     authority_ref: owner
     default_binding_ref: sol-editor
@@ -442,16 +474,57 @@ roles:
       - gemini-high
       max_concurrent_slots: 96
       parallel:
+        # brain lanes are 6.2-sol HIGH or Opus 5.5 HIGH only (2026-11-18
+        # selection, repair R3-6): the retired sol-medium lane is dropped,
+        # never widened back by a consumer
         lanes:
         - profile_ref: sol-high
           weight: 1
-        - profile_ref: sol-medium
-          weight: 2
         strategy: weighted_fair
       preferred_profile_ref: sol-high
     triggers:
     - materially-new-evidence
     - scheduled-material-review
+  reviewer:
+    binding_refs:
+    - sol-editor
+    - opus-reviewer
+    default_binding_ref: sol-editor
+    fallback_binding_refs:
+    - opus-reviewer
+    kind: proposal-and-review
+    routing:
+      fallback_profile_refs:
+      - opus-high-reviewer
+      max_concurrent_slots: 8
+      parallel:
+        lanes:
+        - profile_ref: sol-high
+          weight: 2
+        - profile_ref: opus-high-reviewer
+          weight: 1
+        strategy: weighted_fair
+      preferred_profile_ref: sol-high
+  composer:
+    binding_refs:
+    - sol-editor
+    - opus-reviewer
+    default_binding_ref: sol-editor
+    fallback_binding_refs:
+    - opus-reviewer
+    kind: proposal-and-review
+    routing:
+      fallback_profile_refs:
+      - opus-high-reviewer
+      max_concurrent_slots: 8
+      parallel:
+        lanes:
+        - profile_ref: sol-high
+          weight: 2
+        - profile_ref: opus-high-reviewer
+          weight: 1
+        strategy: weighted_fair
+      preferred_profile_ref: sol-high
 schema_version: 3
 supply:
   budgets:
@@ -468,7 +541,7 @@ supply:
     b-exploration:
       hard_limits:
         tokens: 6000000
-      scope: campaign/yggterm+mackvm
+      scope: campaign/campaign-a+campaign-b
       window_hours: 168
     b-offpeak-daily:
       hard_limits:
@@ -573,7 +646,7 @@ supply:
     max_attempts: 3
     timeout_seconds: 2700
   schedules:
-    peak_window: Mon-Fri 11:30-15:30 IST
+    peak_window: Mon-Fri 09:00-17:00 UTC
     wake_interval_min: 20
 sync:
   activation_ack_consumers:

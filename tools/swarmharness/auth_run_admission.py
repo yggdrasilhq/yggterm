@@ -1,0 +1,189 @@
+from dataclasses import dataclass
+import hashlib
+import json
+import time
+from typing import Any
+
+from .auth_pool import PrelaunchDecision, decide_prelaunch
+from .auth_run_lease import BeginReceipt, LeaseRecord, LeaseState, LeaseStore, ReserveReceipt
+
+_MAX_EVIDENCE_AGE_S = 300
+_MAX_PACKET_BYTES = 256 * 1024
+_MAX_LIST_LEN = 256
+_MAX_ID_LEN = 256
+_PACKET_KEYS = frozenset({
+    "current",
+    "candidates",
+    "observations",
+    "pool_witnesses",
+    "slots",
+    "policy_revision",
+    "stop_generation",
+})
+
+
+@dataclass(frozen=True)
+class AdmissionResult:
+    decision: PrelaunchDecision
+    reservation: ReserveReceipt | BeginReceipt | None = None
+
+    @property
+    def launch_granted(self) -> bool:
+        return self.reservation is not None and self.reservation.launch_granted
+
+
+def _strict_int(value: Any, name: str, *, minimum: int = 0) -> int:
+    if type(value) is not int or not minimum <= value < 2**63:
+        raise ValueError(f"{name} must be an int >= {minimum}")
+    return value
+
+
+def _opaque_str(value: Any, name: str) -> str:
+    if (
+        type(value) is not str
+        or not value
+        or len(value) > _MAX_ID_LEN
+        or value != value.strip()
+        or any(ord(char) < 32 or ord(char) == 127 for char in value)
+    ):
+        raise ValueError(f"{name} must be a valid non-empty string")
+    return value
+
+
+def _validate_packet(packet: dict[str, Any]) -> tuple[dict[str, Any], bytes]:
+    if type(packet) is not dict:
+        raise ValueError("packet must be a mapping")
+    if set(packet.keys()) != _PACKET_KEYS:
+        raise ValueError("packet must have exact seven required keys")
+    _opaque_str(packet["current"], "current")
+    _strict_int(packet["policy_revision"], "policy_revision", minimum=0)
+    _strict_int(packet["stop_generation"], "stop_generation", minimum=0)
+    for key in ("candidates", "observations", "pool_witnesses"):
+        val = packet[key]
+        if type(val) is not list or len(val) > _MAX_LIST_LEN:
+            raise ValueError(f"{key} must be a list of at most {_MAX_LIST_LEN}")
+    slots = packet["slots"]
+    if type(slots) is not dict or len(slots) > _MAX_LIST_LEN:
+        raise ValueError(f"slots must be a dict of at most {_MAX_LIST_LEN}")
+    for binding_id, slot_id in slots.items():
+        _opaque_str(binding_id, "slots key")
+        _opaque_str(slot_id, "slots value")
+    try:
+        raw = json.dumps(
+            packet,
+            sort_keys=True,
+            separators=(",", ":"),
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
+        raise ValueError("packet must be JSON-serializable") from None
+    if len(raw) > _MAX_PACKET_BYTES:
+        raise ValueError("packet exceeds 256KiB limit")
+    return json.loads(raw), raw
+
+
+class AdmissionController:
+    """Recheck a trusted packet before reserving or consuming launch permission.
+
+    The caller owns producer provenance and the external broker launch fence.
+    Display output lacks the evidence required by this controller.
+    """
+
+    def __init__(self, store: LeaseStore, *, clock=time.time):
+        self._store = store
+        self._clock = clock
+
+    def freeze_for_dispatch(self, packet):
+        """Bind a detached packet to this local authority without exporting its path."""
+        authority = self._store.authority_path
+        if authority is None:
+            raise ValueError("managed dispatch requires a pinned lease authority")
+        snapshot, encoded = _validate_packet(packet)
+        identity = (
+            "local-auth-admission-v1", str(authority),
+            hashlib.sha256(encoded).hexdigest(),
+        )
+        digest = hashlib.sha256(json.dumps(identity, ensure_ascii=True).encode()).hexdigest()
+        return snapshot, digest
+
+    def _plan(self, attempt_id, job_id, packet):
+        _opaque_str(attempt_id, "attempt_id")
+        _opaque_str(job_id, "job_id")
+        packet, raw = _validate_packet(packet)
+        now = self._clock()
+        if type(now) not in (int, float) or not 1 <= now < 2**63:
+            raise ValueError("invalid admission clock")
+        now = int(now)
+        candidates = packet["candidates"]
+        witnesses = packet["pool_witnesses"]
+        observations = packet["observations"]
+        decision = decide_prelaunch(
+            packet["current"], candidates, observations,
+            pool_witnesses=witnesses, now_epoch=now, max_age_s=_MAX_EVIDENCE_AGE_S,
+        )
+        slots = packet["slots"]
+        if set(slots) != {item["binding_id"] for item in candidates}:
+            raise ValueError("slots must cover exactly the admitted candidates")
+
+        bindings = {item["binding_id"]: item for item in (*witnesses, *candidates)}
+        for binding in bindings.values():
+            for identifier in binding.values():
+                _opaque_str(identifier, "binding identifier")
+
+        deadlines = []
+        for obs in observations:
+            binding = bindings.get(obs["binding_id"])
+            if binding is None or any(obs[key] != value for key, value in binding.items()):
+                continue
+            when = obs["observed_at"]
+            if when > now:
+                return PrelaunchDecision("hold", None, "future_observation"), None, now
+            expires = min(obs["valid_until"], when + _MAX_EVIDENCE_AGE_S + 1)
+            if when > 0 and now < expires:
+                deadlines.append(expires)
+        if decision.action == "hold":
+            return decision, None, now
+        if not deadlines:
+            return PrelaunchDecision("hold", None, "missing_admission_deadline"), None, now
+
+        selected = bindings[decision.binding_id]
+        deadline = min(deadlines)
+        slot = slots[decision.binding_id]
+        digest = hashlib.sha256(json.dumps(
+            ["ygg-auth-admission-v1", attempt_id, job_id, hashlib.sha256(raw).hexdigest(),
+             decision.action, selected, slot, deadline],
+            sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ).encode()).hexdigest()
+        return decision, dict(
+            evidence_digest=digest, valid_until=deadline,
+            provider=selected["provider"], pool_id=selected["pool_id"],
+            host_id=selected["host_id"], slot_id=slot, binding_id=decision.binding_id,
+            policy_revision=packet["policy_revision"], stop_generation=packet["stop_generation"],
+        ), now
+
+    def reserve(self, attempt_id, job_id, packet) -> AdmissionResult:
+        decision, plan, observed_at = self._plan(attempt_id, job_id, packet)
+        if plan is None:
+            self._store.expire_if_due(attempt_id, observed_at=observed_at)
+            return AdmissionResult(decision)
+        return AdmissionResult(decision, self._store.reserve(attempt_id, job_id, **plan))
+
+    def guard_start(self, result: AdmissionResult):
+        """Guard the one-byte local barrier of the same accepted attempt."""
+        if type(result.reservation) is not BeginReceipt or not result.launch_granted:
+            raise ValueError("committed start permission required")
+        return self._store.guard_start(result.reservation.lease)
+
+    def begin(self, attempt_id, job_id, packet) -> AdmissionResult:
+        decision, plan, observed_at = self._plan(attempt_id, job_id, packet)
+        if plan is None:
+            self._store.expire_if_due(attempt_id, observed_at=observed_at)
+            return AdmissionResult(decision)
+        receipt = self._store.begin(
+            attempt_id, policy_revision=plan["policy_revision"],
+            stop_generation=plan["stop_generation"], evidence_digest=plan["evidence_digest"],
+            expected_reservation=LeaseRecord(
+                attempt_id=attempt_id, job_id=job_id, state=LeaseState.RESERVED, **plan,
+            ),
+        )
+        return AdmissionResult(decision, receipt)

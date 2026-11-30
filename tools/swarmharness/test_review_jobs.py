@@ -11,7 +11,7 @@ from unittest.mock import patch
 import uuid
 
 from .review_completion import Admission
-from .review_jobs import Hold, Store, digest
+from .review_jobs import Hold, Store, _apply, digest
 
 
 def uid():
@@ -63,8 +63,7 @@ def ordered_process(root, action, args, wait, signal, out):
 class JobsTest(unittest.TestCase):
     def setUp(self):
         # Explicit disk-backed scratch, never the platform /tmp default.
-        base = Path.home() / '.yggterm/scratchpad/review-jobs-tests'
-        base.mkdir(parents=True, exist_ok=True)
+        base = Path(__file__).resolve().parent
         self.tmp = tempfile.TemporaryDirectory(dir=base)
         self.root = Path(self.tmp.name) / 'job'
         self.now = 100
@@ -89,6 +88,16 @@ class JobsTest(unittest.TestCase):
         self.change('claim', {'lease_seconds': 1})
         self.change('stage', {'local_subject_digest': '7' * 64})
         self.change('intent', {'intent_sha256': '8' * 64})
+
+    def started(self):
+        self.intent()
+        self.change('authorize')
+        self.change('record_start', {'receipt_sha256': '9' * 64})
+
+    def exit_data(self):
+        return dict(dispatch_operation_id=uid(), invocation_sha256='8' * 64,
+                    start_receipt_sha256='9' * 64, child_exit_sha256='a' * 64,
+                    exit_code=0)
 
     def tree_bytes(self):
         return {p.name: p.read_bytes() for p in self.root.iterdir()}
@@ -201,6 +210,110 @@ class JobsTest(unittest.TestCase):
         self.assertEqual(self.store.get().state, self.s)
         self.change('record_start', {'receipt_sha256': '9' * 64})
         self.assertEqual(Store(self.root).get().state['state'], 'invocation-started')
+
+    def test_exit_requires_start_and_matching_receipts(self):
+        self.intent()
+        data = self.exit_data()
+        for action in (None, 'authorize'):
+            if action:
+                self.change(action)
+            with self.assertRaisesRegex(Hold, '^invalid_transition$'):
+                self.change('record_exit', data)
+        self.change('record_start', {'receipt_sha256': '9' * 64})
+        before = self.tree_bytes()
+        for field in ('invocation_sha256', 'start_receipt_sha256'):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(Hold, '^receipt_mismatch$'):
+                    self.change('record_exit', dict(data, **{field: 'b' * 64}))
+                self.assertEqual(self.tree_bytes(), before)
+        self.change('record_exit', data)
+        self.assertEqual(self.s['attempt']['reaped_exit'], data)
+        self.assertEqual(self.s['state'], 'invocation-started')
+        self.assertFalse(self.s['unresolved'])
+        self.assertEqual(Store(self.root).get().state, self.s)
+        with self.assertRaisesRegex(Hold, '^invalid_transition$'):
+            self.change('record_exit', data)
+
+    def test_exit_schema_types_and_attempt_fences(self):
+        self.started()
+        data = self.exit_data()
+        invalid = [dict(data, dispatch_operation_id='AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA'),
+                   dict(data, dispatch_operation_id='not-a-uuid'),
+                   dict(data, invocation_sha256='A' * 64),
+                   dict(data, start_receipt_sha256='9' * 63),
+                   dict(data, child_exit_sha256='g' * 64),
+                   dict(data, exit_code=True), dict(data, exit_code=0.0),
+                   dict(data, extra=1)]
+        missing = dict(data)
+        del missing['exit_code']
+        invalid.append(missing)
+        before = self.tree_bytes()
+        for index, variant in enumerate(invalid):
+            with self.subTest(index=index):
+                with self.assertRaises(Hold):
+                    self.change('record_exit', variant)
+                self.assertEqual(self.tree_bytes(), before)
+        for fence in (dict(expected_revision=self.s['revision'] - 1),
+                      dict(generation=self.s['generation'] + 1),
+                      dict(token=uid())):
+            with self.assertRaises(Hold):
+                self.change('record_exit', data, **fence)
+            self.assertEqual(self.tree_bytes(), before)
+        self.change('record_exit', dict(data, exit_code=-1))
+        self.assertEqual(self.s['attempt']['reaped_exit']['exit_code'], -1)
+
+    def test_exit_rejects_unresolved_started_state(self):
+        self.started()
+        state = dict(self.s, unresolved=True)
+        request = dict(operation_id=uid(), action='record_exit',
+                       expected_revision=state['revision'], generation=state['generation'],
+                       token=state['attempt']['token'], data=self.exit_data())
+        with self.assertRaisesRegex(Hold, '^invalid_transition$'):
+            _apply(state, request, {})
+        self.assertNotIn('reaped_exit', state['attempt'])
+
+    def test_exit_lost_acknowledgment_reconciles_exact_request(self):
+        self.started()
+        data = self.exit_data()
+        args = dict(operation_id=uid(), expected_revision=self.s['revision'],
+                    generation=self.s['generation'], token=self.s['attempt']['token'],
+                    data=data)
+        def fault(point):
+            if point == 'after_commit':
+                raise RuntimeError('lost acknowledgment')
+        self.store.fault = fault
+        with self.assertRaises(Hold):
+            self.store.change('record_exit', **args)
+        self.store = Store(self.root)
+        receipt = self.store.change('record_exit', **args)
+        self.assertTrue(receipt.reconciled)
+        self.assertEqual(receipt.state['attempt']['reaped_exit'], data)
+        before = self.tree_bytes()
+        with self.assertRaisesRegex(Hold, '^contradictory_operation$'):
+            self.store.change('record_exit', **dict(args, data=dict(data, exit_code=False)))
+        self.assertEqual(self.tree_bytes(), before)
+        self.s = receipt.state
+        self.change('stop')
+        replay = self.store.change('record_exit', **args)
+        self.assertTrue(replay.reconciled)
+        self.assertEqual(replay.state, self.s)
+        self.assertTrue(replay.state['stopped'])
+        self.assertTrue(replay.state['unresolved'])
+
+    def test_stop_before_exit_rejects_receipt(self):
+        self.started()
+        data = self.exit_data()
+        prior = self.s
+        self.change('stop')
+        self.assertTrue(self.s['unresolved'])
+        with self.assertRaisesRegex(Hold, '^stale_revision_or_generation$'):
+            self.store.change('record_exit', operation_id=uid(),
+                              expected_revision=prior['revision'],
+                              generation=prior['generation'],
+                              token=prior['attempt']['token'], data=data)
+        with self.assertRaisesRegex(Hold, '^owner_stopped$'):
+            self.change('record_exit', data)
+        self.assertNotIn('reaped_exit', self.store.get().state['attempt'])
 
     def test_preintent_stop_explicit_resume(self):
         self.change('claim', {'lease_seconds': 1})
@@ -435,7 +548,7 @@ class JobsTest(unittest.TestCase):
         self.assertEqual(store.get().state, self.s)
 
     def test_unsupported_platform(self):
-        with patch('tools.swarmharness.review_jobs.sys.platform', 'win32'):
+        with patch(f'{Store.__module__}.sys.platform', 'win32'):
             with self.assertRaises(Hold):
                 Store(self.root)
 

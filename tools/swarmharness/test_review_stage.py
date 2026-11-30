@@ -1,6 +1,7 @@
 """Hermetic staging joins using real Git, job, snapshot and review components."""
 from dataclasses import asdict
 import fcntl
+import json
 import multiprocessing
 import os
 import shutil
@@ -13,16 +14,18 @@ import uuid
 
 from . import review_jobs as jobs
 from . import review_snapshot as capture
+from . import session_review
 from .review_completion import Admission, binding_digest
 from .review_stage import Bridge, Hold, PROTOCOL
-from .session_review import SessionReview, _live_digest
+from .session_review import SessionReview, _canonical, _GENESIS, _live_digest, _now, _sha
 
 
 def uid():
     return str(uuid.uuid4())
 
 
-def run_bridge(root, snapshots, workspace, job, args, point, barrier, out):
+def run_bridge(root, snapshots, workspace, job, args, point, barrier, out,
+               tips_root=None):
     bridge = Bridge(root, capture.Store(snapshots, qualified_local=True),
                     worker_workspace=workspace, qualified_local=True)
     if point:
@@ -32,6 +35,11 @@ def run_bridge(root, snapshots, workspace, job, args, point, barrier, out):
         bridge._checkpoint = crash
     if barrier:
         barrier.wait()
+    if tips_root is not None:
+        # Spawn children re-import the module, so the parent's setUp patch does
+        # not travel with them (PUB-R7-06: never the production intake root).
+        from . import session_review as child_session_review
+        child_session_review.TIP_INTAKE_ROOT = Path(tips_root)
     try:
         bridge.stage(jobs.Store(job), **args)
         if out is not None:
@@ -47,6 +55,13 @@ class StageTest(unittest.TestCase):
         scratch.mkdir(parents=True, exist_ok=True)
         self.tmp = tempfile.TemporaryDirectory(dir=scratch)
         self.base = Path(self.tmp.name)
+        # PUB-R7-06: intakes stay under the fixture root, never the production
+        # ~/.yggterm/swarm/review-tips (the Bridge builds SessionReview without
+        # tips_root, so the module constant is the only redirection point).
+        self.tips = self.base / 'review-tips'
+        tips_patch = patch.object(session_review, 'TIP_INTAKE_ROOT', self.tips)
+        tips_patch.start()
+        self.addCleanup(tips_patch.stop)
         self.repo = self.base / 'workspace'
         self.repo.mkdir(mode=0o700)
         self.git('init', '-q')
@@ -137,7 +152,7 @@ class StageTest(unittest.TestCase):
         output = context.Queue()
         process = context.Process(target=run_bridge, args=(self.root,
             self.snapshot_root, self.repo, self.store.root, self.args,
-            None, None, output))
+            None, None, output, self.tips))
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             inode = lock.stat().st_ino
@@ -226,7 +241,7 @@ class StageTest(unittest.TestCase):
                 self.setUp()
             ctx = multiprocessing.get_context('fork')
             child = ctx.Process(target=run_bridge, args=(self.root, self.snapshot_root,
-                self.repo, self.store.root, self.args, point, None, None))
+                self.repo, self.store.root, self.args, point, None, None, self.tips))
             child.start()
             child.join(10)
             self.assertEqual(child.exitcode, 23, point)
@@ -239,7 +254,8 @@ class StageTest(unittest.TestCase):
         ctx = multiprocessing.get_context('fork')
         barrier, out = ctx.Barrier(2), ctx.Queue()
         children = [ctx.Process(target=run_bridge, args=(self.root, self.snapshot_root,
-            self.repo, self.store.root, self.args, None, barrier, out)) for _ in range(2)]
+            self.repo, self.store.root, self.args, None, barrier, out, self.tips))
+            for _ in range(2)]
         for p in children:
             p.start()
         for p in children:
@@ -281,17 +297,45 @@ class StageTest(unittest.TestCase):
         with self.assertRaises(Hold):
             self.stage()
         review = self.review()
-        # Simulate a coherent conflicting opening rather than broken hash bytes.
-        row = review.rows[0]
-        review.path.unlink()
-        SessionReview.create(review_id=review.review_id, base=review.path.parent,
-            worker=row['worker'], acceptance_criteria=['different criterion'],
-            config_digest=row['config_digest'], editor_binding=row['editor_binding'])
-        before = review.path.read_bytes()
+        original = review.rows[0]
+        # Conflicting opening, coherent through the write-ahead intake (chain row
+        # and intake entry resealed together): intake recovery is a no-op, so the
+        # criteria comparison is what holds. PUB-R7-03: the Hold reason is pinned
+        # because the bare assertRaises(Hold) would also pass on an unrelated
+        # refusal even if the criteria check regressed.
+        conflicting = dict(original, acceptance_criteria=['different criterion'],
+                           seq=0, prev_hash=_GENESIS, at=_now())
+        conflicting.pop('record_hash')
+        conflicting['record_hash'] = _sha(_canonical(conflicting))
+        review.path.write_text(json.dumps(conflicting, sort_keys=True) + '\n')
+        entry = {'intake_seq': 0, 'review_id': review.review_id, 'chain_seq': 0,
+                 'record_kind': 'review_opened',
+                 'record_hash': conflicting['record_hash'],
+                 'prev_intake_hash': _GENESIS, 'at': _now(), 'row': conflicting}
+        entry['intake_hash'] = _sha(_canonical(entry))
+        review.intake_path.write_text(json.dumps(entry, sort_keys=True) + '\n')
+        before = (review.path.read_bytes(), review.intake_path.read_bytes())
         self.bridge._checkpoint = lambda phase: None
-        with self.assertRaises(Hold):
+        with self.assertRaisesRegex(Hold, 'conflicting_or_later_review'):
             self.stage()
-        self.assertEqual(review.path.read_bytes(), before)
+        self.assertEqual((review.path.read_bytes(), review.intake_path.read_bytes()),
+                         before)
+
+    def test_stage_crash_gap_rolls_forward_on_retry(self):
+        """PUB-R7-02: stage runs WAL recovery before it reads rows, so a crash
+        between the intake write and the chain write rolls forward on the next
+        stage attempt. Without the recovery call every retry strands at
+        staging_unresolved (the R7 baseline behavior this pins against)."""
+        with patch.object(SessionReview, '_write_chain',
+                          side_effect=OSError('crash between the writes')):
+            with self.assertRaises(Hold):
+                self.stage()
+        review = self.review()
+        self.assertFalse(review.path.exists())  # the chain line never landed
+        result = self.stage()  # the retry replays the orphaned opened record
+        self.assertEqual(result.job_state['state'], 'staged')
+        self.assertEqual(len(self.review().rows), 2)
+        self.assertTrue(self.stage().reconciled)
 
     def test_physical_root_relocation_holds(self):
         self.stage()

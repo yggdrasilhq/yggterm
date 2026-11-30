@@ -1,0 +1,354 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+import hashlib
+import os
+from pathlib import Path
+import sqlite3
+import tempfile
+import unittest
+
+from .auth_run_lease import HoldCause, LeaseSchemaError, LeaseState, LeaseStore
+
+EV1 = hashlib.sha256(b"ev1").hexdigest()
+EV_OTHER = hashlib.sha256(b"other").hexdigest()
+EV_BAD = hashlib.sha256(b"bad").hexdigest()
+TERMINAL = hashlib.sha256(b"example-terminal").hexdigest()
+
+
+def _scratch_root() -> Path:
+    env_tmp = os.environ.get("TMPDIR")
+    if env_tmp and Path(env_tmp).is_dir():
+        return Path(env_tmp)
+    scratch = Path(__file__).resolve().parent / ".test_scratch"
+    scratch.mkdir(parents=True, exist_ok=True)
+    return scratch
+
+
+class FakeClock:
+    def __init__(self, t: int = 1000) -> None:
+        self.t = t
+
+    def __call__(self) -> int:
+        return self.t
+
+
+class TestAuthRunLease(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(dir=_scratch_root())
+        self.db_path = Path(self._tmp.name) / "lease.sqlite3"
+        self.clock = FakeClock(1000)
+        self.c1 = LeaseStore(self.db_path, clock=self.clock)
+        self.c2 = LeaseStore(self.db_path, clock=self.clock)
+        self.c1.initialize(1, 1)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _reserve(self, store: LeaseStore, att: str, job: str, **kw: object):
+        defaults = dict(
+            provider="openai", pool_id="pool-a", host_id="h1", slot_id="s1",
+            binding_id="b1", evidence_digest=EV1, valid_until=1060,
+            policy_revision=1, stop_generation=1,
+        )
+        defaults.update(kw)
+        return store.reserve(att, job, **defaults)  # type: ignore[arg-type]
+
+    def test_idempotent_init_and_corrupt_schema_refusal(self) -> None:
+        r = self._reserve(self.c1, "a1", "j1")
+        self.assertTrue(r.ok and r.created and not r.launch_granted)
+        meta = self.c2.initialize(99, 99)
+        self.assertEqual((meta.policy_revision, meta.stop_generation), (1, 1))
+        self.assertEqual(self.c2.get_lease("a1").state, LeaseState.RESERVED)  # type: ignore[union-attr]
+
+        bad_db = Path(self._tmp.name) / "arbitrary.sqlite3"
+        with closing(sqlite3.connect(bad_db)) as conn:
+            with conn:
+                conn.execute("CREATE TABLE unrelated (id INTEGER PRIMARY KEY)")
+        with self.assertRaises(LeaseSchemaError):
+            LeaseStore(bad_db, clock=self.clock).initialize(1, 1)
+
+    def test_simultaneous_claims_and_exclusions(self) -> None:
+        def claim(idx: int) -> bool:
+            s = self.c1 if idx % 2 == 0 else self.c2
+            return self._reserve(s, f"att-{idx}", "shared-job").created
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            results = list(ex.map(claim, range(8)))
+        self.assertEqual(sum(results), 1)
+
+        # Shared pool, host+slot, and job exclusions across controllers
+        self.assertEqual(self._reserve(self.c2, "x1", "j2", pool_id="pool-a", host_id="h2").hold.cause, HoldCause.CONFLICT)  # type: ignore[union-attr]
+        self.assertEqual(self._reserve(self.c2, "x2", "j2", pool_id="pool-b", host_id="h1", slot_id="s1").hold.cause, HoldCause.CONFLICT)  # type: ignore[union-attr]
+        self.assertTrue(self._reserve(self.c2, "x3", "j2", pool_id="pool-b", host_id="h2", slot_id="s1").created)
+
+    def test_expiry_exact_boundary_and_reclaim(self) -> None:
+        self.assertEqual(self._reserve(self.c1, "e0", "j0", valid_until=1000).hold.cause, HoldCause.EXPIRED)  # type: ignore[union-attr]
+        self.assertTrue(self._reserve(self.c1, "e1", "j1", valid_until=1010).created)
+        self.clock.t = 1010  # exact deadline -> held and reclaimable
+        self.assertEqual(self.c2.begin("e1", policy_revision=1, stop_generation=1, evidence_digest=EV1).hold.cause, HoldCause.EXPIRED)  # type: ignore[union-attr]
+        r2 = self._reserve(self.c2, "e2", "j1", valid_until=1050)
+        self.assertTrue(r2.ok and r2.created)
+        self.assertEqual(self.c1.get_lease("e1").state, LeaseState.EXPIRED)  # type: ignore[union-attr]
+
+    def test_elapsed_reserve_ack_seals_expiry_without_extending_deadline(self):
+        timestamps = iter((1000, 1010, 1000))
+        delayed = LeaseStore(self.db_path, clock=lambda: next(timestamps))
+        refused = self._reserve(delayed, "late", "job", valid_until=1010)
+        self.assertEqual(refused.hold.cause, HoldCause.EXPIRED)
+        self.assertEqual(refused.lease.state, LeaseState.EXPIRED)
+        self.assertFalse(self.c1.begin("late", policy_revision=1, stop_generation=1,
+                                       evidence_digest=EV1).launch_granted)
+
+    def test_elapsed_replay_ack_preserves_expiry(self):
+        self._reserve(self.c1, "held", "job", valid_until=1010)
+        timestamps = iter((1009, 1010, 1000))
+        delayed = LeaseStore(self.db_path, clock=lambda: next(timestamps))
+        refused = self._reserve(delayed, "held", "job", valid_until=1010)
+        self.assertEqual(refused.hold.cause, HoldCause.EXPIRED)
+        self.assertFalse(refused.created)
+        self.assertEqual(self.c1.get_lease("held").state, LeaseState.EXPIRED)
+
+    def test_starting_persists_across_reload_time_and_fence_change(self) -> None:
+        self._reserve(self.c1, "a1", "j1", valid_until=1010)
+        b1 = self.c2.begin("a1", policy_revision=1, stop_generation=1, evidence_digest=EV1)
+        self.assertTrue(b1.ok and b1.launch_granted)
+        self.clock.t = 5000
+        self.assertTrue(self.c1.advance_fence(expected_policy_revision=1, expected_stop_generation=1, policy_revision=2, stop_generation=2).ok)
+
+        reloaded = LeaseStore(
+            self.db_path, clock=self.clock,
+            terminal_verifier=lambda lease, digest: lease.attempt_id == "a1" and digest == TERMINAL,
+        )
+        self.assertEqual(reloaded.get_lease("a1").state, LeaseState.STARTING)  # type: ignore[union-attr]
+        self.assertEqual(self._reserve(reloaded, "a2", "j1", valid_until=6000, policy_revision=2, stop_generation=2).hold.cause, HoldCause.CONFLICT)  # type: ignore[union-attr]
+        replay_start = self._reserve(reloaded, "a1", "j1", valid_until=1010, policy_revision=1, stop_generation=1)
+        self.assertTrue(replay_start.ok and not replay_start.created and not replay_start.launch_granted)
+        self.assertFalse(reloaded.begin("a1", policy_revision=2, stop_generation=2, evidence_digest=EV1).launch_granted)
+        self.assertEqual(reloaded.release("a1").hold.cause, HoldCause.TERMINAL_UNVERIFIED)  # type: ignore[union-attr]
+        self.assertTrue(reloaded.release("a1", terminal_ref=TERMINAL).released)
+
+    def test_replay_evidence_fence_and_tombstone_retention(self) -> None:
+        self._reserve(self.c1, "a1", "j1", valid_until=1060)
+        replay = self._reserve(self.c2, "a1", "j1")
+        self.assertTrue(replay.ok and not replay.created and not replay.launch_granted)
+        self.assertEqual(self._reserve(self.c2, "a1", "j1", evidence_digest=EV_OTHER).hold.cause, HoldCause.CONFLICT)  # type: ignore[union-attr]
+        self.assertEqual(self.c2.begin("a1", policy_revision=1, stop_generation=1, evidence_digest=EV_BAD).hold.cause, HoldCause.EVIDENCE_MISMATCH)  # type: ignore[union-attr]
+
+        self.assertTrue(self.c1.advance_fence(expected_policy_revision=1, expected_stop_generation=1, policy_revision=2, stop_generation=1).ok)
+        self.assertEqual(self.c1.advance_fence(expected_policy_revision=2, expected_stop_generation=1, policy_revision=1, stop_generation=1).hold.cause, HoldCause.ROLLBACK_REJECTED)  # type: ignore[union-attr]
+        self.assertEqual(self.c2.begin("a1", policy_revision=1, stop_generation=1, evidence_digest=EV1).hold.cause, HoldCause.STALE_FENCE)  # type: ignore[union-attr]
+        self.assertEqual(self.c2.begin("a1", policy_revision=2, stop_generation=1, evidence_digest=EV1).hold.cause, HoldCause.STALE_FENCE)  # type: ignore[union-attr]
+
+        self.clock.t = 1060
+        expired_replay = self._reserve(self.c2, "a1", "j1", valid_until=1060)
+        self.assertFalse(expired_replay.ok)
+        self.assertFalse(expired_replay.launch_granted)
+        self.assertEqual(expired_replay.hold.cause, HoldCause.EXPIRED)  # type: ignore[union-attr]
+
+        self.assertEqual(self.c1.get_lease("a1").state, LeaseState.EXPIRED)
+        self.assertEqual(self.c2.release("a1").hold.cause, HoldCause.EXPIRED)
+        self.assertTrue(self._reserve(self.c1, "a2", "j1", policy_revision=2, valid_until=1120).created)
+        self.assertTrue(self.c1.release("a2").released)
+        self.assertTrue(self.c2.release("a2").ok and not self.c2.release("a2").released)
+        self.assertEqual(self.c2.release("a2", terminal_ref=TERMINAL).hold.cause, HoldCause.CONFLICT)  # type: ignore[union-attr]
+
+    def test_begin_retry_after_lost_commit_acknowledgement(self) -> None:
+        self._reserve(self.c1, "a1", "j1")
+
+        class LostAck(LeaseStore):
+            @contextmanager
+            def _tx(self, *, immediate, create=False):
+                with super()._tx(immediate=immediate, create=create) as conn:
+                    yield conn
+                if immediate:
+                    raise OSError("fixture lost acknowledgement")
+
+        with self.assertRaises(OSError):
+            LostAck(self.db_path, clock=self.clock).begin(
+                "a1", policy_revision=1, stop_generation=1, evidence_digest=EV1)
+        replay = self.c2.begin("a1", policy_revision=1, stop_generation=1, evidence_digest=EV1)
+        self.assertFalse(replay.launch_granted)
+        self.assertEqual(replay.lease.state, LeaseState.STARTING)
+        self.assertFalse(self._reserve(self.c2, "a2", "j1").ok)
+
+    def test_concurrent_begin_has_one_actionable_permission(self) -> None:
+        self._reserve(self.c1, "a1", "j1")
+
+        def launch(i):
+            store = self.c1 if i % 2 == 0 else self.c2
+            return store.begin("a1", policy_revision=1, stop_generation=1,
+                               evidence_digest=EV1).launch_granted
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            self.assertEqual(sum(workers.map(launch, range(8))), 1)
+
+    def test_terminal_reference_requires_bound_verification(self) -> None:
+        verified = LeaseStore(
+            self.db_path, clock=self.clock,
+            terminal_verifier=lambda lease, digest:
+                lease.attempt_id == "a1" and lease.evidence_digest == EV1 and digest == TERMINAL,
+        )
+        self._reserve(self.c1, "a1", "j1")
+        self.c1.begin("a1", policy_revision=1, stop_generation=1, evidence_digest=EV1)
+        self._reserve(self.c1, "other", "j2", pool_id="pool-b", slot_id="s2")
+        self.c1.begin("other", policy_revision=1, stop_generation=1, evidence_digest=EV1)
+        for store, attempt, digest in (
+            (self.c1, "a1", TERMINAL),
+            (verified, "a1", "pid:42"),
+            (verified, "a1", EV_OTHER),
+            (verified, "other", TERMINAL),
+        ):
+            receipt = store.release(attempt, terminal_ref=digest)
+            self.assertEqual(receipt.hold.cause, HoldCause.TERMINAL_UNVERIFIED)
+        self.assertEqual(self.c1.get_lease("a1").state, LeaseState.STARTING)
+        self.assertFalse(self._reserve(self.c1, "a2", "j3", host_id="other-host").ok)
+        self.assertTrue(verified.release("a1", terminal_ref=TERMINAL).released)
+        replay = self.c2.release("a1", terminal_ref=TERMINAL)
+        self.assertTrue(replay.ok and not replay.released)
+        self.assertFalse(verified.release("a1", terminal_ref=EV_OTHER).ok)
+
+    def test_stop_committed_before_begin_ack_holds_permission(self) -> None:
+        self._reserve(self.c1, "a1", "j1")
+        stop_store = self.c2
+
+        class DelayedAck(LeaseStore):
+            @contextmanager
+            def _tx(self, *, immediate, create=False):
+                with super()._tx(immediate=immediate, create=create) as conn:
+                    yield conn
+                if immediate:
+                    stop_store.advance_fence(
+                        expected_policy_revision=1, expected_stop_generation=1,
+                        policy_revision=1, stop_generation=2,
+                    )
+
+        result = DelayedAck(self.db_path, clock=self.clock).begin(
+            "a1", policy_revision=1, stop_generation=1, evidence_digest=EV1,
+        )
+        self.assertFalse(result.launch_granted)
+        self.assertEqual(result.hold.cause, HoldCause.STALE_FENCE)
+        self.assertEqual(self.c1.get_lease("a1").state, LeaseState.STARTING)
+
+    def test_unknown_trigger_blocks_state_transition(self) -> None:
+        self._reserve(self.c1, "a1", "j1")
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            with conn:
+                conn.execute("CREATE TRIGGER unexpected AFTER UPDATE ON leases BEGIN SELECT 1; END")
+        with self.assertRaises(LeaseSchemaError):
+            self.c2.begin("a1", policy_revision=1, stop_generation=1, evidence_digest=EV1)
+
+    def test_clock_advances_while_waiting_for_transaction(self) -> None:
+        class ContendedStore(LeaseStore):
+            def __init__(self, path: Path, *, clock: FakeClock, on_tx_yield) -> None:
+                super().__init__(path, clock=clock)
+                self._on_tx_yield = on_tx_yield
+
+            @contextmanager
+            def _tx(self, *, immediate: bool, create: bool = False):
+                with super()._tx(immediate=immediate, create=create) as conn:
+                    self._on_tx_yield()
+                    yield conn
+
+        def advance_past_deadline() -> None:
+            self.clock.t = 1010
+
+        contended_reserve = ContendedStore(self.db_path, clock=self.clock, on_tx_yield=advance_past_deadline)
+        r = self._reserve(contended_reserve, "w1", "jw1", valid_until=1010)
+        self.assertFalse(r.ok)
+        self.assertEqual(r.hold.cause, HoldCause.EXPIRED)  # type: ignore[union-attr]
+        self.assertIsNone(self.c1.get_lease("w1"))
+
+        self.clock.t = 1000
+        self.assertTrue(self._reserve(self.c1, "w2", "jw2", valid_until=1010).created)
+        contended_begin = ContendedStore(self.db_path, clock=self.clock, on_tx_yield=advance_past_deadline)
+        b = contended_begin.begin("w2", policy_revision=1, stop_generation=1, evidence_digest=EV1)
+        self.assertFalse(b.ok)
+        self.assertFalse(b.launch_granted)
+        self.assertEqual(b.hold.cause, HoldCause.EXPIRED)  # type: ignore[union-attr]
+        self.assertEqual(self.c1.get_lease("w2").state, LeaseState.EXPIRED)  # type: ignore[union-attr]
+
+    def test_elapsed_at_ack_hold_after_committed_begin(self) -> None:
+        self._reserve(self.c1, "ack1", "j-ack", valid_until=1010)
+        ticks = iter([1005, 1010])
+        store = LeaseStore(self.db_path, clock=lambda: next(ticks))
+        b = store.begin("ack1", policy_revision=1, stop_generation=1, evidence_digest=EV1)
+        self.assertFalse(b.ok)
+        self.assertFalse(b.launch_granted)
+        self.assertEqual(b.hold.cause, HoldCause.EXPIRED)  # type: ignore[union-attr]
+        self.assertIsNotNone(b.lease)
+        self.assertEqual(b.lease.state, LeaseState.STARTING)  # type: ignore[union-attr]
+        self.assertEqual(self.c1.get_lease("ack1").state, LeaseState.STARTING)  # type: ignore[union-attr]
+
+    def test_exact_index_schema_missing_rejected(self) -> None:
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            with conn:
+                conn.execute("DROP INDEX idx_active_job")
+        with self.assertRaises(LeaseSchemaError):
+            self.c2.initialize(1, 1)
+        with self.assertRaises(LeaseSchemaError):
+            self.c2.get_metadata()
+
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            with conn:
+                conn.execute("CREATE INDEX idx_active_job ON leases(job_id)")
+        with self.assertRaises(LeaseSchemaError):
+            self.c2.initialize(1, 1)
+
+    def test_read_of_absent_creates_no_file(self) -> None:
+        absent = Path(self._tmp.name) / "absent.sqlite3"
+        absent_store = LeaseStore(absent, clock=self.clock)
+        with self.assertRaises((LeaseSchemaError, sqlite3.OperationalError)):
+            absent_store.get_metadata()
+        self.assertFalse(absent.exists())
+        with self.assertRaises((LeaseSchemaError, sqlite3.OperationalError)):
+            absent_store.get_lease("a1")
+        self.assertFalse(absent.exists())
+
+    def test_stale_mutation_zero_effects_including_no_sweep(self) -> None:
+        self.assertTrue(self._reserve(self.c1, "e1", "j1", valid_until=1010).created)
+        self.clock.t = 1010
+
+        stale_fence = self._reserve(self.c2, "e2", "j2", valid_until=1050, policy_revision=99, stop_generation=1)
+        self.assertFalse(stale_fence.ok)
+        self.assertEqual(stale_fence.hold.cause, HoldCause.STALE_FENCE)  # type: ignore[union-attr]
+        e1_after_fence = self.c1.get_lease("e1")
+        self.assertIsNotNone(e1_after_fence)
+        self.assertEqual(e1_after_fence.state, LeaseState.RESERVED)  # type: ignore[union-attr]
+        self.assertIsNone(e1_after_fence.terminal_ref)  # type: ignore[union-attr]
+
+        expired_req = self._reserve(self.c2, "e3", "j2", valid_until=1010, policy_revision=1, stop_generation=1)
+        self.assertFalse(expired_req.ok)
+        self.assertEqual(expired_req.hold.cause, HoldCause.EXPIRED)  # type: ignore[union-attr]
+        e1_after_expired = self.c1.get_lease("e1")
+        self.assertEqual(e1_after_expired.state, LeaseState.RESERVED)  # type: ignore[union-attr]
+        self.assertIsNone(e1_after_expired.terminal_ref)  # type: ignore[union-attr]
+
+    def test_input_validation_clocks_epochs_identifiers_and_digests(self) -> None:
+        for bad_id in ("", "   ", " a1", "a1 "):
+            with self.assertRaises(ValueError):
+                self._reserve(self.c1, bad_id, "j1")
+
+        for bad_digest in ("ev1", EV1.upper(), EV1[:-1], EV1 + "0", "g" * 64, EV1 + "\n"):
+            with self.assertRaises(ValueError):
+                self._reserve(self.c1, "a-bad-dig", "j1", evidence_digest=bad_digest)
+            with self.assertRaises(ValueError):
+                self.c1.begin("a-bad-dig", policy_revision=1, stop_generation=1, evidence_digest=bad_digest)
+
+        with self.assertRaises(ValueError):
+            self._reserve(self.c1, "a-ovf", "j1", valid_until=1 << 63)
+        with self.assertRaises(ValueError):
+            self.c1.advance_fence(
+                expected_policy_revision=1, expected_stop_generation=1,
+                policy_revision=1 << 63, stop_generation=1,
+            )
+
+        for bad_clock in (float("nan"), float("inf"), -1, True, 1 << 63):
+            bad_store = LeaseStore(self.db_path, clock=lambda v=bad_clock: v)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                self._reserve(bad_store, "a-bad-clk", "j1")
+
+
+if __name__ == "__main__":
+    unittest.main()

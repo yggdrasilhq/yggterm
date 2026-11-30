@@ -209,7 +209,7 @@ class _Replay(SessionReview):
         self.history.append(expected)
 
 
-def _verify_review(review, admission, job):
+def _verify_review(review, admission, job, required_receipt_ref):
     # Exact class prevents a caller-supplied rows/_evaluate facade. Authority of
     # this handle and its injected verifiers remains the controller's duty.
     if type(review) is not SessionReview or review._provenance_verifier is None:
@@ -296,13 +296,18 @@ def _verify_review(review, admission, job):
         raise ValueError('canonical COMPLETE resolution required')
     if rows[-1].get('result') != replay._evaluate():
         raise ValueError('resolution differs from canonical result')
+    if required_receipt_ref is not None:
+        verdict = next(r for r in reversed(rows) if r['kind'] == 'editor_verdict')
+        if not any(e['receipt_ref'] == required_receipt_ref
+                   for e in verdict['signed_payload']['checks_evidence']):
+            raise ValueError('review does not cover the required checks receipt')
     # Reject concurrent writes; actual queue apply must repeat this comparison.
     if review.rows != rows:
         raise ValueError('review changed while inspecting')
     return rows[-1]['record_hash']
 
 
-def assess(admission, job, observation, review):
+def assess(admission, job, observation, review, *, required_receipt_ref=None):
     """Deterministic typed HOLD or eligibility with exact future CAS inputs.
 
     No model calls, persistence, queue mutation, or acceptance credential.
@@ -321,7 +326,7 @@ def assess(admission, job, observation, review):
                 'editor_identity', 'editor_binding_digest', 'config_digest'))):
         return Decision(Status.HOLD, Fault.OBSERVATION)
     try:
-        head = _verify_review(review, a, j)
+        head = _verify_review(review, a, j, required_receipt_ref)
     except Exception:
         # Storage/provenance failures retain work; never authorize completion.
         return Decision(Status.HOLD, Fault.REVIEW)

@@ -29,6 +29,8 @@ import sys
 
 from . import review_jobs as jobs
 from . import review_snapshot as storage
+from .auth_run_admission import AdmissionController
+from .auth_run_lease import StartRefused
 from .review_stage import PROTOCOL
 
 
@@ -51,22 +53,23 @@ class Receipt:
     task_acceptance: str = 'PENDING'
 
 
-# No caller-controlled program executes before exact one-byte grant + EOF.
-# Parent death closes its writer; EOF alone exits without executing anything.
+# Native exec requires the exact grant sequence plus EOF. For a managed
+# run, receipt of P alone cannot start the child even if cleanup closes the writer.
 _BARRIER = '''import os,sys,json
 fd=int(sys.argv[1])
+expected=sys.argv[3].encode()
 grant=b''
 while True:
  part=os.read(fd,2)
  if not part:break
  grant+=part
- if len(grant)>1:os._exit(125)
+ if not expected.startswith(grant):os._exit(125)
 os.close(fd)
-if grant!=b'G':os._exit(125)
+if grant!=expected:os._exit(125)
 environment_fd=int(sys.argv[2])
 environment=json.loads(os.read(environment_fd,262145))
 os.close(environment_fd)
-os.execvpe(sys.argv[3],sys.argv[3:],environment)
+os.execvpe(sys.argv[4],sys.argv[4:],environment)
 '''
 
 
@@ -86,7 +89,8 @@ class Broker:
         """Deterministic local crash/ordering controls; production does nothing."""
 
     def launch(self, store, *, expected_revision, token, generation, operation_ids,
-               command, environment, cwd, stdin_path, authorize):
+               command, environment, cwd, stdin_path, authorize,
+               admission=None, admission_packet=None):
         """operation_ids has immutable intent/authorize/start UUIDs.
 
         authorize(plan, current_state) must return the boolean True, before any
@@ -95,11 +99,17 @@ class Broker:
         no shell, model prompt or credentials are put in metadata. stdin must
         be an owned private regular immutable input artifact <=1 MiB outside
         the worker workspace. The opened FD pins ordinary atomic replacement.
+        A managed caller supplies both the controller and its reserved packet,
+        already qualified for the native command and execution binding.
         """
         process = None
         released = False
         read_fd = write_fd = pidfd = input_fd = environment_fd = None
         try:
+            if (admission is None) != (admission_packet is None) or (
+                admission is not None and not isinstance(admission, AdmissionController)
+            ):
+                raise Hold('invalid_managed_admission')
             if (not callable(authorize) or type(command) not in (list, tuple)
                     or not command or any(type(x) is not str or '\0' in x for x in command)
                     or not Path(command[0]).is_absolute() or type(environment) is not dict
@@ -179,7 +189,7 @@ class Broker:
                     os.chmod(root/'stdout', 0o600)
                     os.chmod(root/'stderr', 0o600)
                     process = subprocess.Popen([sys.executable, '-I', '-c', _BARRIER,
-                        str(read_fd), str(environment_fd), *command],
+                        str(read_fd), str(environment_fd), 'PG' if admission is not None else 'G', *command],
                         env=dict(PATH='/usr/bin:/bin',LC_ALL='C'), cwd=directory,
                         stdin=input_fd, stdout=out, stderr=err, pass_fds=(read_fd,environment_fd), start_new_session=True)
                 os.close(read_fd)
@@ -200,9 +210,30 @@ class Broker:
                     raise Hold('submission_authorization_requires_reconciliation')
                 current = authorization.state
                 self._checkpoint('after_authorize')
-            # No model/network emission while either local mutation fence is held.
             self._checkpoint('before_release')
-            released = True  # A write error is ambiguous, never permission to retry.
+            if admission is not None:
+                accepted = admission.begin(plan['attempt_id'], plan['job_id'], admission_packet)
+                if not accepted.launch_granted:
+                    raise Hold('managed_admission_held')
+                lease = accepted.reservation.lease
+                if (lease.attempt_id != plan['attempt_id'] or lease.job_id != plan['job_id']
+                        or lease.stop_generation != generation):
+                    raise Hold('managed_admission_binding_mismatch')
+                self._checkpoint('before_managed_release')
+                job_guard = store.guard_authorized_start(current)
+                lease_guard = admission.guard_start(accepted)
+
+            # Job fence precedes lease fence. P records local authorization
+            # without releasing the child. Interrupted teardown can close the
+            # pipe after P without making an incomplete grant executable.
+            if admission is not None:
+                try:
+                    with job_guard, lease_guard:
+                        if os.write(write_fd, b'P') != 1:
+                            raise Hold('managed_prepare_unresolved')
+                except (jobs.Hold, StartRefused):
+                    raise Hold('managed_release_held') from None
+            released = True  # An attempted G write leaves ambiguous effect.
             if os.write(write_fd, b'G') != 1:
                 raise Hold('barrier_release_unresolved')
             os.close(write_fd)

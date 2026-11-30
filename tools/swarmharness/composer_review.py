@@ -47,6 +47,7 @@ Truth laws (owner ygg4 repair unit, 2026-10-29):
 
 All paths $HOME-relative: runs on any host with a composer install.
 """
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import json
@@ -58,7 +59,17 @@ import sys
 import tempfile
 import time
 import unicodedata
+import uuid
 from pathlib import Path
+
+try:  # package import (tools.swarmharness.*)
+    from . import brain_observations as bo
+    from . import brain_route as br
+    from . import swarmconfig as sc
+except ImportError:  # script/flat import (composer-tick.py, composer_deploy.sh)
+    import brain_observations as bo
+    import brain_route as br
+    import swarmconfig as sc
 
 REVIEW_PROTOCOL = "composer-review-v2"
 
@@ -75,8 +86,10 @@ NEEDS = STATE / "needs.json"
 CURSORS = STATE / "cursors.json"
 
 BOARD = "infra/meta"
-MODEL = os.environ.get("COMPOSER_REVIEW_MODEL", "gpt-6.1-sol")
-EFFORT = os.environ.get("COMPOSER_REVIEW_EFFORT", "medium")
+# Brain route authority: the schema-3 swarm config (swarmconfig.load) through
+# brain_route.resolve_brain_route. There is no model or effort constant here.
+# COMPOSER_REVIEW_MODEL / COMPOSER_REVIEW_EFFORT may only narrow that route.
+LEDGER = STATE / "brain-route-ledger.json"
 TIMEOUT_S = float(os.environ.get("COMPOSER_REVIEW_TIMEOUT_S", "540"))
 COOLDOWN_S = float(os.environ.get("COMPOSER_REVIEW_COOLDOWN_S", "900"))
 MAX_CONSECUTIVE_FAILURES = int(
@@ -495,18 +508,120 @@ BATCH {batch} reviewed={n} accepts=<a> rebut=<r> defers=<d>
 """
 
 
-def resolve_transport():
-    """The configured intelligent review route (model/effort env-driven).
-    Never silently downgrades: a missing transport is a typed
-    unavailability, not a cheaper model."""
+def host_id():
+    """This machine's fleet identity: the host claim a route observation makes."""
+    return os.uname().nodename.split(".")[0].lower()
+
+
+def claude_projects_dir():
+    return Path.home() / ".claude" / "projects"
+
+
+def observation_source(cfg, now_epoch, host):
+    """Local evidence -> typed route observations (brain_observations.collect).
+    No quota source is wired in production, so every route HOLDs until one is."""
+    return bo.collect(cfg, role="reviewer", now_epoch=now_epoch, host_id=host,
+                      projects_dir=claude_projects_dir())
+
+
+def select_route(host, now_epoch):
+    """The reviewer brain for this dispatch, read from the activated schema-3
+    config. Returns (selection, next_ledger, revision). Raises br.BrainHold."""
+    loaded = sc.load()
+    # Owner deny latches intersect EVERY mode (sc.load contract): an unreadable
+    # owner stop must contain, never reopen. Mirrors review_policy._controls,
+    # which holds on any non-empty denials — including the __denies_corrupt__
+    # sentinel a corrupt deny store produces.
+    denials = loaded.get("denials")
+    if not isinstance(denials, dict) or denials:
+        keys = sorted(denials) if isinstance(denials, dict) else ["<not-a-dict>"]
+        raise br.BrainHold("owner_deny_or_unknown", f"denials={keys}")
+    # Raw-latch parity with review_policy._controls (repair R3-5): the parsed
+    # denials view drops EXPIRED latches, but an expired owner stop must not
+    # reopen coordination any more than it reopens editorial observation —
+    # any raw latch holds, whatever its expiry, and an unreadable raw store
+    # fails closed.
+    try:
+        raw = json.loads(sc._read_storage_text(sc._deny_path(sc.DEFAULT_STATE)))
+    except FileNotFoundError:
+        raw = {"latches": {}}  # no store yet: nothing to hold on
+    except (OSError, ValueError, UnicodeError) as e:
+        raise br.BrainHold("owner_deny_or_unknown",
+                           f"deny store unreadable: {e!r}"[:200]) from None
+    latches = raw.get("latches") if isinstance(raw, dict) else None
+    if not isinstance(latches, dict):
+        raise br.BrainHold("owner_deny_or_unknown", "deny store malformed")
+    if latches:
+        raise br.BrainHold("owner_deny_or_unknown",
+                           f"raw latches={sorted(latches)} "
+                           f"(expired included: parity with review_policy)")
+    mode = loaded.get("mode")
+    faults = loaded.get("faults") or []
+    source = loaded.get("source")
+    codes = sorted({str(f.get("code")) for f in faults})
+    if mode == "active":
+        if not isinstance(loaded.get("config"), dict):
+            raise br.BrainHold("config_not_active", "active without a config mapping")
+        # Parity with review_policy's admitted-config gate: an active route
+        # runs only on a fault-free load from a verified release/checkpoint.
+        if faults:
+            raise br.BrainHold("config_not_admitted", f"faults={codes}")
+        if source not in ("release", "checkpoint"):
+            raise br.BrainHold("config_not_admitted", f"source={source!r}")
+    elif mode == "last_good":
+        # A recovered config chain exists but fails the admission invariants
+        # (faults present, source not a verified release/checkpoint):
+        # review R1 BR-1. Containment-only keeps its established code below.
+        raise br.BrainHold("config_not_admitted",
+                           f"mode={mode} faults={codes} source={source!r}")
+    else:
+        raise br.BrainHold("config_not_active", f"mode={mode} faults={codes}")
+    cfg = loaded["config"]
+    observations = observation_source(cfg, now_epoch, host)
+    ledger = br.load_ledger(LEDGER)
+    pins = {}
+    for key, env_name in (("model", "COMPOSER_REVIEW_MODEL"),
+                          ("effort", "COMPOSER_REVIEW_EFFORT")):
+        value = os.environ.get(env_name)
+        if value:
+            pins[key] = value
+    selection, next_ledger = br.resolve_brain_route(
+        cfg, "reviewer", observations, now_epoch=now_epoch, ledger=ledger,
+        pins=pins or None)
+    return selection, next_ledger, loaded.get("revision")
+
+
+def transport_argv(selection, transport, prompt, session_id):
+    """argv built ONLY from the selection. Codex is refused until its native
+    attestation is proven (brain_route docstring); it never dispatches."""
+    adapter = selection["adapter_ref"]
+    if adapter == "consult-codex-v1":
+        raise br.BrainHold("attestation-unproven",
+                           "codex rollout turn_context is unproven; verdict not admitted")
+    if adapter == "consult-claude-v1":
+        # the prompt stays positional and directly after -p: --tools is variadic
+        return [transport, "-p", prompt,
+                "--model", selection["model"],
+                "--effort", selection["native_effort"],
+                "--session-id", session_id,
+                "--tools", "Read"]
+    raise br.BrainHold("harness-route-unsupported",
+                       f"no dispatch route for adapter {adapter!r}")
+
+
+def resolve_transport(adapter_ref=None):
+    """The reviewer transport binary for the selected adapter. Never silently
+    downgrades: a missing transport is a typed unavailability, not a cheaper
+    model. COMPOSER_REVIEW_BIN locates the binary only; it selects no brain."""
     env_bin = os.environ.get("COMPOSER_REVIEW_BIN")
     if env_bin:
         p = Path(env_bin)
         return str(p) if p.is_file() else None
-    ynpm = Path.home() / ".yggterm/ynpm/bin/codex"
+    name = "claude" if adapter_ref == "consult-claude-v1" else "codex"
+    ynpm = Path.home() / f".yggterm/ynpm/bin/{name}"
     if ynpm.is_file():
         return str(ynpm)
-    return "codex"  # PATH fallback
+    return name  # PATH fallback
 
 
 def parse_verdict(stdout, expected_ids, expected_batch):
@@ -645,7 +760,112 @@ def _hold_exit(status, detail, batch=None, rc=2):
     return rc
 
 
-def _dispatch(host):
+def _route_hold(h, batch=None):
+    """A typed route HOLD: the status is the BrainHold code, verbatim. It
+    never touches the retry ledger, so it never starts a cooldown."""
+    detail = str(h.detail or "")
+    if h.reasons:
+        detail = (detail + " reasons=" + ",".join(h.reasons))[:300]
+    return _hold_exit(f"hold:{h.code}", detail, batch)
+
+
+_MANAGED_INTENT = "managed-review-intent.json"
+_MANAGED_OUTPUT_CAP = 1024 * 1024
+_DIRECT_REVIEW = object()
+
+
+@dataclass(frozen=True)
+class ManagedReviewRequest:
+    batch: str
+    batch_dir: Path
+    outbox_sha256: str
+    snapshot_sha256: str
+    snapshot: bytes
+    brief: bytes
+    route: bytes
+    session: str
+
+    @property
+    def digest(self):
+        values = [
+            "composer-managed-review-v1", self.batch, self.outbox_sha256,
+            str(self.batch_dir), self.snapshot_sha256, hashlib.sha256(self.snapshot).hexdigest(),
+            hashlib.sha256(self.brief).hexdigest(), hashlib.sha256(self.route).hexdigest(),
+            self.session,
+        ]
+        return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+
+
+@dataclass(frozen=True)
+class ManagedNativeReceipt:
+    session: str
+    account_id: str
+    host_id: str
+    attestation: br.Attestation
+
+
+@dataclass(frozen=True)
+class ManagedReviewResult:
+    request_sha256: str
+    returncode: int | None
+    stdout: bytes = b""
+    native: ManagedNativeReceipt | None = None
+
+
+def _run_managed_review(runner, request, selection):
+    """Only a qualified local supervisor can return a native attestation."""
+    try:
+        payload = json.dumps({"schema": 1, "request_sha256": request.digest}).encode() + b"\n"
+        with (request.batch_dir / _MANAGED_INTENT).open("xb") as out:
+            out.write(payload)
+            out.flush()
+            os.fsync(out.fileno())
+        directory = os.open(request.batch_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    except OSError:
+        return None, None, _hold_exit("hold:managed-intent-unavailable",
+                                     "managed start not recorded", request.batch)
+
+    try:
+        result = runner(request)
+    except Exception:
+        return None, None, _hold_exit("hold:managed-effect-unknown",
+                                     "managed runner did not return a receipt", request.batch)
+    if type(result) is not ManagedReviewResult or result.request_sha256 != request.digest:
+        return None, None, _hold_exit("hold:managed-receipt-unverified",
+                                     "receipt does not cover this request", request.batch)
+    if result.returncode is None:
+        return None, None, _hold_exit("hold:managed-reconciliation",
+                                     "managed reviewer exit unavailable", request.batch)
+    if type(result.returncode) is not int or result.returncode != 0:
+        return None, None, _hold_exit("review-failed:managed-exit",
+                                     "no successful managed reviewer exit", request.batch)
+    if type(result.stdout) is not bytes or len(result.stdout) > _MANAGED_OUTPUT_CAP:
+        return None, None, _hold_exit("hold:managed-output-unverified",
+                                     "managed output outside protocol bounds", request.batch)
+    receipt = result.native
+    if type(receipt) is not ManagedNativeReceipt or type(receipt.attestation) is not br.Attestation:
+        return None, None, _hold_exit("hold:managed-attestation-unverified",
+                                     "invocation-bound native attestation required", request.batch)
+    if (receipt.session, receipt.account_id, receipt.host_id) != (
+        request.session, selection["account_id"], selection["host_id"],
+    ):
+        return None, None, _hold_exit("hold:managed-native-binding-mismatch",
+                                     "native session, account or host differs", request.batch)
+    att = receipt.attestation
+    try:
+        br.verify_native_binding(att, selection)
+    except br.BrainHold as held:
+        return None, None, _hold_exit(f"hold:{held.code}",
+                                     "native attestation mismatch", request.batch)
+    native = {"source": att.source, "model": att.model, "effort": att.effort}
+    return result.stdout.decode("utf-8", errors="replace"), native, None
+
+
+def _dispatch(host, *, managed_review=_DIRECT_REVIEW):
     # ONE raw read binds parse and basis: rows, faults and outbox_bytes_digest
     # all derive from the same bytes, so a proposal appended between the parse
     # and the digest can never be silently stamped over (no parse/digest split).
@@ -672,6 +892,13 @@ def _dispatch(host):
         _emit({"review": "noop", "why": "already-reviewed", "batch": batch})
         return 0
 
+    batch_dir = REVIEWS / f"batch-{batch}"
+    if os.path.lexists(batch_dir / _MANAGED_INTENT):
+        return _hold_exit("hold:managed-reconciliation",
+                          "existing managed intent requires reconciliation", batch)
+    if managed_review is not _DIRECT_REVIEW and not callable(managed_review):
+        return _hold_exit("hold:managed-runner-unqualified", "invalid managed runner", batch)
+
     ledger_fault = attempts_ledger_usable()
     if ledger_fault:
         return _hold_exit("hold:retry-ledger-unavailable", ledger_fault,
@@ -686,7 +913,22 @@ def _dispatch(host):
                           f" retry in ~{cd['retry_in_s']}s"
                           f" (last: {cd['last_failure_reason']})", batch)
 
-    batch_dir = REVIEWS / f"batch-{batch}"
+    # Route decision BEFORE any paid work. A policy HOLD is not a reviewer
+    # failure: no record_failure, no cooldown (_route_hold never counts).
+    try:
+        selection, next_ledger, revision = select_route(host, int(time.time()))
+    except br.BrainHold as h:
+        return _route_hold(h, batch)
+    # The resolver binds observations to fleet/permitted hosts, but nothing in
+    # it proves where THIS dispatch runs: a route observation naming another
+    # host must never fund a paid call from this machine. Fail closed as a
+    # typed route HOLD (review R1 BR-5), never a failure.
+    if selection.get("host_id") != host:
+        return _route_hold(br.BrainHold(
+            "route_host_not_local",
+            f"selection observed on {selection.get('host_id')!r}, "
+            f"local host {host!r}"), batch)
+
     try:
         digest = stage_snapshot(batch_dir, entries)
     except OSError as e:
@@ -703,42 +945,99 @@ def _dispatch(host):
         return _hold_exit("hold:storage-failure",
                           f"brief write failed: {e}", batch)
 
-    codex = resolve_transport()
-    if codex is None:
-        record_failure("transport-absent", batch)
-        return _hold_exit("review-unavailable:transport-absent",
-                          f"no reviewer transport for model {MODEL}", batch)
-    # ASCII pointer prompt — the full brief is staged as ./brief.md in the
-    # transport cwd. The brief text itself is NEVER passed as argv: argv is
-    # locale/ARG_MAX fragile (a C-locale host cannot even encode an
-    # em-dash there) and the file is the authoritative bytes anyway.
-    prompt = ("You are the composer brain-pair reviewer. Read ./brief.md in "
-              "this directory IN FULL (it carries the checkpoint brief, the "
-              "proposal snapshot pointer and the exact output contract), "
-              "then follow it exactly.")
-    cmd = [codex, "exec", "--skip-git-repo-check",
-           "--dangerously-bypass-approvals-and-sandbox",
-           "-m", MODEL, "-c", f'model_reasoning_effort="{EFFORT}"', prompt]
-    try:
-        # Deterministic decode of transport output: model CLIs emit UTF-8;
-        # locale-locked hosts must not crash on it (errors=replace keeps
-        # weird bytes visible without breaking validation).
-        r = subprocess.run(cmd, cwd=batch_dir, capture_output=True,
-                           encoding="utf-8", errors="replace",
-                           timeout=TIMEOUT_S)
-        stdout = r.stdout or ""
-    except subprocess.TimeoutExpired as e:
-        record_failure("timeout", batch)
-        return _hold_exit("review-failed:timeout", str(e)[:200], batch)
-    except FileNotFoundError as e:
-        record_failure("transport-absent", batch)
-        return _hold_exit("review-unavailable:transport-absent",
-                          str(e)[:120], batch)
-    if r.returncode != 0:
-        record_failure(f"transport-exit-{r.returncode}", batch)
-        return _hold_exit("review-failed:transport-exit",
-                          f"rc={r.returncode} stderr tail: "
-                          f"{(r.stderr or '')[-200:]}", batch)
+    session = str(uuid.uuid4())
+    if managed_review is not _DIRECT_REVIEW:
+        try:
+            snapshot = (batch_dir / SNAPSHOT_NAME).read_bytes()
+            if hashlib.sha256(snapshot).hexdigest() != digest:
+                return _hold_exit("hold:snapshot-conflict", "managed snapshot changed", batch)
+            route = {key: selection[key] for key in (
+                "role", "profile_ref", "binding_ref", "harness", "adapter_ref",
+                "model", "reasoning", "native_effort", "account_id", "host_id",
+                "digest", "native_source",
+            )}
+            route["revision"] = revision
+            request = ManagedReviewRequest(
+                batch, batch_dir, outbox_bytes_digest, digest, snapshot,
+                brief_text.encode("utf-8"), json.dumps(route, sort_keys=True).encode(), session,
+            )
+            br.save_ledger(LEDGER, next_ledger)
+        except (OSError, UnicodeError, KeyError, TypeError, ValueError):
+            return _hold_exit("hold:managed-preparation", "managed request unavailable", batch)
+        stdout, native, refusal = _run_managed_review(managed_review, request, selection)
+        if refusal is not None:
+            return refusal
+    else:
+        transport = resolve_transport(selection["adapter_ref"])
+        if transport is None:
+            record_failure("transport-absent", batch)
+            return _hold_exit("review-unavailable:transport-absent",
+                              f"no reviewer transport for {selection['harness']}", batch)
+        # ASCII pointer prompt — the full brief is staged as ./brief.md in the
+        # transport cwd. The brief text itself is NEVER passed as argv: argv is
+        # locale/ARG_MAX fragile (a C-locale host cannot even encode an
+        # em-dash there) and the file is the authoritative bytes anyway.
+        prompt = ("You are the composer brain-pair reviewer. Read ./brief.md in "
+                  "this directory IN FULL (it carries the checkpoint brief, the "
+                  "proposal snapshot pointer and the exact output contract), "
+                  "then follow it exactly.")
+        try:
+            cmd = transport_argv(selection, transport, prompt, session)
+        except br.BrainHold as h:
+            return _route_hold(h, batch)
+        try:
+            # the dispatch is committed from here: count it before any paid call
+            br.save_ledger(LEDGER, next_ledger)
+        except (OSError, UnicodeError) as e:
+            return _hold_exit("hold:storage-failure",
+                              f"route ledger write failed: {e}", batch)
+        try:
+            # Deterministic decode of transport output: model CLIs emit UTF-8;
+            # locale-locked hosts must not crash on it (errors=replace keeps
+            # weird bytes visible without breaking validation).
+            r = subprocess.run(cmd, cwd=batch_dir, capture_output=True,
+                               encoding="utf-8", errors="replace",
+                               timeout=TIMEOUT_S)
+            stdout = r.stdout or ""
+        except subprocess.TimeoutExpired as e:
+            record_failure("timeout", batch)
+            return _hold_exit("review-failed:timeout", str(e)[:200], batch)
+        except FileNotFoundError as e:
+            record_failure("transport-absent", batch)
+            return _hold_exit("review-unavailable:transport-absent",
+                              str(e)[:120], batch)
+        if r.returncode != 0:
+            record_failure(f"transport-exit-{r.returncode}", batch)
+            return _hold_exit("review-failed:transport-exit",
+                              f"rc={r.returncode} stderr tail: "
+                              f"{(r.stderr or '')[-200:]}", batch)
+        # Native attestation BEFORE the verdict is parsed or admitted: the output
+        # is admitted only when the session transcript reads back the selected
+        # model and effort. A self-report or argv never attests.
+        native = None
+        if selection["adapter_ref"] == "consult-claude-v1":
+            try:
+                att = br.claude_attestation_for_session(session, claude_projects_dir())
+                br.verify_native_binding(att, selection)
+            except br.BrainHold as h:
+                # a paid call already happened: unadmitted output enters retry
+                # accounting, so an unreadable transcript cannot loop paid calls
+                record_failure(f"attestation: {h.code}", batch)
+                return _hold_exit(f"hold:{h.code}",
+                                  "native attestation not admitted: "
+                                  f"{str(h.detail or '')[:160]}", batch)
+            native = {"source": att.source, "model": att.model, "effort": att.effort}
+    route_record = {"profile_ref": selection["profile_ref"],
+                    "harness": selection["harness"],
+                    "adapter_ref": selection["adapter_ref"],
+                    "model": selection["model"],
+                    "effort": selection["native_effort"],
+                    "host_id": selection["host_id"],
+                    "skipped": selection["skipped"],
+                    "digest": selection["digest"],
+                    "revision": revision,
+                    "native": native}
+
     try:
         verdicts, counts = parse_verdict(stdout, set(ids), batch)
     except ValueError as e:
@@ -778,13 +1077,13 @@ def _dispatch(host):
              "outbox_sha256": outbox_bytes_digest,
              "proposal_ids": ids,
              "verdicts": {pid: verdicts[pid] for pid in ids},
-             "counts": counts, "model": MODEL, "effort": EFFORT,
+             "counts": counts, "route": route_record,
              "advisory": True, "at": _now()}, indent=1) + "\n",
             encoding="utf-8")
         write_marker({
             "protocol": REVIEW_PROTOCOL, "batch": batch,
             "snapshot_sha256": digest, "outbox_sha256": outbox_bytes_digest,
-            "proposal_ids": ids, "counts": counts,
+            "proposal_ids": ids, "counts": counts, "route": route_record,
             "status": "advisory-ok",
             "advisory_note": "brain-pair triage only — NOT independent "
                              "worker-completion acceptance, NOT a "
@@ -813,8 +1112,8 @@ def _dispatch(host):
     return 0
 
 
-def main():
-    host = os.uname().nodename.split(".")[0].lower()
+def main(*, managed_review=_DIRECT_REVIEW):
+    host = host_id()
     if not OUTBOX.exists():
         _emit({"review": "noop", "why": "outbox-absent"})
         return 0
@@ -835,7 +1134,7 @@ def main():
             _emit({"review": "busy",
                    "why": "another dispatch holds the review lock"})
             return 3
-        return _dispatch(host)
+        return _dispatch(host, managed_review=managed_review)
     finally:
         try:
             fcntl.flock(lockf, fcntl.LOCK_UN)

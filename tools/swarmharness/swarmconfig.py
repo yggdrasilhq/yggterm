@@ -780,12 +780,20 @@ _CONTROL_KEYS = {"persistent_agent_edits", "agent_role_refs",
                  "agent_profile_refs", "agent_level_names",
                  "lease_max_ttl_seconds", "lease_max_active_per_issuer"}
 _PRESSURE_KEYS = {"ceilings", "levels", "demand", "control"}
-_REASONING_LEVELS = ("low", "medium", "high", "max")
+_REASONING_LEVELS = ("low", "medium", "high", "xhigh", "max")
 # deterministic adapter-specific reasoning support (F35.10r): a reasoning
 # override is certified only against a known adapter that declares the
-# level; an unknown adapter refuses certification
+# level; an unknown adapter refuses certification.
+# xhigh (codex): admitted because the installed codex CLI's bundled model
+#   catalog lists "xhigh" in supported_reasoning_levels for the configured
+#   brain models: gpt-6.1-sol in generation 0.169.0 (brain-routing R2
+#   proof) and gpt-6.2-sol in generation 0.170.0, the 2026-11-18 selection,
+#   whose catalog also lists high — the owner-selected dispatch default.
+# consult-claude-v1: the installed claude CLI 2.1.326 --effort accepts
+#   low, medium, high, xhigh, max (claude --help; no model send).
 _ADAPTER_REASONING_SUPPORT = {
-    "consult-codex-v1": ("low", "medium", "high", "max"),
+    "consult-codex-v1": ("low", "medium", "high", "xhigh", "max"),
+    "consult-claude-v1": ("low", "medium", "high", "xhigh", "max"),
     "consult-agy-v1": ("low", "medium", "high"),
     "opencode-cli-v1": ("low", "medium", "high"),
     "queue-serve-v2": ("low", "medium", "high", "max"),

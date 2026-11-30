@@ -36,7 +36,7 @@ def _fault(faults, detail):
 
 def validate_record(rec):
     """-> list of faults ([] = valid). Typed, required-field validation per
-    the sol turn-5 record shapes."""
+    the consultant turn-5 record shapes."""
     f: list = []
     kind = rec.get("kind") or rec.get("_kind")
     if kind not in KINDS:
@@ -214,10 +214,10 @@ def _put_locked(rec, actor, base, expected_revision, kind):
 # ------------------------------------------------------------- seed library
 
 def seed_trip_library(base=DEFAULT_REGISTRY):
-    """The first library population: the 8 measured seat trippings (sol
-    turn-5 table; evidence = the ygg incident log + session ledgers). Each
+    """The first library population: the 8 measured seat trippings (consultant
+    turn-5 table; evidence = the incident log + session ledgers). Each
     trip ships its verified procedure and the fixture that guards it."""
-    E = ["journal-papers/swarm-harness2/data/ygg-incident-log.md",
+    E = ["research-alpha/harness-alpha/data/incident-log.md",
          "session ledgers /tmp/dreamer/{dream,audit}-ledger.jsonl"]
     trips = [
         ("trip-ssh-payload-quoting", "ssh heredoc quoting breaks payloads",
@@ -287,7 +287,7 @@ def seed_trip_library(base=DEFAULT_REGISTRY):
              "failure_mechanism": "measured; see evidence",
              "evidence_refs": E, "procedure_ref": proc_id,
              "status": "reproduced", "reviewer_ref": "owner+zcode-orchestrator"}
-        out.append(put(r, "seed:swarm-harness2", base=base))
+        out.append(put(r, "seed:harness-alpha", base=base))
     for pid, title, steps, fixture, auth in procs:
         r = {"kind": "procedure", "id": pid, "revision": 1, "title": title,
              "cue": title.lower(), "scope": "yggterm agents, all harnesses",
@@ -298,7 +298,7 @@ def seed_trip_library(base=DEFAULT_REGISTRY):
              "authority_class": auth, "status": "verified",
              "verified_against": "measured 2026-09..10 sessions",
              "verified_at": NOW()}
-        out.append(put(r, "seed:swarm-harness2", base=base))
+        out.append(put(r, "seed:harness-alpha", base=base))
     return out
 
 
@@ -313,10 +313,10 @@ def seed_campaign(base, cid, objective, **kw):
            "ask_refs": kw.pop("ask_refs", []),
            "procedure_cues": kw.pop("procedure_cues", []),
            "intent_ref": kw.pop("intent_ref", None),
-           "source": kw.pop("source", {"uri": "msggraph boards + repo docs"}),
+           "source": kw.pop("source", {"uri": "consultation boards + repo docs"}),
            "review_due_at": kw.pop("review_due_at", None)}
     rec.update(kw)
-    return put(rec, "seed:swarm-harness2", base=base)
+    return put(rec, "seed:harness-alpha", base=base)
 
 
 # ------------------------------------------------------------------ CLI
