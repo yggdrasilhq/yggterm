@@ -30,6 +30,7 @@ _GEN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 RUNTIME_ROOTS: tuple[str, ...] = (
     "composer_review.py",
+    "composer_managed_runner.py",
     "broker_worker_adapter.py",
     "auth_run_admission.py",
     "auth_run_lease.py",
@@ -39,10 +40,18 @@ RUNTIME_ROOTS: tuple[str, ...] = (
 
 TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
     "composer_review.py": ("brain_observations.py", "brain_route.py", "swarmconfig.py"),
+    "composer_managed_runner.py": (
+        "broker_worker_adapter.py",
+        "composer_review.py",
+        "review_jobs.py",
+        "auth_run_lease.py",
+        "native_auth_observation.py",
+    ),
     "broker_worker_adapter.py": (
         "review_invocation.py",
         "review_jobs.py",
         "review_policy.py",
+        "review_snapshot.py",
         "worker_entry.py",
         "auth_run_admission.py",
     ),
@@ -61,9 +70,12 @@ TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
         "session_review.py",
     ),
     "review_completion.py": ("session_review.py",),
-    "auth_run_admission.py": ("auth_pool.py", "auth_run_lease.py"),
+    "auth_run_admission.py": ("auth_pool.py", "auth_run_lease.py", "native_auth_observation.py"),
     "auth_run_lease.py": (),
     "auth_pool.py": (),
+    "native_auth_observation.py": ("auth_pool_antigravity.py", "auth_pool_codex.py"),
+    "auth_pool_antigravity.py": (),
+    "auth_pool_codex.py": (),
     "review_snapshot.py": (),
     "review_policy.py": ("swarmconfig.py", "review_completion.py"),
     "session_review.py": (),

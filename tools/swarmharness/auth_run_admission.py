@@ -6,6 +6,7 @@ from typing import Any
 
 from .auth_pool import PrelaunchDecision, decide_prelaunch
 from .auth_run_lease import BeginReceipt, LeaseRecord, LeaseState, LeaseStore, ReserveReceipt
+from .native_auth_observation import require_activation_evidence
 
 _MAX_EVIDENCE_AGE_S = 300
 _MAX_PACKET_BYTES = 256 * 1024
@@ -93,6 +94,10 @@ class AdmissionController:
         self._store = store
         self._clock = clock
 
+    @property
+    def clock_is_wall(self) -> bool:
+        return self._clock is time.time and bool(getattr(self._store, "clock_is_wall", False))
+
     def freeze_for_dispatch(self, packet):
         """Bind a detached packet to this local authority without exporting its path."""
         authority = self._store.authority_path
@@ -137,14 +142,14 @@ class AdmissionController:
                 continue
             when = obs["observed_at"]
             if when > now:
-                return PrelaunchDecision("hold", None, "future_observation"), None, now
+                return PrelaunchDecision("hold", None, "future_observation"), None, None, now
             expires = min(obs["valid_until"], when + _MAX_EVIDENCE_AGE_S + 1)
             if when > 0 and now < expires:
                 deadlines.append(expires)
         if decision.action == "hold":
-            return decision, None, now
+            return decision, None, None, now
         if not deadlines:
-            return PrelaunchDecision("hold", None, "missing_admission_deadline"), None, now
+            return PrelaunchDecision("hold", None, "missing_admission_deadline"), None, None, now
 
         selected = bindings[decision.binding_id]
         deadline = min(deadlines)
@@ -159,14 +164,14 @@ class AdmissionController:
             provider=selected["provider"], pool_id=selected["pool_id"],
             host_id=selected["host_id"], slot_id=slot, binding_id=decision.binding_id,
             policy_revision=packet["policy_revision"], stop_generation=packet["stop_generation"],
-        ), now
+        ), selected, now
 
-    def reserve(self, attempt_id, job_id, packet) -> AdmissionResult:
-        decision, plan, observed_at = self._plan(attempt_id, job_id, packet)
+    def reserve(self, attempt_id, job_id, packet, *, producer_code: str | None = None) -> AdmissionResult:
+        decision, plan, _selected, observed_at = self._plan(attempt_id, job_id, packet)
         if plan is None:
             self._store.expire_if_due(attempt_id, observed_at=observed_at)
             return AdmissionResult(decision)
-        return AdmissionResult(decision, self._store.reserve(attempt_id, job_id, **plan))
+        return AdmissionResult(decision, self._store.reserve(attempt_id, job_id, producer_code=producer_code, **plan))
 
     def guard_start(self, result: AdmissionResult):
         """Guard the one-byte local barrier of the same accepted attempt."""
@@ -174,16 +179,69 @@ class AdmissionController:
             raise ValueError("committed start permission required")
         return self._store.guard_start(result.reservation.lease)
 
-    def begin(self, attempt_id, job_id, packet) -> AdmissionResult:
-        decision, plan, observed_at = self._plan(attempt_id, job_id, packet)
-        if plan is None:
+    def begin(self, attempt_id, job_id, packet, *, activation_evidence=None) -> AdmissionResult:
+        decision, plan, selected, observed_at = self._plan(attempt_id, job_id, packet)
+        if plan is None or selected is None:
             self._store.expire_if_due(attempt_id, observed_at=observed_at)
             return AdmissionResult(decision)
+        stored = self._store.get_lease(attempt_id)
+        if stored is None:
+            return AdmissionResult(PrelaunchDecision("hold", None, "missing_reservation"))
+        if stored.challenge_consumed:
+            return AdmissionResult(PrelaunchDecision("hold", None, "activation_challenge_replayed"))
+        bound_producer = None
+        if stored.activation_challenge and ":" in stored.activation_challenge:
+            bound_producer = stored.activation_challenge.split(":", 1)[0]
+        try:
+            obs = require_activation_evidence(
+                activation_evidence,
+                lease_id=attempt_id,
+                lease_expires_at=stored.valid_until,
+                now=observed_at,
+                expected_challenge=stored.activation_challenge,
+                challenge_issued_at=stored.challenge_issued_at,
+                expected_producer_code=bound_producer,
+                max_age_s=_MAX_EVIDENCE_AGE_S,
+            )
+        except ValueError:
+            self._store.expire_if_due(attempt_id, observed_at=observed_at)
+            return AdmissionResult(PrelaunchDecision("hold", None, "missing_activation_evidence"))
+        if bound_producer is not None and getattr(activation_evidence, "producer_code", None) != bound_producer:
+            return AdmissionResult(PrelaunchDecision("hold", None, "activation_binding_mismatch"))
+        if (
+            obs.get("binding_id") != selected["binding_id"]
+            or obs.get("harness") != selected["harness"]
+            or obs.get("provider") != selected["provider"]
+            or obs.get("account_id") != selected["account_id"]
+            or obs.get("host_id") != selected["host_id"]
+            or obs.get("pool_id") != selected["pool_id"]
+        ):
+            return AdmissionResult(PrelaunchDecision("hold", None, "activation_binding_mismatch"))
+        try:
+            act_decision = decide_prelaunch(
+                selected["binding_id"],
+                [dict(selected)],
+                [dict(obs)],
+                now_epoch=observed_at,
+                max_age_s=_MAX_EVIDENCE_AGE_S,
+            )
+        except ValueError:
+            return AdmissionResult(PrelaunchDecision("hold", None, "activation_unusable"))
+        if act_decision.action != "keep" or act_decision.binding_id != selected["binding_id"]:
+            return AdmissionResult(act_decision)
+        effective_activation_deadline = min(
+            obs["valid_until"],
+            obs["observed_at"] + _MAX_EVIDENCE_AGE_S + 1,
+        )
         receipt = self._store.begin(
             attempt_id, policy_revision=plan["policy_revision"],
             stop_generation=plan["stop_generation"], evidence_digest=plan["evidence_digest"],
             expected_reservation=LeaseRecord(
-                attempt_id=attempt_id, job_id=job_id, state=LeaseState.RESERVED, **plan,
+                attempt_id=attempt_id, job_id=job_id, state=LeaseState.RESERVED,
+                activation_challenge=stored.activation_challenge,
+                challenge_issued_at=stored.challenge_issued_at, **plan,
             ),
+            activation_challenge=stored.activation_challenge,
+            activation_valid_until=effective_activation_deadline,
         )
         return AdmissionResult(decision, receipt)

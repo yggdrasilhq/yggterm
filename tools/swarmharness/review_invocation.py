@@ -53,24 +53,49 @@ class Receipt:
     task_acceptance: str = 'PENDING'
 
 
+# Combined stdout + stderr byte budget enforced by the supervisor over pipes.
+OUTPUT_CAP = 1024 * 1024
+
 # Native exec requires the exact grant sequence plus EOF. For a managed
 # run, receipt of P alone cannot start the child even if cleanup closes the writer.
-_BARRIER = '''import os,sys,json
+# The managed release is 'G' + a 12-digit activation deadline epoch; the barrier
+# refuses at EOF acceptance if that deadline has been reached.
+_GRANT_DEADLINE_DIGITS = 12
+_BARRIER = '''import os,sys,json,time
 fd=int(sys.argv[1])
 expected=sys.argv[3].encode()
 grant=b''
 while True:
- part=os.read(fd,2)
+ part=os.read(fd,64)
  if not part:break
  grant+=part
- if not expected.startswith(grant):os._exit(125)
+ if len(grant)>len(expected)+12:os._exit(125)
 os.close(fd)
-if grant!=expected:os._exit(125)
+if grant[:len(expected)]!=expected:os._exit(125)
+tail=grant[len(expected):]
+if expected==b'PG':
+ if len(tail)!=12 or not tail.isdigit() or time.time()>=int(tail):os._exit(125)
+elif tail:os._exit(125)
 environment_fd=int(sys.argv[2])
 environment=json.loads(os.read(environment_fd,262145))
 os.close(environment_fd)
 os.execvpe(sys.argv[4],sys.argv[4:],environment)
 '''
+
+
+def _grant_deadline(lease):
+    """The activation deadline the barrier enforces at grant acceptance.
+
+    Mirrors LeaseStore.guard_start: the earlier of the lease and activation
+    deadlines. The epoch is carried in the same write as G, so the barrier
+    decides against the deadline in force when the grant was issued."""
+    deadline = lease.valid_until
+    if lease.activation_valid_until is not None:
+        deadline = min(deadline, lease.activation_valid_until)
+    if (type(deadline) is not int or deadline <= 0
+            or deadline >= 10 ** _GRANT_DEADLINE_DIGITS):
+        raise Hold('invalid_activation_deadline')
+    return ('%0*d' % (_GRANT_DEADLINE_DIGITS, deadline)).encode()
 
 
 class Broker:
@@ -90,7 +115,8 @@ class Broker:
 
     def launch(self, store, *, expected_revision, token, generation, operation_ids,
                command, environment, cwd, stdin_path, authorize,
-               admission=None, admission_packet=None):
+               admission=None, admission_packet=None, activation_evidence=None,
+               pipe_capture=False):
         """operation_ids has immutable intent/authorize/start UUIDs.
 
         authorize(plan, current_state) must return the boolean True, before any
@@ -110,6 +136,8 @@ class Broker:
                 admission is not None and not isinstance(admission, AdmissionController)
             ):
                 raise Hold('invalid_managed_admission')
+            if admission is not None and not getattr(admission, 'clock_is_wall', False):
+                raise Hold('incompatible_authority_clock')
             if (not callable(authorize) or type(command) not in (list, tuple)
                     or not command or any(type(x) is not str or '\0' in x for x in command)
                     or not Path(command[0]).is_absolute() or type(environment) is not dict
@@ -185,13 +213,31 @@ class Broker:
                 fcntl.fcntl(environment_fd,fcntl.F_ADD_SEALS,
                     fcntl.F_SEAL_SEAL|fcntl.F_SEAL_GROW|fcntl.F_SEAL_SHRINK|fcntl.F_SEAL_WRITE)
                 read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
-                with (root/'stdout').open('xb') as out, (root/'stderr').open('xb') as err:
-                    os.chmod(root/'stdout', 0o600)
-                    os.chmod(root/'stderr', 0o600)
-                    process = subprocess.Popen([sys.executable, '-I', '-c', _BARRIER,
-                        str(read_fd), str(environment_fd), 'PG' if admission is not None else 'G', *command],
-                        env=dict(PATH='/usr/bin:/bin',LC_ALL='C'), cwd=directory,
-                        stdin=input_fd, stdout=out, stderr=err, pass_fds=(read_fd,environment_fd), start_new_session=True)
+                barrier_cmd = [
+                    sys.executable, '-I', '-c', _BARRIER,
+                    str(read_fd), str(environment_fd),
+                    'PG' if admission is not None else 'G', *command,
+                ]
+                if pipe_capture:
+                    for stream_name in ('stdout', 'stderr'):
+                        with (root / stream_name).open('xb'):
+                            os.chmod(root / stream_name, 0o600)
+                    process = subprocess.Popen(
+                        barrier_cmd,
+                        env=dict(PATH='/usr/bin:/bin', LC_ALL='C'), cwd=directory,
+                        stdin=input_fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        pass_fds=(read_fd, environment_fd), start_new_session=True,
+                    )
+                else:
+                    with (root/'stdout').open('xb') as out, (root/'stderr').open('xb') as err:
+                        os.chmod(root/'stdout', 0o600)
+                        os.chmod(root/'stderr', 0o600)
+                        process = subprocess.Popen(
+                            barrier_cmd,
+                            env=dict(PATH='/usr/bin:/bin', LC_ALL='C'), cwd=directory,
+                            stdin=input_fd, stdout=out, stderr=err,
+                            pass_fds=(read_fd, environment_fd), start_new_session=True,
+                        )
                 os.close(read_fd)
                 read_fd = None
                 pidfd = os.pidfd_open(process.pid)
@@ -212,7 +258,10 @@ class Broker:
                 self._checkpoint('after_authorize')
             self._checkpoint('before_release')
             if admission is not None:
-                accepted = admission.begin(plan['attempt_id'], plan['job_id'], admission_packet)
+                accepted = admission.begin(
+                    plan['attempt_id'], plan['job_id'], admission_packet,
+                    activation_evidence=activation_evidence,
+                )
                 if not accepted.launch_granted:
                     raise Hold('managed_admission_held')
                 lease = accepted.reservation.lease
@@ -226,18 +275,46 @@ class Broker:
             # Job fence precedes lease fence. P records local authorization
             # without releasing the child. Interrupted teardown can close the
             # pipe after P without making an incomplete grant executable.
+            # G and EOF are then written while both guards are held.
             if admission is not None:
                 try:
                     with job_guard, lease_guard:
                         if os.write(write_fd, b'P') != 1:
                             raise Hold('managed_prepare_unresolved')
+                        self._checkpoint('after_managed_prepare')
                 except (jobs.Hold, StartRefused):
                     raise Hold('managed_release_held') from None
-            released = True  # An attempted G write leaves ambiguous effect.
-            if os.write(write_fd, b'G') != 1:
-                raise Hold('barrier_release_unresolved')
-            os.close(write_fd)
-            write_fd = None
+                grant = b'G' + _grant_deadline(lease)
+                try:
+                    with store.guard_authorized_start(current), admission.guard_start(accepted):
+                        released = True  # An attempted G write leaves ambiguous effect.
+                        # The release is classified while both fences are held. Any
+                        # failure after the write was attempted stays ambiguous (never
+                        # proof of non-delivery), and EOF is published before unwinding.
+                        grant_written = False
+                        try:
+                            grant_written = os.write(write_fd, grant) == len(grant)
+                            if grant_written:
+                                self._checkpoint('after_grant_write')
+                        except Exception:
+                            grant_written = False
+                        finally:
+                            try:
+                                os.close(write_fd)
+                            finally:
+                                write_fd = None
+                    if not grant_written:
+                        raise Hold('barrier_release_unresolved')
+                except (jobs.Hold, StartRefused):
+                    if released:
+                        raise Hold('barrier_release_unresolved') from None
+                    raise Hold('managed_release_held') from None
+            else:
+                released = True  # An attempted G write leaves ambiguous effect.
+                if os.write(write_fd, b'G') != 1:
+                    raise Hold('barrier_release_unresolved')
+                os.close(write_fd)
+                write_fd = None
             self._checkpoint('after_release')
             started_receipt = store.change('record_start', operation_id=ids['start'],
                 expected_revision=expected_revision+2, token=token, generation=generation,
@@ -270,6 +347,12 @@ class Broker:
                 except (OSError, subprocess.TimeoutExpired):
                     if isinstance(active_error, Hold):
                         active_error.cleanup_unresolved = True
+                for stream in (process.stdout, process.stderr):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except OSError:
+                            pass
             if pidfd is not None:
                 try:
                     os.close(pidfd)

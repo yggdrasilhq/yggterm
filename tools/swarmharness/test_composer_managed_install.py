@@ -40,9 +40,29 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "from . import swarmconfig as sc\n"
         "def startup_check():\n    return (bo.observe(), br.route(), sc.CONFIG_VERSION)\n"
     ),
+    "composer_managed_runner.py": (
+        "from . import broker_worker_adapter as bwa\n"
+        "from . import composer_review as cr\n"
+        "from . import review_jobs as jobs\n"
+        "from .auth_run_lease import LeaseState, ReleaseReceipt\n"
+        "from .native_auth_observation import PRODUCER_CONTRACTS\n"
+        "class ManagedComposerRunner:\n    pass\n"
+    ),
     "auth_pool.py": (
         "class PrelaunchDecision:\n    pass\n"
         "def decide_prelaunch():\n    return PrelaunchDecision()\n"
+    ),
+    "auth_pool_antigravity.py": (
+        "def antigravity_observation(*args, **kwargs):\n    return {}\n"
+    ),
+    "auth_pool_codex.py": (
+        "def codex_observation(*args, **kwargs):\n    return {}\n"
+    ),
+    "native_auth_observation.py": (
+        "from .auth_pool_antigravity import antigravity_observation\n"
+        "from .auth_pool_codex import codex_observation\n"
+        "PRODUCER_CONTRACTS = {}\n"
+        "def require_activation_evidence(*args, **kwargs):\n    return {}\n"
     ),
     "auth_run_lease.py": (
         "class StartRefused(Exception):\n    pass\n"
@@ -51,12 +71,14 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "class LeaseState:\n    pass\n"
         "class LeaseStore:\n    pass\n"
         "class ReserveReceipt:\n    pass\n"
+        "class ReleaseReceipt:\n    pass\n"
     ),
     "auth_run_admission.py": (
         "from .auth_pool import PrelaunchDecision, decide_prelaunch\n"
         "from .auth_run_lease import (\n"
         "    BeginReceipt, LeaseRecord, LeaseState, LeaseStore, ReserveReceipt,\n"
         ")\n"
+        "from .native_auth_observation import require_activation_evidence\n"
         "class AdmissionController:\n    pass\n"
     ),
     "review_completion.py": (
@@ -95,6 +117,7 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "from . import review_invocation as broker_module\n"
         "from . import review_jobs as jobs\n"
         "from . import review_policy as policy_module\n"
+        "from . import review_snapshot as storage\n"
         "from . import worker_entry as entry\n"
         "from .auth_run_admission import AdmissionController\n"
     ),
@@ -135,7 +158,7 @@ class ManagedComposerInstallTests(unittest.TestCase):
     def test_closed_module_set_matches_transitive_closure(self) -> None:
         closure = smc.compute_transitive_closure()
         self.assertEqual(closure, smc.CLOSED_MODULE_SET)
-        self.assertEqual(len(closure), 16)
+        self.assertEqual(len(closure), 20)
         self.assertEqual(set(FAKE_MODULE_SOURCES.keys()), closure)
 
     def test_ast_closure_derivation_and_import_forms(self) -> None:
@@ -188,7 +211,7 @@ class ManagedComposerInstallTests(unittest.TestCase):
         )
 
         self.assertEqual(result.generation_id, "gen-001")
-        self.assertEqual(result.module_count, 16)
+        self.assertEqual(result.module_count, 20)
         pkg_dir = result.generation_dir / "tools" / "swarmharness"
         self.assertFalse((pkg_dir / "unlisted_extra.py").exists())
         self.assertFalse((pkg_dir / "subdir").exists())

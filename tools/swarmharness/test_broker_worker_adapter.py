@@ -32,6 +32,7 @@ from . import broker_worker_adapter as adapter
 from .review_completion import Admission
 from .auth_run_admission import AdmissionController
 from .auth_run_lease import LeaseState, LeaseStore
+from .native_auth_observation import TrustedAcquisitionLog, TrustedProducer, observe_native_auth, seal_report
 from .test_review_jobs import envelope as base_envelope
 from .test_review_policy import fixture as policy_fixture
 
@@ -142,21 +143,73 @@ class DispatchTests(unittest.TestCase):
     # ------------------------------------------------------------------ flow
 
     def managed_dispatch(self):
-        now = 1_700_000_000
+        # Wall-clock epoch: the start barrier enforces the activation deadline with time.time().
+        now = int(time.time())
         state = self.store.get().state
-        lease = LeaseStore(self.base / 'example-leases.sqlite', clock=lambda: now, pin_authority=True)
+        lease = LeaseStore(self.base / 'example-leases.sqlite', pin_authority=True)
         lease.initialize(1, 0)
-        controller = AdmissionController(lease, clock=lambda: now)
-        binding = dict(binding_id='example-binding', provider='example-provider',
+        controller = AdmissionController(lease)
+        binding = dict(binding_id='example-binding', provider='openai',
                        account_id='example-account', host_id='example-host',
-                       pool_id='example-pool', harness='example-harness')
+                       pool_id='example-pool', harness='codex')
         packet = dict(current=binding['binding_id'], candidates=[binding], pool_witnesses=[],
                       observations=[dict(binding, auth='valid', capacity='available',
                                           observed_at=now, valid_until=now + 30, reset_at=None)],
                       slots={binding['binding_id']: 'example-private-slot'},
                       policy_revision=1, stop_generation=0)
         attempt = state['attempt']['attempt_id']
-        self.assertTrue(controller.reserve(attempt, state['job_id'], packet).reservation.ok)
+        reserved = controller.reserve(attempt, state['job_id'], packet)
+        self.assertTrue(reserved.reservation.ok)
+        chal = reserved.reservation.lease.activation_challenge
+        fp = hashlib.sha256(f"sub:{binding['account_id']}".encode()).hexdigest()[:16]
+        acq_log = TrustedAcquisitionLog(clock=lambda: now)
+
+        def _produce(b, *, activation=None, acquisition_log=None):
+            payload = {
+                'ok': True, 'auth': 'valid',
+                'windows': {
+                    'five_hour': {'used_fraction': 0.1, 'reset_at': now + 18000},
+                    'weekly': {'used_percent': 10.0, 'reset_at': now + 604800},
+                },
+            }
+            prov = {
+                'producer_code': 'codex_ro', 'source': 'codex_readonly_status',
+                'observed_at': now, 'scope': 'account', 'status_only': False,
+                'billing_tier': 'subscription', 'group': 'codex-default',
+                'account_id': b['account_id'], 'host_id': b['host_id'], 'pool_id': b['pool_id'],
+                'account_fingerprint': fp,
+            }
+            if activation is not None and acquisition_log is not None:
+                prov['acquisition_id'] = acquisition_log.append(nonce=activation['challenge'], payload=payload,
+                    observed_at=prov['observed_at'], binding_id=b['binding_id'],
+                    account_fingerprint=prov['account_fingerprint'])['acquisition_id']
+            return {'identity': dict(b), 'provenance': prov, 'payload': payload}
+
+        self._managed_activation = observe_native_auth(
+            binding,
+            producer_code='codex_ro',
+            trusted_producers={'codex_ro': TrustedProducer(_produce, acq_log)},
+            provenance_verifier=lambda env, c, b, *, activation=None, acquisition_log=None: (
+                lambda acq_id, rec: {
+                    'verified': True,
+                    'report_seal': seal_report(env['identity'], env['provenance'], env['payload']),
+                    'account_fingerprint': fp, 'host_id': b['host_id'], 'trust_class': c.trust_class,
+                    'lease_id': activation['lease_id'],
+                    'lease_expires_at': activation['expires_at'],
+                    'acquisition_id': acq_id,
+                    **({'nonce': rec['nonce'], 'acquired_at': rec['acquired_at'], 'payload_sha256': rec['payload_sha256']} if rec else {}),
+                }
+            )(
+                env['provenance'].get('acquisition_id'),
+                acquisition_log.lookup(env['provenance'].get('acquisition_id')) if acquisition_log is not None else None,
+            ),
+            now=now, ttl_s=30,
+            lease={'lease_id': attempt, 'binding_id': binding['binding_id'],
+                   'account_id': binding['account_id'], 'host_id': binding['host_id'],
+                   'active': True, 'expires_at': now + 30},
+            purpose='activation', activation_challenge=chal,
+            requested_group='codex-default', requested_plan='subscription',
+        )
         return lease, controller, packet, attempt
 
     def test_managed_authority_pin_preserves_legacy_path_resolution(self):
@@ -175,10 +228,12 @@ class DispatchTests(unittest.TestCase):
 
     def test_managed_dispatch_binds_replays_to_packet_and_authority(self):
         lease, controller, packet, attempt = self.managed_dispatch()
-        first = self.dispatch(admission=controller, admission_packet=packet)
+        first = self.dispatch(admission=controller, admission_packet=packet,
+                              activation_evidence=self._managed_activation)
         self.assertEqual(first.exit, 0)
         self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
-        self.assertEqual(self.dispatch(admission=controller, admission_packet=packet), first)
+        self.assertEqual(self.dispatch(admission=controller, admission_packet=packet,
+                                       activation_evidence=self._managed_activation), first)
         self.assertEqual(self.dispatcher.recover(self.options['operation_id']), first)
         changed = {**packet, 'slots': {'example-binding': 'other-slot'}}
         another = AdmissionController(LeaseStore(self.base / 'other-lease.sqlite', pin_authority=True))
@@ -217,7 +272,8 @@ class DispatchTests(unittest.TestCase):
             packet['slots']['example-binding'] = 'changed-after-snapshot'
             return True
 
-        result = self.dispatch(admission=controller, admission_packet=packet, authorize=authorize)
+        result = self.dispatch(admission=controller, admission_packet=packet,
+                               authorize=authorize, activation_evidence=self._managed_activation)
         self.assertEqual(result.exit, 0)
         self.assertEqual(self.marker.read_bytes(), b'one\n')
 
@@ -1109,6 +1165,353 @@ class DispatchTests(unittest.TestCase):
                 with mock.patch.object(Path, 'read_text', autospec=True,
                                        side_effect=failing):
                     self.assertIs(adapter._group_running(sleeper.pid), expected)
+
+    def test_supervisor_pipe_capture_overflow_followed_by_exit_zero_reports_overflow(self):
+        # Combined stdout + stderr exceeding OUTPUT_CAP followed by exit 0
+        # must be flagged as output_cap_exceeded, never accepted as ok,
+        # and bound combined on-disk bytes to <= OUTPUT_CAP.
+        command = [
+            sys.executable, '-I', '-c',
+            'import sys; sys.stdout.buffer.write(%r + b"x" * %d); sys.stdout.buffer.flush(); '
+            'sys.stderr.buffer.write(b"e" * %d); sys.stderr.buffer.flush(); sys.exit(0)'
+            % (READBACK, adapter.OUTPUT_CAP // 2, adapter.OUTPUT_CAP),
+        ]
+        outcome = self.dispatch(command=command)
+        self.assertEqual(outcome.exit, 0)
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertIn('output_cap_exceeded', outcome.reasons)
+        self.assertEqual(outcome.native_effect, 'RELEASED')
+        ev_dir = Path(outcome.evidence_directory)
+        combined = (ev_dir / 'stdout').stat().st_size + (ev_dir / 'stderr').stat().st_size
+        self.assertLessEqual(combined, adapter.OUTPUT_CAP)
+
+    def test_pipe_read_and_fsync_errors_hold_capture_incomplete(self):
+        # 1. Pipe read OSError after a valid prefix must hold capture_incomplete, never accept prefix.
+        real_read = os.read
+        seen_prefix = False
+
+        def read_with_error(fd, n):
+            nonlocal seen_prefix
+            data = real_read(fd, n)
+            if READBACK in data and not seen_prefix:
+                seen_prefix = True
+                return data
+            if seen_prefix:
+                raise OSError(5, 'EIO')
+            return data
+
+        with mock.patch.object(adapter.os, 'read', side_effect=read_with_error):
+            outcome = self.dispatch()
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertIn('capture_incomplete', outcome.reasons)
+        self.assertEqual(outcome.attested['model'], 'UNKNOWN')
+
+        # 2. Capture fsync OSError on a fresh operation must fire only on capture fds and hold capture_incomplete.
+        self.options = self.prepare()
+        real_fsync = os.fsync
+        fsync_fired = []
+
+        def fsync_capture_only(fd):
+            target = os.readlink(f'/proc/self/fd/{fd}')
+            if Path(target).name in ('stdout', 'stderr'):
+                fsync_fired.append(target)
+                raise OSError(5, 'EIO')
+            return real_fsync(fd)
+
+        with mock.patch.object(adapter.os, 'fsync', side_effect=fsync_capture_only):
+            outcome2 = self.dispatch()
+        self.assertTrue(fsync_fired)
+        self.assertEqual(outcome2.result_status, 'not_accepted')
+        self.assertIn('capture_incomplete', outcome2.reasons)
+        self.assertEqual(outcome2.attested['model'], 'UNKNOWN')
+
+    def test_selector_failure_after_launch_kills_group_reaps_and_retains_failure(self):
+        command = [sys.executable, '-I', '-c', 'import time; time.sleep(30)']
+        orig_supervise = self.dispatcher._supervise
+
+        def supervise_with_selector_failure(*args, **kwargs):
+            with mock.patch.object(adapter.selectors.DefaultSelector, 'select',
+                                   side_effect=RuntimeError('injected selector failure')):
+                return orig_supervise(*args, **kwargs)
+
+        with mock.patch.object(self.dispatcher, '_supervise', side_effect=supervise_with_selector_failure):
+            outcome = self.dispatch(command=command)
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertIn('capture_incomplete', outcome.reasons)
+        self.assertIsNone(adapter._proc_stat(outcome.child['pid']))
+
+    def test_selector_construction_final_drain_and_close_failures_reap_and_hold(self):
+        command = [sys.executable, '-I', '-c', 'import time; time.sleep(30)']
+
+        # 1. Selector construction failure.
+        orig_supervise = self.dispatcher._supervise
+
+        def supervise_with_init_failure(*args, **kwargs):
+            with mock.patch.object(adapter.selectors, 'DefaultSelector',
+                                   side_effect=RuntimeError('injected selector init failure')):
+                return orig_supervise(*args, **kwargs)
+
+        with mock.patch.object(self.dispatcher, '_supervise', side_effect=supervise_with_init_failure):
+            outcome1 = self.dispatch(command=command)
+        self.assertEqual(outcome1.result_status, 'not_accepted')
+        self.assertIn('capture_incomplete', outcome1.reasons)
+        self.assertIsNone(adapter._proc_stat(outcome1.child['pid']))
+
+        # 2. Final drain failure (unregister raises during post-drain_group drain).
+        self.options = self.prepare()
+        real_unregister = adapter.selectors.DefaultSelector.unregister
+        drain_calls = [0]
+        orig_drain_group = self.dispatcher._drain_group
+
+        def mark_after_group(pgid, seconds=10.0):
+            drain_calls[0] += 1
+            return orig_drain_group(pgid, seconds=seconds)
+
+        def fail_unregister_after_group(sel, fileobj):
+            if drain_calls[0] > 0:
+                raise RuntimeError('injected final drain failure')
+            return real_unregister(sel, fileobj)
+
+        with mock.patch.object(self.dispatcher, '_drain_group', side_effect=mark_after_group), \
+             mock.patch.object(adapter.selectors.DefaultSelector, 'unregister', fail_unregister_after_group):
+            outcome2 = self.dispatch(command=command, wait_timeout=0.1)
+        self.assertEqual(outcome2.result_status, 'not_accepted')
+        self.assertIn('capture_incomplete', outcome2.reasons)
+        self.assertIsNone(adapter._proc_stat(outcome2.child['pid']))
+
+        # 3. Selector close failure.
+        self.options = self.prepare()
+        real_close = adapter.selectors.DefaultSelector.close
+        orig_supervise3 = self.dispatcher._supervise
+
+        def fail_close(sel):
+            real_close(sel)
+            raise RuntimeError('injected selector close failure')
+
+        def supervise_with_close_failure(*args, **kwargs):
+            with mock.patch.object(adapter.selectors.DefaultSelector, 'close', fail_close):
+                return orig_supervise3(*args, **kwargs)
+
+        with mock.patch.object(self.dispatcher, '_supervise', side_effect=supervise_with_close_failure):
+            outcome3 = self.dispatch(command=command, wait_timeout=0.1)
+        self.assertEqual(outcome3.result_status, 'not_accepted')
+        self.assertIn('capture_incomplete', outcome3.reasons)
+        self.assertIsNone(adapter._proc_stat(outcome3.child['pid']))
+
+    def test_continuous_writer_reaches_supervision_timeout_and_is_reaped(self):
+        writer = (
+            "import sys\n"
+            "chunk = b'x' * 65536\n"
+            "while True:\n"
+            "    try:\n"
+            "        sys.stdout.buffer.write(chunk)\n"
+            "        sys.stdout.buffer.flush()\n"
+            "    except BrokenPipeError:\n"
+            "        break\n"
+        )
+        command = [sys.executable, '-I', '-c', writer]
+        outcome = self.dispatch(command=command, wait_timeout=0.3)
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertIn('supervision_timeout', outcome.reasons)
+        self.assertIn('output_cap_exceeded', outcome.reasons)
+        self.assertIsNone(adapter._proc_stat(outcome.child['pid']))
+
+    def test_escaped_writer_outside_group_bounds_final_drain_and_reaps_child(self):
+        pid_file = self.base / 'escaped-writer.pid'
+
+        def _cleanup_escaped():
+            if pid_file.exists():
+                try:
+                    os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
+                except (OSError, ValueError):
+                    pass
+
+        self.addCleanup(_cleanup_escaped)
+        escaped_code = (
+            "import sys, time\n"
+            "chunk = b'y' * 65536\n"
+            "while True:\n"
+            "    try:\n"
+            "        sys.stdout.buffer.write(chunk)\n"
+            "        sys.stdout.buffer.flush()\n"
+            "    except OSError:\n"
+            "        break\n"
+            "    time.sleep(0.001)\n"
+        )
+        parent_code = (
+            "import pathlib, subprocess, sys\n"
+            f"p = subprocess.Popen([sys.executable, '-I', '-c', {escaped_code!r}], "
+            "start_new_session=True, close_fds=False)\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid))\n"
+        )
+        # The bound under test is the supervisor's own final drain. Group-visibility
+        # scans walk every /proc entry, which on a busy host (tens of thousands of
+        # unreaped zombies) costs seconds regardless of the drain, so their time
+        # is measured separately and excluded from the drain window.
+        real_group_running = adapter._group_running
+        real_supervise = self.dispatcher._supervise
+        scan_seconds = [0.0]
+        supervise_seconds = [0.0]
+
+        def timed_group_running(pgid):
+            start = time.monotonic()
+            try:
+                return real_group_running(pgid)
+            finally:
+                scan_seconds[0] += time.monotonic() - start
+
+        def timed_supervise(*args, **kwargs):
+            start = time.monotonic()
+            try:
+                return real_supervise(*args, **kwargs)
+            finally:
+                supervise_seconds[0] += time.monotonic() - start
+
+        with mock.patch.object(adapter, '_group_running', side_effect=timed_group_running), \
+             mock.patch.object(self.dispatcher, '_supervise', side_effect=timed_supervise):
+            outcome = self.dispatch(command=[sys.executable, '-I', '-c', parent_code], wait_timeout=5.0)
+        drain_window = supervise_seconds[0] - scan_seconds[0]
+        self.assertLess(drain_window, 3.0)
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertIn('capture_incomplete', outcome.reasons)
+        self.assertIsNone(adapter._proc_stat(outcome.child['pid']))
+        self.assertTrue(pid_file.exists())
+
+
+    # ------------------------------------------- post-release ownership (item 2)
+
+    SLEEPER = [sys.executable, '-I', '-c', 'import time; time.sleep(30)']
+
+    def test_identity_lookup_failure_after_release_keeps_child_owned_and_reaped(self):
+        seen = []
+
+        def failing_identity(pid, operation_id):
+            seen.append(pid)
+            raise adapter.Hold('child_identity_unverifiable', pid=pid)
+
+        with mock.patch.object(self.dispatcher, '_child_identity', side_effect=failing_identity):
+            outcome = self.dispatch(command=self.SLEEPER)
+        self.assertEqual(seen, [outcome.child['pid']])
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertIn('child_identity_unverifiable', outcome.reasons)
+        self.assertIn('child_signal_SIGTERM', outcome.reasons)
+        self.assertEqual(outcome.native_effect, 'UNKNOWN')
+        self.assertIsNone(adapter._proc_stat(outcome.child['pid']))
+        self.assertEqual(self.store.get().state['state'], 'invocation-started')
+        self.assertNotIn('reaped_exit', self.store.get().state['attempt'])
+
+    def test_child_started_journal_failure_keeps_child_owned_and_reaped(self):
+        real_append = adapter.Journal.append
+
+        def failing_child_started(journal, event, **data):
+            if event == 'child_started':
+                raise OSError('injected child_started append failure')
+            return real_append(journal, event, **data)
+
+        with mock.patch.object(adapter.Journal, 'append', failing_child_started):
+            outcome = self.dispatch(command=self.SLEEPER)
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertIn('child_started_unrecorded', outcome.reasons)
+        self.assertEqual(outcome.native_effect, 'UNKNOWN')
+        self.assertIsNone(adapter._proc_stat(outcome.child['pid']))
+        self.assertEqual(self.store.get().state['state'], 'invocation-started')
+
+    def test_held_journal_failure_after_release_keeps_child_owned_and_reaped(self):
+        def fail_after_release(phase):
+            if phase == 'after_release':
+                raise RuntimeError('injected post-release failure')
+
+        self.dispatcher.broker._checkpoint = fail_after_release
+        real_append = adapter.Journal.append
+
+        def failing_held(journal, event, **data):
+            if event == 'held':
+                raise OSError('injected held append failure')
+            return real_append(journal, event, **data)
+
+        with mock.patch.object(adapter.Journal, 'append', failing_held):
+            outcome = self.dispatch(command=self.SLEEPER, wait_timeout=0.5)
+        self.assertEqual(outcome.result_status, 'not_accepted')
+        self.assertEqual(outcome.broker_cause, 'invocation_unresolved')
+        self.assertIn('held_unrecorded', outcome.reasons)
+        self.assertEqual(outcome.native_effect, 'UNKNOWN')
+        self.assertIsNone(adapter._proc_stat(outcome.child['pid']))
+        # The failure fired before record_start, so no start receipt exists.
+        self.assertEqual(self.store.get().state['state'], 'submission-authorized')
+        self.assertNotIn('reaped_exit', self.store.get().state['attempt'])
+
+    def test_post_grant_hold_journal_read_failure_runs_cleanup_and_retains_unresolved(self):
+        def fail_after_release(phase):
+            if phase == 'after_release':
+                raise RuntimeError('injected post-release failure')
+
+        self.dispatcher.broker._checkpoint = fail_after_release
+        real_append = adapter.Journal.append
+
+        def failing_append(journal, event, **data):
+            if event in ('held', 'child_exited'):
+                raise OSError('injected journal append failure')
+            return real_append(journal, event, **data)
+
+        with mock.patch.object(adapter.Journal, 'last', side_effect=OSError('injected journal read failure')), \
+                mock.patch.object(adapter.Journal, 'append', failing_append):
+            with self.assertRaises(adapter.Hold) as caught:
+                self.dispatch(command=self.SLEEPER, wait_timeout=0.5)
+        self.assertEqual(caught.exception.code, 'released_child_unresolved')
+        pid = caught.exception.detail['pid']
+        self.assertIsNone(adapter._proc_stat(pid))
+        operation_id = self.options['operation_id']
+        unresolved = (Path(self.dispatcher._op_dir(operation_id)) / 'journal.jsonl').with_suffix('.unresolved.json')
+        self.assertTrue(unresolved.exists())
+        record = json.loads(unresolved.read_text())
+        self.assertEqual(record['pid'], pid)
+        self.assertEqual(record['failure'], 'held_journal_unreadable')
+
+    def test_released_child_is_pinned_before_held_journal_read(self):
+        # Ownership of a post-grant released child (waiter confirmed, identity
+        # pinned from /proc) is established before the journal is classified.
+        events = []
+        real_identity = self.dispatcher._child_identity
+        real_last = adapter.Journal.last
+
+        def fail_after_release(phase):
+            if phase == 'after_release':
+                raise RuntimeError('injected post-release failure')
+
+        def recording_identity(pid, operation_id):
+            events.append('identity')
+            return real_identity(pid, operation_id)
+
+        def recording_last(journal, event):
+            events.append('journal.last:' + event)
+            return real_last(journal, event)
+
+        self.dispatcher.broker._checkpoint = fail_after_release
+        with mock.patch.object(self.dispatcher, '_child_identity', side_effect=recording_identity), \
+                mock.patch.object(adapter.Journal, 'last', recording_last):
+            outcome = self.dispatch(command=self.SLEEPER, wait_timeout=0.5)
+        self.assertIn('identity', events)
+        self.assertIn('journal.last:held', events)
+        self.assertLess(events.index('identity'), events.index('journal.last:held'))
+        self.assertIsNone(adapter._proc_stat(outcome.child['pid']))
+
+    def test_stream_bytes_replaced_after_capture_closes_holds(self):
+        real_stream_record = adapter._stream_record
+        tampered = False
+
+        def tamper_and_read(path, *args, **kwargs):
+            nonlocal tampered
+            if path.name == 'stdout' and not tampered:
+                tampered = True
+                path.write_bytes(b'replaced-bytes\n')
+            return real_stream_record(path, *args, **kwargs)
+
+        with mock.patch.object(adapter, '_stream_record', tamper_and_read):
+            with self.assertRaises(adapter.Hold) as caught:
+                self.dispatch(command=[sys.executable, '-c', 'print("original")'])
+        self.assertEqual(caught.exception.code, 'capture_unreadable')
+        self.assertTrue(tampered)
+        self.assertNotIn('reaped_exit', self.store.get().state['attempt'])
 
 
 if __name__ == '__main__':

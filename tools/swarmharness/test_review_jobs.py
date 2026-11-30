@@ -97,7 +97,8 @@ class JobsTest(unittest.TestCase):
     def exit_data(self):
         return dict(dispatch_operation_id=uid(), invocation_sha256='8' * 64,
                     start_receipt_sha256='9' * 64, child_exit_sha256='a' * 64,
-                    exit_code=0)
+                    exit_code=0, stdout_bytes=0, stdout_sha256='b' * 64,
+                    stderr_bytes=0, stderr_sha256='c' * 64)
 
     def tree_bytes(self):
         return {p.name: p.read_bytes() for p in self.root.iterdir()}
@@ -551,6 +552,36 @@ class JobsTest(unittest.TestCase):
         with patch(f'{Store.__module__}.sys.platform', 'win32'):
             with self.assertRaises(Hold):
                 Store(self.root)
+
+    def test_legacy_5_field_exit_record_reads_and_replays_unchanged(self):
+        self.started()
+        legacy = {
+            'dispatch_operation_id': uid(),
+            'invocation_sha256': self.s['attempt']['intent_sha256'],
+            'start_receipt_sha256': self.s['attempt']['receipt_sha256'],
+            'child_exit_sha256': 'a' * 64,
+            'exit_code': 0,
+        }
+        op_id = uid()
+        first = self.store.change(
+            'record_exit', operation_id=op_id,
+            expected_revision=self.s['revision'],
+            generation=self.s['generation'],
+            token=self.s['attempt']['token'],
+            data=legacy,
+        )
+        self.assertEqual(first.state['attempt']['reaped_exit'], legacy)
+        reopened = Store(self.root).get().state
+        self.assertEqual(reopened['attempt']['reaped_exit'], legacy)
+        replay = Store(self.root).change(
+            'record_exit', operation_id=op_id,
+            expected_revision=self.s['revision'],
+            generation=self.s['generation'],
+            token=self.s['attempt']['token'],
+            data=legacy,
+        )
+        self.assertTrue(replay.reconciled)
+        self.assertEqual(replay.state['attempt']['reaped_exit'], legacy)
 
 
 if __name__ == '__main__':

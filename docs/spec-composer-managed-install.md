@@ -8,10 +8,10 @@ The legacy `composer_deploy.sh` installer copies a flat list of kernel files (`M
 
 ## Runtime Roots and Closed Module Set
 
-The staged package is strictly bounded to the transitive closure of the six runtime roots (`CLOSED_MODULE_SET`, 16 modules):
+The staged package is strictly bounded to the transitive closure of the seven runtime roots (`CLOSED_MODULE_SET`, 20 modules):
 
-- **Runtime roots:** `composer_review.py`, `broker_worker_adapter.py`, `auth_run_admission.py`, `auth_run_lease.py`, `review_jobs.py`, `review_policy.py`
-- **Transitive dependencies:** `auth_pool.py`, `brain_observations.py`, `brain_route.py`, `review_completion.py`, `review_invocation.py`, `review_snapshot.py`, `review_stage.py`, `session_review.py`, `swarmconfig.py`, `worker_entry.py`
+- **Runtime roots:** `composer_review.py`, `composer_managed_runner.py`, `broker_worker_adapter.py`, `auth_run_admission.py`, `auth_run_lease.py`, `review_jobs.py`, `review_policy.py`
+- **Transitive dependencies:** `auth_pool.py`, `auth_pool_antigravity.py`, `auth_pool_codex.py`, `brain_observations.py`, `brain_route.py`, `native_auth_observation.py`, `review_completion.py`, `review_invocation.py`, `review_snapshot.py`, `review_stage.py`, `session_review.py`, `swarmconfig.py`, `worker_entry.py`
 
 No broad recursive directory copying is permitted. Only explicit files in `CLOSED_MODULE_SET` plus canonical `tools/__init__.py` and `tools/swarmharness/__init__.py` markers are staged.
 
@@ -27,7 +27,7 @@ Known runtime boundaries outside static module staging:
 ## Manifest, Hash Pinning, and Trust Model
 
 1. Every staged generation is governed by `MANIFEST.json` (`schema_version = 1`, `package = "tools.swarmharness"`, `runtime_roots == RUNTIME_ROOTS`, `provenance.source_revision`, and `layout`).
-2. `package_digest` binds `schema_version`, `layout` (`tools/__init__.py` and `tools/swarmharness/__init__.py`), and all 16 `modules` entries (lowercase-hex `sha256` and positive non-bool `size`).
+2. `package_digest` binds `schema_version`, `layout` (`tools/__init__.py` and `tools/swarmharness/__init__.py`), and all 20 `modules` entries (lowercase-hex `sha256` and positive non-bool `size`).
 3. `verify_staged_generation` and CLI `verify` require an external pin (`--manifest` or `--expected-digest`)—self-referential verification against an unpinned `MANIFEST.json` is rejected.
 4. `lstat` verification rejects symlinks at the generation root, `tools/`, `tools/swarmharness/`, `MANIFEST.json`, initializers, and all modules.
 5. **Verify-before-load & bytecode rejection:** Integrity comes from verifying against an external pin before importing and running consumers with `-B` / `PYTHONDONTWRITEBYTECODE=1`, not from filesystem permissions alone. `__pycache__` directories and `.pyc`/`.pyo` files are explicitly rejected.
@@ -36,7 +36,7 @@ Known runtime boundaries outside static module staging:
 
 1. Validate `generation_id` against `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
 2. Stage into a temporary sibling directory `<staging_root>/generations/.stage-<gen_id>-<pid>-<rand>`.
-3. Write `tools/__init__.py`, `tools/swarmharness/__init__.py`, all 16 modules, and `MANIFEST.json` with `0o444` permissions and `fsync`, then `fsync` directories and `chmod` them to `0o555`.
+3. Write `tools/__init__.py`, `tools/swarmharness/__init__.py`, all 20 modules, and `MANIFEST.json` with `0o444` permissions and `fsync`, then `fsync` directories and `chmod` them to `0o555`.
 4. Run `verify_staged_generation` (layout, symlink, bytecode, initializer, module hash, and `python3 -B -I` import smoke) and `verify_legacy_loader_intact` **before** promotion.
 5. Atomically promote via `renameat2(RENAME_NOREPLACE)` (with `flock` + `os.rename` fallback) so existing files or empty directories are never overwritten (`GenerationExistsError`), then `fsync` `generations/`.
 6. On any `BaseException`, restore permissions and remove `.stage-*` without exposing a partial generation.

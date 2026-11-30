@@ -349,6 +349,84 @@ class TestAuthRunLease(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self._reserve(bad_store, "a-bad-clk", "j1")
 
+    def test_v1_to_v2_migration_preserves_state_and_reconciles_starting_lease(self) -> None:
+        v1_ddl = (
+            "CREATE TABLE lease_meta (id INTEGER PRIMARY KEY CHECK (id = 1), "
+            "schema_version INTEGER NOT NULL, "
+            "policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0), "
+            "stop_generation INTEGER NOT NULL CHECK (stop_generation >= 0))",
+            "CREATE TABLE leases (attempt_id TEXT NOT NULL PRIMARY KEY, job_id TEXT NOT NULL, "
+            "provider TEXT NOT NULL, pool_id TEXT NOT NULL, host_id TEXT NOT NULL, "
+            "slot_id TEXT NOT NULL, binding_id TEXT NOT NULL, evidence_digest TEXT NOT NULL, "
+            "valid_until INTEGER NOT NULL CHECK (valid_until > 0), "
+            "policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0), "
+            "stop_generation INTEGER NOT NULL CHECK (stop_generation >= 0), "
+            "state TEXT NOT NULL CHECK (state IN ('reserved','starting','expired','released')), "
+            "terminal_ref TEXT)",
+            "CREATE UNIQUE INDEX idx_active_job ON leases(job_id) WHERE state IN ('reserved','starting')",
+            "CREATE UNIQUE INDEX idx_active_pool ON leases(provider, pool_id) WHERE state IN ('reserved','starting')",
+            "CREATE UNIQUE INDEX idx_active_host_slot ON leases(host_id, slot_id) WHERE state IN ('reserved','starting')",
+        )
+        v1_db = Path(self._tmp.name) / "v1_lease.sqlite3"
+        with closing(sqlite3.connect(v1_db)) as conn:
+            with conn:
+                for stmt in v1_ddl:
+                    conn.execute(stmt)
+                conn.execute("INSERT INTO lease_meta VALUES (1, 1, 3, 5)")
+                conn.execute(
+                    "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("a-rel", "j-rel", "openai", "pool-a", "h1", "s1", "b1", EV1, 1060, 3, 5, "released", TERMINAL),
+                )
+                conn.execute(
+                    "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("a-start", "j-start", "openai", "pool-a", "h1", "s1", "b1", EV1, 1060, 3, 5, "starting", None),
+                )
+                conn.execute(
+                    "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("a-res", "j-res", "openai", "pool-b", "h2", "s2", "b2", EV1, 1060, 3, 5, "reserved", None),
+                )
+
+        # Open with new v2 module, migrate idempotently, and reconcile existing STARTING lease.
+        v2_store = LeaseStore(
+            v1_db,
+            clock=self.clock,
+            terminal_verifier=lambda rec, ref: ref == TERMINAL,
+        )
+        meta = v2_store.initialize(99, 99)
+        self.assertEqual((meta.schema_version, meta.policy_revision, meta.stop_generation), (2, 3, 5))
+        # Idempotent re-initialize
+        meta2 = v2_store.initialize(99, 99)
+        self.assertEqual(meta2, meta)
+
+        rel_rec = v2_store.get_lease("a-rel")
+        self.assertIsNotNone(rel_rec)
+        self.assertEqual(rel_rec.state, LeaseState.RELEASED)  # type: ignore[union-attr]
+        self.assertEqual(rel_rec.terminal_ref, TERMINAL)  # type: ignore[union-attr]
+
+        res_rec = v2_store.get_lease("a-res")
+        self.assertIsNotNone(res_rec)
+        self.assertEqual(res_rec.state, LeaseState.RESERVED)  # type: ignore[union-attr]
+        self.assertTrue(bool(res_rec.activation_challenge))  # type: ignore[union-attr]
+        self.assertEqual(res_rec.challenge_issued_at, self.clock())  # type: ignore[union-attr]
+        self.assertGreater(res_rec.challenge_issued_at, 0)  # type: ignore[union-attr]
+
+        start_rec = v2_store.get_lease("a-start")
+        self.assertIsNotNone(start_rec)
+        self.assertEqual(start_rec.state, LeaseState.STARTING)  # type: ignore[union-attr]
+        reconciled = v2_store.release("a-start", terminal_ref=TERMINAL)
+        self.assertTrue(reconciled.ok and reconciled.released)
+        self.assertEqual(reconciled.lease.state, LeaseState.RELEASED)  # type: ignore[union-attr]
+        self.assertEqual(reconciled.lease.terminal_ref, TERMINAL)  # type: ignore[union-attr]
+
+        # Unknown schema version still holds.
+        with closing(sqlite3.connect(v1_db)) as conn:
+            with conn:
+                conn.execute("UPDATE lease_meta SET schema_version = 99 WHERE id = 1")
+        with self.assertRaises(LeaseSchemaError):
+            v2_store.initialize(3, 5)
+        with self.assertRaises(LeaseSchemaError):
+            v2_store.get_metadata()
+
 
 if __name__ == "__main__":
     unittest.main()

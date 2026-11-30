@@ -53,6 +53,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
+import selectors
 import signal
 import stat
 import subprocess
@@ -61,13 +63,23 @@ import uuid
 
 from . import review_invocation as broker_module
 from . import review_jobs as jobs
+from . import review_snapshot as storage
 from . import review_policy as policy_module
 from . import worker_entry as entry
 from .auth_run_admission import AdmissionController
 
 GATE_TIMEOUT_LIMIT = 120
 GATE_OUTPUT_CAP_LIMIT = 1024 * 1024
+# Combined stdout + stderr capture byte budget enforced by _supervise over pipes.
+OUTPUT_CAP = broker_module.OUTPUT_CAP
+# Overall bounds for the post-exit final pipe drain in _supervise so an
+# escaped writer outside the process group cannot block reaping indefinitely.
+FINAL_DRAIN_BYTE_LIMIT = 1024 * 1024
+FINAL_DRAIN_TIMEOUT = 0.25
 READBACK_CAP = 1024 * 1024
+# Bound on the group-termination and reap of a broker-released child whose
+# identity, journal record or hold record could not be completed.
+RELEASED_CLEANUP_SECONDS = 5.0
 WAIT_LIMIT = 3600
 EXIT_STORE_BACKOFF = (0.02, 0.04, 0.08, 0.16)
 REQUESTED_KEYS = ('model', 'provider', 'effort')
@@ -99,6 +111,8 @@ class Outcome:
     evidence_directory: str
     # Digest of the durable outcome record itself; stable across replays.
     journal_digest: str
+    broker_cause: str | None = None
+    native_effect: str | None = None
 
 
 def json_readback(data):
@@ -207,6 +221,43 @@ def _reap_child(process):
     code = info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
     process.returncode = code
     return code
+
+
+def _reap_bounded(process, seconds):
+    """Reap the owned child, polling for its exit for at most `seconds`."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            return _reap_child(process)
+        except Hold as held:
+            if held.code != 'child_identity_unverifiable' or time.monotonic() >= deadline:
+                raise
+        time.sleep(.02)
+
+
+def _stream_record(path, max_bytes=OUTPUT_CAP):
+    """(bytes, sha256) of one captured stream, bounded-read after its final close."""
+    digest = hashlib.sha256()
+    size = 0
+    fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            raise OSError('stream_bound_exceeded')
+        with os.fdopen(fd, 'rb') as source:
+            fd = None
+            while size <= max_bytes:
+                chunk = source.read(min(65536, max_bytes - size + 1))
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > max_bytes:
+                    raise OSError('stream_bound_exceeded')
+                digest.update(chunk)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    return size, digest.hexdigest()
 
 
 class Journal:
@@ -407,7 +458,8 @@ class Dispatcher:
     def dispatch(self, store, *, operation_id, expected_revision, token,
                  generation, command, environment, cwd, stdin_path, requested,
                  authorize=None, gate_timeout=30, gate_output_cap=65536,
-                 wait_timeout=900, admission=None, admission_packet=None):
+                 wait_timeout=900, admission=None, admission_packet=None,
+                 activation_evidence=None):
         """Launch once, retaining the exact managed packet for this call."""
         managed_digest = None
         if admission is not None or admission_packet is not None:
@@ -435,7 +487,8 @@ class Dispatcher:
         lock = self._op_lock(operation_id)
         try:
             return self._dispatch(store, plan, authorize, gate_timeout,
-                                  gate_output_cap, wait_timeout, admission, admission_packet)
+                                  gate_output_cap, wait_timeout, admission, admission_packet,
+                                  activation_evidence)
         except Hold:
             raise
         except jobs.Hold as held:
@@ -447,7 +500,8 @@ class Dispatcher:
             os.close(lock)
 
     def _dispatch(self, store, plan, authorize, gate_timeout, gate_output_cap,
-                  wait_timeout, admission=None, admission_packet=None):
+                  wait_timeout, admission=None, admission_packet=None,
+                  activation_evidence=None):
         journal = Journal(self._op_dir(plan.operation_id) / 'journal.jsonl')
         rows = journal.read()
         operation_ids = None
@@ -512,41 +566,106 @@ class Dispatcher:
                 generation=plan.generation, operation_ids=operation_ids,
                 command=list(plan.command), environment=plan.environment,
                 cwd=plan.cwd, stdin_path=plan.stdin_path, authorize=verifier,
-                admission=admission, admission_packet=admission_packet)
+                admission=admission, admission_packet=admission_packet,
+                activation_evidence=activation_evidence, pipe_capture=True)
         except broker_module.Hold as held:
-            journal.append('held', code=held.code,
-                           native_effect=held.native_effect,
-                           broker_evidence=str(self.broker.storage.root))
+            live = held.process is not None and held.process.returncode is None
+            broker_cause = held.code
+            identity = None
+            if live:
+                # Ownership precedes every journal access: confirm this controller
+                # is still the released child's waiter and pin its identity from
+                # /proc. A failure here runs the released-child cleanup before the
+                # journal is read or written.
+                try:
+                    _confirm_wait_ownership(held.process)
+                    identity = self._child_identity(held.process.pid, plan.operation_id)
+                except Exception as failure:
+                    code = failure.code if isinstance(failure, Hold) else 'child_identity_unverifiable'
+                    return self._retain_released_child(
+                        journal, plan, held.process,
+                        str(self.broker.storage.root), code,
+                        reasons=('submission_authorization_unresolved:' + broker_cause,),
+                        broker_cause=broker_cause,
+                        native_effect=held.native_effect,
+                    )
+            if broker_cause == 'invocation_unresolved':
+                try:
+                    prior_held = journal.last('held')
+                except Exception:
+                    if live:
+                        return self._retain_released_child(
+                            journal, plan, held.process,
+                            str(self.broker.storage.root),
+                            'held_journal_unreadable',
+                            reasons=('submission_authorization_unresolved:' + broker_cause,),
+                            broker_cause=broker_cause,
+                            native_effect=held.native_effect,
+                        )
+                    raise Hold('launch_reconciliation_required',
+                               broker_code=held.code,
+                               native_effect=held.native_effect) from None
+                if (isinstance(prior_held, dict)
+                        and prior_held.get('phase') == 'authorize'
+                        and prior_held.get('code')):
+                    broker_cause = prior_held['code']
+            held_failure = None
+            try:
+                journal.append('held', code=held.code,
+                               broker_cause=broker_cause,
+                               native_effect=held.native_effect,
+                               broker_evidence=str(self.broker.storage.root))
+            except Exception:
+                if not live:
+                    raise
+                held_failure = 'held_unrecorded'
             if held.process is None:
                 raise Hold('launch_reconciliation_required',
-                           broker_code=held.code) from None
+                           broker_code=held.code,
+                           native_effect=held.native_effect) from None
             if held.process.returncode is not None:
                 # The broker already reaped its blocked or unknown child.
                 child = dict(pid=held.process.pid, state='R', pgid=held.process.pid,
                              starttime=None, boot_id=None,
                              operation_id=plan.operation_id, reaped_by='broker')
                 broker_reasons = ('submission_authorization_unresolved:'
-                                  + held.code,)
+                                  + broker_cause,)
                 journal.append('child_exited', child=child,
                                exit=held.process.returncode, timed_out=False,
-                               reasons=list(broker_reasons))
+                               reasons=list(broker_reasons),
+                               broker_cause=broker_cause,
+                               native_effect=held.native_effect)
                 return self._evaluate(journal, plan, child,
                                       held.process.returncode,
                                       str(self.broker.storage.root),
-                                      broker_reasons)
-            identity = self._child_identity(held.process.pid, plan.operation_id)
+                                      broker_reasons,
+                                      broker_cause=broker_cause,
+                                      native_effect=held.native_effect)
+            held_reasons = ('submission_authorization_unresolved:' + broker_cause,)
+            if held_failure is not None:
+                held_reasons += (held_failure,)
+            # Live here: the identity was pinned before any journal access above.
             return self._supervise(journal, plan, identity, held.process,
                                    str(self.broker.storage.root),
-                                   reasons=('submission_authorization_unresolved:'
-                                            + held.code,),
-                                   wait_timeout=wait_timeout)
-        identity = self._child_identity(receipt.process.pid, plan.operation_id)
-        journal.append('child_started', child=identity,
-                       invocation_digest=receipt.invocation_digest,
-                       job_state=jobs.digest(receipt.job_state),
-                       broker_evidence=receipt.evidence_directory,
-                       gate_runs=runs)
-        def record_exit(exit_code, exit_digest):
+                                   reasons=held_reasons,
+                                   wait_timeout=wait_timeout,
+                                   broker_cause=broker_cause,
+                                   native_effect=held.native_effect)
+        try:
+            identity = self._child_identity(receipt.process.pid, plan.operation_id)
+            journal.append('child_started', child=identity,
+                           invocation_digest=receipt.invocation_digest,
+                           job_state=jobs.digest(receipt.job_state),
+                           broker_evidence=receipt.evidence_directory,
+                           gate_runs=runs)
+        except Exception as failure:
+            # The broker already released this child, so it is still ours to
+            # account for: never abandon it unsupervised.
+            code = failure.code if isinstance(failure, Hold) else 'child_started_unrecorded'
+            return self._retain_released_child(journal, plan, receipt.process,
+                                               receipt.evidence_directory, code)
+
+        def record_exit(exit_code, exit_digest, streams):
             attempt = receipt.job_state['attempt']
             request = dict(
                 operation_id=str(uuid.uuid5(uuid.UUID(plan.operation_id), 'reaped-exit')),
@@ -555,7 +674,9 @@ class Dispatcher:
                 data=dict(dispatch_operation_id=plan.operation_id,
                           invocation_sha256=receipt.invocation_digest,
                           start_receipt_sha256=attempt['receipt_sha256'],
-                          child_exit_sha256=exit_digest, exit_code=exit_code))
+                          child_exit_sha256=exit_digest, exit_code=exit_code,
+                          stdout_bytes=streams['stdout'][0], stdout_sha256=streams['stdout'][1],
+                          stderr_bytes=streams['stderr'][0], stderr_sha256=streams['stderr'][1]))
             for delay in (*EXIT_STORE_BACKOFF, None):
                 try:
                     store.change('record_exit', **request)
@@ -567,7 +688,8 @@ class Dispatcher:
 
         return self._supervise(journal, plan, identity, receipt.process,
                                receipt.evidence_directory, reasons=(),
-                               wait_timeout=wait_timeout, record_exit=record_exit)
+                               wait_timeout=wait_timeout, record_exit=record_exit,
+                               native_effect='RELEASED')
 
     def _broker_storage_used(self):
         try:
@@ -619,7 +741,8 @@ class Dispatcher:
             _group_running(pgid)]
 
     def _supervise(self, journal, plan, identity, process, evidence_directory,
-                   reasons, wait_timeout, *, record_exit=None):
+                   reasons, wait_timeout, *, record_exit=None,
+                   broker_cause=None, native_effect=None):
         """Exclusive bounded waiter; review readiness requires a real exit.
 
         The child is this controller's own: the Popen object is held and
@@ -627,63 +750,302 @@ class Dispatcher:
         stays reserved while the child is alive or an unreaped zombie. The
         group is signalled only in that state. Once the child is reaped the
         group is never signalled again, so a recycled number can never take
-        a kill."""
+        a kill. Parent-side pipe capture enforces OUTPUT_CAP combined across
+        stdout and stderr.
+        """
         timed_out = False
-        deadline = time.monotonic() + wait_timeout
-        while True:
-            # Our own unreaped child reserves its pid and group. Unreadable
-            # procfs is unknown state, never an exit: hold, unreaped.
-            info = _proc_stat(process.pid)
-            if info is None:
-                raise Hold('child_identity_unverifiable', cause='proc_unreadable')
-            if info[2] != identity['starttime']:
-                raise Hold('recorded_child_pid_reused', pid=process.pid)
-            # Only Z is an exit. X is teardown in progress, never a reapable exit.
-            if info[0] == 'Z':
-                break
-            if time.monotonic() >= deadline:
-                timed_out = True
-                reasons = tuple(reasons) + ('supervision_timeout',)
-                break
-            time.sleep(.02)
-        # Exclusive-waiter check BEFORE any group signal: a child this process
-        # no longer waits for cannot anchor the group number.
-        _confirm_wait_ownership(process)
-        # Drain BEFORE reap: a reaped leader is not descendant convergence,
-        # and reaping releases the reservation of the group number.
-        drained = self._drain_group(identity['pgid'])
-        if drained != 'empty':
-            raise Hold('child_identity_unverifiable',
-                       cause='unkillable' if drained == 'running'
-                       else 'group_unreadable')
+        overflow = False
+        capture_error = False
+        total_bytes = 0
+        selector = None
+        stream_files = {}
+        stream_digests = {'stdout': hashlib.sha256(), 'stderr': hashlib.sha256()}
+        stream_counts = {'stdout': 0, 'stderr': 0}
+        eof_seen = {}
+        _drain_pass_bytes = 262144
+        _drain_pass_seconds = 0.02
+
+        def _drain_pipe(pipe, name, *, max_bytes=None, deadline=None):
+            nonlocal total_bytes, overflow, capture_error, reasons
+            out_file = stream_files[name]
+            pass_bytes = 0
+            pass_start = time.monotonic()
+            while True:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return 'exhausted', pass_bytes
+                if max_bytes is not None and pass_bytes >= max_bytes:
+                    return 'exhausted', pass_bytes
+                if (max_bytes is None and deadline is None
+                        and (pass_bytes >= _drain_pass_bytes
+                             or (time.monotonic() - pass_start) >= _drain_pass_seconds)):
+                    return 'budget', pass_bytes
+                try:
+                    chunk = os.read(pipe.fileno(), 65536)
+                except BlockingIOError:
+                    return 'again', pass_bytes
+                except OSError:
+                    capture_error = True
+                    return 'error', pass_bytes
+                if not chunk:
+                    eof_seen[name] = True
+                    return 'eof', pass_bytes
+                pass_bytes += len(chunk)
+                if overflow:
+                    continue
+                remaining = OUTPUT_CAP - total_bytes
+                if len(chunk) > remaining:
+                    if remaining > 0:
+                        part = chunk[:remaining]
+                        try:
+                            out_file.write(part)
+                        except OSError:
+                            capture_error = True
+                            return 'error', pass_bytes
+                        stream_digests[name].update(part)
+                        stream_counts[name] += len(part)
+                    total_bytes = OUTPUT_CAP + 1
+                    overflow = True
+                    if 'output_cap_exceeded' not in reasons:
+                        reasons = tuple(reasons) + ('output_cap_exceeded',)
+                    continue
+                try:
+                    out_file.write(chunk)
+                except OSError:
+                    capture_error = True
+                    return 'error', pass_bytes
+                stream_digests[name].update(chunk)
+                stream_counts[name] += len(chunk)
+                total_bytes += len(chunk)
+
+        try:
+            try:
+                selector = selectors.DefaultSelector()
+                for name, pipe in (('stdout', getattr(process, 'stdout', None)),
+                                   ('stderr', getattr(process, 'stderr', None))):
+                    if pipe is None:
+                        continue
+                    fd = os.open(
+                        str(Path(evidence_directory) / name),
+                        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                        0o600,
+                    )
+                    stream_files[name] = os.fdopen(fd, 'wb')
+                    eof_seen[name] = False
+                    os.set_blocking(pipe.fileno(), False)
+                    selector.register(pipe, selectors.EVENT_READ, data=name)
+
+                deadline = time.monotonic() + wait_timeout
+                while True:
+                    if selector.get_map():
+                        for key, _ in selector.select(timeout=0.02):
+                            status, _ = _drain_pipe(key.fileobj, key.data)
+                            if status in ('eof', 'error'):
+                                selector.unregister(key.fileobj)
+                    # Our own unreaped child reserves its pid and group. Unreadable
+                    # procfs is unknown state, never an exit: hold, unreaped.
+                    info = _proc_stat(process.pid)
+                    if info is None:
+                        raise Hold('child_identity_unverifiable', cause='proc_unreadable')
+                    if info[2] != identity['starttime']:
+                        raise Hold('recorded_child_pid_reused', pid=process.pid)
+                    # Only Z is an exit. X is teardown in progress, never a reapable exit.
+                    if info[0] == 'Z':
+                        break
+                    if time.monotonic() >= deadline:
+                        timed_out = True
+                        reasons = tuple(reasons) + ('supervision_timeout',)
+                        break
+                    if not selector.get_map():
+                        time.sleep(.02)
+            except Hold:
+                raise
+            except Exception:
+                capture_error = True
+            # Exclusive-waiter check BEFORE any group signal: a child this process
+            # no longer waits for cannot anchor the group number.
+            _confirm_wait_ownership(process)
+            # Drain BEFORE reap: a reaped leader is not descendant convergence,
+            # and reaping releases the reservation of the group number.
+            drained = self._drain_group(identity['pgid'])
+            if drained != 'empty':
+                raise Hold('child_identity_unverifiable',
+                           cause='unkillable' if drained == 'running'
+                           else 'group_unreadable')
+            if not capture_error and selector is not None and selector.get_map():
+                try:
+                    final_deadline = time.monotonic() + FINAL_DRAIN_TIMEOUT
+                    final_bytes = 0
+                    while selector.get_map():
+                        remaining_time = final_deadline - time.monotonic()
+                        if remaining_time <= 0 or final_bytes >= FINAL_DRAIN_BYTE_LIMIT:
+                            capture_error = True
+                            break
+                        ready = selector.select(timeout=min(0.02, remaining_time))
+                        if not ready:
+                            if time.monotonic() >= final_deadline:
+                                capture_error = True
+                                break
+                            continue
+                        for key, _ in ready:
+                            status, nbytes = _drain_pipe(
+                                key.fileobj,
+                                key.data,
+                                max_bytes=FINAL_DRAIN_BYTE_LIMIT - final_bytes,
+                                deadline=final_deadline,
+                            )
+                            final_bytes += nbytes
+                            if status in ('eof', 'error'):
+                                selector.unregister(key.fileobj)
+                            elif status == 'exhausted':
+                                capture_error = True
+                                break
+                        if capture_error:
+                            break
+                except Exception:
+                    capture_error = True
+            for name in list(stream_files.keys()):
+                handle = stream_files.pop(name)
+                try:
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                except OSError:
+                    capture_error = True
+                finally:
+                    try:
+                        handle.close()
+                    except OSError:
+                        capture_error = True
+        finally:
+            if selector is not None:
+                try:
+                    selector.close()
+                except Exception:
+                    capture_error = True
+            for pipe in (getattr(process, 'stdout', None), getattr(process, 'stderr', None)):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
+            for handle in list(stream_files.values()):
+                try:
+                    handle.close()
+                except OSError:
+                    capture_error = True
+        if capture_error or not all(eof_seen.values()):
+            if 'capture_incomplete' not in reasons:
+                reasons = tuple(reasons) + ('capture_incomplete',)
+        captured = {
+            name: (stream_counts[name], stream_digests[name].hexdigest())
+            for name in ('stdout', 'stderr')
+        }
+        streams = None
+        try:
+            on_disk = {name: _stream_record(Path(evidence_directory) / name)
+                       for name in ('stdout', 'stderr')}
+            if all(on_disk[name] == captured[name] for name in ('stdout', 'stderr')):
+                streams = captured
+        except OSError:
+            streams = None
         info = _proc_stat(process.pid)
         if info is None or info[0] != 'Z' or info[2] != identity['starttime']:
             raise Hold('child_identity_unverifiable', cause='leader_not_exited')
         exit_code = _reap_child(process)
         exit_digest = journal.append('child_exited', child=identity, exit=exit_code,
-                                     timed_out=timed_out, reasons=list(reasons))
+                                     timed_out=timed_out, reasons=list(reasons),
+                                     broker_cause=broker_cause,
+                                     native_effect=native_effect)
         if record_exit is not None:
-            record_exit(exit_code, exit_digest)
+            if streams is None:
+                raise Hold('capture_unreadable', pid=process.pid)
+            record_exit(exit_code, exit_digest, streams)
         return self._evaluate(journal, plan, identity, exit_code,
-                              evidence_directory, reasons)
+                              evidence_directory, reasons,
+                              broker_cause=broker_cause,
+                              native_effect=native_effect)
+
+    def _retain_released_child(self, journal, plan, process, evidence_directory,
+                               failure, *, reasons=(), broker_cause=None,
+                               native_effect='UNKNOWN'):
+        """Account for a child the broker released when this controller cannot
+        complete its identity, journal or hold record.
+
+        Capture pipes are closed undrained (capture_incomplete). Only this
+        controller's own unreaped child is signalled: ownership is confirmed
+        first, the group is terminated within a bound, and the leader is
+        reaped. The lease is never released here: native_effect stays UNKNOWN,
+        so the managed runner holds the attempt. If the child cannot be reaped
+        within the bound it is not abandoned silently; the hold is raised."""
+        for pipe in (getattr(process, 'stdout', None), getattr(process, 'stderr', None)):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+        info = _proc_stat(process.pid)
+        child = dict(pid=process.pid, state=info[0] if info else None, pgid=process.pid,
+                     starttime=info[2] if info else None, boot_id=_boot_id(),
+                     operation_id=plan.operation_id, reaped_by='controller')
+        try:
+            _confirm_wait_ownership(process)
+            if self._drain_group(process.pid, seconds=RELEASED_CLEANUP_SECONDS) != 'empty':
+                raise Hold('child_identity_unverifiable', cause='released_group_unemptied')
+            exit_code = _reap_bounded(process, RELEASED_CLEANUP_SECONDS)
+        except Hold as cleanup:
+            try:
+                journal.append('held', code='released_child_retained', phase='cleanup',
+                               cause=cleanup.code, pid=process.pid)
+            except Exception:
+                pass
+            raise Hold('released_child_retained', pid=process.pid,
+                       cause=cleanup.code) from None
+        final_reasons = tuple(reasons) + (failure, 'capture_incomplete')
+        try:
+            journal.append('child_exited', child=child, exit=exit_code, timed_out=False,
+                           reasons=list(final_reasons),
+                           broker_cause=broker_cause, native_effect=native_effect)
+            return self._evaluate(journal, plan, child, exit_code, evidence_directory,
+                                  final_reasons,
+                                  broker_cause=broker_cause, native_effect=native_effect)
+        except Exception:
+            unresolved_path = journal.path.with_suffix('.unresolved.json')
+            payload = dict(
+                schema=1,
+                operation_id=plan.operation_id,
+                pid=process.pid,
+                exit_code=exit_code,
+                failure=failure,
+                broker_cause=broker_cause,
+                native_effect=native_effect,
+                reasons=list(final_reasons),
+            )
+            fd = os.open(str(unresolved_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            try:
+                os.write(fd, jobs._bytes(payload) + b'\n')
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            storage._syncdir(unresolved_path.parent)
+            raise Hold('released_child_unresolved', pid=process.pid, cause=failure) from None
 
     def _evaluate(self, journal, plan, identity, exit_code, evidence_directory,
-                  reasons):
+                  reasons, *, broker_cause=None, native_effect=None):
         reasons = list(reasons)
         warnings = []
         attested = {key: 'UNKNOWN' for key in plan.requested}
         report = None
-        try:
-            with open(Path(evidence_directory) / 'stdout', 'rb') as source:
-                data = source.read(READBACK_CAP + 1)
-            if len(data) > READBACK_CAP:
-                raise Hold('readback_unavailable', cause='output_cap')
-            report = self.readback(data)
-        except OSError:
-            report = None
-        except Hold as held:
-            reasons.append(held.code)
-            report = None
+        if 'capture_incomplete' not in reasons:
+            try:
+                with open(Path(evidence_directory) / 'stdout', 'rb') as source:
+                    data = source.read(READBACK_CAP + 1)
+                if len(data) > READBACK_CAP:
+                    raise Hold('readback_unavailable', cause='output_cap')
+                report = self.readback(data)
+            except OSError:
+                report = None
+            except Hold as held:
+                reasons.append(held.code)
+                report = None
         if type(report) is dict:
             for key, value in report.items():
                 if key in attested and type(value) is str:
@@ -715,7 +1077,9 @@ class Dispatcher:
                        # an unobserved exit stay review_ready=False.
                        task_acceptance='PENDING',
                        review_ready=exit_code is not None,
-                       evidence_directory=evidence_directory)
+                       evidence_directory=evidence_directory,
+                       broker_cause=broker_cause,
+                       native_effect=native_effect)
         digest = journal.append('outcome', outcome=outcome)
         return Outcome(operation_id=plan.operation_id,
                        journal_digest=digest,
@@ -737,7 +1101,9 @@ class Dispatcher:
         evidence only, never task acceptance."""
         return self._evaluate(journal, plan, recorded['child'], recorded['exit'],
                               str(self.broker.storage.root),
-                              tuple(recorded.get('reasons') or ()))
+                              tuple(recorded.get('reasons') or ()),
+                              broker_cause=recorded.get('broker_cause'),
+                              native_effect=recorded.get('native_effect'))
 
     def _converge(self, journal, plan, wait_timeout):
         """Controller died after child_started: verify identity, converge
@@ -760,7 +1126,9 @@ class Dispatcher:
                                if exited.get('timed_out') else [])
             return self._evaluate(journal, plan, exited['child'],
                                   exited['exit'], started['broker_evidence'],
-                                  tuple(row_reasons))
+                                  tuple(row_reasons),
+                                  broker_cause=exited.get('broker_cause'),
+                                  native_effect=exited.get('native_effect'))
         boot = _boot_id()
         if boot is None:
             raise Hold('child_identity_unverifiable', cause='boot_id')

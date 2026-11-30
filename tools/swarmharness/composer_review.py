@@ -783,17 +783,29 @@ class ManagedReviewRequest:
     snapshot: bytes
     brief: bytes
     route: bytes
-    session: str
 
     @property
     def digest(self):
+        # No session expectation: the child generates its own native session, and
+        # the runner's verified receipt is the only session this batch can bind to.
         values = [
             "composer-managed-review-v1", self.batch, self.outbox_sha256,
             str(self.batch_dir), self.snapshot_sha256, hashlib.sha256(self.snapshot).hexdigest(),
             hashlib.sha256(self.brief).hexdigest(), hashlib.sha256(self.route).hexdigest(),
-            self.session,
         ]
         return hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+
+
+def native_session_valid(session) -> bool:
+    """The one native-session validator, shared by the managed runner (before lease
+    release) and the verdict path: a bounded run of printable non-space ASCII.
+    Empty, padded, whitespace, control and non-ASCII values are refused."""
+    return (type(session) is str and 0 < len(session) <= 256
+            and all(33 <= ord(char) <= 126 for char in session))
+
+
+# Typed pre-effect holds the managed runner raises that keep their own status.
+_TYPED_RUNNER_HOLDS = frozenset({"activation_route_unqualified"})
 
 
 @dataclass(frozen=True)
@@ -831,7 +843,11 @@ def _run_managed_review(runner, request, selection):
 
     try:
         result = runner(request)
-    except Exception:
+    except Exception as exc:
+        code = getattr(exc, "code", None)
+        if code in _TYPED_RUNNER_HOLDS:
+            return None, None, _hold_exit(f"hold:{code}",
+                                         "managed runner refused before dispatch", request.batch)
         return None, None, _hold_exit("hold:managed-effect-unknown",
                                      "managed runner did not return a receipt", request.batch)
     if type(result) is not ManagedReviewResult or result.request_sha256 != request.digest:
@@ -850,8 +866,9 @@ def _run_managed_review(runner, request, selection):
     if type(receipt) is not ManagedNativeReceipt or type(receipt.attestation) is not br.Attestation:
         return None, None, _hold_exit("hold:managed-attestation-unverified",
                                      "invocation-bound native attestation required", request.batch)
-    if (receipt.session, receipt.account_id, receipt.host_id) != (
-        request.session, selection["account_id"], selection["host_id"],
+    if (
+        not native_session_valid(receipt.session)
+        or (receipt.account_id, receipt.host_id) != (selection["account_id"], selection["host_id"])
     ):
         return None, None, _hold_exit("hold:managed-native-binding-mismatch",
                                      "native session, account or host differs", request.batch)
@@ -861,7 +878,9 @@ def _run_managed_review(runner, request, selection):
     except br.BrainHold as held:
         return None, None, _hold_exit(f"hold:{held.code}",
                                      "native attestation mismatch", request.batch)
-    native = {"source": att.source, "model": att.model, "effort": att.effort}
+    # The verified session is carried into the batch's route record, binding the
+    # batch to the native session the runner matched to this launched invocation.
+    native = {"session": receipt.session, "source": att.source, "model": att.model, "effort": att.effort}
     return result.stdout.decode("utf-8", errors="replace"), native, None
 
 
@@ -959,7 +978,7 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW):
             route["revision"] = revision
             request = ManagedReviewRequest(
                 batch, batch_dir, outbox_bytes_digest, digest, snapshot,
-                brief_text.encode("utf-8"), json.dumps(route, sort_keys=True).encode(), session,
+                brief_text.encode("utf-8"), json.dumps(route, sort_keys=True).encode(),
             )
             br.save_ledger(LEDGER, next_ledger)
         except (OSError, UnicodeError, KeyError, TypeError, ValueError):

@@ -10,17 +10,19 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
+import hmac
 import math
 from pathlib import Path
 import re
+import secrets
 import sqlite3
 import time
 from typing import Callable, Iterator
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _SQLITE_MAX_INT = (1 << 63) - 1
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
-_SCHEMA = {
+_V1_SCHEMA = {
     "lease_meta": (
         "CREATE TABLE lease_meta (id INTEGER PRIMARY KEY CHECK (id = 1), "
         "schema_version INTEGER NOT NULL, "
@@ -38,13 +40,31 @@ _SCHEMA = {
         "terminal_ref TEXT)"
     ),
 }
+_SCHEMA = {
+    "lease_meta": _V1_SCHEMA["lease_meta"],
+    "leases": (
+        "CREATE TABLE leases (attempt_id TEXT NOT NULL PRIMARY KEY, job_id TEXT NOT NULL, "
+        "provider TEXT NOT NULL, pool_id TEXT NOT NULL, host_id TEXT NOT NULL, "
+        "slot_id TEXT NOT NULL, binding_id TEXT NOT NULL, evidence_digest TEXT NOT NULL, "
+        "valid_until INTEGER NOT NULL CHECK (valid_until > 0), "
+        "policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0), "
+        "stop_generation INTEGER NOT NULL CHECK (stop_generation >= 0), "
+        "state TEXT NOT NULL CHECK (state IN ('reserved','starting','expired','released')), "
+        "terminal_ref TEXT, "
+        "activation_challenge TEXT NOT NULL, "
+        "challenge_issued_at INTEGER NOT NULL CHECK (challenge_issued_at >= 0), "
+        "challenge_consumed INTEGER NOT NULL CHECK (challenge_consumed IN (0, 1)), "
+        "activation_valid_until INTEGER CHECK (activation_valid_until IS NULL OR activation_valid_until > 0))"
+    ),
+}
 for name, cols in (
     ("idx_active_job", "job_id"),
     ("idx_active_pool", "provider, pool_id"),
     ("idx_active_host_slot", "host_id, slot_id"),
 ):
-    _SCHEMA[name] = (f"CREATE UNIQUE INDEX {name} ON leases({cols}) "
-                     "WHERE state IN ('reserved','starting')")
+    idx_sql = f"CREATE UNIQUE INDEX {name} ON leases({cols}) WHERE state IN ('reserved','starting')"
+    _V1_SCHEMA[name] = idx_sql
+    _SCHEMA[name] = idx_sql
 
 
 
@@ -102,6 +122,10 @@ class LeaseRecord:
     stop_generation: int
     state: LeaseState
     terminal_ref: str | None = None
+    activation_challenge: str | None = None
+    challenge_issued_at: int = 0
+    challenge_consumed: bool = False
+    activation_valid_until: int | None = None
 
 
 @dataclass(frozen=True)
@@ -166,6 +190,10 @@ class LeaseStore:
         self._authority_path = self._path.resolve() if pin_authority else None
         self._clock = clock
         self._terminal_verifier = terminal_verifier
+
+    @property
+    def clock_is_wall(self) -> bool:
+        return self._clock is time.time
 
     @property
     def authority_path(self) -> Path | None:
@@ -240,7 +268,52 @@ class LeaseStore:
             valid_until=r["valid_until"], policy_revision=r["policy_revision"],
             stop_generation=r["stop_generation"], state=LeaseState(r["state"]),
             terminal_ref=r["terminal_ref"],
+            activation_challenge=r["activation_challenge"],
+            challenge_issued_at=r["challenge_issued_at"],
+            challenge_consumed=bool(r["challenge_consumed"]),
+            activation_valid_until=r["activation_valid_until"],
         )
+
+    def _migrate_v1_to_v2(self, conn: sqlite3.Connection) -> None:
+        rows = conn.execute(
+            "SELECT id, schema_version, policy_revision, stop_generation FROM lease_meta"
+        ).fetchall()
+        if len(rows) != 1:
+            raise LeaseSchemaError("corrupt lease_meta table")
+        r = rows[0]
+        if (
+            r["id"] != 1
+            or r["schema_version"] != 1
+            or not isinstance(r["policy_revision"], int)
+            or isinstance(r["policy_revision"], bool)
+            or not (0 <= r["policy_revision"] <= _SQLITE_MAX_INT)
+            or not isinstance(r["stop_generation"], int)
+            or isinstance(r["stop_generation"], bool)
+            or not (0 <= r["stop_generation"] <= _SQLITE_MAX_INT)
+        ):
+            raise LeaseSchemaError("corrupt lease_meta table")
+        existing_rows = conn.execute(
+            "SELECT attempt_id, job_id, provider, pool_id, host_id, slot_id, binding_id, "
+            "evidence_digest, valid_until, policy_revision, stop_generation, state, terminal_ref "
+            "FROM leases"
+        ).fetchall()
+        conn.execute("DROP TABLE leases")
+        conn.execute(_SCHEMA["leases"])
+        now = self._now()
+        for lr in existing_rows:
+            conn.execute(
+                "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    lr["attempt_id"], lr["job_id"], lr["provider"], lr["pool_id"],
+                    lr["host_id"], lr["slot_id"], lr["binding_id"], lr["evidence_digest"],
+                    lr["valid_until"], lr["policy_revision"], lr["stop_generation"],
+                    lr["state"], lr["terminal_ref"],
+                    secrets.token_hex(16), now, 1 if lr["state"] == "starting" else 0, None,
+                ),
+            )
+        for idx_name in ("idx_active_job", "idx_active_pool", "idx_active_host_slot"):
+            conn.execute(_SCHEMA[idx_name])
+        conn.execute("UPDATE lease_meta SET schema_version = ? WHERE id = 1", (SCHEMA_VERSION,))
 
     def initialize(self, policy_revision: int, stop_generation: int) -> FenceState:
         pol = _req_int(policy_revision, "policy_revision")
@@ -254,6 +327,11 @@ class LeaseStore:
                     "INSERT INTO lease_meta VALUES (1, ?, ?, ?)", (SCHEMA_VERSION, pol, stop)
                 )
                 return FenceState(SCHEMA_VERSION, pol, stop)
+            actual = dict(conn.execute(
+                "SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL"
+            ))
+            if actual == _V1_SCHEMA:
+                self._migrate_v1_to_v2(conn)
             return self._read_meta(conn)
 
     def get_metadata(self) -> FenceState:
@@ -271,6 +349,7 @@ class LeaseStore:
         self, attempt_id: str, job_id: str, *, provider: str, pool_id: str,
         host_id: str, slot_id: str, binding_id: str, evidence_digest: str,
         valid_until: int, policy_revision: int, stop_generation: int,
+        producer_code: str | None = None,
     ) -> ReserveReceipt:
         _req_str(attempt_id, "attempt_id")
         _req_str(job_id, "job_id")
@@ -283,6 +362,10 @@ class LeaseStore:
         vu = _req_int(valid_until, "valid_until", min_val=1)
         pol = _req_int(policy_revision, "policy_revision")
         stop = _req_int(stop_generation, "stop_generation")
+        if producer_code is not None:
+            _req_str(producer_code, "producer_code")
+            if ":" in producer_code:
+                raise ValueError("producer_code cannot contain ':'")
 
         with self._tx(immediate=True) as conn:
             now = self._now()
@@ -330,9 +413,14 @@ class LeaseStore:
                 if clash is not None:
                     return ReserveReceipt(False, False, False, None, Hold(HoldCause.CONFLICT, "resource_in_use"))
 
+                challenge = (
+                    f"{producer_code}:{secrets.token_hex(16)}"
+                    if producer_code is not None
+                    else secrets.token_hex(16)
+                )
                 conn.execute(
-                    "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,'reserved',NULL)",
-                    (attempt_id, job_id, provider, pool_id, host_id, slot_id, binding_id, evidence_digest, vu, pol, stop),
+                    "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,'reserved',NULL,?,?,0,NULL)",
+                    (attempt_id, job_id, provider, pool_id, host_id, slot_id, binding_id, evidence_digest, vu, pol, stop, challenge, now),
                 )
                 reserved = self._row_to_lease(
                     conn.execute("SELECT * FROM leases WHERE attempt_id = ?", (attempt_id,)).fetchone()
@@ -364,11 +452,19 @@ class LeaseStore:
     def begin(
         self, attempt_id: str, *, policy_revision: int, stop_generation: int,
         evidence_digest: str, expected_reservation: LeaseRecord | None = None,
+        activation_challenge: str | None = None,
+        activation_valid_until: int | None = None,
     ) -> BeginReceipt:
         _req_str(attempt_id, "attempt_id")
         pol = _req_int(policy_revision, "policy_revision")
         stop = _req_int(stop_generation, "stop_generation")
         _req_sha256(evidence_digest, "evidence_digest")
+        if activation_challenge is not None:
+            _req_str(activation_challenge, "activation_challenge")
+        act_vu = (
+            _req_int(activation_valid_until, "activation_valid_until", min_val=1)
+            if activation_valid_until is not None else None
+        )
 
         with self._tx(immediate=True) as conn:
             now = self._now()
@@ -379,6 +475,12 @@ class LeaseStore:
             rec = self._row_to_lease(row)
             if rec.state != LeaseState.RESERVED:
                 return BeginReceipt(False, False, rec, Hold(HoldCause.INVALID_STATE, f"state_{rec.state.value}"))
+            if rec.challenge_consumed:
+                return BeginReceipt(False, False, rec, Hold(HoldCause.EVIDENCE_MISMATCH, "activation_challenge_replayed"))
+            if activation_challenge is not None and (
+                not rec.activation_challenge or not hmac.compare_digest(rec.activation_challenge, activation_challenge)
+            ):
+                return BeginReceipt(False, False, rec, Hold(HoldCause.EVIDENCE_MISMATCH, "activation_challenge_mismatch"))
             if (pol, stop) != (meta.policy_revision, meta.stop_generation) or (pol, stop) != (rec.policy_revision, rec.stop_generation):
                 return BeginReceipt(False, False, rec, Hold(HoldCause.STALE_FENCE, "fence_mismatch"))
             if evidence_digest != rec.evidence_digest or (
@@ -388,9 +490,16 @@ class LeaseStore:
             if now >= rec.valid_until:
                 expired = self._expire_reservation(conn, attempt_id, now)
                 return BeginReceipt(False, False, expired, Hold(HoldCause.EXPIRED, "deadline_reached"))
+            if act_vu is not None:
+                if act_vu > rec.valid_until:
+                    return BeginReceipt(False, False, rec, Hold(HoldCause.EVIDENCE_MISMATCH, "activation_valid_until_exceeds_lease"))
+                if now >= act_vu:
+                    return BeginReceipt(False, False, rec, Hold(HoldCause.EXPIRED, "activation_deadline_reached"))
 
             cur = conn.execute(
-                "UPDATE leases SET state = 'starting' WHERE attempt_id = ? AND state = 'reserved'", (attempt_id,)
+                "UPDATE leases SET state = 'starting', challenge_consumed = 1, activation_valid_until = ? "
+                "WHERE attempt_id = ? AND state = 'reserved' AND challenge_consumed = 0",
+                (act_vu, attempt_id),
             )
             if cur.rowcount != 1:
                 return BeginReceipt(False, False, rec, Hold(HoldCause.INVALID_STATE, "transition_failed"))
@@ -401,7 +510,11 @@ class LeaseStore:
         gate = self.get_metadata()
         if (pol, stop) != (gate.policy_revision, gate.stop_generation):
             return BeginReceipt(False, False, updated, Hold(HoldCause.STALE_FENCE, "fence_changed_before_ack"))
-        if self._now() >= updated.valid_until:
+        effective_vu = (
+            min(updated.valid_until, updated.activation_valid_until)
+            if updated.activation_valid_until is not None else updated.valid_until
+        )
+        if self._now() >= effective_vu:
             return BeginReceipt(False, False, updated, Hold(HoldCause.EXPIRED, "deadline_crossed_before_ack"))
         return BeginReceipt(True, True, updated)
 
@@ -420,7 +533,11 @@ class LeaseStore:
                 fence.policy_revision, fence.stop_generation,
             ):
                 raise StartRefused("lease_fence_changed")
-            if self._now() >= accepted.valid_until:
+            effective_vu = (
+                min(accepted.valid_until, accepted.activation_valid_until)
+                if accepted.activation_valid_until is not None else accepted.valid_until
+            )
+            if self._now() >= effective_vu:
                 raise StartRefused("starting_deadline_reached")
             yield
 

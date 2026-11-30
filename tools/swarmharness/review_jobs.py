@@ -177,10 +177,24 @@ def _apply(s, request, generated):
                 s['attempt'].update(data)
                 s['state'] = target
             elif action == 'record_exit':
-                _keys(data, 'dispatch_operation_id invocation_sha256 start_receipt_sha256 child_exit_sha256 exit_code')
+                legacy_keys = (
+                    'dispatch_operation_id', 'invocation_sha256',
+                    'start_receipt_sha256', 'child_exit_sha256', 'exit_code',
+                )
+                sealed_keys = legacy_keys + (
+                    'stdout_bytes', 'stdout_sha256', 'stderr_bytes', 'stderr_sha256',
+                )
+                if type(data) is not dict or set(data) not in (set(legacy_keys), set(sealed_keys)):
+                    raise Hold('closed_schema_required')
                 _uuid(data['dispatch_operation_id'])
                 for field in ('invocation_sha256', 'start_receipt_sha256', 'child_exit_sha256'):
                     _hash(data[field])
+                if 'stdout_bytes' in data:
+                    for field in ('stdout_sha256', 'stderr_sha256'):
+                        _hash(data[field])
+                    for field in ('stdout_bytes', 'stderr_bytes'):
+                        if type(data[field]) is not int or not 0 <= data[field] <= 2 ** 40:
+                            raise Hold('invalid_stream_record')
                 if type(data['exit_code']) is not int:
                     raise Hold('invalid_exit_code')
                 if (s['state'] != 'invocation-started' or s['unresolved']
