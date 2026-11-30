@@ -16,8 +16,6 @@ The staging receipt grants no launch permission. Controller policy/quota/budget/
 deny-latch checks remain mandatory future work. Fences contain local IO only.
 """
 from dataclasses import asdict, dataclass
-from contextlib import contextmanager
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -26,7 +24,7 @@ import stat
 from . import review_jobs as jobs
 from . import review_snapshot as capture
 from .review_completion import Admission, Job, _parse, binding_digest
-from .session_review import SessionReview, _subject_identity, _now
+from .session_review import SessionReview, _subject_identity, _now, review_lock
 
 PROTOCOL = 'review-dispatch-v1'
 
@@ -59,22 +57,6 @@ class Bridge:
 
     def _checkpoint(self, phase):
         """Local fault-injection seam only; production does nothing."""
-
-    @contextmanager
-    def _review_lock(self, review):
-        fd = os.open(str(review.path) + '.lock',
-                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-        try:
-            info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
-                    or info.st_nlink != 1 or info.st_mode & 0o022
-                    or info.st_size != 0):
-                raise Hold('unsafe_review_lock')
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            capture._syncdir(review.path.parent)
-            yield
-        finally:
-            os.close(fd)
 
     def stage(self, store, *, expected_revision, token, generation, operation_id,
               repo, request, editor_binding, config_digest, tier,
@@ -176,7 +158,8 @@ class Bridge:
             acceptance_criteria=list(a.criteria), tier=tier,
             exemption_receipt=None, config_digest=a.config_digest,
             editor_binding=binding)
-        with self._review_lock(review):
+        with review_lock(review, hold_cls=Hold, busy_code='staging_unresolved',
+                         io_code='staging_unresolved'):
             # Public create/stage helpers reacquire a blocking lock. Use the
             # canonical appender under this already-held, bounded fence for
             # these two trusted controller events only; never editor verdicts.
@@ -230,7 +213,11 @@ class Bridge:
                 raise Hold('chain_changed_before_cas')
             receipt = store.change('stage', operation_id=operation,
                 expected_revision=revision, generation=generation, token=token,
-                data=dict(local_subject_digest=subject_digest))
+                data=dict(
+                    local_subject_digest=subject_digest,
+                    bridge_root=plan['roots'][0],
+                    plan_digest=jobs.digest(plan),
+                ))
         self._checkpoint('after_cas')
         current = receipt.state
         if (current['state'] != 'staged' or current['stopped']

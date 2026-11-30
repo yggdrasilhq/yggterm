@@ -3,7 +3,9 @@
 One immutable admitted job per private store. The trusted controller validates
 permission, Admission, scope, policy and protocol before calling us. This module
 checks their closed wire shape, not their authority. Same-user trusted storage
-(C12) is assumed: this is not isolation from a malicious same-UID writer.
+(C12) is assumed: same-UID callers can bypass private methods (`_apply_intent`,
+`_record_applied`); the boundary is the trusted controller wiring the verifier
+into `review_apply.apply`.
 Logical root aliases resolve ONCE at construction; relocation is unsupported.
 
 All writes, including stop and submission authorization, share one flock fence.
@@ -30,9 +32,11 @@ import math
 import os
 from pathlib import Path, PurePosixPath
 import re
+import signal
 import sqlite3
 import stat
 import sys
+import threading
 import time
 import uuid
 
@@ -40,7 +44,16 @@ from .review_completion import Admission, _parse
 
 
 class Hold(Exception):
-    """Fail closed; messages contain codes, never submitted private payloads."""
+    """Fail closed; messages contain codes, never submitted private payloads.
+
+    before_transaction is True only for a store_busy raised by lock acquisition, before any
+    transaction opened, so the write provably did not commit. Any other busy code, including one
+    raised by the after_commit seam, does not carry it (R16 item 5).
+    """
+
+    def __init__(self, code, *, before_transaction=False):
+        super().__init__(code)
+        self.before_transaction = before_transaction
 
 
 @dataclass(frozen=True)
@@ -124,9 +137,12 @@ def _apply(s, request, generated):
     if action == 'stop':
         _keys(data, '')
         _keys(generated, '')
+        if s['state'] == 'applied':
+            raise Hold('invalid_transition')
         s.update(stopped=True, generation=s['generation'] + 1)
         s['unresolved'] = s['unresolved'] or s['state'] in (
-            'invocation-intent', 'submission-authorized', 'invocation-started')
+            'invocation-intent', 'submission-authorized', 'invocation-started',
+            'apply-intent')
         s['state'] = 'suspended'
     elif action == 'resume':
         _keys(data, '')
@@ -157,8 +173,22 @@ def _apply(s, request, generated):
         else:
             _keys(generated, '')
             if action == 'stage':
-                _keys(data, 'local_subject_digest')
-                _hash(data['local_subject_digest'])
+                if type(data) is not dict:
+                    raise Hold('closed_schema_required')
+                if set(data) == {'local_subject_digest'}:
+                    _hash(data['local_subject_digest'])
+                elif set(data) == {'local_subject_digest', 'bridge_root', 'plan_digest'}:
+                    _hash(data['local_subject_digest'])
+                    _hash(data['plan_digest'])
+                    b_root = data['bridge_root']
+                    if (type(b_root) is not list or len(b_root) != 3
+                            or type(b_root[0]) is not str or not b_root[0]
+                            or not Path(b_root[0]).is_absolute()
+                            or type(b_root[1]) is not int or b_root[1] < 0
+                            or type(b_root[2]) is not int or b_root[2] < 0):
+                        raise Hold('missing_staging_binding')
+                else:
+                    raise Hold('closed_schema_required')
                 if s['state'] != 'claimed':
                     raise Hold('invalid_transition')
                 s['attempt']['local_subject_digest'] = data['local_subject_digest']
@@ -204,10 +234,63 @@ def _apply(s, request, generated):
                         or data['start_receipt_sha256'] != s['attempt']['receipt_sha256']):
                     raise Hold('receipt_mismatch')
                 s['attempt']['reaped_exit'] = data
+            elif action == 'apply_intent':
+                if not isinstance(data, dict):
+                    raise Hold('closed_schema_required')
+                base_keys = {
+                    'decision_sha256', 'review_head', 'subject_digest',
+                    'apply_operation_id', 'record_operation_id', 'snapshot_dir',
+                }
+                if set(data) not in (base_keys, base_keys | {'liveness_file'}):
+                    raise Hold('closed_schema_required')
+                for field in ('decision_sha256', 'review_head', 'subject_digest'):
+                    _hash(data[field])
+                _uuid(data['apply_operation_id'])
+                _uuid(data['record_operation_id'])
+                if data['apply_operation_id'] != request['operation_id']:
+                    raise Hold('operation_identity_mismatch')
+                snap_dir_name = data['snapshot_dir']
+                if (type(snap_dir_name) is not str
+                        or not re.fullmatch(r'[0-9a-f-]{36}\.[0-9a-f]{32}', snap_dir_name)
+                        or not snap_dir_name.startswith(data['apply_operation_id'] + '.')):
+                    raise Hold('invalid_snapshot_dir')
+                if 'liveness_file' in data:
+                    liveness_name = data['liveness_file']
+                    expected_liveness = (
+                        f"{s['attempt']['attempt_id']}.{data['apply_operation_id']}.liveness"
+                    )
+                    if type(liveness_name) is not str or liveness_name != expected_liveness:
+                        raise Hold('invalid_liveness_file')
+                if data['record_operation_id'] == request['operation_id']:
+                    raise Hold('operation_identity_reuse')
+                if data['subject_digest'] != s['attempt'].get('local_subject_digest'):
+                    raise Hold('subject_digest_mismatch')
+                reaped = s['attempt'].get('reaped_exit')
+                if (s['state'] != 'invocation-started' or s['unresolved']
+                        or not reaped or reaped.get('exit_code') != 0):
+                    raise Hold('invalid_transition')
+                s['attempt']['apply_intent'] = data
+                s['state'] = 'apply-intent'
+            elif action == 'record_applied':
+                _keys(data, 'apply_receipt_sha256 apply_operation_id')
+                _hash(data['apply_receipt_sha256'])
+                _uuid(data['apply_operation_id'])
+                if s['state'] != 'apply-intent' or s['unresolved']:
+                    raise Hold('invalid_transition')
+                intent = s['attempt'].get('apply_intent')
+                if (not intent
+                        or data['apply_operation_id'] != intent.get('apply_operation_id')
+                        or request['operation_id'] != intent.get('record_operation_id')):
+                    raise Hold('operation_identity_mismatch')
+                s['attempt']['apply_receipt_sha256'] = data['apply_receipt_sha256']
+                s['state'] = 'applied'
             elif action == 'suspend':
                 _keys(data, '')
+                if s['state'] == 'applied':
+                    raise Hold('invalid_transition')
                 s['unresolved'] = s['unresolved'] or s['state'] in (
-                    'invocation-intent', 'submission-authorized', 'invocation-started')
+                    'invocation-intent', 'submission-authorized', 'invocation-started',
+                    'apply-intent')
                 s['state'] = 'suspended'
             else:
                 raise Hold('unsupported_transition')
@@ -218,6 +301,76 @@ def _apply(s, request, generated):
 _SQL = 'CREATE TABLE records (n INTEGER PRIMARY KEY, payload TEXT NOT NULL, digest TEXT NOT NULL)'
 _MAX_EVENTS = 1024
 _MAX_BYTES = 8 * 1024 * 1024
+# Canonical bytes bound for one record_applied or suspend event (a few hundred in practice).
+_TERMINAL_EVENT_RESERVE = 2048
+
+
+_JOURNAL_MAGIC = bytes((0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7))
+
+
+def _journal_state(path):
+    """SQLite's own hot-journal rule, applied before and after opening the store.
+
+    'not_hot': absent, empty, or a zero first byte. SQLite writes the header magic only after
+    the journal is synced, and no database page is overwritten before that sync.
+    'hot': the rollback magic is present; opening the database rolls the journal back.
+    'corrupt': a nonzero first byte without the magic. SQLite would discard it silently; hold.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return 'not_hot'
+    try:
+        head = os.read(fd, len(_JOURNAL_MAGIC))
+    finally:
+        os.close(fd)
+    if not head or head[:1] == b'\x00':
+        return 'not_hot'
+    return 'hot' if head == _JOURNAL_MAGIC else 'corrupt'
+
+
+_MASKED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
+
+
+def _can_mask():
+    return hasattr(signal, 'pthread_sigmask') and threading.current_thread() is threading.main_thread()
+
+
+@contextmanager
+def _masked_signals():
+    """Defer SIGINT, SIGTERM, SIGHUP and SIGQUIT for the body; the previous mask is restored in
+    finally, and a signal that arrived meanwhile is delivered then. Documented limitation: the mask
+    is per thread and applies only on the main thread. Off the main thread, or without
+    pthread_sigmask, this is a no-op. A signal another thread accepts is not deferred here."""
+    if not _can_mask():
+        yield
+        return
+    previous = signal.pthread_sigmask(signal.SIG_BLOCK, _MASKED_SIGNALS)
+    try:
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+
+
+@contextmanager
+def _unmasked_signals():
+    """Re-open delivery of the masked signals for the body (a callback stays interruptible)."""
+    if not _can_mask():
+        yield
+        return
+    current = signal.pthread_sigmask(signal.SIG_BLOCK, ())
+    try:
+        signal.pthread_sigmask(signal.SIG_SETMASK, current - set(_MASKED_SIGNALS))
+        yield
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, current)
+
+
+def _masked_signal_pending():
+    """True when a masked signal is pending for this thread. Checked before a callback is entered."""
+    if not _can_mask():
+        return False
+    return not set(signal.sigpending()).isdisjoint(_MASKED_SIGNALS)
 
 
 class Store:
@@ -236,6 +389,26 @@ class Store:
             raise Hold('unsupported_platform')
         self.root = Path(root).expanduser().resolve()
         self.clock, self.fault = clock, fault
+        self._root_identity = None
+        self._snapshot_parent_identity = None
+        self._held = None  # DB handle of a settlement's single fence acquisition (see _hold_fence)
+        if os.path.lexists(self.root):
+            try:
+                info = self._private(self.root, True)
+            except Hold:
+                raise
+            except OSError:
+                raise Hold('unsafe_storage') from None
+            self._root_identity = (info.st_dev, info.st_ino)
+            snap_parent = self.root / 'snapshots'
+            if os.path.lexists(snap_parent):
+                try:
+                    sinfo = self._private(snap_parent, True)
+                except Hold:
+                    raise
+                except OSError:
+                    raise Hold('unsafe_storage') from None
+                self._snapshot_parent_identity = (sinfo.st_dev, sinfo.st_ino)
 
     def _private(self, path, directory=False):
         st = path.lstat()
@@ -243,10 +416,22 @@ class Store:
                 or not (stat.S_ISDIR(st.st_mode) if directory else stat.S_ISREG(st.st_mode))
                 or (not directory and st.st_nlink != 1)):
             raise Hold('unsafe_storage')
+        return st
 
     @contextmanager
     def _locked(self, initialize=False):
         import fcntl
+        if self._held is not None:
+            # A settlement holds the fence once (_hold_fence); nested calls share that acquisition.
+            db = self._held
+            if not db.in_transaction:
+                db.execute('BEGIN IMMEDIATE')
+            try:
+                yield db, False
+            finally:
+                if db.in_transaction:
+                    db.execute('ROLLBACK')
+            return
         fd = None
         db = None
         try:
@@ -262,7 +447,11 @@ class Store:
                         os.close(parent)
                 except FileExistsError:
                     pass
-            self._private(self.root, True)
+            root_info = self._private(self.root, True)
+            if self._root_identity is None:
+                self._root_identity = (root_info.st_dev, root_info.st_ino)
+            elif (root_info.st_dev, root_info.st_ino) != self._root_identity:
+                raise Hold('unsafe_storage')
             lock = self.root / 'fence'
             # Never replace the fence inode. Existing stores without it HOLD.
             flags = os.O_RDWR | os.O_NOFOLLOW
@@ -271,8 +460,15 @@ class Store:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                raise Hold('store_busy') from None
+                raise Hold('store_busy', before_transaction=True) from None
             for p in self.root.iterdir():
+                if p.name == 'snapshots':
+                    sinfo = self._private(p, True)
+                    if self._snapshot_parent_identity is None:
+                        self._snapshot_parent_identity = (sinfo.st_dev, sinfo.st_ino)
+                    elif (sinfo.st_dev, sinfo.st_ino) != self._snapshot_parent_identity:
+                        raise Hold('unsafe_storage')
+                    continue
                 if p.name not in ('fence', 'store.sqlite', 'store.sqlite-journal'):
                     raise Hold('unknown_storage')
                 self._private(p)
@@ -316,17 +512,140 @@ class Store:
         except Exception:
             raise Hold('storage_or_contract_failure') from None
         finally:
-            if db:
-                db.close()
-            if fd is not None:
-                os.close(fd)
+            # Terminal-write cleanup: the job fence is released even if the close is interrupted.
+            with _masked_signals():
+                try:
+                    if db:
+                        db.close()
+                finally:
+                    if fd is not None:
+                        os.close(fd)
 
-    def _read(self, db):
+    @contextmanager
+    def _hold_fence(self):
+        """One job-fence acquisition (no wait) that every nested _locked() call shares."""
+        if self._held is not None:
+            yield self._held
+            return
+        # Entered and exited by hand: a settlement body's own exceptions must reach its caller
+        # unchanged, not pass through _locked's storage-error mapping.
+        cm = self._locked()
+        db, _ = cm.__enter__()
+        self._held = db
+        try:
+            yield db
+        finally:
+            self._held = None
+            cm.__exit__(None, None, None)
+
+    def _sync_if_apply_terminal(self, s):
+        """An exact replay that reports an apply-terminal state confirms durability first."""
+        attempt = s.get('attempt') or {}
+        if s.get('state') in ('applied', 'suspended') and 'apply_intent' in attempt:
+            self._sync_committed()
+
+    def _recover_interrupted_transaction(self):
+        """Fenced recovery for an unfinished SQLite transaction (used only by review_apply.recover).
+
+        Under the job flock. A journal SQLite would treat as hot (nonzero first byte) must carry the
+        rollback magic, and opening the database rolls it back. A zero first byte is SQLite's own
+        not-hot signature: the journal was never synced, so no database page was overwritten, and
+        the stale file is removed. Anything else holds store_corrupt, including a hot journal that
+        SQLite left in place. The full hash chain and genesis are re-verified before settlement.
+        """
+        import fcntl
+        fd = None
+        db = None
+        dfd = None
+        try:
+            root_info = self._private(self.root, True)
+            if self._root_identity is None:
+                self._root_identity = (root_info.st_dev, root_info.st_ino)
+            elif (root_info.st_dev, root_info.st_ino) != self._root_identity:
+                raise Hold('unsafe_storage')
+            lock = self.root / 'fence'
+            fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            self._private(lock)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Hold('store_busy') from None
+            for p in self.root.iterdir():
+                if p.name == 'snapshots':
+                    sinfo = self._private(p, True)
+                    if self._snapshot_parent_identity is None:
+                        self._snapshot_parent_identity = (sinfo.st_dev, sinfo.st_ino)
+                    elif (sinfo.st_dev, sinfo.st_ino) != self._snapshot_parent_identity:
+                        raise Hold('unsafe_storage')
+                    continue
+                if p.name not in ('fence', 'store.sqlite', 'store.sqlite-journal'):
+                    raise Hold('unknown_storage')
+                self._private(p)
+                if p.stat().st_size > _MAX_BYTES:
+                    raise Hold('storage_bound')
+            path = self.root / 'store.sqlite'
+            journal = self.root / 'store.sqlite-journal'
+            if not path.exists():
+                raise Hold('missing_schema')
+            if not journal.exists():
+                return
+            if _journal_state(journal) == 'corrupt':
+                raise Hold('store_corrupt')
+            try:
+                db = sqlite3.connect(path, timeout=0, isolation_level=None)
+                db.execute('PRAGMA synchronous=FULL')
+                db.execute('PRAGMA trusted_schema=OFF')
+                db.execute('PRAGMA max_page_count=1024')
+                if (db.execute('PRAGMA user_version').fetchone() != (0,)
+                        or db.execute('PRAGMA application_id').fetchone() != (0,)
+                        or db.execute('PRAGMA journal_mode').fetchone() != ('delete',)
+                        or db.execute('PRAGMA page_size').fetchone() != (4096,)):
+                    raise Hold('store_corrupt')
+                if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+                    raise Hold('store_corrupt')
+                schema = db.execute("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+                if schema != [('table', 'records', _SQL)]:
+                    raise Hold('store_corrupt')
+                self._read_full(db)
+            except Hold as exc:
+                if str(exc) == 'store_busy':
+                    raise
+                raise Hold('store_corrupt') from None
+            except Exception:
+                raise Hold('store_corrupt') from None
+            finally:
+                if db:
+                    db.close()
+                    db = None
+            if journal.exists():
+                if _journal_state(journal) != 'not_hot':
+                    raise Hold('store_corrupt')
+                dfd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                os.unlink('store.sqlite-journal', dir_fd=dfd)
+                os.fsync(dfd)
+        except Hold:
+            raise
+        except Exception:
+            raise Hold('store_corrupt') from None
+        finally:
+            with _masked_signals():
+                try:
+                    if db:
+                        db.close()
+                finally:
+                    try:
+                        if dfd is not None:
+                            os.close(dfd)
+                    finally:
+                        if fd is not None:
+                            os.close(fd)
+
+    def _read_full(self, db):
         rows = db.execute('SELECT n,payload,digest FROM records ORDER BY n LIMIT ?',
                           (_MAX_EVENTS + 1,)).fetchall()
         if not rows or len(rows) > _MAX_EVENTS:
             raise Hold('missing_or_bounded_history')
-        prev, state, operations = '0' * 64, None, {}
+        prev, state, operations, reserved = '0' * 64, None, {}, {}
         total = 0
         for index, (n, raw, h) in enumerate(rows):
             total += len(raw)
@@ -343,12 +662,27 @@ class Store:
             else:
                 _keys(value, 'request generated')
                 request = value['request']
-                if request['operation_id'] in operations:
+                op_id = request['operation_id']
+                if op_id in operations:
                     raise Hold('duplicate_operation')
+                if op_id in reserved:
+                    if (request['action'] != 'record_applied'
+                            or not isinstance(request.get('data'), dict)
+                            or request['data'].get('apply_operation_id') != reserved[op_id]):
+                        raise Hold('duplicate_operation')
                 state = _apply(state, request, value['generated'])
-                operations[request['operation_id']] = request
+                if request['action'] == 'apply_intent':
+                    rec_id = request['data']['record_operation_id']
+                    if rec_id in operations or rec_id in reserved:
+                        raise Hold('duplicate_operation')
+                    reserved[rec_id] = op_id
+                operations[op_id] = request
             prev = h
-        return state, operations, prev, len(rows)
+        return state, operations, reserved, prev, len(rows)
+
+    def _read(self, db):
+        state, operations, _, prev, n = self._read_full(db)
+        return state, operations, prev, n
 
     def _commit(self, db, n, prev, value):
         raw = _bytes(value).decode()
@@ -359,13 +693,29 @@ class Store:
         if self.fault:
             self.fault('before_commit')
         db.execute('COMMIT')
-        directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        self._sync_committed()
         if self.fault:
             self.fault('after_commit')
+
+    def _sync_committed(self):
+        """Confirm DB-file and directory durability. Callers hold the job fence.
+
+        Used after COMMIT and before any reconciled terminal result is returned or any
+        snapshot is removed on the strength of durable state.
+        """
+        try:
+            db_fd = os.open(self.root / 'store.sqlite', os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fsync(db_fd)
+            finally:
+                os.close(db_fd)
+            directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError:
+            raise Hold('durability_unconfirmed') from None
 
     def admit(self, envelope):
         """Identical envelope is idempotent; contradictory input never overwrites."""
@@ -381,11 +731,15 @@ class Store:
             current, _, _, _ = self._read(db)
             if current['envelope'] != envelope:
                 raise Hold('contradictory_admission')
+            self._sync_if_apply_terminal(current)
             return Receipt(current, True)
 
     def get(self):
         with self._locked() as (db, _):
-            return Receipt(self._read(db)[0])
+            current = self._read(db)[0]
+            # An apply-terminal state is returned only once its durability is confirmed (R15).
+            self._sync_if_apply_terminal(current)
+            return Receipt(current)
 
     @contextmanager
     def guard_authorized_start(self, expected_state):
@@ -398,15 +752,33 @@ class Store:
             yield
 
     def change(self, action, *, operation_id, expected_revision, generation,
-               token=None, data=None):
+               token=None, data=None, _intent_binding=None):
         """CAS mutation. data: claim/recover={lease_seconds}; stage={local_subject_digest};
         intent={intent_sha256}; record_start={receipt_sha256}; record_exit=
         {dispatch_operation_id, invocation_sha256, start_receipt_sha256,
         child_exit_sha256, exit_code}; others={}.
+        apply_intent and record_applied must use _apply_intent()/_record_applied().
         Every attempt mutation needs its token, revision and stop generation.
         """
+        if action in ('apply_intent', 'record_applied'):
+            raise Hold('unsupported_transition')
+        if _intent_binding is not None and action != 'suspend':
+            raise Hold('unsupported_transition')
         with self._locked() as (db, _):
-            s, operations, prev, n = self._read(db)
+            s, operations, reserved, prev, n = self._read_full(db)
+            if _intent_binding is not None:
+                apply_op_id, record_op_id, snap_dir = _intent_binding
+                intent_op = operations.get(apply_op_id)
+                intent_data = intent_op.get('data') if isinstance(intent_op, dict) else None
+                if (not isinstance(intent_op, dict)
+                        or intent_op.get('action') != 'apply_intent'
+                        or intent_op.get('token') != token
+                        or intent_op.get('generation') != generation
+                        or not isinstance(intent_data, dict)
+                        or intent_data.get('apply_operation_id') != apply_op_id
+                        or intent_data.get('record_operation_id') != record_op_id
+                        or intent_data.get('snapshot_dir') != snap_dir):
+                    raise Hold('contradictory_operation')
             request = dict(operation_id=operation_id, action=action,
                            expected_revision=expected_revision, generation=generation,
                            token=token, data={} if data is None else data)
@@ -414,9 +786,119 @@ class Store:
             if operation_id in operations:
                 if _bytes(request) != _bytes(operations[operation_id]):
                     raise Hold('contradictory_operation')
+                self._sync_if_apply_terminal(s)
                 return Receipt(s, True)
+            if operation_id in reserved:
+                raise Hold('operation_identity_reuse')
             generated = (dict(attempt_id=str(uuid.uuid4()), token=str(uuid.uuid4()),
                               now=self.clock()) if action in ('claim', 'recover') else {})
             s = _apply(s, request, generated)
             self._commit(db, n, prev, dict(request=request, generated=generated))
             return Receipt(s)
+
+    def _apply_intent(self, *, operation_id, expected_revision, generation,
+                      token, data, verify=None):
+        """Private CAS for apply_intent (called only by review_apply.apply);
+        reserves both apply and record UUIDs.
+
+        Under-fence verification is mandatory: callers must supply a callable
+        `verify(state)` predicate that returns exactly True.
+        """
+        if not callable(verify):
+            raise Hold('verification_required')
+        with self._locked() as (db, _):
+            s, operations, reserved, prev, n = self._read_full(db)
+            request = dict(operation_id=operation_id, action='apply_intent',
+                           expected_revision=expected_revision, generation=generation,
+                           token=token, data={} if data is None else data)
+            request = json.loads(_bytes(request))
+            if operation_id in operations:
+                existing = operations[operation_id]
+                if existing.get('action') != 'apply_intent':
+                    raise Hold('contradictory_operation')
+                req_norm = json.loads(_bytes(request))
+                exp_norm = json.loads(_bytes(existing))
+                req_data = req_norm.get('data')
+                exp_data = exp_norm.get('data')
+                if (not isinstance(req_data, dict)
+                        or not isinstance(exp_data, dict)
+                        or not isinstance(req_data.get('snapshot_dir'), str)
+                        or not re.fullmatch(r'[0-9a-f-]{36}\.[0-9a-f]{32}', req_data['snapshot_dir'])):
+                    raise Hold('contradictory_operation')
+                req_data.pop('snapshot_dir', None)
+                exp_data.pop('snapshot_dir', None)
+                if _bytes(req_norm) != _bytes(exp_norm):
+                    raise Hold('contradictory_operation')
+                return Receipt(s, True)
+            if operation_id in reserved:
+                raise Hold('operation_identity_reuse')
+            req_data = request.get('data')
+            rec_id = req_data.get('record_operation_id') if isinstance(req_data, dict) else None
+            if rec_id in operations or rec_id in reserved:
+                raise Hold('operation_identity_reuse')
+            next_state = _apply(s, request, {})
+            # The callback may only run if its outcome can be recorded: the intent
+            # and one terminal event (record_applied or suspend) must both fit.
+            # Checked before verify, so an unrecordable attempt builds no snapshot.
+            intent_record = dict(request=request, generated={})
+            intent_raw = _bytes(intent_record).decode()
+            worst_terminal_req = dict(
+                operation_id=rec_id,
+                action='record_applied',
+                expected_revision=s['revision'] + 1,
+                generation=s['generation'],
+                token=token,
+                data={
+                    'apply_receipt_sha256': '0' * 64,
+                    'apply_operation_id': operation_id,
+                },
+            )
+            worst_terminal_raw = _bytes(dict(request=worst_terminal_req, generated={})).decode()
+            used = db.execute('SELECT coalesce(sum(length(payload)),0) FROM records').fetchone()[0]
+            if (n + 2 > _MAX_EVENTS
+                    or len(intent_raw) > 65536
+                    or len(worst_terminal_raw) > 65536
+                    or used + len(intent_raw) + len(worst_terminal_raw) > _MAX_BYTES // 2):
+                raise Hold('storage_reserve_unavailable')
+            page_size = db.execute('PRAGMA page_size').fetchone()[0]
+            max_pages = db.execute('PRAGMA max_page_count').fetchone()[0]
+            byte_cap = min(max_pages * page_size, _MAX_BYTES // 2)
+            db.execute('SAVEPOINT _apply_capacity_check')
+            try:
+                try:
+                    db.execute('INSERT INTO records VALUES (?,?,?)',
+                               (n, intent_raw, digest([prev, intent_record])))
+                    db.execute('INSERT INTO records VALUES (?,?,?)',
+                               (n + 1, worst_terminal_raw, '0' * 64))
+                    page_count = db.execute('PRAGMA page_count').fetchone()[0]
+                except sqlite3.OperationalError:
+                    raise Hold('storage_reserve_unavailable') from None
+                if page_count > max_pages or page_count * page_size > byte_cap:
+                    raise Hold('storage_reserve_unavailable')
+            finally:
+                db.execute('ROLLBACK TO _apply_capacity_check')
+                db.execute('RELEASE _apply_capacity_check')
+            if verify(s) is not True:
+                raise Hold('verification_refused')
+            self._commit(db, n, prev, intent_record)
+            return Receipt(next_state)
+
+    def _record_applied(self, *, operation_id, expected_revision, generation,
+                        token, data):
+        """Private CAS for record_applied (called only by review_apply.apply);
+        binds to the committed apply_intent."""
+        with self._locked() as (db, _):
+            s, operations, _, prev, n = self._read_full(db)
+            request = dict(operation_id=operation_id, action='record_applied',
+                           expected_revision=expected_revision, generation=generation,
+                           token=token, data={} if data is None else data)
+            request = json.loads(_bytes(request))
+            if operation_id in operations:
+                if _bytes(request) != _bytes(operations[operation_id]):
+                    raise Hold('contradictory_operation')
+                # An exact replay returns a durable completion: confirm DB and directory first.
+                self._sync_committed()
+                return Receipt(s, True)
+            next_state = _apply(s, request, {})
+            self._commit(db, n, prev, dict(request=request, generated={}))
+            return Receipt(next_state)

@@ -81,9 +81,11 @@ import json
 import os
 import re
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
+import stat
 
 DEFAULT_REVIEWS = Path("~/.yggterm/swarm/reviews")
 CONTROL_KEY = Path("~/.yggterm/swarm/control/owner.key")
@@ -171,8 +173,10 @@ def _canonical(obj):
 
 def _subject_identity(subject):
     """Typed subject manifest -> (digest, manifest). File sets are bound by
-    content hash per path; a bare string is a payload. Rejects missing or
-    duplicated artifacts so a pathname can never masquerade as content."""
+    content hash per path; a bare string is a payload. Items may be paths or
+    (path, bytes) pairs so callers with already-pinned bytes use the same
+    canonical manifest implementation. Rejects missing or duplicated artifacts
+    so a pathname can never masquerade as content."""
     if isinstance(subject, Path):
         subject = [subject]
     if isinstance(subject, (list, tuple)):
@@ -180,12 +184,17 @@ def _subject_identity(subject):
             raise ValueError("empty artifact set")
         files = []
         for item in subject:
-            if not isinstance(item, (str, Path)):
-                raise ValueError("artifact paths must be strings or Paths")
-            p = Path(item).absolute()
-            if not p.is_file():
-                raise ValueError(f"missing artifact: {p}")
-            files.append({"path": str(p), "sha256": _sha(p.read_bytes())})
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], (str, Path)) and isinstance(item[1], (bytes, bytearray)):
+                p = Path(item[0]).absolute()
+                raw = bytes(item[1])
+            elif isinstance(item, (str, Path)):
+                p = Path(item).absolute()
+                if not p.is_file():
+                    raise ValueError(f"missing artifact: {p}")
+                raw = p.read_bytes()
+            else:
+                raise ValueError("artifact items must be paths or (path, bytes) pairs")
+            files.append({"path": str(p), "sha256": _sha(raw)})
         files.sort(key=lambda f: f["path"])
         if len({f["path"] for f in files}) != len(files):
             raise ValueError("duplicate artifact paths")
@@ -197,12 +206,16 @@ def _subject_identity(subject):
     return _sha(_canonical(manifest)), manifest
 
 
-def _live_digest(snapshot):
-    """Rehash the staged file set NOW, or None for payload subjects (whose
-    callers must attest the current digest explicitly at resolution)."""
+def _live_digest(snapshot, *, file_bytes=None):
+    """Rehash the staged file set NOW (from paths or supplied bytes), or None
+    for payload subjects (whose callers must attest the current digest
+    explicitly at resolution)."""
     m = (snapshot or {}).get("subject_manifest") or {}
     if m.get("kind") != "files":
         return None
+    if file_bytes is not None:
+        return _subject_identity(
+            [(f["path"], file_bytes[f["path"]]) for f in m["files"]])[0]
     return _subject_identity([f["path"] for f in m["files"]])[0]
 
 
@@ -419,6 +432,65 @@ def review_tip_from_intake(review_id, base=DEFAULT_REVIEWS, tips_root=None):
             or any(c not in _ID_CHARS for c in review_id)):
         raise ReviewTipIntakeError("absent", str(review_id), "invalid review id")
     return SessionReview(review_id, base, tips_root=tips_root).tip_from_intake()
+
+
+@contextmanager
+def review_lock(review, *, hold_cls, busy_code='review_busy', io_code='unsafe_review_lock'):
+    """Acquire nonblocking exclusive per-review lock and sync parent directory."""
+    parent = review.path.parent
+    try:
+        pinfo = os.lstat(parent)
+        if (pinfo.st_uid != os.getuid() or not stat.S_ISDIR(pinfo.st_mode)
+                or pinfo.st_mode & 0o022):
+            raise hold_cls(io_code)
+        fd = os.open(str(review.path) + '.lock',
+                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    except hold_cls:
+        raise
+    except OSError:
+        raise hold_cls(io_code) from None
+    failed = False
+    try:
+        try:
+            info = os.fstat(fd)
+        except OSError:
+            raise hold_cls(io_code) from None
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_nlink != 1 or info.st_mode & 0o022
+                or info.st_size != 0):
+            raise hold_cls('unsafe_review_lock')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise hold_cls(busy_code) from None
+        except OSError:
+            raise hold_cls(io_code) from None
+        try:
+            dir_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            dir_failed = False
+            try:
+                os.fsync(dir_fd)
+            except BaseException:
+                dir_failed = True
+                raise
+            finally:
+                try:
+                    os.close(dir_fd)
+                except OSError:
+                    if not dir_failed:
+                        raise
+        except OSError:
+            raise hold_cls(io_code) from None
+        yield
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            if not failed:
+                raise hold_cls(io_code) from None
 
 
 def _serialized(method):
@@ -1044,7 +1116,8 @@ class SessionReview:
                             "result": result, "at": _now()})
         return result
 
-    def _evaluate(self, *, current_subject_digest=None, checks_evidence=None):
+    def _evaluate(self, *, current_subject_digest=None, checks_evidence=None,
+                  file_bytes=None):
         rows = self.rows
         if any(r["kind"] == "resolution" and r["outcome"] == "OWNER_STOPPED"
                for r in rows):
@@ -1065,7 +1138,7 @@ class SessionReview:
                         "unresolved": [k for k, v in self.finding_state().items()
                                        if v != "closed_by_editor"]}
         if opened and opened.get("tier") == "none":
-            return self._evaluate_none(opened, current_subject_digest)
+            return self._evaluate_none(opened, current_subject_digest, file_bytes=file_bytes)
         verdicts = [r for r in rows if r["kind"] == "editor_verdict"]
         snaps = [r for r in rows if r["kind"] == "snapshot_staged"]
         if not verdicts:
@@ -1078,7 +1151,7 @@ class SessionReview:
                 or snaps[-1]["seq"] > last["seq"]):
             reasons.append("latest snapshot has not been reviewed")
         try:
-            live = _live_digest(snaps[-1]) if snaps else None
+            live = _live_digest(snaps[-1], file_bytes=file_bytes) if snaps else None
         except (ValueError, OSError):
             live = None
             reasons.append("current artifacts unavailable")
@@ -1121,14 +1194,14 @@ class SessionReview:
         return {"outcome": "COMPLETE", "reasons": [], "unresolved": [],
                 "accepted_debts": sorted(d["finding_id"] for d in debts)}
 
-    def _evaluate_none(self, opened, current_subject_digest):
+    def _evaluate_none(self, opened, current_subject_digest, *, file_bytes=None):
         """Tier none: no editor call, but the exemption receipt must verify —
         it proves no substantive work (or an already-approved same subject).
         The CURRENT subject identity is established here (live rehash for
         file sets); a stale attestation can never qualify."""
         snaps = self.snapshots()
         try:
-            live = _live_digest(snaps[-1]) if snaps else None
+            live = _live_digest(snaps[-1], file_bytes=file_bytes) if snaps else None
         except (ValueError, OSError):
             live = None
             snaps = []  # unavailable artifacts cannot qualify

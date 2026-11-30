@@ -398,6 +398,24 @@ class StageTest(unittest.TestCase):
     def test_no_launch_completion_or_signing_surface(self):
         self.assertEqual({name for name in vars(Bridge) if not name.startswith('_')}, {'stage'})
 
+    def test_review_lock_parent_recheck_holds_staging_unresolved(self):
+        from . import review_stage as rs
+        real_syncdir = rs.capture._syncdir
+        base = self.root / 'reviews'
+
+        def weaken_parent_before_lock(path):
+            real_syncdir(path)
+            if Path(path) == self.root and base.exists():
+                base.chmod(0o720)
+
+        with patch.object(rs.capture, '_syncdir', side_effect=weaken_parent_before_lock):
+            with self.assertRaisesRegex(Hold, '^staging_unresolved$'):
+                self.stage()
+        if base.exists():
+            base.chmod(0o700)
+        self.assertEqual(self.store.get().state['state'], 'claimed')
+        self.assertFalse(self.review().path.exists())
+
 
 if __name__ == '__main__':
     unittest.main()

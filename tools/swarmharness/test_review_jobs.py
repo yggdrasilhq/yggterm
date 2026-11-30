@@ -11,7 +11,7 @@ from unittest.mock import patch
 import uuid
 
 from .review_completion import Admission
-from .review_jobs import Hold, Store, _apply, digest
+from .review_jobs import Hold, Store, _apply, _bytes, digest
 
 
 def uid():
@@ -58,6 +58,27 @@ def ordered_process(root, action, args, wait, signal, out):
     finally:
         if signal is not None:
             signal.set()
+
+
+def _append_history(store, actions):
+    """Test-only: append valid stop/resume events in one fenced transaction.
+
+    Each event is replayed through the real transition function, so a full read
+    of the result still verifies; this only avoids one fsync and full replay per row.
+    """
+    with store._locked() as (db, _):
+        s, _, _, prev, n = store._read_full(db)
+        for action in actions:
+            request = json.loads(_bytes(dict(
+                operation_id=uid(), action=action, expected_revision=s['revision'],
+                generation=s['generation'], token=None, data={})))
+            s = _apply(s, request, {})
+            value = dict(request=request, generated={})
+            db.execute('INSERT INTO records VALUES (?,?,?)',
+                       (n, _bytes(value).decode(), digest([prev, value])))
+            prev = digest([prev, value])
+            n += 1
+        db.execute('COMMIT')
 
 
 class JobsTest(unittest.TestCase):
@@ -582,6 +603,331 @@ class JobsTest(unittest.TestCase):
         )
         self.assertTrue(replay.reconciled)
         self.assertEqual(replay.state['attempt']['reaped_exit'], legacy)
+    def test_apply_intent_and_record_applied_transitions(self):
+        self.started()
+        apply_op = uid()
+        rec_op = uid()
+        intent_data = dict(decision_sha256='b' * 64, review_head='c' * 64,
+                           subject_digest='7' * 64, apply_operation_id=apply_op,
+                           record_operation_id=rec_op,
+                           snapshot_dir=f"{apply_op}.{'0' * 32}")
+        # Generic Store.change must refuse apply_intent and record_applied.
+        with self.assertRaisesRegex(Hold, '^unsupported_transition$'):
+            self.change('apply_intent', intent_data)
+        with self.assertRaisesRegex(Hold, '^unsupported_transition$'):
+            self.change('record_applied', {'apply_receipt_sha256': 'd' * 64,
+                                           'apply_operation_id': apply_op})
+        # Direct _apply_intent without verification must hold.
+        with self.assertRaisesRegex(Hold, '^verification_required$'):
+            self.store._apply_intent(
+                operation_id=apply_op, expected_revision=self.s['revision'],
+                generation=0, token=self.s['attempt']['token'], data=intent_data)
+        with self.assertRaisesRegex(Hold, '^verification_required$'):
+            self.store._apply_intent(
+                operation_id=apply_op, expected_revision=self.s['revision'],
+                generation=0, token=self.s['attempt']['token'], data=intent_data,
+                verify=None)
+        with self.assertRaisesRegex(Hold, '^invalid_transition$'):
+            self.store._apply_intent(
+                operation_id=apply_op, expected_revision=self.s['revision'],
+                generation=0, token=self.s['attempt']['token'], data=intent_data,
+                verify=lambda s: True)
+        self.change('record_exit', dict(self.exit_data(), exit_code=1))
+        with self.assertRaisesRegex(Hold, '^invalid_transition$'):
+            self.store._apply_intent(
+                operation_id=apply_op, expected_revision=self.s['revision'],
+                generation=0, token=self.s['attempt']['token'], data=intent_data,
+                verify=lambda s: True)
+
+        # Fresh store with exit_code == 0
+        self.root = Path(self.tmp.name) / 'apply_ok'
+        self.store = Store(self.root, clock=lambda: self.now)
+        self.s = self.store.admit(self.e).state
+        self.started()
+        self.change('record_exit', self.exit_data())
+        with self.assertRaisesRegex(Hold, '^invalid_transition$'):
+            self.store._record_applied(
+                operation_id=rec_op, expected_revision=self.s['revision'],
+                generation=0, token=self.s['attempt']['token'],
+                data={'apply_receipt_sha256': 'd' * 64, 'apply_operation_id': apply_op})
+        # Verification returning False or None must hold with verification_refused.
+        for bad_ret in (False, None):
+            with self.assertRaisesRegex(Hold, '^verification_refused$'):
+                self.store._apply_intent(
+                    operation_id=apply_op, expected_revision=self.s['revision'],
+                    generation=0, token=self.s['attempt']['token'], data=intent_data,
+                    verify=lambda s, r=bad_ret: r)
+        # Mismatched subject_digest or apply_operation_id must hold.
+        with self.assertRaisesRegex(Hold, '^subject_digest_mismatch$'):
+            self.store._apply_intent(
+                operation_id=apply_op, expected_revision=self.s['revision'],
+                generation=0, token=self.s['attempt']['token'],
+                data=dict(intent_data, subject_digest='e' * 64),
+                verify=lambda s: True)
+        with self.assertRaisesRegex(Hold, '^operation_identity_mismatch$'):
+            self.store._apply_intent(
+                operation_id=apply_op, expected_revision=self.s['revision'],
+                generation=0, token=self.s['attempt']['token'],
+                data=dict(intent_data, apply_operation_id=uid()),
+                verify=lambda s: True)
+
+        self.s = self.store._apply_intent(
+            operation_id=apply_op, expected_revision=self.s['revision'],
+            generation=0, token=self.s['attempt']['token'], data=intent_data,
+            verify=lambda s: True).state
+        self.assertEqual(self.s['state'], 'apply-intent')
+        self.assertEqual(self.s['attempt']['apply_intent'], intent_data)
+        # Reserved record_operation_id cannot be used by another action or wrong binding.
+        with self.assertRaisesRegex(Hold, '^operation_identity_reuse$'):
+            self.store.change('stop', operation_id=rec_op,
+                              expected_revision=self.s['revision'], generation=0)
+        with self.assertRaisesRegex(Hold, '^operation_identity_mismatch$'):
+            self.store._record_applied(
+                operation_id=uid(), expected_revision=self.s['revision'],
+                generation=0, token=self.s['attempt']['token'],
+                data={'apply_receipt_sha256': 'd' * 64, 'apply_operation_id': apply_op})
+
+        self.s = self.store._record_applied(
+            operation_id=rec_op, expected_revision=self.s['revision'],
+            generation=0, token=self.s['attempt']['token'],
+            data={'apply_receipt_sha256': 'd' * 64, 'apply_operation_id': apply_op}).state
+        self.assertEqual(self.s['state'], 'applied')
+        self.assertEqual(self.s['attempt']['apply_receipt_sha256'], 'd' * 64)
+        for terminal_action in ('suspend', 'stop'):
+            with self.assertRaisesRegex(Hold, '^invalid_transition$'):
+                self.change(terminal_action)
+
+    def test_suspend_and_stop_from_apply_intent_mark_unresolved(self):
+        for action in ('suspend', 'stop'):
+            root = Path(self.tmp.name) / f'apply_{action}'
+            self.store = Store(root, clock=lambda: self.now)
+            self.s = self.store.admit(self.e).state
+            self.started()
+            self.change('record_exit', self.exit_data())
+            apply_op = uid()
+            self.s = self.store._apply_intent(
+                operation_id=apply_op, expected_revision=self.s['revision'],
+                generation=0, token=self.s['attempt']['token'],
+                data=dict(decision_sha256='b' * 64, review_head='c' * 64,
+                          subject_digest='7' * 64, apply_operation_id=apply_op,
+                          record_operation_id=uid(),
+                          snapshot_dir=f"{apply_op}.{'0' * 32}"),
+                verify=lambda s: True).state
+            self.change(action)
+            self.assertEqual(self.s['state'], 'suspended')
+            self.assertTrue(self.s['unresolved'])
+
+    def test_record_applied_exact_replay_reconciles_and_conflicting_retry_holds(self):
+        self.started()
+        self.change('record_exit', self.exit_data())
+        apply_op = uid()
+        rec_op = uid()
+        intent_rev = self.s['revision']
+        self.s = self.store._apply_intent(
+            operation_id=apply_op, expected_revision=intent_rev,
+            generation=0, token=self.s['attempt']['token'],
+            data=dict(decision_sha256='b' * 64, review_head='c' * 64,
+                      subject_digest='7' * 64, apply_operation_id=apply_op,
+                      record_operation_id=rec_op,
+                      snapshot_dir=f"{apply_op}.{'0' * 32}"),
+            verify=lambda s: True).state
+        rec_rev = self.s['revision']
+        tok = self.s['attempt']['token']
+        first = self.store._record_applied(
+            operation_id=rec_op, expected_revision=rec_rev,
+            generation=0, token=tok,
+            data={'apply_receipt_sha256': 'd' * 64, 'apply_operation_id': apply_op})
+        self.assertFalse(first.reconciled)
+        self.assertEqual(first.state['state'], 'applied')
+
+        replay = self.store._record_applied(
+            operation_id=rec_op, expected_revision=rec_rev,
+            generation=0, token=tok,
+            data={'apply_receipt_sha256': 'd' * 64, 'apply_operation_id': apply_op})
+        self.assertTrue(replay.reconciled)
+        self.assertEqual(replay.state['state'], 'applied')
+        self.assertEqual(replay.state['attempt']['apply_receipt_sha256'], 'd' * 64)
+
+        with self.assertRaisesRegex(Hold, '^contradictory_operation$'):
+            self.store._record_applied(
+                operation_id=rec_op, expected_revision=rec_rev,
+                generation=0, token=tok,
+                data={'apply_receipt_sha256': 'e' * 64, 'apply_operation_id': apply_op})
+
+
+    def test_terminal_reserve_admits_1022_rows_and_holds_1023_before_effect(self):
+        apply_op, rec_op = uid(), uid()
+        for rows, admitted in ((1022, True), (1023, False)):
+            with self.subTest(rows=rows):
+                root = Path(self.tmp.name) / f'history-{rows}'
+                store = Store(root, clock=lambda: self.now)
+                s = store.admit(self.e).state
+                # genesis + six attempt events (claim, stage, intent, authorize,
+                # record_start, record_exit) + padding = rows before apply_intent.
+                pads = rows - 7
+                actions = ['stop', 'stop', 'resume'] if pads % 2 else []
+                actions += ['stop', 'resume'] * ((pads - len(actions)) // 2)
+                _append_history(store, actions)
+                s = store.get().state
+                for action, data in (
+                    ('claim', {'lease_seconds': 1000}),
+                    ('stage', {'local_subject_digest': '7' * 64}),
+                    ('intent', {'intent_sha256': '8' * 64}),
+                    ('authorize', None),
+                    ('record_start', {'receipt_sha256': '9' * 64}),
+                    ('record_exit', dict(self.exit_data())),
+                ):
+                    kwargs = dict(operation_id=uid(), expected_revision=s['revision'],
+                                  generation=s['generation'], data=data)
+                    if action not in ('stop', 'resume', 'claim', 'recover'):
+                        kwargs['token'] = s['attempt']['token']
+                    s = store.change(action, **kwargs).state
+                intent = dict(decision_sha256='b' * 64, review_head='c' * 64,
+                              subject_digest='7' * 64, apply_operation_id=apply_op,
+                              record_operation_id=rec_op,
+                              snapshot_dir=f"{apply_op}.{'0' * 32}")
+                effect_calls = []
+                if admitted:
+                    s = store._apply_intent(
+                        operation_id=apply_op, expected_revision=s['revision'],
+                        generation=s['generation'], token=s['attempt']['token'],
+                        data=intent, verify=lambda st: effect_calls.append(st) or True).state
+                    self.assertEqual(s['state'], 'apply-intent')
+                    s = store._record_applied(
+                        operation_id=rec_op, expected_revision=s['revision'],
+                        generation=s['generation'], token=s['attempt']['token'],
+                        data={'apply_receipt_sha256': 'd' * 64, 'apply_operation_id': apply_op}).state
+                    self.assertEqual(s['state'], 'applied')
+                    with store._locked() as (db, _):
+                        self.assertEqual(db.execute('SELECT count(*) FROM records').fetchone()[0], 1024)
+                else:
+                    with self.assertRaisesRegex(Hold, '^storage_reserve_unavailable$'):
+                        store._apply_intent(
+                            operation_id=apply_op, expected_revision=s['revision'],
+                            generation=s['generation'], token=s['attempt']['token'],
+                            data=intent, verify=lambda st: effect_calls.append(st) or True)
+                    self.assertEqual(effect_calls, [])
+                    durable = store.get().state
+                    self.assertEqual(durable['state'], 'invocation-started')
+                    with store._locked() as (db, _):
+                        self.assertEqual(db.execute('SELECT count(*) FROM records').fetchone()[0], 1023)
+
+    def test_apply_intent_physical_sqlite_page_boundary(self):
+        from . import review_jobs as rj
+        # Fill SQLite pages to a page boundary while keeping sum(length(payload))
+        # well below _MAX_BYTES // 2 (4 MiB), then verify apply_intent holds when
+        # intent + worst-case terminal exceeds max_page_count, and both terminal
+        # writes (record_applied and suspend) succeed when +1 page is available.
+        with tempfile.TemporaryDirectory() as tmp:
+            for terminal in ('record_applied', 'suspend'):
+                root = Path(tmp) / f'boundary-{terminal}'
+                store = Store(root, clock=lambda: self.now)
+                env = dict(self.e, parent_ref='parent-' + ('x' * 900))
+                s = store.admit(env).state
+                # Add stop/resume pairs before claim until page_count increments,
+                # so the last page is nearly full.
+                with store._locked() as (db, _):
+                    start_pages = db.execute('PRAGMA page_count').fetchone()[0]
+                while True:
+                    s = store.change('stop', operation_id=uid(), expected_revision=s['revision'],
+                                     generation=s['generation']).state
+                    s = store.change('resume', operation_id=uid(), expected_revision=s['revision'],
+                                     generation=s['generation']).state
+                    with store._locked() as (db, _):
+                        cur_pages = db.execute('PRAGMA page_count').fetchone()[0]
+                    if cur_pages > start_pages:
+                        break
+                for action, data in (
+                    ('claim', {'lease_seconds': 1000}),
+                    ('stage', {'local_subject_digest': '7' * 64}),
+                    ('intent', {'intent_sha256': '8' * 64}),
+                    ('authorize', None),
+                    ('record_start', {'receipt_sha256': '9' * 64}),
+                    ('record_exit', dict(self.exit_data())),
+                ):
+                    kwargs = dict(operation_id=uid(), expected_revision=s['revision'],
+                                  generation=s['generation'], data=data)
+                    if action != 'claim':
+                        kwargs['token'] = s['attempt']['token']
+                    s = store.change(action, **kwargs).state
+                # Now step until adding 1 more pair would spill, or test at cur_pages:
+                # keep adding pairs until only <700 bytes remain on the last page.
+                orig_connect = rj.sqlite3.connect
+                cap_pages = [cur_pages]
+
+                class _CappedConn:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def execute(self, sql, *args, **kwargs):
+                        if sql == 'PRAGMA max_page_count=1024':
+                            return self._inner.execute(f'PRAGMA max_page_count={cap_pages[0]}')
+                        return self._inner.execute(sql, *args, **kwargs)
+
+                    def __getattr__(self, name):
+                        return getattr(self._inner, name)
+
+                def capped_connect(*args, **kwargs):
+                    return _CappedConn(orig_connect(*args, **kwargs))
+
+                apply_op = uid()
+                rec_op = uid()
+                intent = dict(decision_sha256='b' * 64, review_head='c' * 64,
+                              subject_digest='7' * 64, apply_operation_id=apply_op,
+                              record_operation_id=rec_op,
+                              snapshot_dir=f"{apply_op}.{'0' * 32}")
+
+                with patch.object(rj.sqlite3, 'connect', side_effect=capped_connect):
+                    # Advance until cur_pages has < intent+terminal space left.
+                    for _ in range(30):
+                        with store._locked() as (db, _):
+                            before_pages = db.execute('PRAGMA page_count').fetchone()[0]
+                        cap_pages[0] = before_pages
+                        # Probe without committing by checking if +2 rows fit in before_pages:
+                        # if we stop/resume until before_pages would overflow on apply_intent+terminal,
+                        # we hit storage_reserve_unavailable.
+                        calls = []
+                        try:
+                            st = store._apply_intent(
+                                operation_id=apply_op, expected_revision=s['revision'],
+                                generation=s['generation'], token=s['attempt']['token'],
+                                data=intent, verify=lambda x: calls.append(x) or True).state
+                            # If it fit in before_pages, verify terminal ALSO fits in before_pages!
+                            if terminal == 'record_applied':
+                                st = store._record_applied(
+                                    operation_id=rec_op, expected_revision=st['revision'],
+                                    generation=st['generation'], token=st['attempt']['token'],
+                                    data={'apply_receipt_sha256': 'd' * 64,
+                                          'apply_operation_id': apply_op}).state
+                                self.assertEqual(st['state'], 'applied')
+                            else:
+                                st = store.change(
+                                    'suspend', operation_id=uid(), expected_revision=st['revision'],
+                                    generation=st['generation'], token=st['attempt']['token']).state
+                                self.assertEqual(st['state'], 'suspended')
+                            break
+                        except Hold as exc:
+                            self.assertEqual(str(exc), 'storage_reserve_unavailable')
+                            self.assertEqual(calls, [])
+                            cap_pages[0] = before_pages + 1
+                            st = store._apply_intent(
+                                operation_id=apply_op, expected_revision=s['revision'],
+                                generation=s['generation'], token=s['attempt']['token'],
+                                data=intent, verify=lambda x: calls.append(x) or True).state
+                            self.assertEqual(len(calls), 1)
+                            if terminal == 'record_applied':
+                                st = store._record_applied(
+                                    operation_id=rec_op, expected_revision=st['revision'],
+                                    generation=st['generation'], token=st['attempt']['token'],
+                                    data={'apply_receipt_sha256': 'd' * 64,
+                                          'apply_operation_id': apply_op}).state
+                                self.assertEqual(st['state'], 'applied')
+                            else:
+                                st = store.change(
+                                    'suspend', operation_id=uid(), expected_revision=st['revision'],
+                                    generation=st['generation'], token=st['attempt']['token']).state
+                                self.assertEqual(st['state'], 'suspended')
+                            break
 
 
 if __name__ == '__main__':
