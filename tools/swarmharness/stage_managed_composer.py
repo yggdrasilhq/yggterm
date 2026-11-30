@@ -31,6 +31,7 @@ _GEN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 RUNTIME_ROOTS: tuple[str, ...] = (
     "composer_review.py",
     "composer_managed_runner.py",
+    "composer_managed_entry.py",
     "broker_worker_adapter.py",
     "auth_run_admission.py",
     "auth_run_lease.py",
@@ -47,6 +48,14 @@ TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
         "auth_run_lease.py",
         "native_auth_observation.py",
     ),
+    "composer_managed_entry.py": (
+        "auth_run_lease.py",
+        "composer_managed_runner.py",
+        "composer_review.py",
+        "native_auth_observation.py",
+        "native_claude_producer.py",
+    ),
+    "native_claude_producer.py": ("native_auth_observation.py",),
     "broker_worker_adapter.py": (
         "review_invocation.py",
         "review_jobs.py",
@@ -950,6 +959,109 @@ def stage_managed_composer(
     )
 
 
+BOOTSTRAP_NAME = "composer-managed-tick.py"
+BOOTSTRAP_SHEBANG = b"#!/usr/bin/env -S python3 -I -B\n"
+_MAX_BOOTSTRAP_BYTES = 256 * 1024
+
+
+class BootstrapInstallError(StagingError):
+    """The bootstrap cannot be installed at a trusted absolute path."""
+
+
+def _bootstrap_home(home: Path | None) -> Path:
+    raw = home if home is not None else Path(os.environ.get("HOME") or Path.home())
+    return Path(os.path.realpath(raw))
+
+
+def install_bootstrap(
+    source: Path,
+    install_dir: Path,
+    *,
+    home: Path | None = None,
+    python: str = "/usr/bin/python3",
+    config: Path | None = None,
+) -> dict[str, str]:
+    """Install the managed tick bootstrap at a trusted absolute path.
+
+    ``install_dir`` must be absolute and under ``$HOME``; every directory from
+    ``$HOME`` down is created ``0700`` or must already be uid-owned and not
+    group/world writable (the install directory itself must be private), with no
+    symlink component. The bootstrap bytes are written to a random
+    ``O_EXCL`` temp file (``0500``), fsynced, renamed into place and the directory
+    fsynced. Returns the absolute ``path``, its ``sha256`` and the exact absolute
+    ``exec_start`` line for the managed systemd unit.
+    """
+    home_dir = _bootstrap_home(home)
+    install_dir = Path(install_dir)
+    if not install_dir.is_absolute() or not str(python).startswith("/"):
+        raise BootstrapInstallError("install dir and interpreter must be absolute")
+    try:
+        rel = install_dir.relative_to(home_dir)
+    except ValueError:
+        raise BootstrapInstallError("install dir must be under $HOME") from None
+    if not rel.parts or any(part in ("", ".", "..") for part in rel.parts):
+        raise BootstrapInstallError("install dir path components")
+
+    sfd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        sst = os.fstat(sfd)
+        if not stat.S_ISREG(sst.st_mode) or sst.st_size > _MAX_BOOTSTRAP_BYTES:
+            raise BootstrapInstallError("bootstrap source must be a bounded regular file")
+        data = os.read(sfd, _MAX_BOOTSTRAP_BYTES + 1)
+    finally:
+        os.close(sfd)
+    if not data.startswith(BOOTSTRAP_SHEBANG) or len(data) > _MAX_BOOTSTRAP_BYTES:
+        raise BootstrapInstallError("bootstrap must carry the isolated shebang")
+    compile(data, BOOTSTRAP_NAME, "exec")
+
+    fd = os.open(home_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for index, part in enumerate(rel.parts):
+            last = index == len(rel.parts) - 1
+            try:
+                os.mkdir(part, 0o700, dir_fd=fd)
+                os.fsync(fd)
+            except FileExistsError:
+                pass
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+            st = os.fstat(fd)
+            # existing ancestors: uid-owned and not group/world writable; the
+            # install directory itself: private
+            if st.st_uid != os.geteuid() or (st.st_mode & (0o077 if last else 0o022)) != 0:
+                raise BootstrapInstallError("install path must be uid-owned and private")
+        tmp = f".{BOOTSTRAP_NAME}.{uuid.uuid4().hex}.tmp"
+        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o500, dir_fd=fd)
+        try:
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(out, view):]
+                os.fchmod(out, 0o500)
+                os.fsync(out)
+            finally:
+                os.close(out)
+            os.rename(tmp, BOOTSTRAP_NAME, src_dir_fd=fd, dst_dir_fd=fd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=fd)
+            except OSError:
+                pass
+            raise
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    final = home_dir.joinpath(*rel.parts) / BOOTSTRAP_NAME
+    config_path = config if config is not None else (
+        home_dir / ".yggterm/config/swarm/composer-managed.json")
+    return {
+        "path": str(final),
+        "sha256": _sha256_hex(data),
+        "exec_start": f"{python} -I -B {final} --config {config_path}",
+    }
+
+
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Stage and verify the managed tools.swarmharness package."
@@ -974,6 +1086,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p_verify.add_argument("--manifest", type=Path, default=None)
     p_verify.add_argument("--expected-digest", default=None)
     p_verify.add_argument("--json", action="store_true", dest="as_json")
+
+    p_boot = sub.add_parser(
+        "install-bootstrap", help="Install the managed tick bootstrap at a trusted absolute path.")
+    p_boot.add_argument("--source", type=Path, default=Path(__file__).resolve().parent / BOOTSTRAP_NAME)
+    p_boot.add_argument("--install-dir", type=Path, default=None)
+    p_boot.add_argument("--python", default="/usr/bin/python3")
+    p_boot.add_argument("--config", type=Path, default=None)
+    p_boot.add_argument("--json", action="store_true", dest="as_json")
 
     args = parser.parse_args(argv)
     if args.command == "verify" and args.manifest is None and args.expected_digest is None:
@@ -1005,6 +1125,16 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result.to_dict(), sort_keys=True))
         else:
             print(f"staged {result.generation_id} -> {result.generation_dir}")
+        return 0
+
+    if args.command == "install-bootstrap":
+        install_dir = args.install_dir or (
+            _bootstrap_home(None) / ".yggterm/swarm/composer/managed/bin")
+        result = install_bootstrap(args.source, install_dir, python=args.python, config=args.config)
+        if args.as_json:
+            print(json.dumps(result, sort_keys=True))
+        else:
+            print(f"installed {result['path']}\nExecStart={result['exec_start']}")
         return 0
 
     if args.command == "verify":

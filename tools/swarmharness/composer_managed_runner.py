@@ -256,9 +256,17 @@ class ManagedComposerRunner:
 
     def __init__(self, *, prepare: Callable[[cr.ManagedReviewRequest], dict[str, Any]] | None = None,
                  native_decoder: Callable[[bytes], QualifiedNativeEvidence] | None = None,
-                 qualified_producers: Mapping[str, str | QualifiedProducerRegistration] | None = None) -> None:
+                 qualified_producers: Mapping[str, str | QualifiedProducerRegistration] | None = None,
+                 authorizer: Callable[[dict[str, Any], dict[str, Any]], bool] | None = None,
+                 lease_authority: Any = None) -> None:
         """qualified_producers maps a route harness to the configured producer code
-        or QualifiedProducerRegistration this caller qualifies for it."""
+        or QualifiedProducerRegistration this caller qualifies for it. A harness with
+        no configured producer is unqualified, whatever the producer contract list says.
+
+        ``authorizer`` and ``lease_authority`` are the production authority: when
+        set (by the validated enrollment) the runner uses that authorizer and
+        refuses any caller-supplied one, and it dispatches and releases only
+        through a lease store whose pinned database is exactly that authority."""
         producers = {} if qualified_producers is None else dict(qualified_producers)
         for harness, entry in producers.items():
             if not isinstance(entry, QualifiedProducerRegistration) and not _CODE_ONLY_REGISTRATIONS_ALLOWED:
@@ -273,6 +281,8 @@ class ManagedComposerRunner:
         # Receipts this runner issued, each pinned with the journal path and the
         # lease authority it was verified against.
         self._issued: dict[str, dict[str, Any]] = {}
+        self.authorizer = authorizer
+        self.lease_authority = lease_authority
 
     def verify_terminal_receipt(self, receipt: Any) -> bool:
         """Re-derive a receipt this runner issued from its pinned journal (reaped exit
@@ -301,6 +311,21 @@ class ManagedComposerRunner:
         return (row is not None and row.attempt_id == receipt.attempt_id
                 and row.job_id == receipt.job_id and row.state == LeaseState.RELEASED
                 and row.terminal_ref == receipt.terminal_digest)
+
+    def _require_lease_bound(self, lease_store: Any, lease_release: Any) -> None:
+        """Dispatch and release go to the enrolled lease database and no other."""
+        authority = self.lease_authority
+        if authority is None:
+            return
+        pinned = getattr(lease_store, "authority_path", None)
+        if (pinned is None or not authority.matches_path(pinned)
+                or not authority.still_bound()
+                # the store itself must carry the enrolled identity, so every
+                # SQLite open is checked against the descriptor actually opened
+                or getattr(lease_store, "bound_identity", None) != (authority.dev, authority.ino)
+                or getattr(lease_release, "__self__", None) is not lease_store
+                or getattr(lease_release, "__name__", None) != "release"):
+            raise ManagedRunnerHold("pre_effect_refused", reason="lease_authority_mismatch")
 
     def _require_configured_harness(self, harness: Any) -> str | QualifiedProducerRegistration:
         if not _nonempty_str(harness) or harness not in self.qualified_producers:
@@ -355,6 +380,11 @@ class ManagedComposerRunner:
         if not expected_identity.account_id or not expected_identity.host_id:
             raise ManagedRunnerHold("pre_effect_refused", reason="invalid_expected_identity")
 
+        if self.authorizer is not None:
+            # production: the authorizer is built from the enrolled policy only
+            if authorize is not None:
+                raise ManagedRunnerHold("pre_effect_refused", reason="injected_authorizer_refused")
+            authorize = self.authorizer
         decoder = native_decoder or self.native_decoder
         if not callable(decoder):
             raise ManagedRunnerHold("pre_effect_refused", reason="missing_native_decoder")
@@ -402,6 +432,7 @@ class ManagedComposerRunner:
         lease_store = getattr(admission, "_store", None)
         if lease_store is None or not hasattr(lease_store, "get_lease"):
             raise ManagedRunnerHold("pre_effect_refused", reason="missing_lease_store")
+        self._require_lease_bound(lease_store, lease_release)
         lease_rec = lease_store.get_lease(attempt_id)
         if lease_rec is None:
             raise ManagedRunnerHold("pre_effect_refused", reason="missing_admitted_lease")
@@ -728,6 +759,7 @@ class ManagedComposerRunner:
                 dispatcher.confirm_durable(operation_id)
             except (OSError, bwa.Hold):
                 raise ManagedRunnerHold("lease_release_failed", reason="evidence_ancestry_unsynced") from None
+            self._require_lease_bound(lease_store, lease_release)
             try:
                 release_receipt = lease_release(attempt_id, terminal_ref=terminal_digest)
             except Exception as exc:

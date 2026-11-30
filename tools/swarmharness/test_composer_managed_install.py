@@ -47,6 +47,21 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "from .auth_run_lease import LeaseState, ReleaseReceipt\n"
         "from .native_auth_observation import PRODUCER_CONTRACTS\n"
         "class ManagedComposerRunner:\n    pass\n"
+        "class ManagedRunnerHold(Exception):\n    pass\n"
+        "class QualifiedProducerRegistration:\n    pass\n"
+    ),
+    "composer_managed_entry.py": (
+        "from . import composer_review as cr\n"
+        "from .auth_run_lease import LeaseStore\n"
+        "from .composer_managed_runner import ManagedComposerRunner, QualifiedProducerRegistration\n"
+        "from .native_auth_observation import PRODUCER_CONTRACTS\n"
+        "from .native_claude_producer import CLAUDE_PRODUCER_CODE, NativeClaudeProducer\n"
+        "def build_managed_runner(config):\n    return ManagedComposerRunner()\n"
+    ),
+    "native_claude_producer.py": (
+        "from .native_auth_observation import PRODUCER_CONTRACTS\n"
+        "CLAUDE_PRODUCER_CODE = 'claude_native'\n"
+        "class NativeClaudeProducer:\n    pass\n"
     ),
     "auth_pool.py": (
         "class PrelaunchDecision:\n    pass\n"
@@ -158,7 +173,7 @@ class ManagedComposerInstallTests(unittest.TestCase):
     def test_closed_module_set_matches_transitive_closure(self) -> None:
         closure = smc.compute_transitive_closure()
         self.assertEqual(closure, smc.CLOSED_MODULE_SET)
-        self.assertEqual(len(closure), 20)
+        self.assertEqual(len(closure), 22)
         self.assertEqual(set(FAKE_MODULE_SOURCES.keys()), closure)
 
     def test_ast_closure_derivation_and_import_forms(self) -> None:
@@ -211,7 +226,7 @@ class ManagedComposerInstallTests(unittest.TestCase):
         )
 
         self.assertEqual(result.generation_id, "gen-001")
-        self.assertEqual(result.module_count, 20)
+        self.assertEqual(result.module_count, 22)
         pkg_dir = result.generation_dir / "tools" / "swarmharness"
         self.assertFalse((pkg_dir / "unlisted_extra.py").exists())
         self.assertFalse((pkg_dir / "subdir").exists())

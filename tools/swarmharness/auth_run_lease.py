@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from enum import Enum
 import hmac
 import math
+import os
 from pathlib import Path
 import re
 import secrets
@@ -70,6 +71,10 @@ for name, cols in (
 
 class LeaseSchemaError(RuntimeError):
     """Raised when the lease database schema is missing, arbitrary, or corrupt."""
+
+
+class LeaseIdentityError(RuntimeError):
+    """The database SQLite actually opened is not the bound (dev, inode) identity."""
 
 
 class StartRefused(RuntimeError):
@@ -185,9 +190,13 @@ class LeaseStore:
         self, path: str | Path, *, clock: Callable[[], float] = time.time,
         terminal_verifier: Callable[[LeaseRecord, str], bool] | None = None,
         pin_authority: bool = False,
+        bound_identity: tuple[int, int] | None = None,
     ) -> None:
         self._path = Path(path)
         self._authority_path = self._path.resolve() if pin_authority else None
+        self._bound_identity = None
+        if bound_identity is not None:
+            self.bind_identity(bound_identity)
         self._clock = clock
         self._terminal_verifier = terminal_verifier
 
@@ -208,6 +217,44 @@ class LeaseStore:
         if not math.isfinite(ts) or ts < 0 or ts > _SQLITE_MAX_INT:
             raise ValueError("clock epoch out of SQLite 64-bit range")
         return ts
+
+    @property
+    def bound_identity(self) -> tuple[int, int] | None:
+        """The ``(st_dev, st_ino)`` every SQLite open must resolve to, or None."""
+        return self._bound_identity
+
+    def bind_identity(self, identity: tuple[int, int]) -> None:
+        """Bind this store to one database file identity. Every later open is
+        checked against the descriptor SQLite actually opened (not the path)."""
+        if (not isinstance(identity, tuple) or len(identity) != 2
+                or any(type(v) is not int or v < 0 for v in identity)):
+            raise ValueError("identity must be a (dev, inode) pair of non-negative ints")
+        self._bound_identity = identity
+
+    def _verify_opened_identity(self, path: Path) -> None:
+        """Fail closed unless a descriptor this process holds for ``path`` has the
+        bound identity. Linux only (``/proc/self/fd``); unknowable means refuse."""
+        expected = self._bound_identity
+        if expected is None:
+            return
+        target = str(path)
+        found = False
+        try:
+            names = os.listdir("/proc/self/fd")
+        except OSError:
+            raise LeaseIdentityError("descriptor table unavailable") from None
+        for name in names:
+            try:
+                if os.readlink(f"/proc/self/fd/{name}") != target:
+                    continue
+                st = os.fstat(int(name))
+            except (OSError, ValueError):
+                continue
+            found = True
+            if (st.st_dev, st.st_ino) != expected:
+                raise LeaseIdentityError("opened database is not the bound identity")
+        if not found:
+            raise LeaseIdentityError("opened database descriptor not observable")
 
     def _now(self) -> int:
         now = self._clock()
@@ -231,6 +278,7 @@ class LeaseStore:
         conn = sqlite3.connect(uri, uri=True, timeout=10.0, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
+            self._verify_opened_identity(path)
             conn.execute("PRAGMA trusted_schema = OFF")
             conn.execute("PRAGMA synchronous = FULL")
             conn.execute("PRAGMA busy_timeout = 10000")

@@ -48,12 +48,14 @@ Truth laws (owner ygg4 repair unit, 2026-10-29):
 All paths $HOME-relative: runs on any host with a composer install.
 """
 from dataclasses import dataclass
+import errno
 import fcntl
 import hashlib
 import json
 import math
 import os
 import re
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -263,9 +265,15 @@ def resource_bound():
                 "note": "cursor state absent"}
 
 
+def _redact(detail):
+    if _MANAGED_REDACT and not isinstance(detail, _Fixed):
+        return _REDACTED_DETAIL
+    return detail
+
+
 def record_hold(status, detail, batch=None):
     """Append-only typed hold log — prior records are never rewritten."""
-    row = {"at": _now(), "status": status, "detail": str(detail)[:400]}
+    row = {"at": _now(), "status": status, "detail": str(_redact(detail))[:400]}
     if batch:
         row["batch"] = batch
     try:
@@ -303,6 +311,15 @@ def load_attempts():
     return data
 
 
+def _failure_reason(reason):
+    """In a managed run only the fixed reason prefix is persisted: the text after
+    the first colon is exception or reviewer-derived detail."""
+    reason = str(reason)
+    if _MANAGED_REDACT:
+        return reason.split(":", 1)[0].strip()[:64]
+    return reason[:200]
+
+
 def record_failure(reason, batch=None):
     """Persist one failure into the retry ledger. A write failure here is
     tolerated ONLY because the admission gate below refuses any paid
@@ -319,7 +336,7 @@ def record_failure(reason, batch=None):
     a["consecutive_failures"] = int(a.get("consecutive_failures", 0)) + 1
     a["last_failure_at"] = _now()
     a["last_failure_epoch"] = time.time()
-    a["last_failure_reason"] = str(reason)[:200]
+    a["last_failure_reason"] = _failure_reason(reason)
     if batch:
         a["last_batch"] = batch
     try:
@@ -402,36 +419,16 @@ def _sync_dir_path(path):
         os.close(directory)
 
 
-def _mkdir_synced(path):
-    missing = []
-    cur = Path(path)
-    while not cur.exists() and cur != cur.parent:
-        missing.append(cur)
-        cur = cur.parent
-    Path(path).mkdir(parents=True, exist_ok=True)
-    for created in reversed(missing):
-        _sync_dir_path(created)
-    if missing and cur.exists():
-        _sync_dir_path(cur)
-
-
 def _write_private_evidence(batch_dir, filename, text):
+    """Managed reviewer payload: written ONLY into the batch's private 0700
+    ``private-evidence`` directory (uid-owned, no symlink), as a random
+    ``O_EXCL`` 0600 temp file that is fsynced, renamed over the target and
+    followed by a directory fsync. Success means the entry is durable."""
     evidence_dir = Path(batch_dir) / "private-evidence"
-    os.makedirs(evidence_dir, mode=0o700, exist_ok=True)
-    os.chmod(evidence_dir, 0o700)
-    target = evidence_dir / filename
-    data = text.encode("utf-8")
-    fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        written = 0
-        while written < len(data):
-            written += os.write(fd, data[written:])
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    _sync_dir_path(evidence_dir)
-    return target
+    mkdir_durable(evidence_dir, floor=Path(batch_dir))
+    ensure_private_dir(evidence_dir)
+    durable_write_text(evidence_dir / filename, text, private=True)
+    return evidence_dir / filename
 
 
 def stage_snapshot(batch_dir, entries):
@@ -443,8 +440,8 @@ def stage_snapshot(batch_dir, entries):
     existing = snapshot_digest(batch_dir)
     if existing is not None:
         return digest if existing == digest else None
-    _mkdir_synced(batch_dir)
-    (batch_dir / SNAPSHOT_NAME).write_text(payload, encoding="utf-8")
+    mkdir_durable(batch_dir, floor=STATE.parent)
+    durable_write_text(batch_dir / SNAPSHOT_NAME, payload)
     return digest
 
 
@@ -752,12 +749,141 @@ def post_board(body, host):
             f.write(json.dumps(post) + "\n")
         return "posted"
     except (OSError, UnicodeError) as e:
-        return f"board-error: {e}"
+        return "board-error" if _MANAGED_REDACT else f"board-error: {e}"
+
+
+def _fsync_directory(directory):
+    # one directory-sync primitive for every durable path
+    _sync_dir_path(directory)
+
+
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+
+def _private_dir_fd(directory, *, require_private):
+    """Open ``directory`` (no symlink) and, when ``require_private``, insist it is
+    a uid-owned directory that is not accessible to group or others."""
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if require_private and (st.st_uid != os.geteuid() or (st.st_mode & 0o077) != 0):
+            raise OSError(errno.EACCES, "evidence directory is not private")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def ensure_private_dir(directory):
+    """Create (or tighten) ``directory`` as a private 0700 evidence directory."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid():
+            raise OSError(errno.EACCES, "evidence directory not owned by this user")
+        if (st.st_mode & 0o077) != 0:
+            os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+
+
+def mkdir_durable(directory, floor=None):
+    """``mkdir -p`` that makes the whole path durable: every directory from
+    ``directory`` up to (and including the child of) ``floor`` has its PARENT
+    fsynced on EVERY call, whether or not this call created it, so a retry
+    after a failed parent fsync re-establishes durability instead of seeing the
+    directory already present and skipping the fsync. ``floor`` defaults to
+    ``directory.parent``; ``floor`` itself is only ensured to exist."""
+    directory = Path(directory)
+    floor = Path(floor) if floor is not None else directory.parent
+    floor.mkdir(parents=True, exist_ok=True)  # infrastructure above the path
+    chain = []
+    cur = directory
+    while cur != floor and cur.parent != cur:
+        chain.append(cur)
+        cur = cur.parent
+    for path in reversed(chain):
+        try:
+            path.mkdir()
+        except FileExistsError:
+            pass
+        _fsync_directory(path.parent)
+
+
+def durable_write_text(path, text, *, private=False):
+    """Crash-durable replace: write a RANDOM-named sibling temp file created
+    ``O_CREAT|O_EXCL|O_NOFOLLOW`` mode 0600 (never following a planted link),
+    fsync it, rename it over the target, then fsync the directory. Success is
+    claimed only after the directory entry is durable; any failure removes the
+    temp file and leaves the old content. ``private=True`` also requires the
+    directory itself to be a private uid-owned directory."""
+    path = Path(path)
+    dir_fd = _private_dir_fd(path.parent, require_private=private)
+    tmp_name = f".{path.name}.{secrets.token_hex(8)}.tmp"
+    try:
+        fd = os.open(tmp_name,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _O_CLOEXEC,
+                     0o600, dir_fd=dir_fd)
+        try:
+            try:
+                data = text.encode("utf-8")
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view):]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.rename(tmp_name, path.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        except BaseException:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def _retract_marker(batch):
+    """A marker rename that may not be durable must not read as success: replace
+    it with an explicitly uncommitted marker (fsync errors ignored), else remove it."""
+    payload = json.dumps({"protocol": REVIEW_PROTOCOL, "batch": batch,
+                          "status": "storage-uncommitted"}, indent=1) + "\n"
+    try:
+        durable_write_text(MARKER, payload)
+        return
+    except (OSError, UnicodeError):
+        pass
+    try:
+        dir_fd = _private_dir_fd(MARKER.parent, require_private=False)
+        try:
+            tmp_name = f".{MARKER.name}.{secrets.token_hex(8)}.tmp"
+            fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+                         | _O_CLOEXEC, 0o600, dir_fd=dir_fd)
+            try:
+                os.write(fd, payload.encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.rename(tmp_name, MARKER.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        finally:
+            os.close(dir_fd)
+        return
+    except OSError:
+        pass
+    try:
+        MARKER.unlink()
+    except OSError:
+        pass
 
 
 def write_marker(payload):
     """Atomic marker write; a corrupt previous marker is preserved as
-    evidence instead of being silently destroyed."""
+    evidence instead of being silently destroyed. If the new marker was
+    published but cannot be proven durable, it is retracted before the error
+    propagates, so an uncommitted ``advisory-ok`` is never left to be trusted."""
     prev_raw = None
     try:
         prev_raw = MARKER.read_text(encoding="utf-8")
@@ -774,19 +900,39 @@ def write_marker(payload):
                     f"dispatch.corrupt-{int(time.time())}.json"))
             except OSError:
                 pass
-    tmp = MARKER.with_name("dispatch.json.tmp")
-    with tmp.open("w", encoding="utf-8") as f:
-        f.write(json.dumps(payload, indent=1) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, MARKER)
+    try:
+        durable_write_text(MARKER, json.dumps(payload, indent=1) + "\n")
+    except BaseException:
+        if payload.get("status") == "advisory-ok" and _marker_published(payload):
+            _retract_marker(payload.get("batch"))
+        raise
+
+
+def _marker_published(payload):
+    """True when the marker on disk is the one just written (rename happened)."""
+    try:
+        on_disk = json.loads(MARKER.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return False
+    return on_disk.get("status") == payload.get("status") and on_disk.get("batch") == payload.get("batch")
 
 
 def _emit(payload):
     print(json.dumps(payload))
 
 
+# Managed runs emit and log FIXED codes only: free-form detail is exception text,
+# route facts or reviewer output, none of which may reach stdout or the hold log.
+_MANAGED_REDACT = False
+_REDACTED_DETAIL = "managed-detail-redacted"
+
+
+class _Fixed(str):
+    """A detail that is a fixed code, safe to emit and log in a managed run."""
+
+
 def _hold_exit(status, detail, batch=None, rc=2):
+    detail = _redact(detail)
     record_hold(status, detail, batch)
     if status.startswith("hold:"):
         kind = "hold"
@@ -846,7 +992,9 @@ def native_session_valid(session) -> bool:
 
 
 # Typed pre-effect holds the managed runner raises that keep their own status.
-_TYPED_RUNNER_HOLDS = frozenset({"activation_route_unqualified"})
+_TYPED_RUNNER_HOLDS = frozenset({
+    "activation_route_unqualified", "managed_not_enrolled", "managed_dispatch_unavailable"})
+_REASON_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 
 
 def _is_sha256_hex(value):
@@ -874,6 +1022,32 @@ class ManagedTerminalReceipt:
     operation_id: str
     lease_state: str
     lease_terminal_ref: str
+
+
+class ManagedHold(Exception):
+    """Typed pre-effect refusal raised by a runner stand-in that cannot dispatch."""
+
+    def __init__(self, code, **detail):
+        self.code = code
+        self.detail = detail
+        self.no_retry_authorized = True
+        super().__init__(code)
+
+
+class ManagedHoldRunner:
+    """A managed "runner" that can only refuse. It holds a typed code before any
+    dispatch, so it needs no receipt authority and records no start intent: nothing
+    it does can have an effect. Only this exact class is exempt (never a subclass)."""
+
+    __slots__ = ("hold_code", "reason", "detail")
+
+    def __init__(self, hold_code, *, reason, detail=None):
+        self.hold_code = hold_code
+        self.reason = reason
+        self.detail = dict(detail or {})
+
+    def __call__(self, request):
+        raise ManagedHold(self.hold_code, reason=self.reason, **self.detail)
 
 
 _JOURNAL_ZERO = "0" * 64
@@ -1059,25 +1233,32 @@ class ManagedReviewResult:
 
 def _run_managed_review(runner, request, selection, receipt_authority=None):
     """Only a qualified local supervisor can return a native attestation."""
-    try:
-        payload = json.dumps({"schema": 1, "request_sha256": request.digest}).encode() + b"\n"
-        with (request.batch_dir / _MANAGED_INTENT).open("xb") as out:
-            out.write(payload)
-            out.flush()
-            os.fsync(out.fileno())
-        _sync_dir_path(request.batch_dir)
-        _sync_dir_path(request.batch_dir.parent)
-    except OSError:
-        return None, None, _hold_exit("hold:managed-intent-unavailable",
-                                     "managed start not recorded", request.batch)
+    if type(runner) is not ManagedHoldRunner:
+        # A refusal-only runner cannot have an effect, so it records no start intent
+        # (a stale intent would hold every later tick as "reconciliation").
+        try:
+            payload = json.dumps({"schema": 1, "request_sha256": request.digest}).encode() + b"\n"
+            with (request.batch_dir / _MANAGED_INTENT).open("xb") as out:
+                out.write(payload)
+                out.flush()
+                os.fsync(out.fileno())
+            _sync_dir_path(request.batch_dir)
+            _sync_dir_path(request.batch_dir.parent)
+        except OSError:
+            return None, None, _hold_exit("hold:managed-intent-unavailable",
+                                         "managed start not recorded", request.batch)
 
     try:
         result = runner(request)
     except Exception as exc:
         code = getattr(exc, "code", None)
         if code in _TYPED_RUNNER_HOLDS:
-            return None, None, _hold_exit(f"hold:{code}",
-                                         "managed runner refused before dispatch", request.batch)
+            detail_map = getattr(exc, "detail", None)
+            reason = detail_map.get("reason") if isinstance(detail_map, dict) else None
+            if type(reason) is not str or not _REASON_RE.fullmatch(reason):
+                reason = "refused_before_dispatch"
+            return None, None, _hold_exit(f"hold:{code}", _Fixed("reason=" + reason),
+                                         request.batch)
         return None, None, _hold_exit("hold:managed-effect-unknown",
                                      "managed runner did not return a receipt", request.batch)
     if type(result) is not ManagedReviewResult or result.request_sha256 != request.digest:
@@ -1142,7 +1323,27 @@ def _run_managed_review(runner, request, selection, receipt_authority=None):
     return result.stdout.decode("utf-8", errors="replace"), native, None
 
 
+def _write_evidence(path, text, managed):
+    """Raw reviewer output: private durable evidence in a managed run (inside the
+    batch's private-evidence directory), a plain write otherwise."""
+    if managed:
+        _write_private_evidence(path.parent, path.name, text)
+    else:
+        path.write_text(text, encoding="utf-8")
+
+
 def _dispatch(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None):
+    global _MANAGED_REDACT
+    previous = _MANAGED_REDACT
+    _MANAGED_REDACT = managed_review is not _DIRECT_REVIEW
+    try:
+        return _dispatch_run(host, managed_review=managed_review,
+                             receipt_authority=receipt_authority)
+    finally:
+        _MANAGED_REDACT = previous
+
+
+def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None):
     # ONE raw read binds parse and basis: rows, faults and outbox_bytes_digest
     # all derive from the same bytes, so a proposal appended between the parse
     # and the digest can never be silently stamped over (no parse/digest split).
@@ -1175,7 +1376,7 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None):
                           "existing managed intent requires reconciliation", batch)
     if managed_review is not _DIRECT_REVIEW and not callable(managed_review):
         return _hold_exit("hold:managed-runner-unqualified", "invalid managed runner", batch)
-    if managed_review is not _DIRECT_REVIEW and (
+    if managed_review is not _DIRECT_REVIEW and type(managed_review) is not ManagedHoldRunner and (
             not isinstance(receipt_authority, ManagedReceiptAuthority)
             or receipt_authority is managed_review):
         # Receipt authorities are pinned by the controller before any effect runs; a
@@ -1222,14 +1423,20 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None):
         return _hold_exit("hold:snapshot-conflict",
                           "existing snapshot for this batch differs — "
                           "immutable record never overwritten", batch)
+    managed = managed_review is not _DIRECT_REVIEW
     try:
+        if managed:
+            # reviewer payloads live ONLY in a verified private evidence directory
+            ensure_private_dir(batch_dir)
         brief_text = stage_brief(batch_dir, batch, entries)
-        (batch_dir / "brief.md").write_text(brief_text, encoding="utf-8")
+        if managed:
+            durable_write_text(batch_dir / "brief.md", brief_text, private=True)
+        else:
+            (batch_dir / "brief.md").write_text(brief_text, encoding="utf-8")
     except (OSError, UnicodeError) as e:
         return _hold_exit("hold:storage-failure",
                           f"brief write failed: {e}", batch)
 
-    managed = managed_review is not _DIRECT_REVIEW
     session = str(uuid.uuid4())
     if managed:
         try:
@@ -1337,8 +1544,7 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None):
                               "managed verdict schema rejected", batch)
         record_failure(f"verdict-schema: {e}", batch)
         try:
-            (batch_dir / "verdict-rejected.txt").write_text(
-                stdout, encoding="utf-8")
+            _write_evidence(batch_dir / "verdict-rejected.txt", stdout, managed)
         except (OSError, UnicodeError):
             pass
         return _hold_exit("review-rejected:verdict-schema", str(e), batch)
@@ -1354,11 +1560,7 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None):
         return _hold_exit("hold:storage-failure", detail, batch)
     if changed:
         try:
-            if managed:
-                _write_private_evidence(batch_dir, "verdict-stale.txt", stdout)
-            else:
-                (batch_dir / "verdict-stale.txt").write_text(
-                    stdout, encoding="utf-8")
+            _write_evidence(batch_dir / "verdict-stale.txt", stdout, managed)
         except (OSError, UnicodeError):
             pass
         return _hold_exit("stale-basis",
@@ -1367,31 +1569,24 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None):
                           batch)
 
     try:
+        # Verdict artifacts are durable BEFORE the marker, and the marker is
+        # durable BEFORE advisory-ok is reported (fsync file, rename, fsync dir).
+        # Managed runs keep the reviewer payload ONLY in the private evidence
+        # directory; the batch directory carries no verdict text.
+        verdict_json = json.dumps(
+            {"protocol": REVIEW_PROTOCOL, "batch": batch,
+             "snapshot_sha256": digest,
+             "outbox_sha256": outbox_bytes_digest,
+             "proposal_ids": ids,
+             "verdicts": {pid: verdicts[pid] for pid in ids},
+             "counts": counts, "route": route_record,
+             "advisory": True, "at": _now()}, indent=1) + "\n"
         if managed:
             _write_private_evidence(batch_dir, "verdict.md", stdout)
-            _write_private_evidence(
-                batch_dir,
-                "verdict.json",
-                json.dumps(
-                    {"protocol": REVIEW_PROTOCOL, "batch": batch,
-                     "snapshot_sha256": digest,
-                     "outbox_sha256": outbox_bytes_digest,
-                     "proposal_ids": ids,
-                     "verdicts": {pid: verdicts[pid] for pid in ids},
-                     "counts": counts, "route": route_record,
-                     "advisory": True, "at": _now()}, indent=1) + "\n",
-            )
+            _write_private_evidence(batch_dir, "verdict.json", verdict_json)
         else:
-            (batch_dir / "verdict.md").write_text(stdout, encoding="utf-8")
-            (batch_dir / "verdict.json").write_text(json.dumps(
-                {"protocol": REVIEW_PROTOCOL, "batch": batch,
-                 "snapshot_sha256": digest,
-                 "outbox_sha256": outbox_bytes_digest,
-                 "proposal_ids": ids,
-                 "verdicts": {pid: verdicts[pid] for pid in ids},
-                 "counts": counts, "route": route_record,
-                 "advisory": True, "at": _now()}, indent=1) + "\n",
-                encoding="utf-8")
+            durable_write_text(batch_dir / "verdict.md", stdout)
+            durable_write_text(batch_dir / "verdict.json", verdict_json)
         write_marker({
             "protocol": REVIEW_PROTOCOL, "batch": batch,
             "snapshot_sha256": digest, "outbox_sha256": outbox_bytes_digest,
@@ -1412,11 +1607,13 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None):
     record_success()
 
     if managed:
+        # no reviewer text or path leaves private evidence storage
         board_body = (
             f"composer-review {host}: batch {batch} reviewed advisorially"
             f" ({len(entries)} proposals, {observation_count()} "
             f"observations, counts={json.dumps(counts, sort_keys=True)},"
-            f" snapshot={digest[:12]}). Repairs are PROPOSED, not "
+            f" snapshot={digest[:12]}). The verdict is held in private "
+            f"evidence storage. Repairs are PROPOSED, not "
             f"executed — owning campaigns pick them up. This is triage, "
             f"not completion acceptance."
         )
@@ -1436,19 +1633,109 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None):
     return 0
 
 
+# Legacy/managed coexistence (one review state, two callers). The shared review
+# lock only serializes callers; it cannot say WHICH caller holds it. So:
+#  - a direct (legacy) run also holds a separate legacy-presence lock for its
+#    whole run, which a managed run probes before it starts;
+#  - the legacy timer is a marker (operator file, or the installed legacy
+#    systemd timer's enablement link for the default state);
+#  - a managed enrollment writes an enrollment marker, after which every
+#    direct run for that state refuses.
+LEGACY_LOCK_NAME = "review-legacy.lock"
+LEGACY_TIMER_MARKER_NAME = "legacy-review-timer.active"
+MANAGED_ENROLLED_MARKER_NAME = "managed-review-enrolled.json"
+LEGACY_TIMER_UNIT = "composer-tick.timer"
+
+
+def managed_enrolled_marker_path():
+    return STATE / MANAGED_ENROLLED_MARKER_NAME
+
+
+def managed_enrolled():
+    return os.path.lexists(managed_enrolled_marker_path())
+
+
+def record_managed_enrollment(identity):
+    """Durably write the enrollment marker (idempotent). `identity` is a small
+    JSON-able dict of non-secret enrollment facts."""
+    path = managed_enrolled_marker_path()
+    STATE.mkdir(parents=True, exist_ok=True)
+    durable_write_text(path, json.dumps(
+        {"schema": 1, "managed": True, "identity": identity}, sort_keys=True) + "\n")
+
+
+def _legacy_lock_held():
+    """True when a direct review run holds the legacy-presence lock. Any
+    inability to probe counts as held (fail closed)."""
+    try:
+        fd = os.open(STATE / LEGACY_LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _legacy_timer_marked():
+    if os.path.lexists(STATE / LEGACY_TIMER_MARKER_NAME):
+        return True
+    home = Path(os.environ.get("HOME") or Path.home())
+    try:
+        default_state = os.path.realpath(home / ".yggterm/swarm/composer")
+        if os.path.realpath(STATE) != default_state:
+            return False
+    except OSError:
+        return True
+    return os.path.lexists(
+        home / ".config/systemd/user/timers.target.wants" / LEGACY_TIMER_UNIT)
+
+
+def legacy_review_active():
+    """A legacy review lock-holder or timer marker is active for this state."""
+    return _legacy_timer_marked() or _legacy_lock_held()
+
+
 def main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None):
+    global _MANAGED_REDACT
+    previous = _MANAGED_REDACT
+    _MANAGED_REDACT = managed_review is not _DIRECT_REVIEW
+    try:
+        return _main(managed_review=managed_review, receipt_authority=receipt_authority)
+    finally:
+        _MANAGED_REDACT = previous
+
+
+def _main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None):
     host = host_id()
     if not OUTBOX.exists():
         _emit({"review": "noop", "why": "outbox-absent"})
         return 0
+    if managed_review is _DIRECT_REVIEW:
+        if managed_enrolled():
+            return _hold_exit("hold:managed-enrolled-legacy-refused",
+                              "managed review owns this state")
+    elif legacy_review_active():
+        return _hold_exit("hold:legacy-review-active",
+                          "legacy review is active for this state")
     try:
         STATE.mkdir(parents=True, exist_ok=True)
         lockf = open(LOCK, "a+")
     except OSError as e:
         record_hold("hold:storage-failure", f"state/lock open failed: {e}")
         _emit({"review": "review-failed", "status": "hold:storage-failure",
-               "debt": "retained", "detail": str(e)[:200]})
+               "debt": "retained", "detail": str(_redact(str(e)))[:200]})
         return 2
+    legacyf = None
     try:
         try:
             fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1458,13 +1745,27 @@ def main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None):
             _emit({"review": "busy",
                    "why": "another dispatch holds the review lock"})
             return 3
+        if managed_review is _DIRECT_REVIEW:
+            try:
+                legacyf = open(STATE / LEGACY_LOCK_NAME, "a+")
+                fcntl.flock(legacyf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return _hold_exit("hold:storage-failure",
+                                  "legacy presence lock unavailable")
+            # re-check under the lock: enrollment may have landed meanwhile
+            if managed_enrolled():
+                return _hold_exit("hold:managed-enrolled-legacy-refused",
+                                  "managed review owns this state")
         return _dispatch(host, managed_review=managed_review, receipt_authority=receipt_authority)
     finally:
-        try:
-            fcntl.flock(lockf, fcntl.LOCK_UN)
-        except OSError:
-            pass
-        lockf.close()
+        for handle in (legacyf, lockf):
+            if handle is None:
+                continue
+            try:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            handle.close()
 
 
 if __name__ == "__main__":

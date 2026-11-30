@@ -1,0 +1,238 @@
+# Managed Composer Callsite Specification
+
+## Scope
+
+`composer-managed-tick.py` (the bootstrap) and `composer_managed_entry.py`
+wire an explicit, fail-closed managed review callsite. The direct review path
+keeps working only until a managed enrollment exists for the same state.
+
+## Trust model
+
+Everything the bootstrap trusts before verification is in the bootstrap file
+itself: the closed 22-module set (the lane's managed review modules, `composer_managed_entry.py` and `native_claude_producer.py`), the canonical initializer bytes and the
+trusted-file rules. It runs as `python3 -I -B composer-managed-tick.py`
+(isolated: no user site, no `PYTHON*` environment, no working or script
+directory on `sys.path`, no bytecode). A unit that launches it without `-I -B`
+is misconfigured; the shebang is `python3 -I -B`.
+
+**Startup trust.** Nothing after startup can defend against code that already
+ran, so the bootstrap checks itself FIRST, before importing anything beyond
+`sys`:
+- not isolated (`sys.flags.isolated` unset): refuse `not-isolated` (exit 4)
+  before any import an ambient `PYTHONPATH` could shadow;
+- the script must live at a **trusted absolute path**: a regular uid-owned file
+  that is not group/world writable, every ancestor owned by root or this uid
+  and not group/world writable (a root-owned sticky directory such as `/tmp` is
+  accepted only as an ancestor); otherwise refuse `bootstrap-untrusted` (exit 4).
+  `stage_managed_composer.py install-bootstrap` installs it there (`0500`, in a
+  `0700` directory under `$HOME`, atomic rename) and prints the exact unit
+  `ExecStart` line, always with an absolute interpreter and script path.
+- `COMPOSER_MANAGED_CONFIG` is **removed**. If it is set the tick refuses
+  `config-env-removed` (exit 4) instead of silently using the default pin file.
+  Migration: delete the variable from the unit and pass `--config <path>`.
+- if `~/.local/bin/composer_review.py` (the installed legacy copy) exists it
+  must be byte-identical to the verified generation's `composer_review.py`;
+  otherwise refuse `legacy-wrapper-stale` (exit 5): a stale copy lacks the
+  enrollment guard. No installed copy means nothing to guard.
+
+**Reading untrusted paths** (config, enrollment, lease authority, every module
+under the generation): each leaf is opened `O_NOFOLLOW|O_NONBLOCK` and its type
+is checked on the descriptor (`S_ISREG`) before anything is read, so a FIFO
+planted at a read path refuses (`config-invalid`, `generation-unverified`,
+`enrollment_not_regular_file`, `lease_authority_not_regular_file`) and can never
+hang the tick.
+
+**Trusted file rule** (callsite config and enrollment): uid-owned, `mode &
+0o077 == 0`, under `$HOME`, every directory from `$HOME` to the parent
+uid-owned and not group/world-writable, each step opened with `O_NOFOLLOW`
+relative to the previous descriptor, and the leaf read from the validated
+descriptor. JSON duplicate keys, unknown keys and non-finite numbers are
+rejected.
+
+**Callsite config** (`~/.yggterm/config/swarm/composer-managed.json` or
+`--config`) has its own schema, distinct from the generation `MANIFEST.json`;
+only these keys are allowed:
+- `config_schema`: `"composer-managed-callsite-config-v1"` (required).
+- `generation_dir` (str, absolute): staged generation root.
+- `expected_digest` (str): external 64-hex `package_digest` pin. Absent: refuse
+  `pin-missing`.
+- `enrollment_path` (str): the operator enrollment file.
+
+A manifest (or any other file) used as the config is refused `config-invalid`.
+
+## Verify-before-load
+
+1. The bootstrap opens the generation with `O_NOFOLLOW`, reads each module's
+   bytes ONCE into memory through directory-fd-relative `O_NOFOLLOW` opens, and
+   verifies: exact root/`tools`/package listings, manifest recomputation,
+   `package_digest == expected_digest`, the module set equals the EMBEDDED
+   closed set (an extra, missing or renamed module refuses), and both
+   initializers equal the EMBEDDED canonical bytes.
+2. A `meta_path` finder installed first serves ONLY those verified bytes for
+   `tools` and `tools.swarmharness.*`. Any other name in that namespace, and
+   any flat import of a closed-set module name, is refused. The filesystem is
+   never consulted again for package code, so replacing a file after
+   verification cannot change what executes. No bytecode is written.
+3. Only then does the tick import `composer_review` and `composer_managed_entry`.
+
+Refusals print one fixed code on stderr and nothing else (no exception text,
+path or input-derived name): `managed-tick-refused:` + `config-invalid` |
+`pin-missing` | `pin-mismatch` | `generation-unverified` |
+`legacy-review-active` | `legacy-wrapper-stale` | `not-isolated` |
+`bootstrap-untrusted` | `config-env-removed` | `internal-error`. Exit `4`, except
+`legacy-review-active` and `legacy-wrapper-stale` (`5`) and `internal-error` (`6`).
+
+## Enrollment (default-deny, strict schema)
+
+The enrollment file follows the trusted file rule. Allowed keys only:
+`schema_version` (`1`), `enabled` (`true`), `route_harness`, `producer_code`,
+`qualified_producers`, `lease_authority_path`, `dispatch_root`, `authorizer_policy`.
+
+- `qualified_producers`: the explicit trusted qualification decision,
+  `{route_harness: producer_code}`. Absent, or not naming the enrolled pair,
+  or contradicting the producer contract: hold `activation_route_unqualified`.
+- `lease_authority_path`: absolute, under `$HOME`, regular uid-owned `0600`
+  file in a `0700`-class private parent, on a LOCAL filesystem (statfs type is
+  an ALLOWLIST: ext2/3/4, XFS, Btrfs, ZFS, F2FS, tmpfs, overlayfs, JFS,
+  ReiserFS; any other type, including a network or userspace filesystem or an
+  unrecognized one, and an unknowable type, refuses
+  `lease_authority_not_local_filesystem` / `..._filesystem_unverified`).
+  The `(dev, inode)` of that file is bound into the runner and into the lease
+  store the receipt authority re-reads. Dispatch and
+  release are accepted only through a lease store whose pinned database has
+  that identity AND whose store object carries that same bound identity
+  (`LeaseStore.bind_identity`), and whose `release` is bound to the same store;
+  anything else refuses `lease_authority_mismatch`. The store verifies the
+  identity of the descriptor SQLite actually opened (`/proc/self/fd`, `fstat`)
+  on every transaction, so a database replaced after the pathname checks raises
+  `LeaseIdentityError` (Linux only; an unobservable descriptor refuses).
+- `dispatch_root`: absolute path of the private (`0700`-class, uid-owned, no
+  symlink component) directory under `$HOME` holding the dispatcher's
+  per-operation evidence (journal, sealed capture and `terminal-evidence.json`).
+  It is the root the receipt authority re-derives every terminal receipt from.
+  Missing: `managed_not_enrolled` / `enrollment_missing_dispatch_root`.
+- `authorizer_policy`: `mode: "strict"`, `require_plan_binding: true`, optional
+  `allowed_executables` (absolute paths, 1-16). The dispatch authorizer is
+  CONSTRUCTED from this policy; a caller-supplied authorizer is refused.
+- Production mode takes no injected callbacks: extra callsite keys (`prepare`,
+  `native_decoder`, `authorize`, ...) hold `managed_not_enrolled`.
+- **Construction from the enrollment** (`build_managed_dispatch`): the
+  instance-bound `QualifiedProducerRegistration` is built from the enrolled
+  (`route_harness`, `producer_code`) pair and the registered producer, log and
+  provenance-verifier objects (a label is never a registration; the Claude route
+  requires a `NativeClaudeProducer`); an unbindable registration holds
+  `activation_route_unqualified` / `producer_registration_unbound`. The
+  `ManagedReceiptAuthority` is built from the enrolled `dispatch_root` and a
+  `LeaseStore` pinned to the enrolled `(dev, inode)`. The tick passes it to
+  `composer_review.main(managed_review=runner, receipt_authority=...)` NEXT TO
+  the runner, never through it. `build_managed_runner` returns only the runner
+  (or the typed hold) for callers that do not dispatch.
+- **Known limitation (explicit, fail-closed, not faked):** the production
+  factory cannot yet assemble the dispatch preparation (job store, dispatcher,
+  admission reservation), a native decoder, or the registered producer and
+  verifier objects (the Claude producer needs an operator-pinned CLI runner and
+  config directory). Without all of them, `build_managed_dispatch` returns
+  exactly ONE typed hold, `managed_dispatch_unavailable`
+  (`reason=dispatch_assembly_unavailable`), after every enrollment check has
+  passed, and no effect can run. No fixture or stand-in lives in production
+  code; `ManagedDependencies` is a test-only seam for them. A production
+  enrollment therefore reports `hold:managed_dispatch_unavailable` until the
+  assembly lands. Tracked in the campaign ledger as a hardening item. The
+  typed-hold runner (`composer_review.ManagedHoldRunner`, exact class only) can
+  only refuse: it needs no receipt authority and records no start intent, so it
+  leaves nothing that would later hold a tick as `managed-reconciliation`.
+
+The **managed enrollment marker** (`<state>/managed-review-enrolled.json`),
+which switches the legacy review off for the state, is published only once
+dispatch readiness is proven (every dependency present and the registration bound). A production
+enrollment, a valid noop, or a hold never publishes it, so legacy review keeps
+running until managed dispatch can actually run.
+
+## Legacy / managed coexistence
+
+The shared review lock only serializes callers. For one review state:
+- the managed tick (bootstrap and `composer_review.main(managed_review=...)`)
+  refuses with the fixed code `legacy-review-active` / `hold:legacy-review-active`
+  while a direct run holds `<state>/review-legacy.lock`, while
+  `<state>/legacy-review-timer.active` exists, or (default state only) while the
+  legacy `composer-tick.timer` is enabled
+  (`~/.config/systemd/user/timers.target.wants/composer-tick.timer`);
+- the legacy (direct) review refuses with `hold:managed-enrolled-legacy-refused`
+  once the managed enrollment marker exists.
+
+## Operator Activation Steps
+
+1. **Stage:** `stage_managed_composer.py manifest` then `stage` into an isolated
+   staging root (verify with `stage_managed_composer.py verify`).
+2. **Quiesce legacy review for this state FIRST:**
+   `systemctl --user disable --now composer-tick.timer`, wait for any running
+   `composer-tick.service` to finish, and make sure no
+   `<state>/legacy-review-timer.active` marker remains. The managed tick refuses
+   while any of these is active.
+3. **Update the installed legacy wrapper:** the legacy timer runs the INSTALLED
+   copy (`~/.local/bin/composer-tick.py` importing
+   `~/.local/bin/composer_review.py`), not the repository. Re-run
+   `composer_deploy.sh` (without `--arm-timer`) from the same checkout the
+   generation was staged from, so the installed copy carries the
+   managed-enrollment guard (`hold:managed-enrolled-legacy-refused`). The
+   managed tick verifies this byte-for-byte (`legacy-wrapper-stale`).
+4. **Install the bootstrap** at a trusted absolute path:
+   `stage_managed_composer.py install-bootstrap` (default directory
+   `~/.yggterm/swarm/composer/managed/bin`). It prints the exact `ExecStart`.
+5. **Pin:** write the callsite config (private `0600`, under `$HOME`) with the
+   schema above, `generation_dir` and the manifest's `package_digest`.
+6. **Enroll:** create the private lease authority file (`chmod 700` dir, `chmod
+   600` file) on local storage and write the enrollment JSON with
+   `qualified_producers`, `enabled: true`, and a strict `authorizer_policy`.
+7. **Enable managed timer:** a systemd user timer whose service runs the line
+   printed in step 4, i.e. `ExecStart=/usr/bin/python3 -I -B
+   %h/.yggterm/swarm/composer/managed/bin/composer-managed-tick.py --config
+   %h/.yggterm/config/swarm/composer-managed.json` (absolute interpreter and
+   script; no `COMPOSER_MANAGED_CONFIG`). Until the production dispatch assembly
+   exists (see Enrollment) the tick holds `managed_dispatch_unavailable` and the
+   legacy review stays authoritative.
+
+## Durability and evidence storage
+
+The batch directory is created durably (each new entry fsynced through its
+parent: state, `reviews/`, batch directory), the snapshot and brief are written
+durably, and then the verdict artifacts (in a managed run, in `private-evidence/`)
+and the dispatch marker are each written to a temp file, fsynced, renamed, and
+the directory fsynced, in that order; `advisory-ok` is reported only afterwards.
+Any fsync/rename failure is a `hold:storage-failure` that enters retry
+accounting. If the marker was already renamed into place when a later fsync
+fails, it is **retracted** (replaced by a `storage-uncommitted` marker, or
+removed) before the error propagates, so an uncommitted `advisory-ok` is never
+left for the next review to trust.
+
+Every write goes through one routine: the temp file has a RANDOM name
+(`.<name>.<16 hex>.tmp`), is created `O_CREAT|O_EXCL|O_NOFOLLOW` mode `0600`
+relative to an `O_NOFOLLOW` directory descriptor (so a planted link or
+pre-existing temp is never followed or reused), and is unlinked on any failure.
+In a managed run the batch directory is a verified private directory (uid-owned,
+`0700`; tightened if looser, refused if not uid-owned) holding the brief and the
+snapshot, and ALL reviewer payload (`verdict.md`, `verdict.json`,
+`verdict-rejected.txt`, `verdict-stale.txt`) lives only in its private
+`private-evidence/` subdirectory (`0700`, files `0600`), written through the same
+routine; the batch directory itself carries no verdict text.
+
+## Fixed diagnostics (managed runs)
+
+A managed run emits, logs (hold log, retry ledger) and posts only fixed codes:
+free-form hold detail (exceptions, route facts, reviewer text) is replaced by
+`managed-detail-redacted`; a typed runner hold carries only `reason=<code>`; the
+retry ledger keeps only the reason prefix; the board post carries counts and no
+reviewer text or path. The legacy (direct) review output is unchanged.
+
+## Production Gate and Rollback
+
+- **What stays gated:** Production activation requires zero open blocking
+  findings and a live isolated proof; unqualified harnesses (including Claude
+  until qualified) remain held.
+- **Rollback:** stop and disable the managed timer, wait for the service to
+  finish, remove `<state>/managed-review-enrolled.json` and any
+  `managed-review-intent.json` left by an interrupted dispatch after reconciling
+  it (an intent reports `hold:managed-reconciliation` on later ticks and blocks
+  retry until it is reconciled; a typed pre-dispatch hold such as
+  `managed_dispatch_unavailable` records none), then re-enable
+  `composer-tick.timer`. `composer_deploy.sh` is untouched.
