@@ -2115,6 +2115,8 @@ fn install_one_at(
             "destination": destination.map(|path| path.display().to_string()),
         }),
     );
+    // No harness-settings write here: this helper is shared with `prod` and
+    // `ynpx`. Only the install, upgrade and sync verbs run the guard.
     let result = install_one_at_impl(paths, spec, quiet, destination);
     match &result {
         Ok(outcome) => ynpm_trace(
@@ -4109,6 +4111,9 @@ fn verb_install(paths: &Paths, args: &[String]) -> anyhow::Result<()> {
             failed += 1;
         }
     }
+    if failed < specs.len() {
+        report_self_updater_guards(paths);
+    }
     if failed > 0 {
         bail!("{failed} of {} package(s) failed", specs.len());
     }
@@ -4257,6 +4262,16 @@ fn verb_doctor(paths: &Paths) -> anyhow::Result<()> {
     }
     if paths.scratch().starts_with(std::env::temp_dir()) {
         failures.push("disk-backed scratch (scratch resolved into the OS temp directory)");
+    }
+    for guard in SELF_UPDATER_GUARDS {
+        let status = match guard_state(paths, guard) {
+            GuardState::Ok => "ok".to_string(),
+            GuardState::Kept => "kept".to_string(),
+            GuardState::Missing(_) => "missing".to_string(),
+            GuardState::Skipped(reason) => format!("skipped({reason})"),
+            GuardState::SkippedAcl(_) => "skipped(acl)".to_string(),
+        };
+        println!("  self-updater guard: {} → {status}", guard.package);
     }
     if failures.is_empty() {
         println!("ynpm: platform/path preflight passed");
@@ -4438,6 +4453,7 @@ fn sync_integrated(paths: &Paths) -> anyhow::Result<()> {
             );
         }
     }
+    report_self_updater_guards(paths);
     println!(
         "ynpm: integrated sync attempted {attempted}, failures {}",
         failures.len()
@@ -4599,6 +4615,7 @@ fn verb_sync(paths: &Paths, args: &[String]) -> anyhow::Result<()> {
         }
     }
     println!("ynpm: {updated} updated, {} failed", failed.len());
+    report_self_updater_guards(paths);
     if failed.is_empty() {
         Ok(())
     } else {
@@ -4629,6 +4646,496 @@ enum ShadowVerdict {
     Newer(String),
     OwnedStale,
     Foreign,
+}
+
+/// A shadow is repaired only on POSITIVE proof: the package's bin was run and
+/// answered this package's own known broken-stub error (non-zero exit, phrase
+/// in the combined output). A timeout, an execution error or an unparseable
+/// answer is not proof of anything and is never enough to touch an entry.
+struct BrokenStubSignature {
+    package: &'static str,
+    phrase: &'static str,
+}
+
+const BROKEN_STUB_SIGNATURES: &[BrokenStubSignature] = &[BrokenStubSignature {
+    package: "@anthropic-ai/claude-code",
+    phrase: "native binary not installed",
+}];
+
+/// What running `<bin> --version` actually established.
+enum Probe {
+    /// Exit 0; the stdout.
+    Answered(String),
+    /// A non-zero exit, with stdout and stderr combined.
+    Failed(String),
+    /// Timeout or an execution error: nothing was established.
+    Unknown(String),
+}
+
+fn probe_version(bin: &Path) -> Probe {
+    let mut child = match Command::new(bin)
+        .arg("--version")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => return Probe::Unknown(format!("spawning {}: {error}", bin.display())),
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let Ok(out) = child.wait_with_output() else {
+                    return Probe::Unknown(format!("reading {}", bin.display()));
+                };
+                let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+                if status.success() {
+                    return Probe::Answered(stdout);
+                }
+                return Probe::Failed(format!(
+                    "{stdout}\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            Ok(None) => {}
+            Err(error) => return Probe::Unknown(format!("waiting on {}: {error}", bin.display())),
+        }
+        if started.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Probe::Unknown(format!("{} --version timed out", bin.display()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+impl Probe {
+    fn version(&self) -> Option<String> {
+        match self {
+            Probe::Answered(answer) => version_from_answer(answer),
+            _ => None,
+        }
+    }
+
+    fn matches_signature(&self, package: &str, signatures: &[BrokenStubSignature]) -> bool {
+        let Probe::Failed(output) = self else {
+            return false;
+        };
+        let output = output.to_lowercase();
+        signatures
+            .iter()
+            .any(|sig| sig.package == package && output.contains(&sig.phrase.to_lowercase()))
+    }
+}
+
+/// The injectable world of the repair: the signatures, plus two seams that let
+/// a test play the world changing under the repair. Production passes `None`.
+struct RepairEnv<'a> {
+    signatures: &'a [BrokenStubSignature],
+    /// Runs between classification and the first re-check of the apply step.
+    before_apply: Option<&'a dyn Fn()>,
+    /// Runs after the staged link and the saved original exist, before the
+    /// final identity re-check.
+    after_stage: Option<&'a dyn Fn()>,
+    /// Runs right after the rename, before the replacement is re-probed.
+    after_rename: Option<&'a dyn Fn()>,
+}
+
+const PRODUCTION_REPAIR_ENV: RepairEnv<'static> = RepairEnv {
+    signatures: BROKEN_STUB_SIGNATURES,
+    before_apply: None,
+    after_stage: None,
+    after_rename: None,
+};
+
+/// What a PATH entry is, so a later step can tell it is still the same entry:
+/// the symlink's target string AND its (device, inode).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EntryIdentity {
+    link_target: PathBuf,
+    dev: u64,
+    ino: u64,
+}
+
+#[cfg(unix)]
+fn entry_identity(path: &Path) -> Option<EntryIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_symlink() {
+        return None;
+    }
+    Some(EntryIdentity {
+        link_target: fs::read_link(path).ok()?,
+        dev: meta.dev(),
+        ino: meta.ino(),
+    })
+}
+
+#[cfg(not(unix))]
+fn entry_identity(_path: &Path) -> Option<EntryIdentity> {
+    None
+}
+
+#[cfg(unix)]
+fn symlink_entry(target: &Path, link: &Path) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(not(unix))]
+fn symlink_entry(_target: &Path, _link: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "symlinks are not available on this platform",
+    ))
+}
+
+/// A symlink to `target` under a fresh unique name beside `sibling`. Symlink
+/// creation is exclusive and never follows, so a collision retries.
+fn create_unique_symlink(target: &Path, sibling: &Path, tag: &str) -> std::io::Result<PathBuf> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = sibling
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "bin".to_string());
+    let mut last = None;
+    for _ in 0..8 {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(0);
+        let candidate = sibling.with_file_name(format!(
+            ".{name}.ynpm-{tag}-{}-{nanos}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        match symlink_entry(target, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => last = Some(error),
+            Err(error) => return Err(error),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free name")))
+}
+
+/// A fully verified repair, ready to apply.
+struct BrokenRepairPlan {
+    /// The exact `<prefix>/lib/node_modules/<package>` directory. Never modified.
+    dir: PathBuf,
+    /// The npm prefix (named in the report's cleanup command).
+    prefix: PathBuf,
+    /// The PATH entry (`<prefix>/bin/<bin>`) to replace.
+    on_path: PathBuf,
+    /// Canonical target of the PATH entry when it was verified.
+    shadow_real: PathBuf,
+    /// The entry as classified.
+    entry_id: EntryIdentity,
+    /// Registry identity of the package, and the record's generation key and
+    /// version the replacement must answer.
+    package: String,
+    key: String,
+    expected: String,
+}
+
+enum BrokenStubCheck {
+    Plan(BrokenRepairPlan),
+    /// The signature matched but something could not be proven: name, touch nothing.
+    Refused(String),
+}
+
+fn dir_is_real(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|meta| meta.is_dir())
+        .unwrap_or(false)
+}
+
+/// The EXACT npm-global layout, no ancestor search: the PATH entry is
+/// `<prefix>/bin/<bin>`, `<prefix>` is the npm prefix ynpm's destination
+/// belongs to (the destination's parent), the package directory is exactly
+/// `<prefix>/lib/node_modules/<package>`, its `package.json` names the
+/// package, and the canonical PATH target is `<dir>/<this bin's relative path
+/// from the manifest's "bin">`. Returns (dir, canonical shadow, prefix).
+fn exact_npm_global_layout(
+    on_path: &Path,
+    package: &str,
+    bin: &str,
+    destination: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    if on_path.file_name().and_then(|n| n.to_str()) != Some(bin) {
+        return Err("the PATH entry is not named for the bin".into());
+    }
+    let bin_dir = on_path.parent().ok_or("the PATH entry has no directory")?;
+    if bin_dir.file_name().and_then(|n| n.to_str()) != Some("bin") {
+        return Err("the PATH entry is not under <prefix>/bin".into());
+    }
+    let prefix = bin_dir.parent().ok_or("no npm prefix above <prefix>/bin")?;
+    let destination_parent = destination
+        .parent()
+        .ok_or("ynpm's destination has no parent")?;
+    match (fs::canonicalize(prefix), fs::canonicalize(destination_parent)) {
+        (Ok(prefix_real), Ok(destination_real)) if prefix_real == destination_real => {}
+        _ => return Err("that npm prefix is not the one ynpm's destination belongs to".into()),
+    }
+    let dir_lexical = prefix.join("lib/node_modules").join(package);
+    if !dir_is_real(&dir_lexical) {
+        return Err(format!(
+            "{} is not a real package directory",
+            dir_lexical.display()
+        ));
+    }
+    let dir =
+        fs::canonicalize(&dir_lexical).map_err(|e| format!("resolving the package dir: {e}"))?;
+    let manifest = fs::read_to_string(dir.join("package.json"))
+        .map_err(|e| format!("reading the package manifest: {e}"))?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(&manifest).map_err(|e| format!("the package manifest: {e}"))?;
+    if manifest.get("name").and_then(|v| v.as_str()) != Some(package) {
+        return Err("the package manifest does not name this package".into());
+    }
+    let relative = match manifest.get("bin") {
+        Some(serde_json::Value::Object(map)) => map.get(bin).and_then(|v| v.as_str()),
+        Some(serde_json::Value::String(single)) if package.rsplit('/').next() == Some(bin) => {
+            Some(single.as_str())
+        }
+        _ => None,
+    }
+    .ok_or("the package manifest declares no such bin")?;
+    let relative = Path::new(relative);
+    if relative.as_os_str().is_empty()
+        || !relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err("the manifest's bin path is not a plain relative path".into());
+    }
+    let declared = fs::canonicalize(dir.join(relative))
+        .map_err(|e| format!("resolving the declared bin: {e}"))?;
+    let shadow_real =
+        fs::canonicalize(on_path).map_err(|e| format!("resolving the PATH entry: {e}"))?;
+    if declared != shadow_real {
+        return Err("the PATH entry is not this package's declared bin".into());
+    }
+    Ok((dir, shadow_real, prefix.to_path_buf()))
+}
+
+/// The managed generation binary that will replace the entry: it exists, lives
+/// OUTSIDE the npm package directory, and answers the expected version.
+fn verified_replacement(
+    paths: &Paths,
+    key: &str,
+    expected: &str,
+    bin: &str,
+    dir: &Path,
+) -> Result<PathBuf, String> {
+    let source = generation_binary(&paths.generation_dir(key, expected), bin);
+    if !source.is_file() {
+        return Err(format!("the generation binary {} is missing", source.display()));
+    }
+    match fs::canonicalize(&source) {
+        Ok(real) if !real.starts_with(dir) => {}
+        _ => {
+            return Err(format!(
+                "the generation binary {} resolves into the npm package directory",
+                source.display()
+            ));
+        }
+    }
+    match probe_version(&source).version() {
+        Some(version) if version == expected => Ok(source),
+        _ => Err(format!(
+            "the generation binary {} does not answer {expected}",
+            source.display()
+        )),
+    }
+}
+
+/// Decide a broken-stub shadow. None: the shadow did not give the package's
+/// known broken-stub answer, so the ordinary classification applies. Some:
+/// either a verified plan or a named refusal; never a guess.
+fn check_broken_npm_global(
+    env: &RepairEnv<'_>,
+    paths: &Paths,
+    bin: &str,
+    on_path: &Path,
+    destination: &Path,
+    record: &(String, String, Package),
+    shadow_probe: &Probe,
+) -> Option<BrokenStubCheck> {
+    let (key, identity, entry) = record;
+    if !shadow_probe.matches_signature(identity, env.signatures) {
+        return None;
+    }
+    let refuse = |reason: String| Some(BrokenStubCheck::Refused(reason));
+    let (dir, shadow_real, prefix) =
+        match exact_npm_global_layout(on_path, identity, bin, destination) {
+            Ok(found) => found,
+            Err(reason) => return refuse(reason),
+        };
+    let ynpm_root = fs::canonicalize(paths.root()).unwrap_or_else(|_| paths.root().to_path_buf());
+    if dir.starts_with(&ynpm_root) || shadow_real.starts_with(&ynpm_root) {
+        return refuse("the copy lives inside ynpm's own tree".into());
+    }
+    let Some(entry_id) = entry_identity(on_path) else {
+        return refuse("the PATH entry is not a symlink".into());
+    };
+    if let Err(reason) = verified_replacement(paths, key, &entry.current, bin, &dir) {
+        return refuse(reason);
+    }
+    Some(BrokenStubCheck::Plan(BrokenRepairPlan {
+        dir,
+        prefix,
+        on_path: on_path.to_path_buf(),
+        shadow_real,
+        entry_id,
+        package: identity.clone(),
+        key: key.clone(),
+        expected: entry.current.clone(),
+    }))
+}
+
+/// Apply a verified plan as ONE atomic operation: replace the exact PATH entry
+/// with a symlink to the managed generation binary (create it under a unique
+/// name beside the entry, then rename it over the entry). Nothing is deleted:
+/// the npm package directory is never touched. Every precondition is
+/// re-checked immediately before the rename and fails closed: the entry is the
+/// same symlink (target string and dev+inode) and still gives the broken-stub
+/// answer, and the replacement exists outside the package directory and
+/// answers the expected version. After the rename the entry is re-probed; on a
+/// miss the saved original is renamed back and the repair is reported failed.
+///
+/// Residual window, ruled acceptable: a writer that swaps the entry between
+/// the last re-check and the rename is replaced like the stub was; the
+/// original it saw is not restored.
+fn apply_broken_repair(
+    env: &RepairEnv<'_>,
+    paths: &Paths,
+    plan: &BrokenRepairPlan,
+    bin: &str,
+) -> Result<String, String> {
+    if let Some(hook) = env.before_apply {
+        hook();
+    }
+    let changed = || "the PATH entry changed after it was checked; nothing replaced".to_string();
+    let still_same = |plan: &BrokenRepairPlan| {
+        entry_identity(&plan.on_path).as_ref() == Some(&plan.entry_id)
+            && fs::canonicalize(&plan.on_path).ok().as_deref() == Some(plan.shadow_real.as_path())
+    };
+    if !still_same(plan) {
+        return Err(changed());
+    }
+    let source = verified_replacement(paths, &plan.key, &plan.expected, bin, &plan.dir)
+        .map_err(|reason| format!("{reason}; nothing replaced"))?;
+    if !probe_version(&plan.on_path).matches_signature(&plan.package, env.signatures) {
+        return Err(
+            "the PATH entry no longer gives the known broken-stub answer; nothing replaced".into(),
+        );
+    }
+    // Stage everything FIRST: the managed link and the saved original exist
+    // before the final identity check, so what the check certifies is the
+    // entry the rename is about to replace.
+    let staged = create_unique_symlink(&source, &plan.on_path, "repair")
+        .map_err(|e| format!("staging the replacement link: {e}; nothing replaced"))?;
+    let backup = match create_unique_symlink(&plan.entry_id.link_target, &plan.on_path, "orig") {
+        Ok(backup) => backup,
+        Err(error) => {
+            let _ = fs::remove_file(&staged);
+            return Err(format!("saving the original entry: {error}; nothing replaced"));
+        }
+    };
+    let discard = || {
+        let _ = fs::remove_file(&staged);
+        let _ = fs::remove_file(&backup);
+    };
+    if let Some(hook) = env.after_stage {
+        hook();
+    }
+    // The final check before the rename: the entry is still the same symlink
+    // (target string + dev/ino), the replacement still answers, and the entry
+    // still gives the broken-stub answer. Residual window, ruled acceptable:
+    // a writer that swaps the entry between this check and the rename is
+    // replaced like the stub was.
+    if !still_same(plan) {
+        discard();
+        return Err(changed());
+    }
+    if let Err(reason) = verified_replacement(paths, &plan.key, &plan.expected, bin, &plan.dir) {
+        discard();
+        return Err(format!("{reason}; nothing replaced"));
+    }
+    if !probe_version(&plan.on_path).matches_signature(&plan.package, env.signatures) {
+        discard();
+        return Err(
+            "the PATH entry no longer gives the known broken-stub answer; nothing replaced".into(),
+        );
+    }
+    // What we are about to install, so the restore step can tell it is still ours.
+    let staged_id = entry_identity(&staged);
+    if let Err(error) = fs::rename(&staged, &plan.on_path) {
+        discard();
+        return Err(format!(
+            "replacing {}: {error}; nothing replaced",
+            plan.on_path.display()
+        ));
+    }
+    if let Some(hook) = env.after_rename {
+        hook();
+    }
+    let served = probe_version(&plan.on_path).version();
+    if served.as_deref() == Some(plan.expected.as_str()) {
+        // A good answer is not proof the entry is still ours: a concurrent
+        // writer may have replaced it with something that answers the same
+        // version. Success needs the entry to be the link we renamed in.
+        let _ = fs::remove_file(&backup);
+        if staged_id.is_none() || entry_identity(&plan.on_path) != staged_id {
+            return Err(format!(
+                "{} answered {} but the entry changed concurrently, left as is",
+                plan.on_path.display(),
+                plan.expected
+            ));
+        }
+        return Ok(plan.expected.clone());
+    }
+    // Restore only over OUR link. If the entry is no longer the link we
+    // renamed in (same target string + dev/ino), another writer owns it now:
+    // leave it as is and fail the repair. (The check-to-rename window here is
+    // ruled acceptable, like the one before the swap.)
+    if staged_id.is_none() || entry_identity(&plan.on_path) != staged_id {
+        let _ = fs::remove_file(&backup);
+        return Err(format!(
+            "{} did not answer {} after the replacement; entry changed concurrently, left as is",
+            plan.on_path.display(),
+            plan.expected
+        ));
+    }
+    match fs::rename(&backup, &plan.on_path) {
+        Ok(()) => Err(format!(
+            "{} did not answer {} after the replacement; the original entry was restored",
+            plan.on_path.display(),
+            plan.expected
+        )),
+        Err(error) => Err(format!(
+            "{} did not answer {} after the replacement AND the original entry could not be restored ({error}); it was a symlink to {}",
+            plan.on_path.display(),
+            plan.expected,
+            plan.entry_id.link_target.display()
+        )),
+    }
+}
+
+/// The state record that manages `bin` published at `destination`: its map
+/// key, its registry identity and the record itself.
+fn managed_package_for_bin(
+    paths: &Paths,
+    bin: &str,
+    destination: &Path,
+) -> Option<(String, String, Package)> {
+    let state = paths.load_state().ok()?;
+    state.packages.iter().find_map(|(key, package)| {
+        (package.dev.is_none()
+            && package.bins.contains_key(bin)
+            && package_destination(paths, package) == destination)
+            .then(|| (key.clone(), package_identity(key, package), package.clone()))
+    })
 }
 
 fn classify_path_shadow(
@@ -4673,11 +5180,25 @@ fn classify_path_shadow(
     }
 }
 
+/// One bin's convergence report. `failed` marks a repair that was attempted
+/// and did not hold: upgrade counts it as a failure and exits non-zero.
+struct ShadowReport {
+    line: String,
+    failed: bool,
+}
+
+impl ShadowReport {
+    fn note(line: String) -> Option<Self> {
+        Some(Self { line, failed: false })
+    }
+}
+
 /// Converge one bin's PATH shadow onto the managed destination link. Returns
 /// the report line when there is something to say. `apply = false` (the
 /// --dry-run pass) classifies and reports without repointing anything.
 /// `shadow` overrides the PATH lookup (the tests inject a fixed link; the
 /// verb passes None and lets `tool_on_path` answer).
+#[cfg(test)]
 fn converge_path_shadow(
     paths: &Paths,
     bin: &str,
@@ -4685,6 +5206,20 @@ fn converge_path_shadow(
     apply: bool,
     shadow: Option<&Path>,
 ) -> anyhow::Result<Option<String>> {
+    Ok(
+        converge_path_shadow_in(paths, bin, destination, apply, shadow, &PRODUCTION_REPAIR_ENV)?
+            .map(|report| report.line),
+    )
+}
+
+fn converge_path_shadow_in(
+    paths: &Paths,
+    bin: &str,
+    destination: &Path,
+    apply: bool,
+    shadow: Option<&Path>,
+    env: &RepairEnv<'_>,
+) -> anyhow::Result<Option<ShadowReport>> {
     let managed = destination.join(bin);
     let managed_version = run_version(&managed)
         .ok()
@@ -4697,20 +5232,77 @@ fn converge_path_shadow(
     let Some(on_path) = on_path else {
         return Ok(None);
     };
-    let shadow_version = run_version(&on_path)
-        .ok()
-        .as_deref()
-        .and_then(version_from_answer);
+    let shadow_probe = probe_version(&on_path);
+    let shadow_version = shadow_probe.version();
     let ynpm_root = fs::canonicalize(paths.root()).unwrap_or_else(|_| paths.root().to_path_buf());
-    match classify_path_shadow(
+    // A broken npm-global entry of a package ynpm manages is checked BEFORE
+    // the classification below: when npm overwrote ynpm's own link at the same
+    // path, shadow and managed canonicalize to the same stub and would read as
+    // Current. The check answers only for the package's KNOWN broken-stub
+    // error; everything else keeps the ordinary classification.
+    let record = managed_package_for_bin(paths, bin, destination);
+    if let Some(record) = &record
+        && let Some(check) = check_broken_npm_global(
+            env,
+            paths,
+            bin,
+            &on_path,
+            destination,
+            record,
+            &shadow_probe,
+        )
+    {
+        return Ok(match check {
+            BrokenStubCheck::Refused(reason) => ShadowReport::note(format!(
+                "{bin}: ⛔ PATH answers the known broken-stub error from {} — a foreign install shadows the managed build ({}); not repaired: {reason}; remove it outside ynpm",
+                on_path.display(),
+                managed_version.as_deref().unwrap_or("no version"),
+            )),
+            BrokenStubCheck::Plan(plan) => {
+                let cleanup = format!(
+                    "the inert copy remains at {}; remove it with `npm uninstall -g {} --prefix {}` when convenient",
+                    plan.dir.display(),
+                    plan.package,
+                    plan.prefix.display()
+                );
+                if !apply {
+                    ShadowReport::note(format!(
+                        "{bin}: would replace the broken npm-global entry {} with the managed link ({}) (dry run); {cleanup}",
+                        plan.on_path.display(),
+                        plan.expected
+                    ))
+                } else {
+                    Some(match apply_broken_repair(env, paths, &plan, bin) {
+                        Ok(served) => ShadowReport {
+                            line: format!(
+                                "{bin}: replaced the broken npm-global entry {} with the managed link ({served}); {cleanup}",
+                                plan.on_path.display()
+                            ),
+                            failed: false,
+                        },
+                        Err(failure) => ShadowReport {
+                            line: format!(
+                                "{bin}: ⛔ repair of the broken npm-global entry {} FAILED: {failure}; the package directory {} was not touched",
+                                plan.on_path.display(),
+                                plan.dir.display()
+                            ),
+                            failed: true,
+                        },
+                    })
+                }
+            }
+        });
+    }
+    let verdict = classify_path_shadow(
         &on_path,
         &managed,
         &ynpm_root,
         shadow_version.as_deref(),
         managed_version.as_deref(),
-    ) {
+    );
+    match verdict {
         ShadowVerdict::Current => Ok(None),
-        ShadowVerdict::Newer(version) => Ok(Some(format!(
+        ShadowVerdict::Newer(version) => Ok(ShadowReport::note(format!(
             "{bin}: PATH serves {version} from {} — newer than the managed build, left alone",
             on_path.display()
         ))),
@@ -4718,7 +5310,7 @@ fn converge_path_shadow(
             if apply {
                 publish_link(&managed, &on_path)?;
             }
-            Ok(Some(format!(
+            Ok(ShadowReport::note(format!(
                 "{bin}: repointed stale user-local link {} (answered {}) -> managed {}{}",
                 on_path.display(),
                 shadow_version.as_deref().unwrap_or("no version"),
@@ -4726,12 +5318,417 @@ fn converge_path_shadow(
                 if apply { "" } else { " (dry run)" }
             )))
         }
-        ShadowVerdict::Foreign => Ok(Some(format!(
+        ShadowVerdict::Foreign => Ok(ShadowReport::note(format!(
             "{bin}: ⛔ PATH answers {} from {} — a foreign install shadows the managed build ({}); remove or upgrade it outside ynpm",
             shadow_version.as_deref().unwrap_or("no version"),
             on_path.display(),
             managed_version.as_deref().unwrap_or("no version"),
         ))),
+    }
+}
+
+/// What the PATH-shadow pass of `upgrade` found.
+#[derive(Default)]
+struct ShadowPass {
+    repointed: usize,
+    foreign: usize,
+    /// Repairs that were attempted and did not hold; each is an upgrade failure.
+    failures: Vec<String>,
+}
+
+/// The PATH-shadow pass reads the state AS LANDED (installs may have moved
+/// generations) and only touches production packages: a dev build's links are
+/// governed by the dev-convergence law, not by upgrade.
+fn path_shadow_pass(
+    paths: &Paths,
+    state: &State,
+    dry_run: bool,
+    shadow: Option<&Path>,
+    env: &RepairEnv<'_>,
+) -> ShadowPass {
+    let mut pass = ShadowPass::default();
+    let mut seen = Vec::new();
+    for package in state.packages.values() {
+        if package.dev.is_some() {
+            continue;
+        }
+        let destination = package_destination(paths, package);
+        for bin in package.bins.keys() {
+            // Two records may declare the same bin (a dying record beside its
+            // successor); the first pass to touch a bin owns its report.
+            let shadow_key = format!("{bin}\u{0}{}", destination.display());
+            if seen.contains(&shadow_key) {
+                continue;
+            }
+            seen.push(shadow_key);
+            match converge_path_shadow_in(paths, bin, &destination, !dry_run, shadow, env) {
+                Ok(Some(report)) => {
+                    println!("ynpm: {}", report.line);
+                    if report.failed {
+                        pass.failures.push(format!("{bin}: {}", report.line));
+                    }
+                    if report.line.contains("repointed") || report.line.contains("replaced the broken")
+                    {
+                        pass.repointed += 1;
+                    }
+                    if report.line.contains("foreign install shadows") {
+                        pass.foreign += 1;
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => eprintln!("ynpm: ⛔ could not converge {bin}: {error:#}"),
+            }
+        }
+    }
+    pass
+}
+
+/// A harness self-updater that ynpm must keep switched off because ynpm owns
+/// that package's updates: a second writer into the same npm prefix is how a
+/// working managed build ends up shadowed by a half-installed copy.
+struct SelfUpdaterGuard {
+    package: &'static str,
+    /// Settings file, relative to the home directory.
+    settings: &'static str,
+    /// JSON object holding the switch, and the switch itself.
+    object: &'static str,
+    key: &'static str,
+    value: &'static str,
+}
+
+const SELF_UPDATER_GUARDS: &[SelfUpdaterGuard] = &[SelfUpdaterGuard {
+    package: "@anthropic-ai/claude-code",
+    settings: ".claude/settings.json",
+    object: "env",
+    key: "DISABLE_AUTOUPDATER",
+    value: "1",
+}];
+
+enum GuardState {
+    /// The switch is in place.
+    Ok,
+    /// The key exists with some other value: the user's own setting, never
+    /// overwritten.
+    Kept,
+    /// The file is absent, or valid without the switch; carries the parsed
+    /// document (an empty object for an absent file).
+    Missing(serde_json::Map<String, serde_json::Value>),
+    /// The file cannot be edited safely; nothing is ever written over it.
+    Skipped(String),
+    /// The settings file or its directory carries a POSIX ACL, which a
+    /// rewrite (staging file + chmod) cannot preserve; carries the path.
+    SkippedAcl(PathBuf),
+}
+
+/// Answers whether `path` carries the named extended attribute. Injectable
+/// so tests can plant an ACL without a filesystem that supports them.
+type XattrProbe<'a> = &'a dyn Fn(&Path, &str) -> bool;
+
+/// Real probe: `getxattr(2)` with a zero-size buffer. ENODATA / ENOTSUP /
+/// ENOENT mean "no such attribute"; any other failure is unknown and fails
+/// closed (reported as present).
+#[cfg(unix)]
+fn has_xattr(path: &Path, name: &str) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(c_path), Ok(c_name)) = (
+        std::ffi::CString::new(path.as_os_str().as_bytes()),
+        std::ffi::CString::new(name),
+    ) else {
+        return true;
+    };
+    // SAFETY: both pointers are valid NUL-terminated strings for the call;
+    // a null buffer with size 0 only asks for the attribute's length.
+    let n = unsafe { libc::getxattr(c_path.as_ptr(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+    if n >= 0 {
+        return true;
+    }
+    !matches!(
+        std::io::Error::last_os_error().raw_os_error(),
+        Some(libc::ENODATA) | Some(libc::ENOTSUP) | Some(libc::ENOENT)
+    )
+}
+
+#[cfg(not(unix))]
+fn has_xattr(_path: &Path, _name: &str) -> bool {
+    false
+}
+
+/// The first path a rewrite of `file` would be exposed through that carries
+/// an ACL: the file itself (access ACL), its directory (access + default;
+/// the nearest existing ancestor when the directory is yet to be created).
+fn acl_path(file: &Path, probe: XattrProbe<'_>) -> Option<PathBuf> {
+    if fs::symlink_metadata(file).is_ok() && probe(file, "system.posix_acl_access") {
+        return Some(file.to_path_buf());
+    }
+    let dir = file
+        .parent()?
+        .ancestors()
+        .find(|dir| fs::symlink_metadata(dir).is_ok())?;
+    (probe(dir, "system.posix_acl_access") || probe(dir, "system.posix_acl_default"))
+        .then(|| dir.to_path_buf())
+}
+
+fn guard_state(paths: &Paths, guard: &SelfUpdaterGuard) -> GuardState {
+    guard_state_with(paths, guard, &has_xattr)
+}
+
+fn guard_state_with(paths: &Paths, guard: &SelfUpdaterGuard, probe: XattrProbe<'_>) -> GuardState {
+    let state = guard_state_unchecked(paths, guard);
+    // Only a state that would lead to a write needs the ACL gate.
+    if matches!(state, GuardState::Missing(_)) {
+        if let Some(path) = acl_path(&paths.home.join(guard.settings), probe) {
+            return GuardState::SkippedAcl(path);
+        }
+    }
+    state
+}
+
+fn guard_state_unchecked(paths: &Paths, guard: &SelfUpdaterGuard) -> GuardState {
+    let file = paths.home.join(guard.settings);
+    if fs::symlink_metadata(&file).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return GuardState::Skipped(format!("{} is a symlink", file.display()));
+    }
+    let text = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return GuardState::Missing(serde_json::Map::new());
+        }
+        Err(error) => return GuardState::Skipped(format!("{} is unreadable: {error}", file.display())),
+    };
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(&text)
+    else {
+        return GuardState::Skipped(format!("{} is not valid JSON", file.display()));
+    };
+    match root.get(guard.object) {
+        None => GuardState::Missing(root),
+        Some(serde_json::Value::Object(object)) => {
+            match object.get(guard.key) {
+                None => GuardState::Missing(root),
+                Some(value) if value.as_str() == Some(guard.value) => GuardState::Ok,
+                Some(_) => GuardState::Kept,
+            }
+        }
+        Some(_) => GuardState::Skipped(format!(
+            "{} has a non-object {}",
+            file.display(),
+            guard.object
+        )),
+    }
+}
+
+/// (length, mtime, permission bits) of the settings file as read; None when
+/// absent. A second stat just before the rename detects a writer (or a chmod)
+/// that moved it in between.
+type SettingsStamp = Option<(u64, Option<SystemTime>, u32)>;
+
+fn settings_stamp(file: &Path) -> SettingsStamp {
+    fs::symlink_metadata(file)
+        .ok()
+        .map(|meta| (meta.len(), meta.modified().ok(), mode_bits(&meta)))
+}
+
+#[cfg(unix)]
+fn mode_bits(meta: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn mode_bits(_meta: &fs::Metadata) -> u32 {
+    0
+}
+
+/// Create the staging file: unique name beside the target, exclusive
+/// (`O_EXCL`) and never through a symlink (`O_NOFOLLOW`), created private
+/// (0600) and then given `mode` (the existing file's permission bits).
+fn create_staged_file(path: &Path, mode: u32) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    Ok(file)
+}
+
+/// Permission bits a rewritten settings file keeps: the existing file's, and
+/// 0600 for a file that does not exist yet.
+fn settings_mode(file: &Path) -> u32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::symlink_metadata(file) {
+            return meta.permissions().mode() & 0o7777;
+        }
+    }
+    let _ = file;
+    0o600
+}
+
+fn staged_name(file: &Path, attempt: u32) -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "settings".to_string());
+    file.with_file_name(format!(
+        ".{name}.ynpm-guard-{}-{nanos}-{}-{attempt}.tmp",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
+/// Write `text` over `file` atomically and only if `file` is still what was
+/// read (`stamp`). The window between the final stat and the rename is not
+/// closed (no lock is shared with other writers of this file): settings
+/// writers are rare, interactive and idempotent, and the guard only runs from
+/// install, upgrade and sync, only when its key is missing. Ruled acceptable.
+/// `before_rename` runs after the staged bytes are durable and
+/// before the final stat; the tests use it to play a concurrent writer.
+fn write_settings_atomic(
+    file: &Path,
+    text: &str,
+    stamp: SettingsStamp,
+    before_rename: impl FnOnce(),
+) -> anyhow::Result<()> {
+    let parent = file.parent().context("settings file has no parent")?;
+    fs::create_dir_all(parent)?;
+    let mode = settings_mode(file);
+    let mut staged = None;
+    for attempt in 0..8 {
+        let candidate = staged_name(file, attempt);
+        match create_staged_file(&candidate, mode) {
+            Ok(handle) => {
+                staged = Some((candidate, handle));
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error).context("creating the staging file"),
+        }
+    }
+    let (staged, mut handle) = staged.context("no free staging name")?;
+    let outcome = (|| -> anyhow::Result<()> {
+        handle.write_all(text.as_bytes())?;
+        handle.sync_all()?;
+        drop(handle);
+        before_rename();
+        if settings_stamp(file) != stamp {
+            bail!("{} changed concurrently", file.display());
+        }
+        fs::rename(&staged, file)?;
+        Ok(())
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_file(&staged);
+    } else if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    outcome
+}
+
+/// Switch the guard on. Returns the report line when something changed or was
+/// refused; None when it already held. Atomic (exclusive temp file beside the
+/// target, then rename), the existing file's permission bits kept (0600 for a
+/// new file), every other key preserved; a symlinked
+/// settings file is skipped and a concurrent change refused.
+fn apply_self_updater_guard(paths: &Paths, guard: &SelfUpdaterGuard) -> Option<String> {
+    apply_self_updater_guard_with(paths, guard, || {})
+}
+
+fn apply_self_updater_guard_with(
+    paths: &Paths,
+    guard: &SelfUpdaterGuard,
+    before_rename: impl FnOnce(),
+) -> Option<String> {
+    apply_self_updater_guard_probing(paths, guard, &has_xattr, before_rename)
+}
+
+fn apply_self_updater_guard_probing(
+    paths: &Paths,
+    guard: &SelfUpdaterGuard,
+    probe: XattrProbe<'_>,
+    before_rename: impl FnOnce(),
+) -> Option<String> {
+    let file = paths.home.join(guard.settings);
+    let stamp = settings_stamp(&file);
+    let mut root = match guard_state_with(paths, guard, probe) {
+        GuardState::Ok => return None,
+        GuardState::Kept => return Some("self-updater guard: user-set value kept".to_string()),
+        GuardState::SkippedAcl(path) => {
+            return Some(format!(
+                "self-updater guard skipped: ACLs present on {}; set {}.{}={} by hand",
+                path.display(),
+                guard.object,
+                guard.key,
+                guard.value
+            ));
+        }
+        GuardState::Skipped(reason) => {
+            return Some(format!("self-updater guard skipped: {reason}"));
+        }
+        GuardState::Missing(root) => root,
+    };
+    let object = root
+        .entry(guard.object.to_string())
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if let serde_json::Value::Object(object) = object {
+        object.insert(
+            guard.key.to_string(),
+            serde_json::Value::String(guard.value.to_string()),
+        );
+    }
+    let text = match serde_json::to_string_pretty(&serde_json::Value::Object(root)) {
+        Ok(mut text) => {
+            text.push('\n');
+            text
+        }
+        Err(error) => return Some(format!("self-updater guard skipped: {error}")),
+    };
+    Some(match write_settings_atomic(&file, &text, stamp, before_rename) {
+        Ok(()) => format!(
+            "self-updater guard: {}.{}={} set in {} (ynpm owns {} updates)",
+            guard.object,
+            guard.key,
+            guard.value,
+            file.display(),
+            guard.package
+        ),
+        Err(error) => format!(
+            "self-updater guard skipped: could not write {}: {error:#}",
+            file.display()
+        ),
+    })
+}
+
+/// Apply every guard whose package ynpm has recorded; the common
+/// post-install/sync/upgrade activation point.
+fn apply_self_updater_guards(paths: &Paths) -> Vec<String> {
+    let Ok(state) = paths.load_state() else {
+        return Vec::new();
+    };
+    SELF_UPDATER_GUARDS
+        .iter()
+        .filter(|guard| find_package_key(&state, guard.package).is_some())
+        .filter_map(|guard| apply_self_updater_guard(paths, guard))
+        .collect()
+}
+
+fn report_self_updater_guards(paths: &Paths) {
+    for line in apply_self_updater_guards(paths) {
+        println!("ynpm: {line}");
     }
 }
 
@@ -4848,49 +5845,24 @@ fn verb_upgrade(paths: &Paths, args: &[String]) -> anyhow::Result<()> {
             Err(error) => failed.push(format!("{identity}: {error:#}")),
         }
     }
-    // The PATH-shadow pass reads the state AS LANDED (installs above may have
-    // moved generations) and only touches production packages: a dev build's
-    // links are governed by the dev-convergence law, not by upgrade.
     let state = paths.load_state()?;
-    let mut repointed = 0usize;
-    let mut foreign = 0usize;
-    let mut seen = Vec::new();
-    for package in state.packages.values() {
-        if package.dev.is_some() {
-            continue;
-        }
-        let destination = package_destination(paths, package);
-        for bin in package.bins.keys() {
-            // Two records may declare the same bin (a dying record beside its
-            // successor); the first pass to touch a bin owns its report.
-            let shadow_key = format!("{bin}\u{0}{}", destination.display());
-            if seen.contains(&shadow_key) {
-                continue;
-            }
-            seen.push(shadow_key);
-            match converge_path_shadow(paths, bin, &destination, !dry_run, None) {
-                Ok(Some(report)) => {
-                    println!("ynpm: {report}");
-                    if report.contains("repointed") {
-                        repointed += 1;
-                    }
-                    if report.contains("foreign install shadows") {
-                        foreign += 1;
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => eprintln!("ynpm: ⛔ could not converge {bin}: {error:#}"),
-            }
-        }
-    }
+    let pass = path_shadow_pass(paths, &state, dry_run, None, &PRODUCTION_REPAIR_ENV);
+    let (repointed, foreign) = (pass.repointed, pass.foreign);
+    failed.extend(pass.failures);
     if dry_run {
         println!("ynpm: dry run — nothing installed, nothing repointed");
     } else {
+        report_self_updater_guards(paths);
         println!(
             "ynpm: {updated} updated, {} failed, {repointed} path links repointed, {foreign} foreign shadows named",
             failed.len()
         );
     }
+    upgrade_result(&failed)
+}
+
+/// Any install failure or failed repair makes the whole upgrade fail.
+fn upgrade_result(failed: &[String]) -> anyhow::Result<()> {
     if failed.is_empty() {
         Ok(())
     } else {
@@ -7307,7 +8279,7 @@ fn main() -> anyhow::Result<()> {
          list | check | doctor | sync [--integrated] | sync-fleet --hosts H1,H2 [--integrated] | upgrade [--dry-run] | self-update [--json] | export <pkg> [--metadata] [--archive PATH] | import <pkg> <ver> --archive PATH --bins a,b | import-yggterm <ver> --archive PATH | rollback <pkg> | remove <pkg> | prod <pkg> |\n\
          purge-legacy                                        # remove old yggterm/npm copies when no live process uses them
          sweep [--dry-run] [--force] [--keep N] [--cache-cap-bytes N] [--grace-ms MS] [--scope scratch,generations,cache] [--no-alt-tmp] [--json]    # F9 retention: staging residue, old generations, cache budget (guards: live/linked/pinned/fresh always deferred)\n\
-         upgrade [--dry-run]                                 # operator-explicit converge: fresh registry check, installs latest in BOTH directions, repoints stale user-local ynpm links shadowing PATH, names foreign shadows
+         upgrade [--dry-run]                                 # operator-explicit converge: fresh registry check, installs latest in BOTH directions, repoints stale user-local ynpm links shadowing PATH, replaces BROKEN npm-global entries of managed packages with the managed link (the package directory is never deleted), names working foreign shadows
          dev [--build CMD] [--watch PKG] [--fleet H1,H2] [--dest DIR] [--bin NAME=PATH] <checkout>\n\
          ynpx <pkg> [flags] installs/updates when online, then launches the verified bin; github:owner/repo and --dev checkout are supported\n\
          skills scan | list [--json] | info N | register N --home P [--summary S] [--notes N] [--tag T] | install N | note N TEXT | enable/disable N | check    # the fleet skills registry (~/.yggterm/skills/registry.json)";
@@ -8495,6 +9467,763 @@ mod tests {
             .expect("report");
         assert!(report.contains("dry run"), "{report}");
         assert_eq!(fs::read_link(&stale).expect("link after dry run"), before);
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    static STUB_SIGNATURES: &[BrokenStubSignature] = &[BrokenStubSignature {
+        package: "@example/tool",
+        phrase: "native binary not installed",
+    }];
+
+    fn repair_env() -> RepairEnv<'static> {
+        RepairEnv {
+            signatures: STUB_SIGNATURES,
+            before_apply: None,
+            after_stage: None,
+            after_rename: None,
+        }
+    }
+
+    struct NpmFixture {
+        paths: Paths,
+        destination: PathBuf,
+        prefix: PathBuf,
+        link: PathBuf,
+        package_dir: PathBuf,
+        stub: PathBuf,
+        generation_bin: PathBuf,
+    }
+
+    fn make_exec(path: &Path, script: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, script).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    const STUB_SCRIPT: &str = "#!/bin/sh\necho 'error: native binary not installed' >&2\nexit 1\n";
+
+    /// The shape of the failure: a harness self-updater ran `npm install
+    /// --global` into a prefix ynpm also publishes to; the postinstall never
+    /// ran, so the package's bin is a stub that answers a known error and no
+    /// version. `prefix` is the npm prefix; `destination_in_prefix` puts
+    /// ynpm's destination at `<prefix>/bin` (the stub overwrote ynpm's own
+    /// publication); otherwise the destination is ynpm's own `bin` and the
+    /// prefix is some other prefix on PATH.
+    fn broken_npm_fixture(
+        home: &Path,
+        package: &str,
+        prefix: &Path,
+        destination_in_prefix: bool,
+    ) -> NpmFixture {
+        let paths = Paths::new(home);
+        let destination = if destination_in_prefix {
+            prefix.join("bin")
+        } else {
+            paths.root().join("bin")
+        };
+        let generation = paths.generation_dir("example__tool", "3.1.0");
+        let generation_bin = generation.join("bin/tool");
+        write_versioned_bin(&generation_bin, "3.1.0");
+        if !destination_in_prefix {
+            publish_link(&generation_bin, &destination.join("tool")).expect("managed");
+        }
+        let mut state = State::default();
+        state.packages.insert(
+            "example__tool".to_string(),
+            Package {
+                package_name: Some(package.to_string()),
+                current: "3.1.0".to_string(),
+                versions: vec!["3.1.0".to_string()],
+                bins: BTreeMap::from([("tool".to_string(), "bin/tool".to_string())]),
+                external_prev: None,
+                destination: Some(destination.display().to_string()),
+                dev: None,
+                dev_generation: None,
+                channel: Some("npm".to_string()),
+                source: Some(format!("npm:{package}")),
+                integration: None,
+            },
+        );
+        paths.save_state(&state).expect("state");
+        let package_dir = prefix.join("lib/node_modules").join(package);
+        let stub = package_dir.join("bin/tool");
+        make_exec(&stub, STUB_SCRIPT);
+        fs::write(
+            package_dir.join("package.json"),
+            format!(r#"{{"name":"{package}","version":"9.9.9","bin":{{"tool":"bin/tool"}}}}"#),
+        )
+        .unwrap();
+        let link = prefix.join("bin/tool");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&stub, &link).expect("npm link");
+        NpmFixture {
+            paths,
+            destination,
+            prefix: prefix.to_path_buf(),
+            link,
+            package_dir,
+            stub,
+            generation_bin,
+        }
+    }
+
+    /// The layout that qualifies: ynpm's destination is `<prefix>/bin`.
+    fn standard_fixture(home: &Path) -> NpmFixture {
+        broken_npm_fixture(home, "@example/tool", &home.join("fixture-prefix"), true)
+    }
+
+    fn converge_with(fx: &NpmFixture, apply: bool, env: &RepairEnv<'_>) -> ShadowReport {
+        converge_path_shadow_in(
+            &fx.paths,
+            "tool",
+            &fx.destination,
+            apply,
+            Some(&fx.link),
+            env,
+        )
+        .expect("converge")
+        .expect("report")
+    }
+
+    fn converge(fx: &NpmFixture, apply: bool) -> String {
+        converge_with(fx, apply, &repair_env()).line
+    }
+
+    /// Nothing was touched: the package, its stub, and the original entry.
+    fn assert_untouched(fx: &NpmFixture) {
+        assert!(fx.package_dir.is_dir(), "package dir must survive");
+        assert!(fx.stub.is_file(), "stub must survive");
+        assert_eq!(
+            fs::read_link(&fx.link).expect("PATH entry is still a symlink"),
+            fx.stub,
+            "the original entry must be unchanged"
+        );
+    }
+
+    fn assert_no_residue(fx: &NpmFixture) {
+        let names: Vec<_> = fs::read_dir(fx.link.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["tool".to_string()], "no staging or backup entries left");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_npm_global_entry_is_replaced_atomically_and_the_package_dir_is_kept() {
+        let home = shadow_home("npm-broken");
+        let fx = standard_fixture(&home);
+        let dry = converge(&fx, false);
+        assert!(dry.contains("would replace the broken npm-global entry"), "{dry}");
+        assert!(dry.contains("(dry run)") && dry.contains("(3.1.0)"), "{dry}");
+        assert_untouched(&fx);
+        let report = converge(&fx, true);
+        let expected = format!(
+            "tool: replaced the broken npm-global entry {} with the managed link (3.1.0); the inert copy remains at {}; remove it with `npm uninstall -g @example/tool --prefix {}` when convenient",
+            fx.link.display(),
+            fs::canonicalize(&fx.package_dir).unwrap().display(),
+            fx.prefix.display()
+        );
+        assert_eq!(report, expected);
+        // The entry now links the managed generation binary and answers.
+        assert_eq!(fs::read_link(&fx.link).unwrap(), fx.generation_bin);
+        assert!(run_version(&fx.link).expect("managed serves").contains("3.1.0"));
+        // Nothing was deleted: the package directory and its stub are intact.
+        assert!(fx.package_dir.join("package.json").is_file());
+        assert_eq!(fs::read_to_string(&fx.stub).unwrap(), STUB_SCRIPT);
+        assert_no_residue(&fx);
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_changes_between_classification_and_rename_is_left_alone() {
+        let home = shadow_home("npm-identity");
+        let fx = standard_fixture(&home);
+        // Another writer re-points the entry (same file, different link text).
+        let relative = Path::new("../lib/node_modules/@example/tool/bin/tool");
+        let link = fx.link.clone();
+        let swap = move || {
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(relative, &link).unwrap();
+        };
+        let env = RepairEnv {
+            before_apply: Some(&swap),
+            ..repair_env()
+        };
+        let report = converge_with(&fx, true, &env);
+        assert!(report.failed, "{}", report.line);
+        assert!(report.line.contains("FAILED") && report.line.contains("changed after it was checked"), "{}", report.line);
+        assert_eq!(fs::read_link(&fx.link).unwrap(), relative, "the writer's entry survives");
+        assert!(fx.package_dir.is_dir() && fx.stub.is_file());
+        assert_no_residue(&fx);
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replacement_that_fails_after_the_rename_restores_the_original_and_fails_upgrade() {
+        let home = shadow_home("npm-restore");
+        let fx = standard_fixture(&home);
+        let generation_bin = fx.generation_bin.clone();
+        let sabotage = move || write_versioned_bin(&generation_bin, "0.0.1");
+        let env = RepairEnv {
+            after_rename: Some(&sabotage),
+            ..repair_env()
+        };
+        let report = converge_with(&fx, true, &env);
+        assert!(report.failed, "{}", report.line);
+        assert!(report.line.contains("FAILED") && report.line.contains("the original entry was restored"), "{}", report.line);
+        assert_untouched(&fx);
+        assert_no_residue(&fx);
+        // Upgrade counts the failure and exits non-zero.
+        write_versioned_bin(&fx.generation_bin, "3.1.0");
+        let state = fx.paths.load_state().unwrap();
+        let sabotage = {
+            let generation_bin = fx.generation_bin.clone();
+            move || write_versioned_bin(&generation_bin, "0.0.1")
+        };
+        let env = RepairEnv {
+            after_rename: Some(&sabotage),
+            ..repair_env()
+        };
+        let pass = path_shadow_pass(&fx.paths, &state, false, Some(&fx.link), &env);
+        assert_eq!(pass.failures.len(), 1, "{:?}", pass.failures);
+        assert!(upgrade_result(&pass.failures).is_err());
+        assert!(upgrade_result(&[]).is_ok());
+        // A healthy repair is no failure.
+        write_versioned_bin(&fx.generation_bin, "3.1.0");
+        let pass = path_shadow_pass(&fx.paths, &state, false, Some(&fx.link), &repair_env());
+        assert!(pass.failures.is_empty() && pass.repointed == 1, "{:?}", pass.failures);
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_changes_after_staging_is_left_alone_and_the_staged_link_is_cleaned_up() {
+        let home = shadow_home("npm-after-stage");
+        let fx = standard_fixture(&home);
+        let relative = Path::new("../lib/node_modules/@example/tool/bin/tool");
+        let link = fx.link.clone();
+        let swap = move || {
+            // By now the staged link and the saved original both exist.
+            let siblings = fs::read_dir(link.parent().unwrap()).unwrap().count();
+            assert_eq!(siblings, 3, "entry + staged link + saved original");
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(relative, &link).unwrap();
+        };
+        let env = RepairEnv {
+            after_stage: Some(&swap),
+            ..repair_env()
+        };
+        let report = converge_with(&fx, true, &env);
+        assert!(report.failed, "{}", report.line);
+        assert!(report.line.contains("FAILED") && report.line.contains("changed after it was checked"), "{}", report.line);
+        assert_eq!(fs::read_link(&fx.link).unwrap(), relative, "the writer's entry survives");
+        assert!(fx.package_dir.is_dir() && fx.stub.is_file());
+        assert_no_residue(&fx);
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_changes_during_the_probe_is_not_restored_over() {
+        let home = shadow_home("npm-during-probe");
+        let fx = standard_fixture(&home);
+        let generation_bin = fx.generation_bin.clone();
+        let relative = Path::new("../lib/node_modules/@example/tool/bin/tool");
+        let link = fx.link.clone();
+        let sabotage = move || {
+            // The replacement stops answering AND another writer takes the entry.
+            write_versioned_bin(&generation_bin, "0.0.1");
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(relative, &link).unwrap();
+        };
+        let env = RepairEnv {
+            after_rename: Some(&sabotage),
+            ..repair_env()
+        };
+        let report = converge_with(&fx, true, &env);
+        assert!(report.failed, "{}", report.line);
+        assert!(
+            report.line.contains("FAILED") && report.line.contains("entry changed concurrently, left as is"),
+            "{}",
+            report.line
+        );
+        assert!(!report.line.contains("was restored"), "{}", report.line);
+        assert_eq!(fs::read_link(&fx.link).unwrap(), relative, "the writer's entry is left as is");
+        assert_no_residue(&fx);
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[test]
+    fn a_prefix_that_is_not_the_one_ynpm_publishes_to_is_untouched() {
+        let home = shadow_home("npm-other-prefix");
+        let fx = broken_npm_fixture(&home, "@example/tool", &home.join("fixture-prefix"), false);
+        let report = converge(&fx, true);
+        assert!(report.contains("not repaired") && report.contains("not the one ynpm's destination belongs to"), "{report}");
+        assert_untouched(&fx);
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[test]
+    fn a_replacement_that_does_not_answer_or_lives_in_the_package_changes_nothing() {
+        let home = shadow_home("npm-bad-source");
+        let fx = standard_fixture(&home);
+        make_exec(&fx.generation_bin, "#!/bin/sh\necho 'no version here'\n");
+        let report = converge(&fx, true);
+        assert!(report.contains("not repaired") && report.contains("does not answer"), "{report}");
+        assert_untouched(&fx);
+        fs::remove_file(&fx.generation_bin).unwrap();
+        let report = converge(&fx, true);
+        assert!(report.contains("not repaired") && report.contains("is missing"), "{report}");
+        assert_untouched(&fx);
+        // A generation binary that is really a link into the npm package.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&fx.stub, &fx.generation_bin).unwrap();
+            let report = converge(&fx, true);
+            assert!(report.contains("resolves into the npm package directory"), "{report}");
+            assert_untouched(&fx);
+        }
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[test]
+    fn a_working_npm_global_shadow_is_named_and_untouched() {
+        let home = shadow_home("npm-working");
+        let fx = broken_npm_fixture(&home, "@example/tool", &home.join("fixture-prefix"), false);
+        write_versioned_bin(&fx.stub, "9.0.0");
+        let report = converge(&fx, true);
+        assert!(report.contains("foreign install shadows") || report.contains("newer"), "{report}");
+        assert!(fx.package_dir.is_dir() && fs::symlink_metadata(&fx.link).is_ok());
+        assert_eq!(fs::read_link(&fx.link).unwrap(), fx.stub);
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[test]
+    fn a_failure_without_the_signature_is_not_proof() {
+        let home = shadow_home("npm-no-signature");
+        let fx = broken_npm_fixture(&home, "@example/tool", &home.join("fixture-prefix"), false);
+        // Fails, but with some other message.
+        make_exec(&fx.stub, "#!/bin/sh\necho 'transient trouble' >&2\nexit 3\n");
+        let report = converge(&fx, true);
+        assert!(!report.contains("replaced the broken"), "{report}");
+        assert_untouched(&fx);
+        // The phrase on a SUCCESSFUL exit is an answer, not the stub.
+        make_exec(&fx.stub, "#!/bin/sh\necho 'native binary not installed'\nexit 0\n");
+        let report = converge(&fx, true);
+        assert!(!report.contains("replaced the broken"), "{report}");
+        assert_untouched(&fx);
+        // Timeouts, execution errors and unparseable answers never match.
+        assert!(!Probe::Unknown("timed out".into()).matches_signature("@example/tool", STUB_SIGNATURES));
+        assert!(!Probe::Answered("native binary not installed".into())
+            .matches_signature("@example/tool", STUB_SIGNATURES));
+        assert!(Probe::Failed("x\nNative binary NOT installed".into())
+            .matches_signature("@example/tool", STUB_SIGNATURES));
+        assert!(!Probe::Failed("native binary not installed".into())
+            .matches_signature("@example/other", STUB_SIGNATURES));
+        assert!(BROKEN_STUB_SIGNATURES
+            .iter()
+            .any(|sig| sig.package == "@anthropic-ai/claude-code"));
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[test]
+    fn a_broken_shadow_inside_ynpms_own_tree_is_never_touched() {
+        let home = shadow_home("npm-own-tree");
+        let probe_paths = Paths::new(&home);
+        let prefix = probe_paths.root().join("npm-prefix");
+        let fx = broken_npm_fixture(&home, "@example/tool", &prefix, true);
+        let report = converge(&fx, true);
+        assert!(report.contains("inside ynpm's own tree"), "{report}");
+        assert_untouched(&fx);
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_nested_or_misnamed_package_dir_is_never_touched() {
+        let home = shadow_home("npm-layout");
+        let fx = standard_fixture(&home);
+        // The PATH link points at a nested package's bin, not this package's own.
+        let nested = fx.package_dir.join("node_modules/@example/inner/bin/tool");
+        make_exec(&nested, STUB_SCRIPT);
+        fs::remove_file(&fx.link).unwrap();
+        std::os::unix::fs::symlink(&nested, &fx.link).unwrap();
+        let report = converge(&fx, true);
+        assert!(report.contains("not this package's declared bin"), "{report}");
+        assert!(nested.is_file() && fx.package_dir.is_dir());
+        assert_eq!(fs::read_link(&fx.link).unwrap(), nested);
+        // A manifest naming a different package.
+        fs::remove_file(&fx.link).unwrap();
+        std::os::unix::fs::symlink(&fx.stub, &fx.link).unwrap();
+        fs::write(
+            fx.package_dir.join("package.json"),
+            r#"{"name":"@example/other","bin":{"tool":"bin/tool"}}"#,
+        )
+        .unwrap();
+        let report = converge(&fx, true);
+        assert!(report.contains("does not name this package"), "{report}");
+        assert_untouched(&fx);
+        // A manifest that maps this bin elsewhere.
+        fs::write(
+            fx.package_dir.join("package.json"),
+            r#"{"name":"@example/tool","bin":{"tool":"bin/other"}}"#,
+        )
+        .unwrap();
+        make_exec(&fx.package_dir.join("bin/other"), "#!/bin/sh\nexit 0\n");
+        let report = converge(&fx, true);
+        assert!(report.contains("not this package's declared bin"), "{report}");
+        assert_untouched(&fx);
+        // A package directory that is itself a symlink is not "exactly" the layout.
+        let moved = home.join("fixture-prefix/moved");
+        fs::rename(&fx.package_dir, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &fx.package_dir).unwrap();
+        let report = converge(&fx, true);
+        assert!(report.contains("not a real package directory"), "{report}");
+        assert!(moved.is_dir());
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_broken_shadow_of_a_different_package_is_named_and_untouched() {
+        let home = shadow_home("npm-other");
+        let fx = standard_fixture(&home);
+        let other_dir = home.join("fixture-prefix/lib/node_modules/@example/other");
+        let other_stub = other_dir.join("bin/tool");
+        make_exec(&other_stub, STUB_SCRIPT);
+        fs::remove_file(&fx.link).unwrap();
+        std::os::unix::fs::symlink(&other_stub, &fx.link).unwrap();
+        let report = converge(&fx, true);
+        assert!(report.contains("foreign install shadows"), "{report}");
+        assert!(other_dir.is_dir() && fx.package_dir.is_dir());
+        assert_eq!(fs::read_link(&fx.link).unwrap(), other_stub);
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    fn claude_guard() -> &'static SelfUpdaterGuard {
+        &SELF_UPDATER_GUARDS[0]
+    }
+
+    #[test]
+    fn the_self_updater_guard_creates_the_settings_file() {
+        let home = shadow_home("guard-create");
+        let paths = Paths::new(&home);
+        let report = apply_self_updater_guard(&paths, claude_guard()).expect("report");
+        assert!(report.contains("DISABLE_AUTOUPDATER"), "{report}");
+        let doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap()).unwrap();
+        assert_eq!(doc["env"]["DISABLE_AUTOUPDATER"], "1");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(home.join(".claude/settings.json")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let leftovers: Vec<_> = fs::read_dir(home.join(".claude")).unwrap().flatten().collect();
+        assert_eq!(leftovers.len(), 1, "no staging file left behind");
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[test]
+    fn the_self_updater_guard_preserves_unrelated_keys_and_is_idempotent() {
+        let home = shadow_home("guard-preserve");
+        let paths = Paths::new(&home);
+        let file = home.join(".claude/settings.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, r#"{"theme":"dark","env":{"EXAMPLE":"x"},"hooks":{"a":[1,2]}}"#).unwrap();
+        assert!(apply_self_updater_guard(&paths, claude_guard()).is_some());
+        let doc: serde_json::Value = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(doc["theme"], "dark");
+        assert_eq!(doc["env"]["EXAMPLE"], "x");
+        assert_eq!(doc["hooks"]["a"][1], 2);
+        assert_eq!(doc["env"]["DISABLE_AUTOUPDATER"], "1");
+        let before = fs::read_to_string(&file).unwrap();
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        assert!(apply_self_updater_guard(&paths, claude_guard()).is_none(), "already set");
+        assert_eq!(fs::read_to_string(&file).unwrap(), before);
+        assert_eq!(fs::metadata(&file).unwrap().modified().unwrap(), modified, "no rewrite");
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_self_updater_guard_preserves_the_existing_permission_bits() {
+        use std::os::unix::fs::PermissionsExt;
+        for mode in [0o600u32, 0o640, 0o644] {
+            let home = shadow_home(&format!("guard-mode-{mode:o}"));
+            let paths = Paths::new(&home);
+            let file = home.join(".claude/settings.json");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, r#"{"theme":"dark"}"#).unwrap();
+            fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(apply_self_updater_guard(&paths, claude_guard()).is_some());
+            let after = fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(after, mode, "mode {mode:o} must survive the rewrite");
+            fs::remove_dir_all(&home).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn acls_on_the_settings_file_or_its_directory_block_the_write() {
+        for (label, hit_file, name) in [
+            ("file", true, "system.posix_acl_access"),
+            ("dir-access", false, "system.posix_acl_access"),
+            ("dir-default", false, "system.posix_acl_default"),
+        ] {
+            let home = shadow_home(&format!("guard-acl-{label}"));
+            let paths = Paths::new(&home);
+            let file = home.join(".claude/settings.json");
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "{\"model\":\"x\"}").unwrap();
+            let (target, attr) = (if hit_file { file.clone() } else { home.join(".claude") }, name);
+            let probe = |path: &Path, n: &str| path == target && n == attr;
+            assert!(matches!(
+                guard_state_with(&paths, claude_guard(), &probe),
+                GuardState::SkippedAcl(ref p) if *p == target
+            ));
+            let report = apply_self_updater_guard_probing(&paths, claude_guard(), &probe, || {})
+                .expect("report");
+            assert_eq!(
+                report,
+                format!(
+                    "self-updater guard skipped: ACLs present on {}; set env.DISABLE_AUTOUPDATER=1 by hand",
+                    target.display()
+                ),
+                "{label}"
+            );
+            assert_eq!(fs::read_to_string(&file).unwrap(), "{\"model\":\"x\"}", "{label}: not written");
+            assert_eq!(fs::read_dir(home.join(".claude")).unwrap().count(), 1, "{label}: no staging file");
+            fs::remove_dir_all(&home).expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn an_acl_on_the_nearest_existing_ancestor_blocks_a_new_settings_file() {
+        let home = shadow_home("guard-acl-ancestor");
+        fs::create_dir_all(&home).unwrap();
+        let paths = Paths::new(&home);
+        let probe = |path: &Path, n: &str| path == home && n == "system.posix_acl_default";
+        let report = apply_self_updater_guard_probing(&paths, claude_guard(), &probe, || {}).expect("report");
+        assert!(report.contains("ACLs present on") && report.contains("by hand"), "{report}");
+        assert!(!home.join(".claude").exists(), "nothing created");
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[test]
+    fn the_real_xattr_probe_treats_a_plain_file_as_aclless() {
+        let home = shadow_home("guard-acl-real");
+        fs::create_dir_all(&home).unwrap();
+        let file = home.join("plain");
+        fs::write(&file, "x").unwrap();
+        assert!(!has_xattr(&file, "system.posix_acl_access"));
+        assert!(!has_xattr(&home, "system.posix_acl_default"));
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replaced_entry_that_answers_the_version_is_not_reported_as_ours() {
+        let home = shadow_home("npm-after-probe");
+        let fx = standard_fixture(&home);
+        let other = home.join("other-bin/tool");
+        write_versioned_bin(&other, "3.1.0");
+        let (link, other2) = (fx.link.clone(), other.clone());
+        // Runs after the rename, before the probe: a writer swaps the entry
+        // for a different binary that gives the same answer.
+        let swap = move || {
+            fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(&other2, &link).unwrap();
+        };
+        let env = RepairEnv {
+            after_rename: Some(&swap),
+            ..repair_env()
+        };
+        let report = converge_with(&fx, true, &env);
+        assert!(report.failed, "{}", report.line);
+        assert!(
+            report.line.contains("FAILED") && report.line.contains("entry changed concurrently, left as is"),
+            "{}",
+            report.line
+        );
+        assert_eq!(fs::read_link(&fx.link).unwrap(), other, "the writer's entry is left as is");
+        assert_no_residue(&fx);
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[test]
+    fn the_self_updater_guard_leaves_malformed_json_untouched() {
+        let home = shadow_home("guard-malformed");
+        let paths = Paths::new(&home);
+        let file = home.join(".claude/settings.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, "{ not json").unwrap();
+        let report = apply_self_updater_guard(&paths, claude_guard()).expect("report");
+        assert!(report.starts_with("self-updater guard skipped:"), "{report}");
+        assert!(report.contains("is not valid JSON"), "{report}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "{ not json");
+        assert!(matches!(guard_state(&paths, claude_guard()), GuardState::Skipped(_)));
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[test]
+    fn a_user_set_value_for_the_key_is_kept_and_never_overwritten() {
+        let home = shadow_home("guard-kept");
+        let paths = Paths::new(&home);
+        let file = home.join(".claude/settings.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let original = r#"{"env":{"DISABLE_AUTOUPDATER":"0"}}"#;
+        fs::write(&file, original).unwrap();
+        let report = apply_self_updater_guard(&paths, claude_guard()).expect("report");
+        assert_eq!(report, "self-updater guard: user-set value kept");
+        assert_eq!(fs::read_to_string(&file).unwrap(), original, "file untouched");
+        assert!(matches!(guard_state(&paths, claude_guard()), GuardState::Kept));
+        assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "no staging file");
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_chmod_between_read_and_rename_refuses_the_write() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = shadow_home("guard-chmod");
+        let paths = Paths::new(&home);
+        let file = home.join(".claude/settings.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, r#"{"theme":"dark"}"#).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        let target = file.clone();
+        let report = apply_self_updater_guard_with(&paths, claude_guard(), move || {
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        })
+        .expect("report");
+        assert!(report.starts_with("self-updater guard skipped:") && report.contains("changed concurrently"), "{report}");
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600, "the tightened mode survives");
+        assert_eq!(fs::read_to_string(&file).unwrap(), r#"{"theme":"dark"}"#);
+        assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "staging file removed");
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[test]
+    fn the_shared_install_helper_never_writes_settings_only_the_verbs_do() {
+        let source = include_str!("main.rs");
+        let body = |name: &str| {
+            let start = source.find(&format!("\nfn {name}(")).expect(name);
+            let rest = &source[start + 1..];
+            let end = rest[3..].find("\nfn ").map(|i| i + 3).unwrap_or(rest.len());
+            rest[..end].to_string()
+        };
+        // prod and ynpx both reach install_one_at / install_one.
+        assert!(!body("install_one_at").contains("self_updater_guard"));
+        assert!(!body("install_one").contains("self_updater_guard"));
+        assert!(!body("verb_prod").contains("self_updater_guard"));
+        for verb in ["verb_install", "verb_sync", "verb_upgrade", "sync_integrated"] {
+            assert!(body(verb).contains("report_self_updater_guards"), "{verb} runs the guard");
+        }
+        // And behaviourally: an unknown prod name fails before any network
+        // work and leaves the settings file absent.
+        let home = shadow_home("guard-prod");
+        let paths = Paths::new(&home);
+        let _ = verb_prod(&paths, "no-such-prod-name");
+        assert!(!home.join(".claude/settings.json").exists());
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_settings_file_is_skipped_and_never_replaced() {
+        let home = shadow_home("guard-symlink");
+        let paths = Paths::new(&home);
+        let real = home.join("dotfiles/settings.json");
+        fs::create_dir_all(real.parent().unwrap()).unwrap();
+        fs::write(&real, r#"{"theme":"dark"}"#).unwrap();
+        let file = home.join(".claude/settings.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&real, &file).unwrap();
+        let report = apply_self_updater_guard(&paths, claude_guard()).expect("report");
+        assert!(report.starts_with("self-updater guard skipped:") && report.contains("is a symlink"), "{report}");
+        assert!(fs::symlink_metadata(&file).unwrap().file_type().is_symlink(), "link kept");
+        assert_eq!(fs::read_to_string(&real).unwrap(), r#"{"theme":"dark"}"#);
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_staging_symlink_cannot_be_followed() {
+        let home = shadow_home("guard-staging");
+        fs::create_dir_all(&home).unwrap();
+        let victim = home.join("victim.txt");
+        fs::write(&victim, "precious").unwrap();
+        let planted = home.join(".settings.json.stage");
+        std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        let error = create_staged_file(&planted, 0o600).expect_err("exclusive create must refuse");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+        // A dangling planted link is refused the same way.
+        let dangling = home.join(".settings.json.dangling");
+        std::os::unix::fs::symlink(home.join("nowhere"), &dangling).unwrap();
+        assert!(create_staged_file(&dangling, 0o600).is_err());
+        assert!(!home.join("nowhere").exists());
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[test]
+    fn a_concurrent_settings_change_refuses_the_write() {
+        let home = shadow_home("guard-race");
+        let paths = Paths::new(&home);
+        let file = home.join(".claude/settings.json");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, r#"{"theme":"dark"}"#).unwrap();
+        let writer = file.clone();
+        let report = apply_self_updater_guard_with(&paths, claude_guard(), move || {
+            fs::write(&writer, r#"{"theme":"dark","added":"by another writer"}"#).unwrap();
+        })
+        .expect("report");
+        assert!(report.starts_with("self-updater guard skipped:") && report.contains("changed concurrently"), "{report}");
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            r#"{"theme":"dark","added":"by another writer"}"#,
+            "the other writer's content survives"
+        );
+        assert_eq!(fs::read_dir(file.parent().unwrap()).unwrap().count(), 1, "staging file removed");
+        fs::remove_dir_all(&home).expect("cleanup");
+    }
+
+    #[test]
+    fn guards_apply_only_for_packages_ynpm_has_recorded() {
+        let home = shadow_home("guard-recorded");
+        let paths = Paths::new(&home);
+        assert!(apply_self_updater_guards(&paths).is_empty(), "nothing recorded, nothing guarded");
+        assert!(!home.join(".claude/settings.json").exists());
+        let mut state = State::default();
+        state.packages.insert(
+            "anthropic-ai__claude-code".to_string(),
+            Package {
+                package_name: Some("@anthropic-ai/claude-code".to_string()),
+                current: "1.0.0".to_string(),
+                versions: vec!["1.0.0".to_string()],
+                bins: BTreeMap::new(),
+                external_prev: None,
+                destination: None,
+                dev: None,
+                dev_generation: None,
+                channel: Some("npm".to_string()),
+                source: None,
+                integration: None,
+            },
+        );
+        paths.save_state(&state).expect("state");
+        assert_eq!(apply_self_updater_guards(&paths).len(), 1);
+        assert!(matches!(guard_state(&paths, claude_guard()), GuardState::Ok));
+        assert!(apply_self_updater_guards(&paths).is_empty(), "idempotent");
         fs::remove_dir_all(&home).expect("cleanup");
     }
 
