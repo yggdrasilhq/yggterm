@@ -16,6 +16,14 @@ others; it is opened ``O_NOFOLLOW`` and read from the validated descriptor.
   lease file under ``$HOME`` (private parent, local filesystem). Its
   ``(dev, inode)`` is bound into the runner as the only lease authority, and
   into the lease store the receipt authority re-reads.
+- ``lease_authority_remote`` (object, INSTEAD of ``lease_authority_path``; exactly
+  one of the two): ``routing_path`` (absolute path of the private routing file
+  under ``$HOME``) and the exact ``pool_id``/``host_id``/``slot_id`` this
+  controller dispatches to. The routing table names the ONE authority for that
+  tuple and its enrolled database ``(dev, inode)``; admission, execution and
+  receipt verification all use the same ``RemoteLeaseStore``. An unreachable or
+  mismatched authority holds (``lease_authority_unavailable``); there is no local
+  fallback.
 - ``dispatch_root`` (str): absolute path of the private directory under
   ``$HOME`` that holds the dispatcher's per-operation evidence (journal and
   terminal evidence). It is the root the receipt authority re-derives every
@@ -58,6 +66,10 @@ import sys
 from typing import Any, Callable
 
 from . import composer_review as cr
+from .auth_lease_authority import (
+    AuthorityEndpoint, LeaseAuthorityUnavailable, ProcessTransport, RemoteLeaseStore,
+    RouteError, RoutingTable,
+)
 from .auth_run_lease import LeaseStore
 from .composer_managed_runner import (
     ManagedComposerRunner,
@@ -70,8 +82,10 @@ ENROLLMENT_SCHEMA_VERSION = 1
 _MAX_ENROLLMENT_BYTES = 64 * 1024
 _ENROLLMENT_KEYS = frozenset({
     "schema_version", "enabled", "route_harness", "producer_code",
-    "qualified_producers", "lease_authority_path", "dispatch_root", "authorizer_policy",
+    "qualified_producers", "lease_authority_path", "lease_authority_remote", "dispatch_root",
+    "authorizer_policy",
 })
+_REMOTE_KEYS = frozenset({"routing_path", "pool_id", "host_id", "slot_id"})
 _POLICY_KEYS = frozenset({"mode", "require_plan_binding", "allowed_executables"})
 _MAX_ALLOWED_EXECUTABLES = 16
 _CALLSITE_KEYS = frozenset({"enrollment_path"})
@@ -124,6 +138,23 @@ class LeaseAuthority:
 
 
 @dataclass(frozen=True)
+class RemoteLeaseAuthority:
+    """The enrolled REMOTE authority: an opaque name and the enrolled database
+    ``(dev, inode)``. Every request is checked against both at the authority, so
+    there is no local file to re-stat."""
+
+    path: Any
+    dev: int
+    ino: int
+
+    def matches_path(self, path: Any) -> bool:
+        return path == self.path
+
+    def still_bound(self) -> bool:
+        return True
+
+
+@dataclass(frozen=True)
 class ManagedDependencies:
     """TEST SEAM ONLY: the dispatch preparation, native decoder and the registered
     producer and provenance-verifier objects for the enrolled route."""
@@ -132,6 +163,9 @@ class ManagedDependencies:
     native_decoder: Callable[[bytes], Any] | None = None
     producer: Any = None
     verifier: Any = None
+    # Test seam: builds the transport to a remote lease authority (production
+    # builds the ssh transport from the routing endpoint).
+    lease_transport_factory: Callable[[AuthorityEndpoint], Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -293,6 +327,36 @@ def _open_dispatch_root(path: Any) -> str:
     return path
 
 
+def _resolve_remote_route(spec: Any) -> tuple[RoutingTable, AuthorityEndpoint]:
+    """Validate ``lease_authority_remote`` and resolve its exact route. No network."""
+    if (type(spec) is not dict or set(spec) != _REMOTE_KEYS
+            or not all(_nonempty_str(spec[key]) for key in _REMOTE_KEYS)):
+        raise _Untrusted("lease_authority_remote_schema")
+    try:
+        table = RoutingTable.load(spec["routing_path"])
+        endpoint = table.resolve(spec["pool_id"], spec["host_id"], spec["slot_id"])
+    except (ValueError, RouteError, OSError):
+        raise _Untrusted("lease_authority_route_unresolved") from None
+    return table, endpoint
+
+
+def _open_remote_authority(table: RoutingTable, endpoint: AuthorityEndpoint,
+                           factory: Callable[[AuthorityEndpoint], Any] | None
+                           ) -> tuple[RemoteLeaseAuthority, RemoteLeaseStore]:
+    """The one remote store admission, the runner and the receipt authority share.
+    One round trip proves the enrolled authority and database answer; if they do
+    not, the caller holds."""
+    transport = factory(endpoint) if factory is not None else ProcessTransport(endpoint.ssh_argv())
+    store = RemoteLeaseStore(transport, endpoint.authority_id,
+                             expected_identity=endpoint.db_identity,
+                             controller_id=table.controller_id)
+    try:
+        store.verify_authority()
+    except LeaseAuthorityUnavailable:
+        raise _Untrusted("lease_authority_unavailable") from None
+    return RemoteLeaseAuthority(store.authority_path, *endpoint.db_identity), store
+
+
 # --------------------------------------------------------------------------
 # Enrollment schema
 # --------------------------------------------------------------------------
@@ -408,11 +472,14 @@ def build_managed_dispatch(
     route_harness = enrollment.get("route_harness")
     producer_code = enrollment.get("producer_code")
     lease_authority_path = enrollment.get("lease_authority_path")
+    lease_authority_remote = enrollment.get("lease_authority_remote")
     dispatch_root = enrollment.get("dispatch_root")
 
     if not _nonempty_str(route_harness) or not _nonempty_str(producer_code):
         return _hold("managed_not_enrolled", "enrollment_missing_route_or_producer")
-    if not _nonempty_str(lease_authority_path):
+    if (lease_authority_path is None) == (lease_authority_remote is None):
+        return _hold("managed_not_enrolled", "enrollment_missing_lease_authority")
+    if lease_authority_path is not None and not _nonempty_str(lease_authority_path):
         return _hold("managed_not_enrolled", "enrollment_missing_lease_authority")
     if not _nonempty_str(dispatch_root):
         return _hold("managed_not_enrolled", "enrollment_missing_dispatch_root")
@@ -420,8 +487,13 @@ def build_managed_dispatch(
     if policy is None:
         return _hold("managed_not_enrolled", "enrollment_invalid_authorizer_policy")
 
+    remote_route = None
+    lease_authority: Any = None
     try:
-        lease_authority = _open_lease_authority(lease_authority_path)
+        if lease_authority_remote is not None:
+            remote_route = _resolve_remote_route(lease_authority_remote)
+        else:
+            lease_authority = _open_lease_authority(lease_authority_path)
     except _Untrusted as refused:
         return _hold("managed_not_enrolled", refused.reason)
     except OSError:
@@ -477,8 +549,12 @@ def build_managed_dispatch(
     # The receipt authority is built from the enrolled evidence root and a lease
     # store pinned to the enrolled database identity; the runner is never its source.
     try:
-        lease_store = LeaseStore(lease_authority.path, pin_authority=True,
-                                 bound_identity=(lease_authority.dev, lease_authority.ino))
+        if remote_route is not None:
+            lease_authority, lease_store = _open_remote_authority(
+                *remote_route, deps.lease_transport_factory)
+        else:
+            lease_store = LeaseStore(lease_authority.path, pin_authority=True,
+                                     bound_identity=(lease_authority.dev, lease_authority.ino))
         receipt_authority = cr.ManagedReceiptAuthority(dispatch_root=dispatch_root,
                                                        lease_store=lease_store)
         runner = ManagedComposerRunner(
@@ -488,6 +564,8 @@ def build_managed_dispatch(
             authorizer=build_policy_authorizer(policy, route_harness),
             lease_authority=lease_authority,
         )
+    except _Untrusted as refused:
+        return _hold("managed_not_enrolled", refused.reason)
     except (ValueError, TypeError, OSError):
         return _hold("managed_not_enrolled", "receipt_authority_unavailable")
 

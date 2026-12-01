@@ -20,7 +20,7 @@ import sqlite3
 import time
 from typing import Callable, Iterator
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 _SQLITE_MAX_INT = (1 << 63) - 1
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _V1_SCHEMA = {
@@ -41,7 +41,7 @@ _V1_SCHEMA = {
         "terminal_ref TEXT)"
     ),
 }
-_SCHEMA = {
+_V2_SCHEMA = {
     "lease_meta": _V1_SCHEMA["lease_meta"],
     "leases": (
         "CREATE TABLE leases (attempt_id TEXT NOT NULL PRIMARY KEY, job_id TEXT NOT NULL, "
@@ -58,6 +58,24 @@ _SCHEMA = {
         "activation_valid_until INTEGER CHECK (activation_valid_until IS NULL OR activation_valid_until > 0))"
     ),
 }
+_SCHEMA = {
+    "lease_meta": _V1_SCHEMA["lease_meta"],
+    "leases": (
+        "CREATE TABLE leases (attempt_id TEXT NOT NULL PRIMARY KEY, job_id TEXT NOT NULL, "
+        "provider TEXT NOT NULL, pool_id TEXT NOT NULL, host_id TEXT NOT NULL, "
+        "slot_id TEXT NOT NULL, binding_id TEXT NOT NULL, evidence_digest TEXT NOT NULL, "
+        "valid_until INTEGER NOT NULL CHECK (valid_until > 0), "
+        "policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0), "
+        "stop_generation INTEGER NOT NULL CHECK (stop_generation >= 0), "
+        "state TEXT NOT NULL CHECK (state IN ('reserved','starting','expired','released')), "
+        "terminal_ref TEXT, "
+        "activation_challenge TEXT NOT NULL, "
+        "challenge_issued_at INTEGER NOT NULL CHECK (challenge_issued_at >= 0), "
+        "challenge_consumed INTEGER NOT NULL CHECK (challenge_consumed IN (0, 1)), "
+        "activation_valid_until INTEGER CHECK (activation_valid_until IS NULL OR activation_valid_until > 0), "
+        "op_id TEXT)"
+    ),
+}
 for name, cols in (
     ("idx_active_job", "job_id"),
     ("idx_active_pool", "provider, pool_id"),
@@ -65,6 +83,7 @@ for name, cols in (
 ):
     idx_sql = f"CREATE UNIQUE INDEX {name} ON leases({cols}) WHERE state IN ('reserved','starting')"
     _V1_SCHEMA[name] = idx_sql
+    _V2_SCHEMA[name] = idx_sql
     _SCHEMA[name] = idx_sql
 
 
@@ -331,7 +350,7 @@ class LeaseStore:
             activation_valid_until=r["activation_valid_until"],
         )
 
-    def _migrate_v1_to_v2(self, conn: sqlite3.Connection) -> None:
+    def _migrate_to_current(self, conn: sqlite3.Connection, from_version: int) -> None:
         rows = conn.execute(
             "SELECT id, schema_version, policy_revision, stop_generation FROM lease_meta"
         ).fetchall()
@@ -340,7 +359,7 @@ class LeaseStore:
         r = rows[0]
         if (
             r["id"] != 1
-            or r["schema_version"] != 1
+            or r["schema_version"] != from_version
             or not isinstance(r["policy_revision"], int)
             or isinstance(r["policy_revision"], bool)
             or not (0 <= r["policy_revision"] <= _SQLITE_MAX_INT)
@@ -349,23 +368,38 @@ class LeaseStore:
             or not (0 <= r["stop_generation"] <= _SQLITE_MAX_INT)
         ):
             raise LeaseSchemaError("corrupt lease_meta table")
-        existing_rows = conn.execute(
-            "SELECT attempt_id, job_id, provider, pool_id, host_id, slot_id, binding_id, "
-            "evidence_digest, valid_until, policy_revision, stop_generation, state, terminal_ref "
-            "FROM leases"
-        ).fetchall()
+        if from_version == 1:
+            existing_rows = conn.execute(
+                "SELECT attempt_id, job_id, provider, pool_id, host_id, slot_id, binding_id, "
+                "evidence_digest, valid_until, policy_revision, stop_generation, state, terminal_ref, "
+                "NULL AS activation_challenge, NULL AS challenge_issued_at, "
+                "NULL AS challenge_consumed, NULL AS activation_valid_until "
+                "FROM leases"
+            ).fetchall()
+        else:
+            existing_rows = conn.execute(
+                "SELECT attempt_id, job_id, provider, pool_id, host_id, slot_id, binding_id, "
+                "evidence_digest, valid_until, policy_revision, stop_generation, state, terminal_ref, "
+                "activation_challenge, challenge_issued_at, challenge_consumed, "
+                "activation_valid_until FROM leases"
+            ).fetchall()
         conn.execute("DROP TABLE leases")
         conn.execute(_SCHEMA["leases"])
         now = self._now()
         for lr in existing_rows:
+            if from_version == 1:
+                tail = (secrets.token_hex(16), now, 1 if lr["state"] == "starting" else 0, None)
+            else:
+                tail = (lr["activation_challenge"], lr["challenge_issued_at"],
+                        lr["challenge_consumed"], lr["activation_valid_until"])
+            # A migrated row carries no operation stamp: no ledger operation wrote it.
             conn.execute(
-                "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
                 (
                     lr["attempt_id"], lr["job_id"], lr["provider"], lr["pool_id"],
                     lr["host_id"], lr["slot_id"], lr["binding_id"], lr["evidence_digest"],
                     lr["valid_until"], lr["policy_revision"], lr["stop_generation"],
-                    lr["state"], lr["terminal_ref"],
-                    secrets.token_hex(16), now, 1 if lr["state"] == "starting" else 0, None,
+                    lr["state"], lr["terminal_ref"], *tail,
                 ),
             )
         for idx_name in ("idx_active_job", "idx_active_pool", "idx_active_host_slot"):
@@ -388,7 +422,9 @@ class LeaseStore:
                 "SELECT name, sql FROM sqlite_schema WHERE sql IS NOT NULL"
             ))
             if actual == _V1_SCHEMA:
-                self._migrate_v1_to_v2(conn)
+                self._migrate_to_current(conn, 1)
+            elif actual == _V2_SCHEMA:
+                self._migrate_to_current(conn, 2)
             return self._read_meta(conn)
 
     def get_metadata(self) -> FenceState:
@@ -402,14 +438,28 @@ class LeaseStore:
             row = conn.execute("SELECT * FROM leases WHERE attempt_id = ?", (attempt_id,)).fetchone()
             return self._row_to_lease(row) if row else None
 
+    def get_op_id(self, attempt_id: str) -> str | None:
+        """The operation id stamped on the lease row by the mutation that last wrote
+        it (None when the last writer stamped none, e.g. a direct store call or a lazy
+        expiry). Not part of ``LeaseRecord``: the stamp is evidence about the WRITER."""
+        _req_str(attempt_id, "attempt_id")
+        with self._tx(immediate=False) as conn:
+            self._read_meta(conn)
+            row = conn.execute("SELECT op_id FROM leases WHERE attempt_id = ?",
+                               (attempt_id,)).fetchone()
+            return None if row is None else row["op_id"]
+
     def reserve(
         self, attempt_id: str, job_id: str, *, provider: str, pool_id: str,
         host_id: str, slot_id: str, binding_id: str, evidence_digest: str,
         valid_until: int, policy_revision: int, stop_generation: int,
         producer_code: str | None = None,
         producer_instance_id: str | None = None,
+        op_id: str | None = None,
     ) -> ReserveReceipt:
         _req_str(attempt_id, "attempt_id")
+        if op_id is not None:
+            _req_str(op_id, "op_id")
         _req_str(job_id, "job_id")
         _req_str(provider, "provider")
         _req_str(pool_id, "pool_id")
@@ -464,7 +514,7 @@ class LeaseStore:
                     return ReserveReceipt(False, False, False, None, Hold(HoldCause.EXPIRED, "deadline_reached"))
 
                 conn.execute(
-                    "UPDATE leases SET state = 'expired' "
+                    "UPDATE leases SET state = 'expired', op_id = NULL "
                     "WHERE state = 'reserved' AND valid_until <= ?", (now,)
                 )
 
@@ -483,8 +533,8 @@ class LeaseStore:
                 else:
                     challenge = secrets.token_hex(16)
                 conn.execute(
-                    "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,'reserved',NULL,?,?,0,NULL)",
-                    (attempt_id, job_id, provider, pool_id, host_id, slot_id, binding_id, evidence_digest, vu, pol, stop, challenge, issued_at),
+                    "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,'reserved',NULL,?,?,0,NULL,?)",
+                    (attempt_id, job_id, provider, pool_id, host_id, slot_id, binding_id, evidence_digest, vu, pol, stop, challenge, issued_at, op_id),
                 )
                 reserved = self._row_to_lease(
                     conn.execute("SELECT * FROM leases WHERE attempt_id = ?", (attempt_id,)).fetchone()
@@ -492,34 +542,41 @@ class LeaseStore:
                 created = True
         ack_now = self._now()
         if ack_now >= reserved.valid_until:
-            expired = self.expire_if_due(attempt_id, observed_at=ack_now)
+            expired = self.expire_if_due(attempt_id, observed_at=ack_now, op_id=op_id)
             return ReserveReceipt(False, created, False, expired, Hold(HoldCause.EXPIRED, "deadline_crossed_before_ack"))
         return ReserveReceipt(True, created, False, reserved)
 
-    def _expire_reservation(self, conn, attempt_id, observed_at):
+    def _expire_reservation(self, conn, attempt_id, observed_at, op_id=None):
         conn.execute(
-            "UPDATE leases SET state = 'expired' WHERE attempt_id = ? "
+            "UPDATE leases SET state = 'expired', op_id = ? WHERE attempt_id = ? "
             "AND state = 'reserved' AND valid_until <= ?",
-            (attempt_id, observed_at),
+            (op_id, attempt_id, observed_at),
         )
         row = conn.execute("SELECT * FROM leases WHERE attempt_id = ?", (attempt_id,)).fetchone()
         return self._row_to_lease(row) if row else None
 
-    def expire_if_due(self, attempt_id: str, *, observed_at: int) -> LeaseRecord | None:
+    def expire_if_due(self, attempt_id: str, *, observed_at: int,
+                      op_id: str | None = None) -> LeaseRecord | None:
         """Retain trusted clock evidence even if wall time moves backwards."""
         _req_str(attempt_id, "attempt_id")
+        if op_id is not None:
+            _req_str(op_id, "op_id")
         observed_at = _req_int(observed_at, "observed_at")
         with self._tx(immediate=True) as conn:
             self._read_meta(conn)
-            return self._expire_reservation(conn, attempt_id, max(observed_at, self._now()))
+            return self._expire_reservation(conn, attempt_id, max(observed_at, self._now()),
+                                            op_id)
 
     def begin(
         self, attempt_id: str, *, policy_revision: int, stop_generation: int,
         evidence_digest: str, expected_reservation: LeaseRecord | None = None,
         activation_challenge: str | None = None,
         activation_valid_until: int | None = None,
+        op_id: str | None = None,
     ) -> BeginReceipt:
         _req_str(attempt_id, "attempt_id")
+        if op_id is not None:
+            _req_str(op_id, "op_id")
         pol = _req_int(policy_revision, "policy_revision")
         stop = _req_int(stop_generation, "stop_generation")
         _req_sha256(evidence_digest, "evidence_digest")
@@ -552,7 +609,7 @@ class LeaseStore:
             ):
                 return BeginReceipt(False, False, rec, Hold(HoldCause.EVIDENCE_MISMATCH, "evidence_mismatch"))
             if now >= rec.valid_until:
-                expired = self._expire_reservation(conn, attempt_id, now)
+                expired = self._expire_reservation(conn, attempt_id, now, op_id)
                 return BeginReceipt(False, False, expired, Hold(HoldCause.EXPIRED, "deadline_reached"))
             if act_vu is not None:
                 if act_vu > rec.valid_until:
@@ -561,9 +618,10 @@ class LeaseStore:
                     return BeginReceipt(False, False, rec, Hold(HoldCause.EXPIRED, "activation_deadline_reached"))
 
             cur = conn.execute(
-                "UPDATE leases SET state = 'starting', challenge_consumed = 1, activation_valid_until = ? "
+                "UPDATE leases SET state = 'starting', challenge_consumed = 1, "
+                "activation_valid_until = ?, op_id = ? "
                 "WHERE attempt_id = ? AND state = 'reserved' AND challenge_consumed = 0",
-                (act_vu, attempt_id),
+                (act_vu, op_id, attempt_id),
             )
             if cur.rowcount != 1:
                 return BeginReceipt(False, False, rec, Hold(HoldCause.INVALID_STATE, "transition_failed"))
@@ -605,13 +663,16 @@ class LeaseStore:
                 raise StartRefused("starting_deadline_reached")
             yield
 
-    def release(self, attempt_id: str, *, terminal_ref: str | None = None) -> ReleaseReceipt:
+    def release(self, attempt_id: str, *, terminal_ref: str | None = None,
+                op_id: str | None = None) -> ReleaseReceipt:
         """Cancel a reservation or release a verified terminal attempt.
 
         A trusted controller verifier binds the terminal digest to the immutable
         attempt. It runs outside the write transaction and owns its I/O bound.
         """
         _req_str(attempt_id, "attempt_id")
+        if op_id is not None:
+            _req_str(op_id, "op_id")
         verified = None
         if terminal_ref is not None:
             if type(terminal_ref) is not str or _SHA256_RE.fullmatch(terminal_ref) is None:
@@ -642,8 +703,9 @@ class LeaseStore:
                 return ReleaseReceipt(False, False, rec, Hold(HoldCause.INVALID_STATE, "reservation_not_started"))
 
             conn.execute(
-                "UPDATE leases SET state = 'released', terminal_ref = ? WHERE attempt_id = ?",
-                (terminal_ref, attempt_id),
+                "UPDATE leases SET state = 'released', terminal_ref = ?, op_id = ? "
+                "WHERE attempt_id = ?",
+                (terminal_ref, op_id, attempt_id),
             )
             updated = self._row_to_lease(
                 conn.execute("SELECT * FROM leases WHERE attempt_id = ?", (attempt_id,)).fetchone()

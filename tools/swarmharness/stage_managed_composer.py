@@ -49,6 +49,7 @@ TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
         "native_auth_observation.py",
     ),
     "composer_managed_entry.py": (
+        "auth_lease_authority.py",
         "auth_run_lease.py",
         "composer_managed_runner.py",
         "composer_review.py",
@@ -81,6 +82,7 @@ TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
     "review_completion.py": ("session_review.py",),
     "auth_run_admission.py": ("auth_pool.py", "auth_run_lease.py", "native_auth_observation.py"),
     "auth_run_lease.py": (),
+    "auth_lease_authority.py": ("auth_run_lease.py", "composer_managed_entry.py"),
     "auth_pool.py": (),
     "native_auth_observation.py": ("auth_pool_antigravity.py", "auth_pool_codex.py"),
     "auth_pool_antigravity.py": (),

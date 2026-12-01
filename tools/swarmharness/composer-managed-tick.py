@@ -76,9 +76,10 @@ LEGACY_REVIEW_INSTALL = ".local/bin/composer_review.py"
 CONFIG_SCHEMA = "composer-managed-callsite-config-v1"
 _CONFIG_KEYS = frozenset({"config_schema", "generation_dir", "expected_digest", "enrollment_path"})
 
-# Embedded copy of the stager's CLOSED_MODULE_SET (22 modules). A drift test
+# Embedded copy of the stager's CLOSED_MODULE_SET (23 modules). A drift test
 # compares this against stage_managed_composer.CLOSED_MODULE_SET.
 CLOSED_MODULE_SET = frozenset({
+    "auth_lease_authority.py",
     "auth_pool.py",
     "auth_pool_antigravity.py",
     "auth_pool_codex.py",

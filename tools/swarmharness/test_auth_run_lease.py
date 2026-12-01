@@ -55,6 +55,58 @@ class TestAuthRunLease(unittest.TestCase):
         defaults.update(kw)
         return store.reserve(att, job, **defaults)  # type: ignore[arg-type]
 
+    def test_operation_id_is_stamped_on_the_row_each_mutation_writes(self) -> None:
+        self.assertTrue(self._reserve(self.c1, "a1", "j1", op_id="op-r").ok)
+        self.assertEqual(self.c1.get_op_id("a1"), "op-r")
+        self.assertIsNone(self.c1.get_op_id("missing"))
+        self.assertTrue(self.c1.release("a1", op_id="op-x").released)
+        self.assertEqual(self.c2.get_op_id("a1"), "op-x")
+        # an unstamped writer names no operation, and a lazy expiry clears the stamp
+        self.assertTrue(self._reserve(self.c1, "a2", "j2", op_id="op-r2", valid_until=1010).ok)
+        self.clock.t = 1100
+        self.assertEqual(self.c1.expire_if_due("a2", observed_at=1100).state, LeaseState.EXPIRED)
+        self.assertIsNone(self.c1.get_op_id("a2"))
+        # the lazy expiry done inside another reserve clears the stamp too
+        self.clock.t = 1000
+        self.assertTrue(self._reserve(self.c1, "a2b", "j2b", pool_id="pool-z", host_id="hz",
+                                      slot_id="sz", op_id="op-r2b", valid_until=1010).ok)
+        self.clock.t = 1100
+        self.assertTrue(self._reserve(self.c1, "a2c", "j2c", pool_id="pool-y", host_id="hy",
+                                      slot_id="sy", valid_until=1200).ok)
+        self.assertEqual(self.c1.get_lease("a2b").state, LeaseState.EXPIRED)
+        self.assertIsNone(self.c1.get_op_id("a2b"))
+        self.clock.t = 1000
+        self.assertTrue(self._reserve(self.c1, "a3", "j3").ok)
+        self.assertIsNone(self.c1.get_op_id("a3"))
+        rec = self.c1.get_lease("a3")
+        begun = self.c1.begin("a3", policy_revision=1, stop_generation=1, evidence_digest=EV1,
+                              expected_reservation=rec, op_id="op-b")
+        self.assertTrue(begun.launch_granted)
+        self.assertEqual(self.c1.get_op_id("a3"), "op-b")
+        with self.assertRaises(ValueError):
+            self._reserve(self.c1, "a4", "j4", op_id=" ")
+
+    def test_v2_to_v3_migration_adds_an_unstamped_op_id_and_preserves_rows(self) -> None:
+        from . import auth_run_lease as arl
+        v2_db = Path(self._tmp.name) / "v2_lease.sqlite3"
+        with closing(sqlite3.connect(v2_db)) as conn:
+            with conn:
+                for stmt in arl._V2_SCHEMA.values():
+                    conn.execute(stmt)
+                conn.execute("INSERT INTO lease_meta VALUES (1, 2, 3, 5)")
+                conn.execute(
+                    "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    ("a-res", "j-res", "openai", "pool-b", "h2", "s2", "b2", EV1, 1060, 3, 5,
+                     "reserved", None, "code:inst:abc", 1000, 0, None))
+        store = LeaseStore(v2_db, clock=self.clock)
+        meta = store.initialize(99, 99)
+        self.assertEqual((meta.schema_version, meta.policy_revision, meta.stop_generation), (3, 3, 5))
+        rec = store.get_lease("a-res")
+        self.assertEqual((rec.state, rec.activation_challenge, rec.challenge_issued_at),
+                         (LeaseState.RESERVED, "code:inst:abc", 1000))
+        self.assertIsNone(store.get_op_id("a-res"))
+        self.assertEqual(store.initialize(99, 99), meta)
+
     def test_idempotent_init_and_corrupt_schema_refusal(self) -> None:
         r = self._reserve(self.c1, "a1", "j1")
         self.assertTrue(r.ok and r.created and not r.launch_granted)
@@ -393,7 +445,7 @@ class TestAuthRunLease(unittest.TestCase):
             terminal_verifier=lambda rec, ref: ref == TERMINAL,
         )
         meta = v2_store.initialize(99, 99)
-        self.assertEqual((meta.schema_version, meta.policy_revision, meta.stop_generation), (2, 3, 5))
+        self.assertEqual((meta.schema_version, meta.policy_revision, meta.stop_generation), (3, 3, 5))
         # Idempotent re-initialize
         meta2 = v2_store.initialize(99, 99)
         self.assertEqual(meta2, meta)

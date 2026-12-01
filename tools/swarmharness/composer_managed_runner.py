@@ -111,6 +111,17 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _lease_row(lease_store: Any, attempt_id: str, code: str) -> Any:
+    """Read the authority row; a lease authority that cannot answer is a typed hold
+    (never an exception, never 'no such lease')."""
+    try:
+        return lease_store.get_lease(attempt_id)
+    except Exception as exc:
+        if getattr(exc, "code", None) == "lease_authority_unavailable":
+            raise ManagedRunnerHold(code, reason="lease_authority_unavailable") from None
+        raise
+
+
 def _canonical_digest(payload: Any) -> str:
     return _sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode())
 
@@ -433,7 +444,7 @@ class ManagedComposerRunner:
         if lease_store is None or not hasattr(lease_store, "get_lease"):
             raise ManagedRunnerHold("pre_effect_refused", reason="missing_lease_store")
         self._require_lease_bound(lease_store, lease_release)
-        lease_rec = lease_store.get_lease(attempt_id)
+        lease_rec = _lease_row(lease_store, attempt_id, "pre_effect_refused")
         if lease_rec is None:
             raise ManagedRunnerHold("pre_effect_refused", reason="missing_admitted_lease")
         binding = _find_admission_binding(admission_packet, lease_rec.binding_id)
@@ -687,7 +698,7 @@ class ManagedComposerRunner:
             if not _is_sha256(native.request_sha256):
                 raise ManagedRunnerHold("unknown_native_identity", reason="missing_request_sha256")
 
-            current_lease = lease_store.get_lease(attempt_id)
+            current_lease = _lease_row(lease_store, attempt_id, "native_binding_mismatch")
             if (current_lease is None
                     or current_lease.attempt_id != attempt_id
                     or current_lease.job_id != job_id
@@ -761,7 +772,11 @@ class ManagedComposerRunner:
                 raise ManagedRunnerHold("lease_release_failed", reason="evidence_ancestry_unsynced") from None
             self._require_lease_bound(lease_store, lease_release)
             try:
-                release_receipt = lease_release(attempt_id, terminal_ref=terminal_digest)
+                # A remote authority cannot read this controller's evidence root: it
+                # verifies the digest against the record sent with the release.
+                extra = ({"terminal_evidence": evidence_payload}
+                         if getattr(lease_store, "accepts_terminal_evidence", False) else {})
+                release_receipt = lease_release(attempt_id, terminal_ref=terminal_digest, **extra)
             except Exception as exc:
                 raise ManagedRunnerHold("lease_release_failed", reason=type(exc).__name__) from None
             if not isinstance(release_receipt, ReleaseReceipt):
@@ -777,7 +792,7 @@ class ManagedComposerRunner:
                 raise ManagedRunnerHold("lease_release_failed", reason="release_receipt_mismatch")
             # The callback's receipt is not the authority: the pinned row must now be RELEASED
             # with the exact terminal reference.
-            durable = lease_store.get_lease(attempt_id)
+            durable = _lease_row(lease_store, attempt_id, "lease_release_failed")
             if (durable is None
                     or durable.state != LeaseState.RELEASED
                     or durable.terminal_ref != terminal_digest):

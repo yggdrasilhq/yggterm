@@ -1,0 +1,1597 @@
+"""Shared fleet lease authority: a one-shot server entry and a remote store client.
+
+``serve-one`` reads ONE JSON request line from stdin, runs it against the local
+``LeaseStore`` at a privately configured path, and writes ONE JSON response line.
+It is meant to be an ssh forced command, so it takes no caller-supplied path,
+accepts a closed operation allowlist, rejects duplicate/unknown keys, bounds its
+input and answers with fixed error codes only.
+
+``RemoteLeaseStore`` is the client: the same interface the admission controller
+and the runner use, over an injected transport (an ssh argv in production, a
+local subprocess in tests). There is no local fallback: an unreachable, slow,
+malformed or misrouted authority is a ``lease_authority_unavailable`` hold.
+
+One authority per pool and slot, by design. There is no consensus or failover.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from enum import Enum
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+from pathlib import PurePosixPath
+import re
+import secrets
+import select
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Callable, Iterator
+
+from .auth_run_lease import (
+    BeginReceipt, Hold, HoldCause, LeaseIdentityError, LeaseRecord, LeaseSchemaError,
+    LeaseState, LeaseStore, ReleaseReceipt, ReserveReceipt, StartRefused, FenceState,
+)
+
+PROTOCOL_VERSION = 1
+MAX_REQUEST_BYTES = 64 * 1024
+MAX_RESPONSE_BYTES = 256 * 1024
+MAX_CONFIG_BYTES = 64 * 1024
+MAX_ROUTING_BYTES = 256 * 1024
+_MAX_STR = 512
+_SERVER_DEADLINE_S = 60
+_LOCK_WAIT_S = 20.0
+_LEDGER_KEEP_S = 7 * 24 * 3600
+_MAX_ACTIVATION_AGE_S = 300   # the admission controller's evidence freshness bound
+_MAX_GRANTS_KEPT = 1024
+_MAX_EVIDENCE_BYTES = 32 * 1024
+_INSTANCE_DIGEST_RE = re.compile(r"[0-9a-f]{64}")
+_AUTHORITY_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+_OP_ID_RE = re.compile(r"[A-Za-z0-9_-]{16,64}")
+_HOST_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@:-]{0,252}")
+_COMMAND_RE = re.compile(r"[A-Za-z0-9_./=:@+][A-Za-z0-9_./ =:@+-]{0,255}")
+
+UNAVAILABLE = "lease_authority_unavailable"
+
+# The fixed vocabulary a server may answer with. Nothing else crosses the wire.
+ERROR_CODES = frozenset({
+    "bad_request", "oversized", "unknown_op", "bad_args", "op_conflict",
+    "op_outcome_unknown", "op_expired", "authority_busy", "store_unavailable",
+    "authority_misconfigured", "authority_mismatch", "identity_mismatch",
+    "controller_mismatch", "route_not_owned", "ledger_mismatch", "internal",
+})
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_TOKEN_RE = re.compile(r"[0-9a-f]{32}")
+
+
+class AuthorityHoldCause(str, Enum):
+    """Hold cause carried by a receipt when the authority cannot be reached."""
+
+    LEASE_AUTHORITY_UNAVAILABLE = UNAVAILABLE
+
+
+class LeaseAuthorityUnavailable(RuntimeError):
+    """The authority did not give a trustworthy answer. Admission holds."""
+
+    code = UNAVAILABLE
+
+    def __init__(self, detail: str = "") -> None:
+        super().__init__(f"{UNAVAILABLE}: {detail}" if detail else UNAVAILABLE)
+        self.detail = detail
+
+
+class TransportError(Exception):
+    """Spawn failure, timeout, non-zero exit or oversized output (kind is fixed)."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(kind)
+        self.kind = kind
+
+
+class _Malformed(Exception):
+    pass
+
+
+class RouteError(Exception):
+    """No single authority serves the requested pool and slot."""
+
+
+# --------------------------------------------------------------------------
+# Wire encoding
+# --------------------------------------------------------------------------
+
+_RECORD_KEYS = (
+    "attempt_id", "job_id", "provider", "pool_id", "host_id", "slot_id", "binding_id",
+    "evidence_digest", "valid_until", "policy_revision", "stop_generation", "state",
+    "terminal_ref", "activation_challenge", "challenge_issued_at", "challenge_consumed",
+    "activation_valid_until",
+)
+
+
+def _strict_loads(raw: bytes) -> Any:
+    def no_duplicates(pairs):
+        keys = [key for key, _ in pairs]
+        if len(set(keys)) != len(keys):
+            raise ValueError("duplicate key")
+        return dict(pairs)
+
+    def no_constants(_name):
+        raise ValueError("non-finite constant")
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=no_duplicates,
+                      parse_constant=no_constants)
+
+
+def _dumps(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False,
+                      ensure_ascii=True).encode("ascii")
+
+
+def _is_int(val: Any) -> bool:
+    return type(val) is int
+
+
+def _is_str(val: Any) -> bool:
+    return type(val) is str and len(val) <= _MAX_STR
+
+
+def encode_lease(rec: LeaseRecord | None) -> dict | None:
+    if rec is None:
+        return None
+    out = {key: getattr(rec, key) for key in _RECORD_KEYS}
+    out["state"] = rec.state.value
+    return out
+
+
+def decode_lease(data: Any) -> LeaseRecord:
+    """Strict decode; any shape deviation is a malformed message."""
+    if type(data) is not dict or set(data) != set(_RECORD_KEYS):
+        raise _Malformed("lease shape")
+    try:
+        state = LeaseState(data["state"])
+    except (ValueError, TypeError):
+        raise _Malformed("lease state") from None
+    for key in ("attempt_id", "job_id", "provider", "pool_id", "host_id", "slot_id",
+                "binding_id", "evidence_digest"):
+        if not _is_str(data[key]):
+            raise _Malformed(key)
+    for key in ("terminal_ref", "activation_challenge"):
+        if data[key] is not None and not _is_str(data[key]):
+            raise _Malformed(key)
+    for key in ("valid_until", "policy_revision", "stop_generation"):
+        if not _is_int(data[key]):
+            raise _Malformed(key)
+    issued = data["challenge_issued_at"]
+    if type(issued) not in (int, float):
+        raise _Malformed("challenge_issued_at")
+    if type(data["challenge_consumed"]) is not bool:
+        raise _Malformed("challenge_consumed")
+    if data["activation_valid_until"] is not None and not _is_int(data["activation_valid_until"]):
+        raise _Malformed("activation_valid_until")
+    fields = {key: data[key] for key in _RECORD_KEYS}
+    fields["state"] = state
+    return LeaseRecord(**fields)
+
+
+def _encode_hold(hold: Hold | None) -> dict | None:
+    if hold is None:
+        return None
+    cause = hold.cause.value if isinstance(hold.cause, Enum) else str(hold.cause)
+    return {"cause": cause, "detail": hold.detail}
+
+
+def _decode_hold(data: Any) -> Hold | None:
+    if data is None:
+        return None
+    if type(data) is not dict or set(data) != {"cause", "detail"} or not _is_str(data["detail"]):
+        raise _Malformed("hold shape")
+    try:
+        return Hold(HoldCause(data["cause"]), data["detail"])
+    except ValueError:
+        raise _Malformed("hold cause") from None
+
+
+def _decode_optional_lease(data: Any) -> LeaseRecord | None:
+    return None if data is None else decode_lease(data)
+
+
+# --------------------------------------------------------------------------
+# Operation allowlist (closed). Names map to the LeaseStore methods in use.
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class _Op:
+    mutating: bool
+    required: tuple[str, ...]
+    optional: tuple[str, ...] = ()
+
+
+_OPS: dict[str, _Op] = {
+    # Mutating: carry a caller-generated operation id, idempotent at the authority.
+    # A fleet reservation is ALWAYS bound to the producer code and instance digest.
+    "reserve": _Op(True, ("attempt_id", "job_id", "provider", "pool_id", "host_id", "slot_id",
+                          "binding_id", "evidence_digest", "valid_until", "policy_revision",
+                          "stop_generation", "producer_code", "producer_instance_id")),
+    # A begin always names the exact reservation, the activation challenge and the
+    # sealed activation evidence, which the authority verifies before it commits.
+    "begin": _Op(True, ("attempt_id", "policy_revision", "stop_generation", "evidence_digest",
+                        "expected_reservation", "activation_challenge",
+                        "activation_valid_until", "activation_evidence")),
+    "release": _Op(True, ("attempt_id",), ("terminal_ref", "terminal_evidence")),
+    "expire_if_due": _Op(True, ("attempt_id", "observed_at")),
+    # Reads.
+    "get_lease": _Op(False, ("attempt_id",)),
+    "get_metadata": _Op(False, ()),
+    "identity": _Op(False, ()),
+}
+_RECORD_ARGS = frozenset({"expected_reservation"})
+_JSON_ARGS = frozenset({"terminal_evidence", "activation_evidence"})
+_EVIDENCE_KEYS = frozenset({
+    "lease_id", "lease_expires_at", "activation_challenge", "producer_code",
+    "producer_instance_id", "report_seal", "acquired_at", "observed_at", "valid_until",
+    "binding_id", "evidence_digest"})
+_ENVELOPE_KEYS = frozenset({"v", "op", "args", "authority_id", "db_identity", "controller_id"})
+
+
+def _validate_args(spec: _Op, args: Any) -> dict[str, Any]:
+    if type(args) is not dict:
+        raise ValueError("args")
+    allowed = set(spec.required) | set(spec.optional)
+    if not set(args) <= allowed or not set(spec.required) <= set(args):
+        raise ValueError("args keys")
+    out: dict[str, Any] = {}
+    for key, val in args.items():
+        if key in _RECORD_ARGS:
+            out[key] = decode_lease_arg(val)
+        elif key in _JSON_ARGS:
+            if type(val) is not dict or len(_dumps(val)) > _MAX_EVIDENCE_BYTES:
+                raise ValueError(key)
+            out[key] = val
+        elif val is None and key in spec.optional:
+            out[key] = None
+        elif _is_int(val) or _is_str(val):
+            out[key] = val
+        else:
+            raise ValueError(key)
+    return out
+
+
+def decode_lease_arg(val: Any) -> LeaseRecord:
+    try:
+        return decode_lease(val)
+    except _Malformed:
+        raise ValueError("record") from None
+
+
+# --------------------------------------------------------------------------
+# Server
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class AuthorityConfig:
+    authority_id: str
+    store_path: str
+    controller_id: str
+    routes: tuple[tuple[str, str, str], ...]   # (pool_id, host_id, slot_id) this authority owns
+    # The fleet routing file this authority is listed in. serve-one refuses to serve
+    # when its pools or slots overlap another authority there. A config file always
+    # carries it; only an in-process test may construct one without.
+    routing_path: str | None = None
+
+
+_CONFIG_KEYS = frozenset({"schema_version", "authority_id", "controller_id", "store_path",
+                          "routes", "routing_path"})
+_CONFIG_ROUTE_KEYS = frozenset({"pool_id", "host_id", "slot_id"})
+
+
+def _load_trusted_json(path: Any, limit: int, prefix: str) -> Any:
+    """Trusted read exactly as composer_managed_entry does it (under $HOME,
+    O_NOFOLLOW at every step, private regular file owned by this user)."""
+    from . import composer_managed_entry as entry
+    try:
+        fd, _st = entry._open_trusted_file(path, private_parent=False, prefix=prefix)
+    except entry._Untrusted as refused:
+        raise ValueError(refused.reason) from None
+    try:
+        raw = entry._read_fd(fd, limit)
+    except (entry._Untrusted, OSError):
+        raise ValueError(f"{prefix}_unreadable") from None
+    finally:
+        os.close(fd)
+    try:
+        return _strict_loads(raw)
+    except (ValueError, UnicodeError, RecursionError):
+        raise ValueError(f"{prefix}_malformed") from None
+
+
+def _route_tuple(item: Any, keys: frozenset[str], error: str) -> tuple[str, str, str]:
+    if type(item) is not dict or set(item) != keys or not all(
+            _is_str(item[key]) and item[key] for key in ("pool_id", "host_id", "slot_id")):
+        raise ValueError(error)
+    return (item["pool_id"], item["host_id"], item["slot_id"])
+
+
+def load_authority_config(path: str) -> AuthorityConfig:
+    data = _load_trusted_json(path, MAX_CONFIG_BYTES, "authority_config")
+    if (type(data) is not dict or set(data) != _CONFIG_KEYS or data["schema_version"] != 1
+            or type(data["authority_id"]) is not str
+            or _AUTHORITY_ID_RE.fullmatch(data["authority_id"]) is None
+            or type(data["controller_id"]) is not str
+            or _AUTHORITY_ID_RE.fullmatch(data["controller_id"]) is None
+            or type(data["store_path"]) is not str or not data["store_path"].startswith("/")
+            or "\x00" in data["store_path"]
+            or type(data["routing_path"]) is not str or not data["routing_path"].startswith("/")
+            or "\x00" in data["routing_path"]
+            or type(data["routes"]) is not list or not 1 <= len(data["routes"]) <= 4096):
+        raise ValueError("authority_config_schema")
+    routes = tuple(_route_tuple(item, _CONFIG_ROUTE_KEYS, "authority_config_route")
+                   for item in data["routes"])
+    if len(set(routes)) != len(routes):
+        raise ValueError("authority_config_route")
+    return AuthorityConfig(data["authority_id"], data["store_path"], data["controller_id"], routes,
+                           data["routing_path"])
+
+
+class _LedgerMismatch(Exception):
+    """The ledger belongs to a different database incarnation (or is incomplete)."""
+
+
+@dataclass(frozen=True)
+class _LedgerRow:
+    op_id: str
+    req_digest: str
+    state: str                 # pending | done | unknown | expired (tombstone: id and digest only)
+    outcome: str | None
+    op: str
+    attempt_id: str | None
+    pre: str | None
+    request: str | None
+    token_digest: str | None
+
+
+class _Ledger:
+    """Operation ledger beside the store (a separate file: the lease schema is exact).
+
+    A row records the REQUEST (canonical arguments, the lease pre-image) when the
+    operation starts and its OUTCOME separately, when it is known. Rows are NEVER
+    deleted: a completed row compacts to a tombstone (id and digest only) after the
+    retention window and an operation whose outcome cannot be derived stays
+    ``unknown`` forever, so an old operation id can never execute again. The ledger
+    is bound to one database incarnation in ``meta``."""
+
+    def __init__(self, path: str) -> None:
+        self._path = path
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self._path, timeout=10.0, isolation_level=None)
+        conn.execute("PRAGMA synchronous = FULL")
+        conn.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS ops (op_id TEXT PRIMARY KEY, req_digest TEXT NOT NULL, "
+            "state TEXT NOT NULL CHECK (state IN ('pending','done','unknown','expired')), "
+            "outcome TEXT, created_at INTEGER NOT NULL, op TEXT NOT NULL, attempt_id TEXT, "
+            "pre TEXT, request TEXT, token_digest TEXT)")
+        try:
+            os.chmod(self._path, 0o600)
+        except OSError:
+            pass
+        return conn
+
+    def read_meta(self) -> tuple[int, int, str] | None:
+        conn = self._conn()
+        try:
+            rows = dict(conn.execute("SELECT k, v FROM meta").fetchall())
+        finally:
+            conn.close()
+        if not rows:
+            return None
+        try:
+            return (int(rows["dev"]), int(rows["ino"]), rows["token"])
+        except (KeyError, ValueError):
+            raise _LedgerMismatch() from None
+
+    def write_meta(self, dev: int, ino: int, token: str) -> None:
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.executemany("INSERT INTO meta VALUES (?, ?)",
+                             [("dev", str(dev)), ("ino", str(ino)), ("token", token)])
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    def has_rows(self) -> bool:
+        conn = self._conn()
+        try:
+            return conn.execute("SELECT 1 FROM ops LIMIT 1").fetchone() is not None
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _row(r: tuple) -> _LedgerRow:
+        return _LedgerRow(*r)
+
+    _COLS = "op_id, req_digest, state, outcome, op, attempt_id, pre, request, token_digest"
+
+    def get(self, op_id: str) -> _LedgerRow | None:
+        conn = self._conn()
+        try:
+            row = conn.execute(f"SELECT {self._COLS} FROM ops WHERE op_id = ?",
+                               (op_id,)).fetchone()
+        finally:
+            conn.close()
+        return None if row is None else self._row(row)
+
+    def pending(self) -> list[_LedgerRow]:
+        conn = self._conn()
+        try:
+            rows = conn.execute(f"SELECT {self._COLS} FROM ops WHERE state = 'pending' "
+                                "ORDER BY created_at, rowid").fetchall()
+        finally:
+            conn.close()
+        return [self._row(r) for r in rows]
+
+    def compact(self, now: int) -> None:
+        conn = self._conn()
+        try:
+            conn.execute("UPDATE ops SET state = 'expired', outcome = NULL, pre = NULL, "
+                         "request = NULL, token_digest = NULL "
+                         "WHERE state = 'done' AND created_at < ?", (now - _LEDGER_KEEP_S,))
+        finally:
+            conn.close()
+
+    def begin(self, op_id: str, digest: str, now: int, op: str, attempt_id: str | None,
+              pre: str | None, request: str, token_digest: str | None = None) -> None:
+        """Record the REQUEST (with the lease pre-image) before any effect."""
+        conn = self._conn()
+        try:
+            conn.execute(
+                "INSERT INTO ops (op_id, req_digest, state, outcome, created_at, op, attempt_id, "
+                "pre, request, token_digest) VALUES (?, ?, 'pending', NULL, ?, ?, ?, ?, ?, ?)",
+                (op_id, digest, now, op, attempt_id, pre, request, token_digest))
+        finally:
+            conn.close()
+
+    def refuse(self, op_id: str, digest: str, now: int, op: str, attempt_id: str | None,
+               code: str) -> None:
+        """A refusal is an outcome: durable before it is returned, so a replay can
+        never execute what was once refused."""
+        conn = self._conn()
+        try:
+            conn.execute(
+                "INSERT INTO ops (op_id, req_digest, state, outcome, created_at, op, attempt_id) "
+                "VALUES (?, ?, 'done', ?, ?, ?, ?)",
+                (op_id, digest, _dumps({"ok": False, "code": code}).decode("ascii"), now, op,
+                 attempt_id))
+        finally:
+            conn.close()
+
+    def finish(self, op_id: str, outcome: dict) -> None:
+        conn = self._conn()
+        try:
+            conn.execute("UPDATE ops SET state = 'done', outcome = ? "
+                         "WHERE op_id = ? AND state = 'pending'",
+                         (_dumps(outcome).decode("ascii"), op_id))
+        finally:
+            conn.close()
+
+    def mark_unknown(self, op_id: str) -> None:
+        """The outcome cannot be derived from durable state: hold the id forever."""
+        conn = self._conn()
+        try:
+            conn.execute("UPDATE ops SET state = 'unknown' WHERE op_id = ? AND state = 'pending'",
+                         (op_id,))
+        finally:
+            conn.close()
+
+
+class _Busy(Exception):
+    pass
+
+
+class LeaseAuthorityServer:
+    def __init__(self, config: AuthorityConfig, *, clock: Callable[[], float] = time.time,
+                 terminal_verifier: Callable[[LeaseRecord, str], bool] | None = None) -> None:
+        path = config.store_path
+        try:
+            st = os.lstat(path)
+            parent = os.lstat(os.path.dirname(path) or "/")
+        except OSError:
+            raise ValueError("store_absent") from None
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
+                or st.st_mode & 0o077 or parent.st_mode & 0o077
+                or not stat.S_ISDIR(parent.st_mode)):
+            raise ValueError("store_not_private")
+        self.authority_id = config.authority_id
+        self.controller_id = config.controller_id
+        self.owned = frozenset(config.routes)
+        self.db_identity = (st.st_dev, st.st_ino)
+        self._clock = clock
+        self._evidence: dict | None = None
+        self._injected_verifier = terminal_verifier
+        self._store = LeaseStore(path, clock=clock, terminal_verifier=self._verify_terminal,
+                                 pin_authority=True, bound_identity=self.db_identity)
+        self._ledger = _Ledger(path + ".ops.sqlite3")
+        self._lock_path = path + ".ops.lock"
+
+    # -- terminal verification ---------------------------------------------
+
+    def _verify_terminal(self, rec: LeaseRecord, ref: str) -> bool:
+        """The terminal reference must be the canonical digest of an evidence record
+        that names THIS attempt, job and binding. (The authority binds; it does not
+        re-derive the controller's journal. See the spec's trust boundary.)"""
+        if self._injected_verifier is not None:
+            return self._injected_verifier(rec, ref) is True
+        ev = self._evidence
+        if type(ev) is not dict:
+            return False
+        if (ev.get("attempt_id") != rec.attempt_id or ev.get("job_id") != rec.job_id
+                or ev.get("binding_id") != rec.binding_id):
+            return False
+        try:
+            digest = hashlib.sha256(json.dumps(ev, sort_keys=True,
+                                               separators=(",", ":")).encode()).hexdigest()
+        except (TypeError, ValueError):
+            return False
+        return hmac.compare_digest(digest, ref)
+
+    # -- envelope -----------------------------------------------------------
+
+    def _envelope(self, echo: str, **fields: Any) -> bytes:
+        body = {"v": PROTOCOL_VERSION, "authority_id": self.authority_id,
+                "db_identity": list(self.db_identity), "echo": echo,
+                "clock_is_wall": self._store.clock_is_wall}
+        body.update(fields)
+        return _dumps(body)
+
+    def _error(self, echo: str, code: str) -> bytes:
+        assert code in ERROR_CODES
+        return self._envelope(echo, ok=False, code=code)
+
+    # -- dispatch -----------------------------------------------------------
+
+    def handle(self, raw: bytes) -> bytes:
+        echo = hashlib.sha256(raw).hexdigest()
+        if len(raw) > MAX_REQUEST_BYTES:
+            return self._error(echo, "oversized")
+        try:
+            req = _strict_loads(raw)
+        except (ValueError, UnicodeError, RecursionError):
+            return self._error(echo, "bad_request")
+        if (type(req) is not dict or type(req.get("v")) is not int
+                or req["v"] != PROTOCOL_VERSION or type(req.get("op")) is not str):
+            return self._error(echo, "bad_request")
+        spec = _OPS.get(req["op"])
+        if spec is None:
+            return self._error(echo, "unknown_op")
+        if set(req) != _ENVELOPE_KEYS | ({"op_id"} if spec.mutating else set()):
+            return self._error(echo, "bad_request")
+        op_id = req.get("op_id")
+        ident = req["db_identity"]
+        if ((spec.mutating and (type(op_id) is not str or _OP_ID_RE.fullmatch(op_id) is None))
+                or type(req["authority_id"]) is not str or type(req["controller_id"]) is not str
+                or type(ident) is not list or len(ident) != 2
+                or not all(_is_int(v) for v in ident)):
+            return self._error(echo, "bad_request")
+        # Enrollment is enforced BEFORE any dispatch, so a misrouted request can
+        # never reach the ledger or the store.
+        if req["authority_id"] != self.authority_id:
+            return self._error(echo, "authority_mismatch")
+        if (ident[0], ident[1]) != self.db_identity:
+            return self._error(echo, "identity_mismatch")
+        if req["controller_id"] != self.controller_id:
+            return self._error(echo, "controller_mismatch")
+        try:
+            args = _validate_args(spec, req["args"])
+        except ValueError:
+            return self._error(echo, "bad_args")
+        try:
+            if not spec.mutating:
+                return self._envelope(echo, ok=True, replayed=False,
+                                      result=self._execute(req["op"], args))
+            return self._mutate(echo, req["op"], op_id, req["args"], args)
+        except ValueError:
+            return self._error(echo, "bad_args")
+        except _Busy:
+            return self._error(echo, "authority_busy")
+        except _LedgerMismatch:
+            return self._error(echo, "ledger_mismatch")
+        except (LeaseSchemaError, LeaseIdentityError, sqlite3.Error, OSError):
+            return self._error(echo, "store_unavailable")
+        except Exception:  # noqa: BLE001 - fixed codes only, never exception text
+            return self._error(echo, "internal")
+
+    def _route_ok(self, op: str, args: dict[str, Any]) -> bool:
+        """Only a pool, host and slot this authority owns, by exact tuple."""
+        if op == "reserve":
+            return (args["pool_id"], args["host_id"], args["slot_id"]) in self.owned
+        return True
+
+    # -- idempotent mutation with durable settlement -------------------------
+
+    def _read_token(self) -> str:
+        with self._store._tx(immediate=False) as conn:
+            self._store._read_meta(conn)
+            return f"{conn.execute('PRAGMA application_id').fetchone()[0]}:" \
+                   f"{conn.execute('PRAGMA user_version').fetchone()[0]}"
+
+    def _write_token(self, token: str) -> None:
+        app, ver = (int(part) for part in token.split(":"))
+        with self._store._tx(immediate=True) as conn:
+            self._store._read_meta(conn)
+            conn.execute(f"PRAGMA application_id = {app}")
+            conn.execute(f"PRAGMA user_version = {ver}")
+
+    def _bind_ledger(self) -> None:
+        """The ledger answers for exactly one database incarnation: the (dev, inode)
+        AND a random token stored in the database header. A replaced or restored
+        database never inherits an old success."""
+        dev, ino = self.db_identity
+        token = self._read_token()
+        meta = self._ledger.read_meta()
+        if meta is None:
+            if self._ledger.has_rows() or token != "0:0":
+                raise _LedgerMismatch()
+            planned = f"{secrets.randbits(31) | 1}:{secrets.randbits(31) | 1}"
+            self._ledger.write_meta(dev, ino, planned)   # ledger first: a crash resumes
+            self._write_token(planned)
+            return
+        if (meta[0], meta[1]) != (dev, ino):
+            raise _LedgerMismatch()
+        if token == "0:0":
+            if self._ledger.has_rows():
+                raise _LedgerMismatch()
+            self._write_token(meta[2])    # finish an interrupted enrollment
+        elif token != meta[2]:
+            raise _LedgerMismatch()
+
+    def _snapshot(self, attempt_id: str | None) -> dict | None:
+        return None if attempt_id is None else encode_lease(self._store.get_lease(attempt_id))
+
+    # -- recovery: a crash can leave a pending row beside a committed effect ------
+
+    _RESERVE_FIELDS = ("job_id", "provider", "pool_id", "host_id", "slot_id", "binding_id",
+                       "evidence_digest", "valid_until", "policy_revision", "stop_generation")
+
+    @staticmethod
+    def _already_started(lease: dict | None) -> dict:
+        """The receipt of a begin that committed STARTING but whose single-use launch
+        token was never delivered (or was already delivered once): it never grants."""
+        return {"ok": False, "launch_granted": False, "lease": lease,
+                "hold": {"cause": HoldCause.INVALID_STATE.value, "detail": "already_started"},
+                "already_started": True, "launch_token": None}
+
+    def _derive_outcome(self, row: _LedgerRow, now: int) -> dict | None:
+        """Re-derive the outcome of an interrupted operation from durable state, and
+        only when that is unambiguous: the lease row carries exactly the effect this
+        operation (its recorded request and pre-image) would have written. Anything
+        else returns None and the operation stays held as ``unknown``."""
+        if row.request is None or row.attempt_id is None:
+            return None
+        args = json.loads(row.request)
+        pre = None if row.pre is None else json.loads(row.pre)
+        post = self._snapshot(row.attempt_id)
+        if post is None:
+            return None
+        # Attribution: only a lease row stamped with THIS operation id was written by
+        # this operation. Matching fields alone are not evidence (an out-of-band write
+        # can produce an identical row), so an unstamped or differently stamped row is
+        # not attributed: the operation stays held as unknown.
+        if self._store.get_op_id(row.attempt_id) != row.op_id:
+            return None
+        if row.op == "reserve":
+            if (pre is not None or post["state"] != "reserved"
+                    or any(post[key] != args[key] for key in self._RESERVE_FIELDS)
+                    or not post["activation_challenge"].startswith(
+                        f"{args['producer_code']}:{args['producer_instance_id']}:")):
+                return None
+            if now >= post["valid_until"]:
+                # The RESERVED deadline is checked: an expired reservation is not a
+                # recovered success, whatever the lost reply said.
+                expired = self._store.expire_if_due(row.attempt_id, observed_at=now,
+                                                    op_id=row.op_id)
+                return {"ok": True, "result": {
+                    "ok": False, "created": True, "launch_granted": False,
+                    "lease": encode_lease(expired),
+                    "hold": {"cause": "expired", "detail": "deadline_reached"}}}
+            return {"ok": True, "result": {
+                "ok": True, "created": True, "launch_granted": False, "lease": post,
+                "hold": None}}
+        if row.op == "begin":
+            if (pre is None or pre["state"] != "reserved"
+                    or pre != args["expected_reservation"]
+                    or post["state"] != "starting" or not post["challenge_consumed"]
+                    or post["activation_challenge"] != args["activation_challenge"]
+                    or post["activation_valid_until"] != args["activation_valid_until"]):
+                return None
+            return {"ok": True, "result": self._already_started(post)}
+        if row.op == "release":
+            if (pre is None or pre["state"] not in ("reserved", "starting")
+                    or post["state"] != "released"
+                    or post["terminal_ref"] != args.get("terminal_ref")):
+                return None
+            return {"ok": True, "result": {"ok": True, "released": True, "lease": post,
+                                           "hold": None}}
+        if row.op == "expire_if_due":
+            if pre is None or pre["state"] != "reserved" or post["state"] != "expired":
+                return None
+            return {"ok": True, "result": {"lease": post}}
+        return None
+
+    def _settle_pending(self) -> None:
+        """Mutations are serialized, so a pending row's lease still shows exactly what
+        that operation did. Settle each one: a derivable outcome is recorded, anything
+        else is marked ``unknown``. A row is never deleted and never executed again."""
+        pending = self._ledger.pending()
+        if not pending:
+            return
+        now = int(self._clock())
+        for row in pending:
+            outcome = self._derive_outcome(row, now)
+            if outcome is None:
+                self._ledger.mark_unknown(row.op_id)
+            else:
+                self._ledger.finish(row.op_id, outcome)
+
+    def _replay_result(self, op: str, result: dict) -> dict:
+        """A recorded begin grant is history, and its token is single-use: the first
+        successful begin consumed it. A replay returns the original receipt with
+        ``launch_granted`` False and ``already_started``; it never re-grants.
+
+        A recorded reserve success is a claim about a DEADLINE, so it is revalidated
+        against the clock and the lease row on every replay (cached or recovered):
+        past ``valid_until`` the replay is a typed ``expired`` outcome, never success."""
+        if op == "begin" and result.get("launch_granted") is True:
+            return self._already_started(result["lease"])
+        if op == "reserve" and result.get("ok") is True and result.get("lease"):
+            lease = result["lease"]
+            current = self._snapshot(lease["attempt_id"])
+            now = int(self._clock())
+            if current is not None and current["state"] == "reserved" and now >= current["valid_until"]:
+                expired = self._store.expire_if_due(lease["attempt_id"], observed_at=now)
+                current = encode_lease(expired)
+            if current is None or current["state"] == "expired":
+                return {"ok": False, "created": result.get("created", False),
+                        "launch_granted": False, "lease": current,
+                        "hold": {"cause": "expired", "detail": "deadline_reached"}}
+            if current["state"] == "released":
+                return {"ok": False, "created": result.get("created", False),
+                        "launch_granted": False, "lease": current,
+                        "hold": {"cause": HoldCause.INVALID_STATE.value,
+                                 "detail": "already_released"}}
+            if current["state"] == "starting":
+                # The lease advanced past RESERVED: the cached success describes a row
+                # that no longer exists, whatever the deadline says.
+                started = self._already_started(current)
+                return dict(started, created=result.get("created", False))
+            if current["state"] != "reserved":
+                return {"ok": False, "created": result.get("created", False),
+                        "launch_granted": False, "lease": current,
+                        "hold": {"cause": HoldCause.INVALID_STATE.value,
+                                 "detail": f"state_{current['state']}"}}
+        return result
+
+    def _mutate(self, echo: str, op: str, op_id: str, raw_args: Any, args: dict) -> bytes:
+        request = _dumps(raw_args)
+        digest = hashlib.sha256(_dumps([op, raw_args])).hexdigest()
+        attempt_id = args.get("attempt_id")
+        with self._flock():
+            self._bind_ledger()
+            self._settle_pending()
+            self._ledger.compact(int(self._clock()))
+            row = self._ledger.get(op_id)
+            if row is not None:
+                if row.state == "expired":
+                    return self._error(echo, "op_expired")
+                if row.req_digest != digest:
+                    return self._error(echo, "op_conflict")
+                if row.state != "done" or row.outcome is None:
+                    return self._error(echo, "op_outcome_unknown")
+                recorded = json.loads(row.outcome)
+                if recorded["ok"]:
+                    return self._envelope(echo, ok=True, replayed=True,
+                                          result=self._replay_result(op, recorded["result"]))
+                return self._error(echo, recorded["code"])
+            if not self._route_ok(op, args):
+                self._ledger.refuse(op_id, digest, int(self._clock()), op, attempt_id,
+                                    "route_not_owned")
+                return self._error(echo, "route_not_owned")
+            pre = self._snapshot(attempt_id)
+            token = secrets.token_hex(16) if op == "begin" else None
+            self._ledger.begin(
+                op_id, digest, int(self._clock()), op, attempt_id,
+                None if pre is None else _dumps(pre).decode("ascii"), request.decode("ascii"),
+                None if token is None else hashlib.sha256(token.encode()).hexdigest())
+            try:
+                self._evidence = args.get("terminal_evidence")
+                result = self._execute(op, args, token, op_id)
+            except ValueError:
+                self._ledger.finish(op_id, {"ok": False, "code": "bad_args"})
+                return self._error(echo, "bad_args")
+            # The OUTCOME is recorded before it is returned; the token never is. Any
+            # other failure may follow a commit: the row stays pending and the next
+            # mutation settles it against the lease row (see _derive_outcome).
+            recorded_result = dict(result, launch_token=None) if op == "begin" else result
+            self._ledger.finish(op_id, {"ok": True, "result": recorded_result})
+            return self._envelope(echo, ok=True, replayed=False, result=result)
+
+    @contextmanager
+    def _flock(self) -> Iterator[None]:
+        fd = os.open(self._lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            deadline = time.monotonic() + _LOCK_WAIT_S
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise _Busy() from None
+                    time.sleep(0.01)
+            yield
+        finally:
+            os.close(fd)
+
+    def _activation_refusal(self, a: dict[str, Any], stored: LeaseRecord | None) -> str | None:
+        """Verify the sealed activation evidence against the challenge recorded at
+        reserve. Returns a fixed refusal reason, or None when it verifies. (The
+        attestation key lives with the producer, so the authority checks the binding
+        of the evidence to this attempt, reservation, challenge, producer instance and
+        deadlines, not the producer's own signature.)"""
+        if stored is None or stored.state is not LeaseState.RESERVED:
+            return None     # the store itself answers not_found / invalid_state
+        ev = a["activation_evidence"]
+        if set(ev) != _EVIDENCE_KEYS:
+            return "activation_evidence_unverified"
+        text = ("lease_id", "activation_challenge", "producer_code", "producer_instance_id",
+                "report_seal", "binding_id", "evidence_digest")
+        nums = ("lease_expires_at", "acquired_at", "observed_at", "valid_until")
+        if (not all(_is_str(ev[k]) for k in text)
+                or not all(type(ev[k]) in (int, float) and ev[k] == ev[k] and ev[k] >= 0
+                           and ev[k] != float("inf") for k in nums)):
+            return "activation_evidence_unverified"
+        fields = {k: v for k, v in ev.items() if k != "evidence_digest"}
+        if not hmac.compare_digest(hashlib.sha256(_dumps(fields)).hexdigest(),
+                                   ev["evidence_digest"]):
+            return "activation_evidence_unverified"
+        challenge = stored.activation_challenge or ""
+        parts = challenge.split(":")
+        now = self._clock()
+        if (ev["lease_id"] != stored.attempt_id
+                or ev["lease_expires_at"] != stored.valid_until
+                or not hmac.compare_digest(ev["activation_challenge"], challenge)
+                or not hmac.compare_digest(a["activation_challenge"], challenge)
+                or len(parts) != 3 or ev["producer_code"] != parts[0]
+                or ev["producer_instance_id"] != parts[1]
+                or _SHA256_RE.fullmatch(ev["report_seal"]) is None
+                or ev["binding_id"] != stored.binding_id):
+            return "activation_evidence_mismatch"
+        if (ev["acquired_at"] < stored.challenge_issued_at
+                or ev["observed_at"] < stored.challenge_issued_at
+                or ev["observed_at"] > ev["acquired_at"] or ev["acquired_at"] > now
+                or now - ev["acquired_at"] > _MAX_ACTIVATION_AGE_S
+                or ev["valid_until"] <= now or ev["valid_until"] > stored.valid_until
+                or a["activation_valid_until"] > ev["valid_until"]):
+            return "activation_evidence_stale"
+        return None
+
+    def _execute(self, op: str, a: dict[str, Any], token: str | None = None,
+                 op_id: str | None = None) -> dict[str, Any]:
+        s = self._store
+        if op == "reserve":
+            if (_INSTANCE_DIGEST_RE.fullmatch(a["producer_instance_id"]) is None
+                    or not a["producer_code"]):
+                raise ValueError("instance binding")
+            r = s.reserve(
+                a["attempt_id"], a["job_id"], provider=a["provider"], pool_id=a["pool_id"],
+                host_id=a["host_id"], slot_id=a["slot_id"], binding_id=a["binding_id"],
+                evidence_digest=a["evidence_digest"], valid_until=a["valid_until"],
+                policy_revision=a["policy_revision"], stop_generation=a["stop_generation"],
+                producer_code=a["producer_code"],
+                producer_instance_id=a["producer_instance_id"], op_id=op_id)
+            return {"ok": r.ok, "created": r.created, "launch_granted": r.launch_granted,
+                    "lease": encode_lease(r.lease), "hold": _encode_hold(r.hold)}
+        if op == "begin":
+            exp = a["expected_reservation"]
+            if exp.attempt_id != a["attempt_id"] or exp.state is not LeaseState.RESERVED:
+                raise ValueError("expected_reservation")
+            stored = s.get_lease(a["attempt_id"])
+            reason = self._activation_refusal(a, stored)
+            if reason is not None:
+                return {"ok": False, "launch_granted": False, "lease": encode_lease(stored),
+                        "hold": {"cause": HoldCause.EVIDENCE_MISMATCH.value, "detail": reason},
+                        "already_started": False, "launch_token": None}
+            r = s.begin(
+                a["attempt_id"], policy_revision=a["policy_revision"],
+                stop_generation=a["stop_generation"], evidence_digest=a["evidence_digest"],
+                expected_reservation=exp, activation_challenge=a["activation_challenge"],
+                activation_valid_until=a["activation_valid_until"], op_id=op_id)
+            # STARTING is committed by now. The fresh single-use token is handed out
+            # only with a grant, and only by this first successful begin.
+            return {"ok": r.ok, "launch_granted": r.launch_granted,
+                    "lease": encode_lease(r.lease), "hold": _encode_hold(r.hold),
+                    "already_started": False,
+                    "launch_token": token if r.launch_granted else None}
+        if op == "release":
+            r = s.release(a["attempt_id"], terminal_ref=a.get("terminal_ref"), op_id=op_id)
+            return {"ok": r.ok, "released": r.released,
+                    "lease": encode_lease(r.lease), "hold": _encode_hold(r.hold)}
+        if op == "expire_if_due":
+            return {"lease": encode_lease(s.expire_if_due(a["attempt_id"],
+                                                          observed_at=a["observed_at"],
+                                                          op_id=op_id))}
+        if op == "get_lease":
+            return {"lease": encode_lease(s.get_lease(a["attempt_id"]))}
+        if op == "get_metadata":
+            m = s.get_metadata()
+            return {"fence": {"schema_version": m.schema_version,
+                              "policy_revision": m.policy_revision,
+                              "stop_generation": m.stop_generation}}
+        if op == "identity":
+            s.get_metadata()
+            return {}
+        raise ValueError("op")  # unreachable: the allowlist was checked
+
+
+def verify_exclusive_routes(config: AuthorityConfig, table: "RoutingTable") -> None:
+    """Startup check: this authority is listed in the routing file, and none of its
+    configured pools or (host, slot) pairs is also served by another authority there.
+    Raises ``ValueError`` (the server then refuses to serve)."""
+    mine = table.routes_of(config.authority_id)
+    if mine is None:
+        raise ValueError("authority_not_in_routing")
+    pools = {pool for pool, _host, _slot in config.routes}
+    slots = {(host, slot) for _pool, host, slot in config.routes}
+    for other in table.authority_ids():
+        if other == config.authority_id:
+            continue
+        theirs = table.routes_of(other) or ()
+        if (pools & {pool for pool, _h, _s in theirs}
+                or slots & {(host, slot) for _p, host, slot in theirs}):
+            raise ValueError("routes_overlap")
+
+
+def serve_one(raw: bytes, config: AuthorityConfig, *, clock: Callable[[], float] = time.time,
+              terminal_verifier: Callable[[LeaseRecord, str], bool] | None = None) -> bytes:
+    """Handle one already-read request; returns the one response line (no newline)."""
+    try:
+        if config.routing_path is not None:
+            verify_exclusive_routes(config, RoutingTable.load(config.routing_path))
+        server = LeaseAuthorityServer(config, clock=clock, terminal_verifier=terminal_verifier)
+    except (ValueError, OSError):
+        return _dumps({"v": PROTOCOL_VERSION, "ok": False, "code": "authority_misconfigured"})
+    return server.handle(raw)
+
+
+def main(argv: list[str] | None = None, stdin=None, stdout=None, *,
+         deadline_s: int | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if len(args) != 3 or args[0] != "serve-one" or args[1] != "--config":
+        sys.stderr.write("usage: auth_lease_authority serve-one --config PATH\n")
+        return 2
+    stdin = sys.stdin.buffer if stdin is None else stdin
+    stdout = sys.stdout.buffer if stdout is None else stdout
+    os.umask(0o077)
+    if deadline_s is not None and hasattr(signal, "alarm"):
+        signal.alarm(deadline_s)   # only the real process arms it, never a test host
+    raw = stdin.readline(MAX_REQUEST_BYTES + 2)
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    try:
+        config = load_authority_config(args[2])
+    except ValueError:
+        out = _dumps({"v": PROTOCOL_VERSION, "ok": False, "code": "authority_misconfigured"})
+    else:
+        try:
+            out = serve_one(raw, config)
+        except (BrokenPipeError, OSError):
+            return 0
+    stdout.write(out + b"\n")
+    stdout.flush()
+    return 0
+
+
+# --------------------------------------------------------------------------
+# Transport
+# --------------------------------------------------------------------------
+
+class ProcessTransport:
+    """Run ``argv`` once per exchange: request on stdin, response on stdout.
+
+    Production argv is ``ssh -o BatchMode=yes <host> <forced-command>``; tests use
+    a local subprocess. The deadline covers the whole exchange; output is capped.
+    """
+
+    def __init__(self, argv: list[str], *, timeout_s: float = 15.0,
+                 cwd: str | None = None, env: dict[str, str] | None = None) -> None:
+        if not argv or any(type(a) is not str for a in argv):
+            raise ValueError("argv")
+        self._argv = list(argv)
+        self._timeout = float(timeout_s)
+        self._cwd = cwd
+        self._env = env
+
+    def _spawn(self) -> subprocess.Popen:
+        try:
+            return subprocess.Popen(self._argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, cwd=self._cwd, env=self._env,
+                                    close_fds=True)
+        except OSError:
+            raise TransportError("spawn_failed") from None
+
+    def exchange(self, request: bytes) -> bytes:
+        proc = self._spawn()
+
+        def feed() -> None:
+            try:
+                proc.stdin.write(request)
+                proc.stdin.close()
+            except OSError:
+                pass
+
+        threading.Thread(target=feed, daemon=True).start()
+        deadline = time.monotonic() + self._timeout
+        chunks: list[bytes] = []
+        total = 0
+        try:
+            fd = proc.stdout.fileno()
+            while True:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TransportError("timeout")
+                ready, _, _ = select.select([fd], [], [], left)
+                if not ready:
+                    raise TransportError("timeout")
+                chunk = os.read(fd, 65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_RESPONSE_BYTES:
+                    raise TransportError("oversized_response")
+                chunks.append(chunk)
+            try:
+                code = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                raise TransportError("timeout") from None
+            if code != 0:
+                raise TransportError("exit_nonzero")
+            return b"".join(chunks)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            proc.stdout.close()
+
+
+# --------------------------------------------------------------------------
+# Client
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RemoteBeginReceipt(BeginReceipt):
+    """A begin receipt from the authority. ``launch_token`` is the fresh single-use
+    token of the ONE grant; ``already_started`` marks a begin that committed STARTING
+    earlier (a replay after a lost reply, a crash): it never grants."""
+
+    already_started: bool = False
+    launch_token: str | None = field(default=None, repr=False, compare=False)
+
+
+def activation_wire(evidence: Any) -> dict[str, Any]:
+    """The sealed activation evidence as it crosses the wire: the producer's
+    attested observation reduced to the fields the authority can bind, plus their
+    canonical digest. ``evidence`` is a ``NativeAuthObservation`` or a mapping of the
+    same fields."""
+    def get(name: str) -> Any:
+        if isinstance(evidence, dict):
+            return evidence.get(name)
+        return getattr(evidence, name, None)
+
+    observation = get("observation")
+    if isinstance(evidence, dict) and observation is None:
+        observation = evidence
+    try:
+        fields = {
+            "lease_id": get("lease_id"), "lease_expires_at": get("lease_expires_at"),
+            "activation_challenge": get("activation_challenge"),
+            "producer_code": get("producer_code"),
+            "producer_instance_id": get("producer_instance_id"),
+            "report_seal": get("report_seal"), "acquired_at": get("acquired_at"),
+            "observed_at": observation.get("observed_at"),
+            "valid_until": observation.get("valid_until"),
+            "binding_id": observation.get("binding_id"),
+        }
+        digest = hashlib.sha256(_dumps(fields)).hexdigest()
+    except (AttributeError, TypeError, ValueError):
+        raise ValueError("the fleet authority requires sealed activation evidence") from None
+    if any(value is None for value in fields.values()):
+        raise ValueError("the fleet authority requires sealed activation evidence")
+    return dict(fields, evidence_digest=digest)
+
+
+def _hold_for(detail: str) -> Hold:
+    return Hold(AuthorityHoldCause.LEASE_AUTHORITY_UNAVAILABLE, detail)  # type: ignore[arg-type]
+
+
+def _same_fields(rec: LeaseRecord, **want: Any) -> bool:
+    return all(getattr(rec, key) == val for key, val in want.items())
+
+
+class RemoteLeaseStore:
+    """The lease-store interface admission and the runner use, served remotely.
+
+    The authority id, the database ``(dev, inode)`` and the controller id are all
+    ENROLLED: they are sent with every request and the authority refuses to
+    dispatch on a mismatch, so nothing is trusted on first use."""
+
+    accepts_terminal_evidence = True
+    accepts_activation_evidence = True
+
+    def __init__(self, transport: Any, authority_id: str, *,
+                 expected_identity: tuple[int, int], controller_id: str,
+                 max_attempts: int = 3,
+                 sleep: Callable[[float], None] = time.sleep,
+                 op_id_factory: Callable[[], str] | None = None) -> None:
+        if type(authority_id) is not str or _AUTHORITY_ID_RE.fullmatch(authority_id) is None:
+            raise ValueError("authority_id")
+        if type(controller_id) is not str or _AUTHORITY_ID_RE.fullmatch(controller_id) is None:
+            raise ValueError("controller_id")
+        if (type(expected_identity) not in (tuple, list) or len(expected_identity) != 2
+                or not all(_is_int(v) and v >= 0 for v in expected_identity)):
+            raise ValueError("expected_identity")
+        if not hasattr(transport, "exchange") or not 1 <= max_attempts <= 10:
+            raise ValueError("transport or max_attempts")
+        self._transport = transport
+        self._authority_id = authority_id
+        self._controller_id = controller_id
+        self._identity = (expected_identity[0], expected_identity[1])
+        self._max_attempts = max_attempts
+        self._sleep = sleep
+        self._new_op_id = op_id_factory or (lambda: secrets.token_hex(16))
+        self._clock_is_wall = False
+        # attempt -> (granted lease, token): what THIS client was granted. A replay
+        # never appears here, so it can never pass the local guard.
+        self._grants: dict[str, tuple[LeaseRecord, str]] = {}
+
+    # -- identity surface the callers read ---------------------------------
+
+    @property
+    def authority_id(self) -> str:
+        return self._authority_id
+
+    @property
+    def controller_id(self) -> str:
+        return self._controller_id
+
+    @property
+    def authority_path(self) -> PurePosixPath:
+        """An opaque, non-local name. It never matches an enrolled local path."""
+        return PurePosixPath("/lease-authority") / self._authority_id
+
+    @property
+    def bound_identity(self) -> tuple[int, int]:
+        """The enrolled authority database ``(dev, inode)``."""
+        return self._identity
+
+    @property
+    def clock_is_wall(self) -> bool:
+        return self._clock_is_wall
+
+    # -- transport core -----------------------------------------------------
+
+    def _request(self, op: str, args: dict[str, Any], op_id: str | None) -> tuple[bytes, str]:
+        req: dict[str, Any] = {
+            "v": PROTOCOL_VERSION, "op": op, "args": args,
+            "authority_id": self._authority_id, "db_identity": list(self._identity),
+            "controller_id": self._controller_id}
+        if op_id is not None:
+            req["op_id"] = op_id
+        try:
+            raw = _dumps(req)
+        except (TypeError, ValueError, RecursionError):
+            raise ValueError("request is not JSON-serializable") from None
+        if len(raw) > MAX_REQUEST_BYTES:
+            raise ValueError("request too large")
+        return raw, hashlib.sha256(raw).hexdigest()
+
+    def _call(self, op: str, args: dict[str, Any], decode: Callable[[Any], Any]) -> Any:
+        spec = _OPS[op]
+        # the SAME id on every retry of this call
+        raw, echo = self._request(op, args, self._new_op_id() if spec.mutating else None)
+        last = "transport"
+        for attempt in range(self._max_attempts):
+            if attempt:
+                self._sleep(min(2.0, 0.2 * attempt))
+            try:
+                reply = self._transport.exchange(raw + b"\n")
+            except TransportError as err:
+                last = err.kind
+                continue
+            except Exception:  # noqa: BLE001 - an unknown transport failure is ambiguous
+                last = "transport"
+                continue
+            try:
+                env = self._parse(reply, echo)
+                if not env["ok"]:
+                    code = env["code"]
+                    if code == "bad_args":
+                        raise ValueError("request refused by authority")
+                    if code == "authority_busy":
+                        last = code
+                        continue
+                    raise LeaseAuthorityUnavailable(code)
+                value = decode(env["result"])
+            except _Malformed:
+                last = "malformed_response"
+                continue
+            return value
+        raise LeaseAuthorityUnavailable(last)
+
+    def _parse(self, reply: bytes, echo: str) -> dict[str, Any]:
+        if type(reply) is not bytes or not reply or len(reply) > MAX_RESPONSE_BYTES:
+            raise _Malformed("size")
+        if reply.endswith(b"\n"):
+            reply = reply[:-1]
+        try:
+            env = _strict_loads(reply)
+        except (ValueError, UnicodeError, RecursionError):
+            raise _Malformed("json") from None
+        if type(env) is not dict or type(env.get("v")) is not int or env["v"] != PROTOCOL_VERSION:
+            raise _Malformed("envelope")
+        if env == {"v": PROTOCOL_VERSION, "ok": False, "code": "authority_misconfigured"}:
+            raise LeaseAuthorityUnavailable("authority_misconfigured")
+        ok = env.get("ok")
+        if ok is True:
+            want = {"v", "ok", "authority_id", "db_identity", "echo", "clock_is_wall",
+                    "replayed", "result"}
+        elif ok is False:
+            want = {"v", "ok", "authority_id", "db_identity", "echo", "clock_is_wall", "code"}
+        else:
+            raise _Malformed("ok")
+        if set(env) != want:
+            raise _Malformed("envelope keys")
+        if env["authority_id"] != self._authority_id:
+            raise LeaseAuthorityUnavailable("authority_mismatch")
+        ident = env["db_identity"]
+        if (type(ident) is not list or len(ident) != 2
+                or not all(_is_int(v) and v >= 0 for v in ident)):
+            raise _Malformed("db_identity")
+        if (ident[0], ident[1]) != self._identity:
+            raise LeaseAuthorityUnavailable("authority_identity_changed")
+        if env["echo"] != echo or type(env["clock_is_wall"]) is not bool:
+            raise _Malformed("echo")
+        if ok:
+            if type(env["replayed"]) is not bool or type(env["result"]) is not dict:
+                raise _Malformed("result")
+        elif type(env["code"]) is not str or env["code"] not in ERROR_CODES:
+            raise _Malformed("code")
+        self._clock_is_wall = env["clock_is_wall"]
+        return env
+
+    # -- decoders (each checks the receipt against the REQUEST it answers) ---
+
+    @staticmethod
+    def _bool(data: dict, key: str) -> bool:
+        if type(data.get(key)) is not bool:
+            raise _Malformed(key)
+        return data[key]
+
+    def _decode_receipt(self, data: dict, keys: set[str], attempt_id: str):
+        if set(data) != keys:
+            raise _Malformed("receipt keys")
+        ok = self._bool(data, "ok")
+        lease = _decode_optional_lease(data["lease"])
+        hold = _decode_hold(data["hold"])
+        if lease is not None and lease.attempt_id != attempt_id:
+            raise _Malformed("receipt names another attempt")
+        if ok != (hold is None):         # a success has no hold; a refusal always has one
+            raise _Malformed("receipt hold")
+        return ok, lease, hold
+
+    def _dec_reserve(self, data: dict, want: dict[str, Any]) -> ReserveReceipt:
+        ok, lease, hold = self._decode_receipt(
+            data, {"ok", "created", "launch_granted", "lease", "hold"}, want["attempt_id"])
+        if self._bool(data, "launch_granted"):
+            raise _Malformed("reserve grants launch")
+        created = self._bool(data, "created")
+        if ok:
+            if (lease is None or lease.state not in (LeaseState.RESERVED, LeaseState.STARTING)
+                    or not _same_fields(lease, **want)):
+                raise _Malformed("reserve lease does not match the request")
+        elif created and lease is None:
+            raise _Malformed("reserve created without a lease")
+        return ReserveReceipt(ok, created, False, lease, hold)
+
+    def _dec_begin(self, data: dict, want: dict[str, Any],
+                   reservation: LeaseRecord) -> RemoteBeginReceipt:
+        ok, lease, hold = self._decode_receipt(
+            data, {"ok", "launch_granted", "lease", "hold", "already_started", "launch_token"},
+            want["attempt_id"])
+        granted = self._bool(data, "launch_granted")
+        started = self._bool(data, "already_started")
+        token = data["launch_token"]
+        if granted != ok:
+            raise _Malformed("begin grant")
+        if granted:
+            if (started or type(token) is not str or _TOKEN_RE.fullmatch(token) is None
+                    or lease is None or lease.state is not LeaseState.STARTING
+                    or not lease.challenge_consumed
+                    or lease.activation_challenge != want["activation_challenge"]
+                    or lease.activation_valid_until != want["activation_valid_until"]
+                    or (lease.policy_revision, lease.stop_generation)
+                    != (want["policy_revision"], want["stop_generation"])
+                    or lease.evidence_digest != want["evidence_digest"]
+                    or not _same_fields(
+                        lease, job_id=reservation.job_id, provider=reservation.provider,
+                        pool_id=reservation.pool_id, host_id=reservation.host_id,
+                        slot_id=reservation.slot_id, binding_id=reservation.binding_id,
+                        valid_until=reservation.valid_until)):
+                raise _Malformed("begin grant does not match the request")
+        elif token is not None:
+            raise _Malformed("a refusal carries no launch token")
+        if started and (lease is None or lease.state is not LeaseState.STARTING):
+            raise _Malformed("already_started without a starting lease")
+        return RemoteBeginReceipt(ok, granted, lease, hold, started, token)
+
+    def _dec_release(self, data: dict, attempt_id: str,
+                     terminal_ref: str | None) -> ReleaseReceipt:
+        ok, lease, hold = self._decode_receipt(
+            data, {"ok", "released", "lease", "hold"}, attempt_id)
+        released = self._bool(data, "released")
+        if released and not ok:
+            raise _Malformed("release flags")
+        if ok and (lease is None or lease.state is not LeaseState.RELEASED
+                   or lease.terminal_ref != terminal_ref):
+            raise _Malformed("release does not match the request")
+        return ReleaseReceipt(ok, released, lease, hold)
+
+    @staticmethod
+    def _dec_lease(data: dict, attempt_id: str) -> LeaseRecord | None:
+        if set(data) != {"lease"}:
+            raise _Malformed("lease result")
+        lease = _decode_optional_lease(data["lease"])
+        if lease is not None and lease.attempt_id != attempt_id:
+            raise _Malformed("lease names another attempt")
+        return lease
+
+    # -- the store interface -----------------------------------------------
+
+    def reserve(self, attempt_id: str, job_id: str, *, provider: str, pool_id: str,
+                host_id: str, slot_id: str, binding_id: str, evidence_digest: str,
+                valid_until: int, policy_revision: int, stop_generation: int,
+                producer_code: str | None = None,
+                producer_instance_id: str | None = None) -> ReserveReceipt:
+        if producer_code is None or producer_instance_id is None:
+            raise ValueError("the fleet authority requires an instance-bound reservation")
+        want = dict(
+            attempt_id=attempt_id, job_id=job_id, provider=provider, pool_id=pool_id,
+            host_id=host_id, slot_id=slot_id, binding_id=binding_id,
+            evidence_digest=evidence_digest, valid_until=valid_until,
+            policy_revision=policy_revision, stop_generation=stop_generation)
+        args = dict(want, producer_code=producer_code, producer_instance_id=producer_instance_id)
+        try:
+            return self._call("reserve", args, lambda data: self._dec_reserve(data, want))
+        except LeaseAuthorityUnavailable as down:
+            return ReserveReceipt(False, False, False, None, _hold_for(down.detail))
+
+    def begin(self, attempt_id: str, *, policy_revision: int, stop_generation: int,
+              evidence_digest: str, expected_reservation: LeaseRecord | None = None,
+              activation_challenge: str | None = None,
+              activation_valid_until: int | None = None,
+              activation_evidence: Any = None) -> RemoteBeginReceipt:
+        if (type(expected_reservation) is not LeaseRecord or activation_challenge is None
+                or activation_valid_until is None or activation_evidence is None):
+            raise ValueError("the fleet authority requires the exact reservation, the "
+                             "activation challenge, its deadline and the sealed evidence")
+        want = dict(attempt_id=attempt_id, policy_revision=policy_revision,
+                    stop_generation=stop_generation, evidence_digest=evidence_digest,
+                    activation_challenge=activation_challenge,
+                    activation_valid_until=activation_valid_until)
+        args = dict(want, expected_reservation=encode_lease(expected_reservation),
+                    activation_evidence=activation_wire(activation_evidence))
+        try:
+            receipt = self._call("begin", args,
+                                 lambda data: self._dec_begin(data, want, expected_reservation))
+        except LeaseAuthorityUnavailable as down:
+            # An ambiguous begin may have committed STARTING; the slot stays held
+            # until reconciliation. It is never reported as granted.
+            return RemoteBeginReceipt(False, False, None, _hold_for(down.detail))
+        if receipt.launch_granted:
+            self._grants.pop(attempt_id, None)
+            self._grants[attempt_id] = (receipt.lease, receipt.launch_token)
+            while len(self._grants) > _MAX_GRANTS_KEPT:
+                self._grants.pop(next(iter(self._grants)))
+        return receipt
+
+    def release(self, attempt_id: str, *, terminal_ref: str | None = None,
+                terminal_evidence: dict | None = None) -> ReleaseReceipt:
+        args: dict[str, Any] = {"attempt_id": attempt_id}
+        if terminal_ref is not None:
+            args["terminal_ref"] = terminal_ref
+        if terminal_evidence is not None:
+            args["terminal_evidence"] = terminal_evidence
+        try:
+            return self._call("release", args,
+                              lambda data: self._dec_release(data, attempt_id, terminal_ref))
+        except LeaseAuthorityUnavailable as down:
+            return ReleaseReceipt(False, False, None, _hold_for(down.detail))
+
+    def get_lease(self, attempt_id: str) -> LeaseRecord | None:
+        """Raises ``LeaseAuthorityUnavailable``: an outage is never 'no such lease'."""
+        return self._call("get_lease", {"attempt_id": attempt_id},
+                          lambda data: self._dec_lease(data, attempt_id))
+
+    def expire_if_due(self, attempt_id: str, *, observed_at: int) -> LeaseRecord | None:
+        return self._call("expire_if_due",
+                          {"attempt_id": attempt_id, "observed_at": observed_at},
+                          lambda data: self._dec_lease(data, attempt_id))
+
+    def get_metadata(self) -> FenceState:
+        def dec(data: dict) -> FenceState:
+            fence = data.get("fence") if set(data) == {"fence"} else None
+            if (type(fence) is not dict
+                    or set(fence) != {"schema_version", "policy_revision", "stop_generation"}
+                    or not all(_is_int(v) for v in fence.values())):
+                raise _Malformed("fence")
+            return FenceState(fence["schema_version"], fence["policy_revision"],
+                              fence["stop_generation"])
+        return self._call("get_metadata", {}, dec)
+
+    def verify_authority(self) -> tuple[int, int]:
+        """Round-trip once; the authority has verified the enrolled identity."""
+        self._call("identity", {}, lambda data: data if data == {} else _raise_malformed())
+        return self._identity
+
+    @contextmanager
+    def guard_start(self, accepted: LeaseRecord):
+        """The client's local guard: it checks THIS client's own grant and nothing
+        remote. The authority committed STARTING (bound to the attempt, a single-use
+        launch token and the deadline) before ``begin`` returned, and a STARTING lease
+        is never revoked by a later fence or stop change, so there is nothing for a
+        long-lived remote hold to protect; the caller's job state is its own fence.
+        A lease this client was not granted (a replay, another process) is refused."""
+        if type(accepted) is not LeaseRecord or accepted.state is not LeaseState.STARTING:
+            raise StartRefused("starting_lease_required")
+        grant = self._grants.get(accepted.attempt_id)
+        if grant is None or grant[0] != accepted:
+            raise StartRefused("launch_not_granted")
+        yield
+
+
+def _raise_malformed() -> Any:
+    raise _Malformed("result")
+
+
+# --------------------------------------------------------------------------
+# Routing
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class AuthorityEndpoint:
+    authority_id: str
+    host: str
+    forced_command: str
+    db_identity: tuple[int, int]
+
+    def ssh_argv(self) -> list[str]:
+        return ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+                self.host, self.forced_command]
+
+
+_ROUTING_KEYS = frozenset({"schema_version", "controller_id", "authorities", "routes"})
+_AUTHORITY_KEYS = frozenset({"authority_id", "host", "forced_command", "db_identity"})
+_ROUTE_KEYS = frozenset({"pool_id", "host_id", "slot_id", "authority_id"})
+
+
+class RoutingTable:
+    """(pool, host slot) -> the ONE authority that arbitrates it, by exact tuple."""
+
+    def __init__(self, authorities: dict[str, AuthorityEndpoint],
+                 routes: list[tuple[str, str, str, str]], controller_id: str) -> None:
+        if type(controller_id) is not str or _AUTHORITY_ID_RE.fullmatch(controller_id) is None:
+            raise ValueError("routing_controller_id")
+        by_pool: dict[str, str] = {}
+        by_slot: dict[tuple[str, str], str] = {}
+        by_tuple: dict[tuple[str, str, str], str] = {}
+        for pool, host, slot, authority in routes:
+            if authority not in authorities:
+                raise ValueError("route_unknown_authority")
+            if (pool, host, slot) in by_tuple:
+                raise ValueError("route_duplicate")
+            by_tuple[(pool, host, slot)] = authority
+            if by_pool.setdefault(pool, authority) != authority:
+                raise ValueError("pool_has_two_authorities")
+            if by_slot.setdefault((host, slot), authority) != authority:
+                raise ValueError("slot_has_two_authorities")
+        self._authorities = dict(authorities)
+        self._by_tuple = by_tuple
+        self.controller_id = controller_id
+
+    def authority_ids(self) -> list[str]:
+        return sorted(self._authorities)
+
+    def routes_of(self, authority_id: str) -> tuple[tuple[str, str, str], ...] | None:
+        """The exact tuples one authority serves; None when it is not listed."""
+        if authority_id not in self._authorities:
+            return None
+        return tuple(sorted(key for key, owner in self._by_tuple.items()
+                            if owner == authority_id))
+
+    @classmethod
+    def load(cls, path: str) -> "RoutingTable":
+        data = _load_trusted_json(path, MAX_ROUTING_BYTES, "routing")
+        return cls.from_mapping(data)
+
+    @classmethod
+    def from_mapping(cls, data: Any) -> "RoutingTable":
+        if (type(data) is not dict or set(data) != _ROUTING_KEYS or data["schema_version"] != 1
+                or type(data["authorities"]) is not list or type(data["routes"]) is not list
+                or len(data["authorities"]) > 256 or len(data["routes"]) > 4096):
+            raise ValueError("routing_schema")
+        authorities: dict[str, AuthorityEndpoint] = {}
+        for item in data["authorities"]:
+            if type(item) is not dict or set(item) != _AUTHORITY_KEYS:
+                raise ValueError("routing_authority_schema")
+            aid, host, command = item["authority_id"], item["host"], item["forced_command"]
+            ident = item["db_identity"]
+            if (type(aid) is not str or _AUTHORITY_ID_RE.fullmatch(aid) is None
+                    or type(host) is not str or _HOST_RE.fullmatch(host) is None
+                    or type(command) is not str or _COMMAND_RE.fullmatch(command) is None
+                    or type(ident) is not list or len(ident) != 2
+                    or not all(_is_int(v) and v >= 0 for v in ident)
+                    or aid in authorities):
+                raise ValueError("routing_authority_invalid")
+            authorities[aid] = AuthorityEndpoint(aid, host, command, (ident[0], ident[1]))
+        routes = []
+        for item in data["routes"]:
+            if type(item) is not dict or set(item) != _ROUTE_KEYS or not all(
+                    _is_str(item[key]) and item[key] for key in _ROUTE_KEYS):
+                raise ValueError("routing_route_invalid")
+            routes.append((item["pool_id"], item["host_id"], item["slot_id"],
+                           item["authority_id"]))
+        return cls(authorities, routes, data["controller_id"])
+
+    def resolve(self, pool_id: str, host_id: str, slot_id: str) -> AuthorityEndpoint:
+        """Exact route membership only: a tuple nobody listed is unknown even when
+        its pool and its slot each belong to the same authority."""
+        authority = self._by_tuple.get((pool_id, host_id, slot_id))
+        if authority is None:
+            raise RouteError("route_unknown")
+        return self._authorities[authority]
+
+    def authority_config(self, authority_id: str, store_path: str,
+                         routing_path: str) -> dict[str, Any]:
+        """The server-side config an operator installs for one authority, generated
+        from this table so the client and the server agree on ownership."""
+        if authority_id not in self._authorities:
+            raise ValueError("route_unknown_authority")
+        return {"schema_version": 1, "authority_id": authority_id,
+                "controller_id": self.controller_id, "store_path": store_path,
+                "routing_path": routing_path,
+                "routes": [{"pool_id": p, "host_id": h, "slot_id": s}
+                           for (p, h, s), a in sorted(self._by_tuple.items())
+                           if a == authority_id]}
+
+    def remote_store(self, pool_id: str, host_id: str, slot_id: str, *,
+                     timeout_s: float = 15.0,
+                     transport_factory: Callable[[AuthorityEndpoint], Any] | None = None,
+                     **store_kwargs: Any) -> RemoteLeaseStore:
+        endpoint = self.resolve(pool_id, host_id, slot_id)
+        transport = (transport_factory(endpoint) if transport_factory is not None
+                     else ProcessTransport(endpoint.ssh_argv(), timeout_s=timeout_s))
+        return RemoteLeaseStore(transport, endpoint.authority_id,
+                                expected_identity=endpoint.db_identity,
+                                controller_id=self.controller_id, **store_kwargs)
+
+
+if __name__ == "__main__":
+    sys.exit(main(deadline_s=_SERVER_DEADLINE_S))

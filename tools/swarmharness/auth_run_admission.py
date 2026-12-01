@@ -198,7 +198,7 @@ class AdmissionController:
 
     def guard_start(self, result: AdmissionResult):
         """Guard the one-byte local barrier of the same accepted attempt."""
-        if type(result.reservation) is not BeginReceipt or not result.launch_granted:
+        if not isinstance(result.reservation, BeginReceipt) or not result.launch_granted:
             raise ValueError("committed start permission required")
         return self._store.guard_start(result.reservation.lease)
 
@@ -269,6 +269,10 @@ class AdmissionController:
             obs["valid_until"],
             obs["observed_at"] + _MAX_EVIDENCE_AGE_S + 1,
         )
+        # A remote authority verifies the sealed evidence itself; a local store
+        # already had it checked above and takes no extra argument.
+        extra = ({"activation_evidence": activation_evidence}
+                 if getattr(self._store, "accepts_activation_evidence", False) else {})
         receipt = self._store.begin(
             attempt_id, policy_revision=plan["policy_revision"],
             stop_generation=plan["stop_generation"], evidence_digest=plan["evidence_digest"],
@@ -279,6 +283,7 @@ class AdmissionController:
             ),
             activation_challenge=stored.activation_challenge,
             activation_valid_until=int(effective_activation_deadline),
+            **extra,
         )
         return AdmissionResult(decision, receipt)
 

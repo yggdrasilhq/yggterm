@@ -50,7 +50,13 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "class ManagedRunnerHold(Exception):\n    pass\n"
         "class QualifiedProducerRegistration:\n    pass\n"
     ),
+    "auth_lease_authority.py": (
+        "from . import composer_managed_entry as entry\n"
+        "from .auth_run_lease import LeaseStore\n"
+        "class RemoteLeaseStore:\n    pass\n"
+    ),
     "composer_managed_entry.py": (
+        "from . import auth_lease_authority as ala\n"
         "from . import composer_review as cr\n"
         "from .auth_run_lease import LeaseStore\n"
         "from .composer_managed_runner import ManagedComposerRunner, QualifiedProducerRegistration\n"
@@ -173,7 +179,7 @@ class ManagedComposerInstallTests(unittest.TestCase):
     def test_closed_module_set_matches_transitive_closure(self) -> None:
         closure = smc.compute_transitive_closure()
         self.assertEqual(closure, smc.CLOSED_MODULE_SET)
-        self.assertEqual(len(closure), 22)
+        self.assertEqual(len(closure), 23)
         self.assertEqual(set(FAKE_MODULE_SOURCES.keys()), closure)
 
     def test_ast_closure_derivation_and_import_forms(self) -> None:
@@ -226,7 +232,7 @@ class ManagedComposerInstallTests(unittest.TestCase):
         )
 
         self.assertEqual(result.generation_id, "gen-001")
-        self.assertEqual(result.module_count, 22)
+        self.assertEqual(result.module_count, 23)
         pkg_dir = result.generation_dir / "tools" / "swarmharness"
         self.assertFalse((pkg_dir / "unlisted_extra.py").exists())
         self.assertFalse((pkg_dir / "subdir").exists())

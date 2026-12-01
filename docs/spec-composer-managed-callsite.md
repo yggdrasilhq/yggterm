@@ -86,7 +86,7 @@ path or input-derived name): `managed-tick-refused:` + `config-invalid` |
 
 The enrollment file follows the trusted file rule. Allowed keys only:
 `schema_version` (`1`), `enabled` (`true`), `route_harness`, `producer_code`,
-`qualified_producers`, `lease_authority_path`, `dispatch_root`, `authorizer_policy`.
+`qualified_producers`, `lease_authority_path` or `lease_authority_remote` (exactly one; see `docs/spec-fleet-lease-authority.md`), `dispatch_root`, `authorizer_policy`.
 
 - `qualified_producers`: the explicit trusted qualification decision,
   `{route_harness: producer_code}`. Absent, or not naming the enrolled pair,
