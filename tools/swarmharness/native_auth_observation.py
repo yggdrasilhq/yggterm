@@ -234,6 +234,17 @@ def _read_private_log_lines(path: Path) -> list[str]:
     return b"".join(chunks).decode("utf-8").splitlines()
 
 
+def _clean_executable_identity(value: object) -> dict[str, Any] | None:
+    """A strict ``{path, dev, inode}`` copy, or None for anything malformed."""
+    if (not isinstance(value, Mapping) or set(value) != {"path", "dev", "inode"}
+            or not _is_nonempty_str(value["path"]) or not os.path.isabs(value["path"])):
+        return None
+    for key in ("dev", "inode"):
+        if type(value[key]) is not int or value[key] < 0:
+            return None
+    return {"path": value["path"], "dev": value["dev"], "inode": value["inode"]}
+
+
 class TrustedAcquisitionLog:
     """Append-only acquisition log owned by a trusted native producer."""
 
@@ -265,6 +276,13 @@ class TrustedAcquisitionLog:
     def log_id(self) -> str:
         return self._log_id
 
+    def now(self) -> float | int:
+        """One sample of the log's own trusted clock (the producer's time base)."""
+        sample = self._clock()
+        if not _is_nonneg_num(sample):
+            raise ValueError("trusted clock sample must be a non-negative number")
+        return sample
+
     def append(
         self,
         *,
@@ -275,11 +293,14 @@ class TrustedAcquisitionLog:
         observed_at: float | int | None = None,
         binding_id: str | None = None,
         account_fingerprint: str | None = None,
+        executable: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Record an acquisition. The optional observed_at, binding_id and
         account_fingerprint seal the producer's original observation identity
         in the same record as the payload digest; an activation report is
-        accepted only when its claims match this sealed record."""
+        accepted only when its claims match this sealed record. ``executable``
+        seals the identity ``{path, dev, inode}`` of the native CLI the
+        acquisition ran; a launch must run that same file."""
         if not _is_nonempty_str(nonce):
             raise ValueError("nonce must be a non-empty string")
         if observed_at is not None and not _is_pos_num(observed_at):
@@ -288,6 +309,11 @@ class TrustedAcquisitionLog:
             raise ValueError("binding_id must be a non-empty string")
         if account_fingerprint is not None and not _is_nonempty_str(account_fingerprint):
             raise ValueError("account_fingerprint must be a non-empty string")
+        sealed_exe: dict[str, Any] | None = None
+        if executable is not None:
+            sealed_exe = _clean_executable_identity(executable)
+            if sealed_exe is None:
+                raise ValueError("executable must be a {path, dev, inode} identity")
         acq_id = acquisition_id if acquisition_id is not None else str(uuid.uuid4())
         if not _is_nonempty_str(acq_id):
             raise ValueError("acquisition_id must be a non-empty string")
@@ -309,6 +335,8 @@ class TrustedAcquisitionLog:
             rec["binding_id"] = binding_id
         if account_fingerprint is not None:
             rec["account_fingerprint"] = account_fingerprint
+        if sealed_exe is not None:
+            rec["executable"] = sealed_exe
         if self._path is not None:
             _ensure_private_dir(self._path.parent)
             existed = os.path.lexists(self._path)
@@ -346,6 +374,23 @@ class TrustedAcquisitionLog:
         self._records[acq_id] = rec
         return dict(rec)
 
+    def lookup_by_nonce(self, nonce: str) -> dict[str, Any] | None:
+        """The one record sealed under ``nonce`` (the activation challenge); None
+        when there is none or when more than one record claims it."""
+        if not _is_nonempty_str(nonce):
+            return None
+        if self._path is not None and os.path.lexists(self._path):
+            records = []
+            for line in _read_private_log_lines(self._path):
+                if not line.strip():
+                    continue
+                rec = json.loads(line)
+                if isinstance(rec, dict) and rec.get("nonce") == nonce:
+                    records.append(rec)
+        else:
+            records = [r for r in self._records.values() if r.get("nonce") == nonce]
+        return dict(records[0]) if len(records) == 1 else None
+
     def lookup(self, acquisition_id: str) -> dict[str, Any] | None:
         if not _is_nonempty_str(acquisition_id):
             return None
@@ -361,6 +406,21 @@ class TrustedAcquisitionLog:
         return dict(rec) if rec is not None else None
 
 
+def resolve_executable_identity(path: object) -> dict[str, Any] | None:
+    """``{path, dev, inode}`` of the executable regular file an absolute ``path``
+    reaches after realpath resolution; None for anything else."""
+    if not isinstance(path, str) or not path or not os.path.isabs(path):
+        return None
+    try:
+        real = os.path.realpath(path)
+        st = os.stat(real)
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or not os.access(real, os.X_OK):
+        return None
+    return {"path": real, "dev": st.st_dev, "inode": st.st_ino}
+
+
 class TrustedProducer:
     """Trusted producer wrapper pairing an acquisition function with its append-only log."""
 
@@ -368,6 +428,7 @@ class TrustedProducer:
         self,
         acquire_fn: Callable[..., Mapping[str, Any]],
         acquisition_log: TrustedAcquisitionLog,
+        executable: str | None = None,
     ) -> None:
         if not callable(acquire_fn):
             raise ValueError("acquire_fn must be callable")
@@ -375,7 +436,12 @@ class TrustedProducer:
             raise ValueError("acquisition_log must be a TrustedAcquisitionLog")
         self._acquire_fn = acquire_fn
         self.acquisition_log = acquisition_log
+        self._executable = executable
         self.instance_id = register_instance(self)
+
+    def executable_identity(self) -> dict[str, Any] | None:
+        """The native executable this producer observes with (None when unnamed)."""
+        return resolve_executable_identity(self._executable)
 
     def acquire(
         self,
@@ -990,6 +1056,24 @@ def observe_native_auth(
             return _finish(_hold(b))
         clean_envelope = _canonical_json_clone(raw_envelope)
     except Exception:
+        return _finish(_hold(b))
+    # The native CLI calls took real time: an acquisition stamped during them is
+    # later than the sample taken before them. The observer ALWAYS takes its own
+    # trusted clock sample (the producer log's time base) AFTER acquisition and
+    # judges future-dating, freshness and lease expiry against it; the clock may
+    # never run backwards past the pre-acquisition sample (a trusted sample behind
+    # it is floored at it, never used to loosen a bound). No trusted clock, an
+    # unreadable one or a malformed sample holds.
+    if not isinstance(producer_log, TrustedAcquisitionLog):
+        return _finish(_hold(b))
+    try:
+        sampled = producer_log.now()
+    except Exception:
+        return _finish(_hold(b))
+    if not _is_nonneg_num(sampled):
+        return _finish(_hold(b))
+    now = max(now, sampled)
+    if not _lease_valid(lease_snap, b, now, purpose):
         return _finish(_hold(b))
     identity, prov, payload = clean_envelope["identity"], clean_envelope["provenance"], clean_envelope["payload"]
     if not isinstance(identity, dict) or not isinstance(prov, dict) or not isinstance(payload, dict):

@@ -287,8 +287,10 @@ def load_config(config_path) -> dict:
 # Verify-before-load (items 1, 2, 4)
 # --------------------------------------------------------------------------
 
-def _compute_package_digest(layout, modules) -> str:
-    payload = {"schema_version": 1, "layout": layout, "modules": modules}
+def _compute_package_digest(layout, modules, tick_sha256) -> str:
+    # the digest the external pin covers binds this bootstrap's own source hash
+    payload = {"schema_version": 1, "layout": layout, "modules": modules,
+               "tick_sha256": tick_sha256}
     return _sha256_hex(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
 
 
@@ -360,7 +362,21 @@ def _verify_generation(generation_dir: str, expected_digest: str) -> dict:
             meta = layout[relpath]
             if meta["sha256"] != _sha256_hex(canonical) or meta["size"] != len(canonical):
                 raise Refusal(DIAG_PIN_MISMATCH)
-        recomputed = _compute_package_digest(layout, modules)
+        provenance = manifest.get("provenance")
+        tick_pin = provenance.get("tick_sha256") if type(provenance) is dict else None
+        if not _is_sha256(tick_pin):
+            # a manifest that does not pin this bootstrap inside its digest
+            raise Refusal(DIAG_GENERATION_UNVERIFIED)
+        own_file = globals().get("__file__")
+        if type(own_file) is str and own_file.startswith("/"):
+            own_dir = os.open(os.path.dirname(own_file), os.O_RDONLY | os.O_DIRECTORY | _O_FLAGS)
+            try:
+                own = _read_regular_at(own_dir, os.path.basename(own_file), _MAX_MODULE_BYTES)
+            finally:
+                os.close(own_dir)
+            if _sha256_hex(own) != tick_pin:
+                raise Refusal(DIAG_PIN_MISMATCH)
+        recomputed = _compute_package_digest(layout, modules, tick_pin)
         if manifest.get("package_digest") != recomputed or recomputed != expected_digest:
             raise Refusal(DIAG_PIN_MISMATCH)
 
@@ -490,6 +506,20 @@ def run_managed_tick(config: dict) -> int:
     return int(cr.main(managed_review=dispatch))
 
 
+def _bounded_exit_code(escaped) -> int:
+    """A propagated exit code constrained to 1..255. A callback that escaped the
+    tick never completed it, so 0 (and any non-integer, bool or out-of-range
+    value) cannot read as success: it maps to the internal-error code."""
+    if isinstance(escaped, SystemExit):
+        code = escaped.code
+        if type(code) is int and 1 <= code <= 255:
+            return code
+        return EXIT_INTERNAL
+    if isinstance(escaped, KeyboardInterrupt):
+        return 130
+    return EXIT_INTERNAL
+
+
 def main(argv=None) -> int:
     sys.dont_write_bytecode = True
     if not sys.flags.isolated:
@@ -505,6 +535,7 @@ def main(argv=None) -> int:
             config_path = args[1]
         else:
             return _emit_refusal(DIAG_CONFIG_INVALID)
+    exit_code = None
     try:
         config = load_config(config_path if config_path is not None else default_config_path())
         return run_managed_tick(config)
@@ -512,6 +543,14 @@ def main(argv=None) -> int:
         return _emit_refusal(refusal.diagnostic, refusal.code)
     except Exception:  # noqa: BLE001 - never leak exception text or paths
         return _emit_refusal(DIAG_INTERNAL, EXIT_INTERNAL)
+    except BaseException as escaped:  # noqa: BLE001 - SystemExit and friends
+        # A native decoder or readback callback may raise SystemExit (or another
+        # BaseException) carrying private payload. Only a bounded integer code is
+        # taken from it, here; the exception object is dropped, and the fixed
+        # refusal is emitted OUTSIDE the handler so no exception context or
+        # payload can reach stderr through a traceback chain.
+        exit_code = _bounded_exit_code(escaped)
+    return _emit_refusal(DIAG_INTERNAL, exit_code)
 
 
 if __name__ == "__main__":

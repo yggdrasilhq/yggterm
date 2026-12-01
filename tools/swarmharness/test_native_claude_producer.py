@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import os
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -88,6 +89,7 @@ MEASURED_USAGE_TEXT = (
 )
 
 NOW = int(datetime.fromisoformat("2026-11-30T03:45:00+00:00").timestamp())
+EXE = sys.executable
 CONFIG_DIR = "/var/tmp/example-claude-cfg"
 ORG_ID = "org-example-001"
 EMAIL = "worker1@example.test"
@@ -222,6 +224,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
             acquisition_log=log,
             clock=lambda: now,
             expected_fingerprints=expected_fps,
+            executable=EXE,
         )
         verifier = _make_verifier({b["account_id"]: EXPECTED_FP})
         register_provenance_verifier(verifier)
@@ -250,9 +253,9 @@ class NativeClaudeProducerTests(unittest.TestCase):
 
         def runner(argv, env):
             calls.append((list(argv), dict(env)))
-            if argv == ["claude", "auth", "status"]:
+            if argv == [EXE, "auth", "status"]:
                 return 0, _status_bytes()
-            if argv == ["claude", "-p", "/usage", "--output-format", "json"]:
+            if argv == [EXE, "-p", "/usage", "--output-format", "json"]:
                 return 0, _usage_bytes()
             raise AssertionError(f"unexpected argv: {argv}")
 
@@ -260,9 +263,9 @@ class NativeClaudeProducerTests(unittest.TestCase):
         self.assertEqual(
             [c[0] for c in calls],
             [
-                ["claude", "auth", "status"],
-                ["claude", "-p", "/usage", "--output-format", "json"],
-                ["claude", "auth", "status"],
+                [EXE, "auth", "status"],
+                [EXE, "-p", "/usage", "--output-format", "json"],
+                [EXE, "auth", "status"],
             ],
         )
         for _, env in calls:
@@ -303,7 +306,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
 
                 def runner(argv, env, _field=field, _alt=alt):
                     nonlocal status_count
-                    if argv == ["claude", "auth", "status"]:
+                    if argv == [EXE, "auth", "status"]:
                         status_count += 1
                         if status_count == 1:
                             return 0, _status_bytes()
@@ -455,6 +458,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
             config_dir=CONFIG_DIR,
             acquisition_log=log,
             clock=lambda: NOW,
+            executable=EXE,
         )
         # First acquisition under chal-1.
         env1 = producer.acquire(b, activation={"lease_id": "lease-claude-1", "expires_at": NOW + 600, "challenge": "chal-1"})
@@ -572,6 +576,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
             config_dir=CONFIG_DIR,
             acquisition_log=log1,
             clock=lambda: NOW,
+            executable=EXE,
         )
         with self.assertRaises(ClaudeProducerHold):
             p1.acquire(binding)
@@ -583,6 +588,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
             config_dir=CONFIG_DIR,
             acquisition_log=log2,
             clock=lambda: NOW,
+            executable=EXE,
         )
         with self.assertRaises(ClaudeProducerHold):
             p2.acquire(binding)
@@ -598,6 +604,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
             config_dir=CONFIG_DIR,
             acquisition_log=log3,
             clock=lambda: NOW,
+            executable=EXE,
         )
         with self.assertRaises(ClaudeProducerHold):
             p3.acquire(binding)
@@ -620,6 +627,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
             config_dir=CONFIG_DIR,
             acquisition_log=log,
             clock=lambda: NOW,
+            executable=EXE,
         )
         ver = _make_verifier({binding["account_id"]: EXPECTED_FP})
         register_provenance_verifier(ver)
@@ -648,6 +656,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
             config_dir=CONFIG_DIR,
             acquisition_log=log2,
             clock=lambda: next(clocks),
+            executable=EXE,
         )
         env2 = producer2.acquire(binding)
         self.assertEqual((env2["payload"]["ok"], env2["payload"]["auth"]), (False, "unavailable"))
@@ -777,6 +786,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
             config_dir=CONFIG_DIR,
             acquisition_log=log1,
             clock=lambda: NOW,
+            executable=EXE,
         )
         with self.assertRaises(ClaudeProducerHold):
             p1.acquire(binding)
@@ -792,6 +802,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
             config_dir=CONFIG_DIR,
             acquisition_log=log2,
             clock=lambda: NOW,
+            executable=EXE,
         )
         env2 = p2.acquire(binding)
         self.assertEqual((env2["payload"]["ok"], env2["payload"]["auth"]), (False, "unknown"))
@@ -823,6 +834,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
                 config_dir=CONFIG_DIR,
                 acquisition_log=log,
                 clock=lambda: NOW,
+                executable=EXE,
             )
             with self.assertRaises(SystemExit) as se_ctx:
                 p.acquire(binding)
@@ -836,6 +848,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
                 config_dir=CONFIG_DIR,
                 acquisition_log=TrustedAcquisitionLog(clock=lambda: NOW),
                 clock=lambda: NOW,
+                executable=EXE,
             )
             with self.assertRaises(SystemExit) as se42:
                 p_42.acquire(binding)
@@ -846,6 +859,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
                 config_dir=CONFIG_DIR,
                 acquisition_log=TrustedAcquisitionLog(clock=lambda: NOW),
                 clock=lambda: NOW,
+                executable=EXE,
             )
             with self.assertRaises(SystemExit) as se300:
                 p_300.acquire(binding)
@@ -857,6 +871,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
                 config_dir=CONFIG_DIR,
                 acquisition_log=TrustedAcquisitionLog(clock=lambda: NOW),
                 clock=lambda: NOW,
+                executable=EXE,
             )
             with self.assertRaises(KeyboardInterrupt) as ki_ctx:
                 p_ki.acquire(binding)
@@ -869,6 +884,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
                 config_dir=CONFIG_DIR,
                 acquisition_log=TrustedAcquisitionLog(clock=lambda: NOW),
                 clock=lambda: NOW,
+                executable=EXE,
             )
             with self.assertRaises(ClaudeProducerHold) as rt_ctx:
                 p_rt.acquire(binding)
@@ -901,7 +917,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
 
             # 1. Switch-and-restore simulation: mutate file during /usage with same byte length.
             def runner_mutate(argv, env):
-                if argv == ["claude", "auth", "status"]:
+                if argv == [EXE, "auth", "status"]:
                     return 0, _status_for_dir(str(cfg_path))
                 cred_file.write_text('{"token":"acct-2"}', encoding="utf-8")
                 cred_file.write_text('{"token":"acct-1"}', encoding="utf-8")
@@ -912,6 +928,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
                 config_dir=str(cfg_path),
                 acquisition_log=TrustedAcquisitionLog(clock=lambda: NOW),
                 clock=lambda: NOW,
+                executable=EXE,
             )
             with self.assertRaisesRegex(ClaudeProducerHold, "credential_changed_during_bracket"):
                 p_mut.acquire(binding)
@@ -920,7 +937,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
             cred_file.unlink()
 
             def runner_add(argv, env):
-                if argv == ["claude", "auth", "status"]:
+                if argv == [EXE, "auth", "status"]:
                     return 0, _status_for_dir(str(cfg_path))
                 cred_file.write_text('{"token":"added"}', encoding="utf-8")
                 return 0, _usage_bytes()
@@ -930,13 +947,14 @@ class NativeClaudeProducerTests(unittest.TestCase):
                 config_dir=str(cfg_path),
                 acquisition_log=TrustedAcquisitionLog(clock=lambda: NOW),
                 clock=lambda: NOW,
+                executable=EXE,
             )
             with self.assertRaisesRegex(ClaudeProducerHold, "credential_changed_during_bracket"):
                 p_add.acquire(binding)
 
             # 3. Removed credential file during /usage holds.
             def runner_remove(argv, env):
-                if argv == ["claude", "auth", "status"]:
+                if argv == [EXE, "auth", "status"]:
                     return 0, _status_for_dir(str(cfg_path))
                 cred_file.unlink()
                 return 0, _usage_bytes()
@@ -946,6 +964,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
                 config_dir=str(cfg_path),
                 acquisition_log=TrustedAcquisitionLog(clock=lambda: NOW),
                 clock=lambda: NOW,
+                executable=EXE,
             )
             with self.assertRaisesRegex(ClaudeProducerHold, "credential_changed_during_bracket"):
                 p_rem.acquire(binding)
@@ -959,6 +978,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
                 config_dir=str(cfg_path),
                 acquisition_log=TrustedAcquisitionLog(clock=lambda: NOW),
                 clock=lambda: NOW,
+                executable=EXE,
             )
             with self.assertRaises(ClaudeProducerHold):
                 p_sym.acquire(binding)
@@ -975,12 +995,13 @@ class NativeClaudeProducerTests(unittest.TestCase):
                 config_dir=str(cfg_path),
                 acquisition_log=TrustedAcquisitionLog(clock=lambda: NOW),
                 clock=lambda: NOW,
+                executable=EXE,
             )
             env_out = p_ok.acquire(binding)
             self.assertTrue(env_out["payload"]["ok"])
 
             def runner_unrelated(argv, env):
-                if argv == ["claude", "auth", "status"]:
+                if argv == [EXE, "auth", "status"]:
                     return 0, _status_for_dir(str(cfg_path))
                 (cfg_path / "debug.log").write_text("unrelated\n", encoding="utf-8")
                 return 0, _usage_bytes()
@@ -990,6 +1011,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
                 config_dir=str(cfg_path),
                 acquisition_log=TrustedAcquisitionLog(clock=lambda: NOW),
                 clock=lambda: NOW,
+                executable=EXE,
             )
             with self.assertRaisesRegex(ClaudeProducerHold, "credential_changed_during_bracket"):
                 p_unrelated.acquire(binding)
@@ -999,7 +1021,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
             cred_file.unlink()
 
             def runner_add_then_remove(argv, env):
-                if argv == ["claude", "auth", "status"]:
+                if argv == [EXE, "auth", "status"]:
                     return 0, _status_for_dir(str(cfg_path))
                 cred_file.write_text('{"token":"transient"}', encoding="utf-8")
                 cred_file.unlink()
@@ -1010,6 +1032,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
                 config_dir=str(cfg_path),
                 acquisition_log=TrustedAcquisitionLog(clock=lambda: NOW),
                 clock=lambda: NOW,
+                executable=EXE,
             )
             with self.assertRaisesRegex(ClaudeProducerHold, "credential_changed_during_bracket"):
                 p_atr.acquire(binding)
@@ -1022,6 +1045,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
                 config_dir=str(file_cfg),
                 acquisition_log=TrustedAcquisitionLog(clock=lambda: NOW),
                 clock=lambda: NOW,
+                executable=EXE,
             )
             with self.assertRaisesRegex(ClaudeProducerHold, "credential_config_dir_not_dir"):
                 p_file_cfg.acquire(binding)
@@ -1033,6 +1057,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
                 config_dir=str(sym_cfg),
                 acquisition_log=TrustedAcquisitionLog(clock=lambda: NOW),
                 clock=lambda: NOW,
+                executable=EXE,
             )
             with self.assertRaisesRegex(ClaudeProducerHold, "credential_symlink_not_allowed"):
                 p_sym_cfg.acquire(binding)
@@ -1049,6 +1074,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
         producer = NativeClaudeProducer(
             runner=lambda argv, env: (0, _status_bytes()) if argv[1] == "auth" else (0, _usage_bytes()),
             config_dir=CONFIG_DIR, acquisition_log=log, clock=lambda: NOW,
+            executable=EXE,
         )
         self.assertTrue(registered_instance_is(producer.instance_id, producer))
         verifier = register_provenance_verifier(_make_verifier({b["account_id"]: EXPECTED_FP}))
@@ -1078,6 +1104,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
         other = NativeClaudeProducer(
             runner=lambda argv, env: (0, _status_bytes()) if argv[1] == "auth" else (0, _usage_bytes()),
             config_dir=CONFIG_DIR, acquisition_log=log, clock=lambda: NOW,
+            executable=EXE,
         )
         self.assertNotEqual(QualifiedProducerRegistration(CLAUDE_PRODUCER_CODE, other, verifier).instance_id,
                             reg.instance_id)

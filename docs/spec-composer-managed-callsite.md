@@ -107,12 +107,15 @@ The enrollment file follows the trusted file rule. Allowed keys only:
   on every transaction, so a database replaced after the pathname checks raises
   `LeaseIdentityError` (Linux only; an unobservable descriptor refuses).
 - `dispatch_root`: absolute path of the private (`0700`-class, uid-owned, no
-  symlink component) directory under `$HOME` holding the dispatcher's
-  per-operation evidence (journal, sealed capture and `terminal-evidence.json`).
-  It is the root the receipt authority re-derives every terminal receipt from.
+  symlink component) directory under `$HOME` that the dispatcher is built on
+  (its `evidence_root`). The dispatcher writes per-operation evidence (journal,
+  sealed capture and `terminal-evidence.json`) under `<dispatch_root>/ops/<op>`,
+  and the receipt authority re-derives every terminal receipt from that same
+  layout. The runner refuses (`pre_effect_refused` / `dispatch_root_mismatch`)
+  a dispatcher whose root is not exactly `<dispatch_root>/ops`.
   Missing: `managed_not_enrolled` / `enrollment_missing_dispatch_root`.
-- `authorizer_policy`: `mode: "strict"`, `require_plan_binding: true`, optional
-  `allowed_executables` (absolute paths, 1-16). The dispatch authorizer is
+- `authorizer_policy`: `mode: "strict"`, `require_plan_binding: true`, REQUIRED
+  `allowed_executables` (absolute paths, 1-16; argv[0] must resolve by realpath, device and inode to one). The dispatch authorizer is
   CONSTRUCTED from this policy; a caller-supplied authorizer is refused.
 - Production mode takes no injected callbacks: extra callsite keys (`prepare`,
   `native_decoder`, `authorize`, ...) hold `managed_not_enrolled`.
@@ -123,7 +126,10 @@ The enrollment file follows the trusted file rule. Allowed keys only:
   requires a `NativeClaudeProducer`); an unbindable registration holds
   `activation_route_unqualified` / `producer_registration_unbound`. The
   `ManagedReceiptAuthority` is built from the enrolled `dispatch_root` and a
-  `LeaseStore` pinned to the enrolled `(dev, inode)`. The tick passes it to
+  `LeaseStore` pinned to the enrolled `(dev, inode)`; the same authority is
+  pinned INTO the runner, which asks it (`verify_for_release`) to re-derive the
+  terminal record and compare the native session and attestation BEFORE the
+  lease is released. The tick passes it to
   `composer_review.main(managed_review=runner, receipt_authority=...)` NEXT TO
   the runner, never through it. `build_managed_runner` returns only the runner
   (or the typed hold) for callers that do not dispatch.

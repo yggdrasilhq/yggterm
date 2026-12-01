@@ -415,8 +415,8 @@ class ManagedComposerInstallTests(unittest.TestCase):
         # Mid-stage mutation must abort BEFORE promotion with no final directory.
         orig_smoke = smc.run_import_smoke
 
-        def _mutate_during_smoke(stage_root: Path) -> None:
-            orig_smoke(stage_root)
+        def _mutate_during_smoke(stage_root: Path, *args) -> None:
+            orig_smoke(stage_root, *args)
             legacy_script.write_text("# mutated mid-stage\n", encoding="utf-8")
 
         with mock.patch.object(smc, "run_import_smoke", side_effect=_mutate_during_smoke):

@@ -25,6 +25,7 @@ from .native_auth_observation import (
     TrustedProducer,
     observe_native_auth,
     register_provenance_verifier,
+    resolve_executable_identity,
     seal_report,
 )
 from .composer_managed_runner import (
@@ -89,6 +90,7 @@ def _stack_producer(b, *, activation=None, acquisition_log=None):
                 nonce=activation["challenge"], payload=payload,
                 observed_at=prov["observed_at"], binding_id=b["binding_id"],
                 account_fingerprint=prov["account_fingerprint"],
+                executable=resolve_executable_identity(sys.executable),
             )["acquisition_id"]
     return {"identity": dict(b), "provenance": prov, "payload": payload}
 
@@ -115,7 +117,7 @@ def _stack_verifier(env, contract, b, *, activation=None, acquisition_log=None):
 
 
 _STACK_LOG = TrustedAcquisitionLog(clock=lambda: _STACK_STATE["obs_now"])
-_STACK_PRODUCER = TrustedProducer(_stack_producer, _STACK_LOG)
+_STACK_PRODUCER = TrustedProducer(_stack_producer, _STACK_LOG, executable=sys.executable)
 _STACK_VERIFIER = register_provenance_verifier(_stack_verifier)
 _STACK_REGISTRATION = QualifiedProducerRegistration("codex_ro", _STACK_PRODUCER, _STACK_VERIFIER)
 
@@ -176,7 +178,7 @@ class _LazyReceiptAuthority(cr.ManagedReceiptAuthority):
     def verify(self, term, **current):
         owner = self._owner
         return cr.ManagedReceiptAuthority(
-            dispatch_root=owner.last_dispatch_root, lease_store=owner.last_lease).verify(term, **current)
+            dispatch_root=owner.last_dispatch_root.parent, lease_store=owner.last_lease).verify(term, **current)
 
 
 class ComposerManagedRunnerTests(TestCase):
@@ -1251,7 +1253,7 @@ class ComposerManagedRunnerTests(TestCase):
                 sub_log = (TrustedAcquisitionLog(clock=lambda: _STACK_STATE["obs_now"])
                            if label == "log" else _STACK_LOG)
                 sub_producer = (_STACK_PRODUCER if label == "verifier"
-                                else TrustedProducer(_stack_producer, sub_log))
+                                else TrustedProducer(_stack_producer, sub_log, executable=sys.executable))
                 sub_verifier = (register_provenance_verifier(
                     lambda *a, **k: _stack_verifier(*a, **k))
                     if label == "verifier" else _STACK_VERIFIER)
@@ -1479,7 +1481,9 @@ class RunnerInstanceBindingAllHarnessTests(tnao.HarnessCaseMixin, TestCase):
             admission_packet=packet, lease_release=lambda attempt_id, **kw: None,
             attempt_id="attempt-r", operation_id=str(uuid.uuid4()), expected_revision=1,
             token="token", generation=0, command=[sys.executable, "-I", "-c", "pass"],
-            environment={}, cwd="/", stdin_path="/dev/null",
+            environment=(reg.producer.credential_context()
+                         if callable(getattr(reg.producer, "credential_context", None)) else {}),
+            cwd="/", stdin_path="/dev/null",
             expected_identity=ExpectedNativeIdentity(
                 account_id=binding["account_id"], host_id=binding["host_id"],
                 provider=binding["provider"], binding_id=binding["binding_id"]),

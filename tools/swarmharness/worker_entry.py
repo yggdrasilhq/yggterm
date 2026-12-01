@@ -195,6 +195,15 @@ def _json_object(pairs):
     return value
 
 
+def _gate_environment():
+    """Fixed allowlisted environment for the memory gate process (with -I)."""
+    home = os.environ.get('HOME')
+    environment = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+    if home and os.path.isabs(home):
+        environment['HOME'] = home
+    return environment
+
+
 def _gate(gate, stage, environment, timeout, cap):
     if (type(gate) is not Gate or not re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', gate.harness)
             or not re.fullmatch(r'_global|-[A-Za-z0-9_.-]+', gate.namespace)
@@ -216,7 +225,11 @@ def _gate(gate, stage, environment, timeout, cap):
         # Descriptor pinning preserves the exact script across atomic rename.
         command = [sys.executable, '-I', '/proc/self/fd/' + str(descriptor), 'sync',
                    '--harness', gate.harness, '--ns=' + gate.namespace, '--json']
-        rc, output, errors = _collect(command, descriptor, environment, timeout, cap)
+        # The gate never inherits the native command's environment: loader
+        # variables there could run code before any check. A fixed minimal
+        # environment is built here; `environment` is deliberately unused.
+        rc, output, errors = _collect(command, descriptor, _gate_environment(),
+                                      timeout, cap)
         _write(stage / 'gate.stdout', output)
         _write(stage / 'gate.stderr', errors)
         if rc != 0:

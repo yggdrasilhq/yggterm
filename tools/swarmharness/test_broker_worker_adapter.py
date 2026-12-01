@@ -708,7 +708,7 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(receipt['dispatch_operation_id'], self.options['operation_id'])
         self.assertEqual(receipt['child_exit_sha256'], jobs.digest(rows[-1]))
         self.assertEqual(receipt['exit_code'], 0)
-        outcome = self.dispatcher.recover(self.options['operation_id'])
+        outcome = self.dispatcher.recover(self.options['operation_id'], store=self.store)
         self.assertEqual(outcome.exit, 0)
         self.assertEqual(outcome.result_status, 'ok')
         self.assertNotIn('controller_lost_exit_unobserved', outcome.reasons)
@@ -1659,10 +1659,36 @@ class DispatchTests(unittest.TestCase):
                 raise OSError('injected journal parent sync failure')
             return orig_syncdir(path)
 
+        # Hardening round A (item 1): the parent is synced before every grant, so
+        # a failing parent sync now refuses BEFORE any launch is granted.
         with mock.patch.object(adapter.storage, '_syncdir', side_effect=fail_parent_sync):
             with self.assertRaises(adapter.Hold) as held:
                 self.dispatcher.dispatch(self.store, **options)
-        self.assertEqual(held.exception.code, 'dispatch_unresolved')
+        self.assertEqual(held.exception.code, 'evidence_root_unsynced')
+
+    def test_journal_parent_sync_failure_at_the_release_barrier_prevents_terminal_release(self):
+        options = self.prepare()
+        orig_syncdir = adapter.storage._syncdir
+        orig_reap = adapter._reap_child
+        op_parent = self.dispatcher._op_dir(options['operation_id']).parent
+        reaped = {'done': False}
+
+        def reap_then_arm(proc):
+            try:
+                return orig_reap(proc)
+            finally:
+                reaped['done'] = True
+
+        def fail_parent_sync(path):
+            if reaped['done'] and str(path) == str(op_parent):
+                raise OSError('injected journal parent sync failure')
+            return orig_syncdir(path)
+
+        with mock.patch.object(adapter, '_reap_child', side_effect=reap_then_arm), \
+                mock.patch.object(adapter.storage, '_syncdir', side_effect=fail_parent_sync):
+            with self.assertRaises(adapter.Hold) as held:
+                self.dispatcher.dispatch(self.store, **options)
+        self.assertIn(held.exception.code, ('dispatch_unresolved', 'exit_receipt_unrecorded'))
 
     def _fail_child_exited_append(self):
         orig_append = adapter.Journal.append

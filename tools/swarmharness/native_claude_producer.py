@@ -22,6 +22,7 @@ try:
         _is_pos_num,
         _parse_utc_rfc3339_epoch,
         register_instance,
+        resolve_executable_identity,
     )
 except ImportError:  # pragma: no cover - direct module import fallback
     from native_auth_observation import (
@@ -30,6 +31,7 @@ except ImportError:  # pragma: no cover - direct module import fallback
         _is_pos_num,
         _parse_utc_rfc3339_epoch,
         register_instance,
+        resolve_executable_identity,
     )
 
 CLAUDE_PRODUCER_CODE = "claude_native"
@@ -41,8 +43,10 @@ CLAUDE_CREDENTIAL_FILENAMES: frozenset[str] = frozenset({
     "credentials.json",
 })
 
-_AUTH_STATUS_ARGV = ("claude", "auth", "status")
-_USAGE_ARGV = ("claude", "-p", "/usage", "--output-format", "json")
+# argv[1:] of the three bracket calls; argv[0] is always the DECLARED absolute
+# executable, never ``claude`` resolved through PATH.
+_AUTH_STATUS_ARGS = ("auth", "status")
+_USAGE_ARGS = ("-p", "/usage", "--output-format", "json")
 _MAX_RESET_HORIZON_S = 8 * 86400
 
 _MONTHS: dict[str, int] = {
@@ -319,6 +323,7 @@ class NativeClaudeProducer:
         clock: Callable[[], float | int] = time.time,
         expected_fingerprints: Mapping[str, str] | None = None,
         base_env: Mapping[str, str] | None = None,
+        executable: str | None = None,
     ) -> None:
         if not callable(runner):
             raise ValueError("runner must be callable")
@@ -337,6 +342,32 @@ class NativeClaudeProducer:
             dict(expected_fingerprints) if expected_fingerprints is not None else None
         )
         self._base_env = dict(base_env) if base_env is not None else {}
+        if executable is not None and not (_is_nonempty_str(executable) and os.path.isabs(executable)):
+            raise ValueError("executable must be an absolute path")
+        self._executable = executable
+
+    def executable_identity(self) -> dict[str, Any] | None:
+        """The declared native CLI this producer observes with, as ``{path, dev,
+        inode}`` after realpath resolution; ``None`` when none is declared or it
+        cannot be resolved. Every bracket call runs this file, and a launch must
+        run the same file (device and inode) to use the observed credentials."""
+        return resolve_executable_identity(self._executable)
+
+    def _require_same_executable(self, sealed: Mapping[str, Any]) -> None:
+        """The declared file must still be the one the bracket started with."""
+        if self.executable_identity() != dict(sealed):
+            raise ClaudeProducerHold("executable_changed_during_bracket")
+
+    def _argv(self, args: tuple[str, ...]) -> list[str]:
+        assert self._executable is not None
+        return [self._executable, *args]
+
+    def credential_context(self) -> dict[str, str]:
+        """The credential-bearing environment this producer observes with: its
+        pinned config directory and every CLAUDE_*/ANTHROPIC_* key it passes. A
+        launch must carry exactly this context to use the observed credentials."""
+        return {k: v for k, v in self._build_env().items()
+                if k.startswith(("CLAUDE_", "ANTHROPIC_"))}
 
     def _build_env(self) -> dict[str, str]:
         env = dict(self._base_env)
@@ -383,6 +414,7 @@ class NativeClaudeProducer:
         activation: Mapping[str, Any] | None,
         log: TrustedAcquisitionLog,
         login_expires_at: int | None = None,
+        executable: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         prov: dict[str, Any] = {
             "producer_code": CLAUDE_PRODUCER_CODE,
@@ -407,6 +439,7 @@ class NativeClaudeProducer:
                 observed_at=observed_at,
                 binding_id=binding["binding_id"],
                 account_fingerprint=account_fp,
+                executable=executable,
             )
             prov["lease_id"] = activation["lease_id"]
             prov["lease_expires_at"] = activation["expires_at"]
@@ -433,9 +466,14 @@ class NativeClaudeProducer:
         if not isinstance(log, TrustedAcquisitionLog):
             raise ValueError("acquisition_log must be a TrustedAcquisitionLog")
 
+        if self._executable is None:
+            raise ClaudeProducerHold("executable_undeclared")
+        exe_id = self.executable_identity()
+        if exe_id is None:
+            raise ClaudeProducerHold("executable_unresolved")
         env = self._build_env()
         pre_cred_snap = _snapshot_credential_metadata(self._config_dir)
-        pre_rc, pre_out = self._call_runner(list(_AUTH_STATUS_ARGV), env, stage="pre_status")
+        pre_rc, pre_out = self._call_runner(self._argv(_AUTH_STATUS_ARGS), env, stage="pre_status")
         pre_now = self._clock()
         if not _is_pos_num(pre_now):
             raise ClaudeProducerHold("invalid clock sample")
@@ -447,6 +485,7 @@ class NativeClaudeProducer:
                 post_cred_snap = _snapshot_credential_metadata(self._config_dir)
                 if post_cred_snap != pre_cred_snap:
                     raise ClaudeProducerHold("credential_changed_during_bracket")
+                self._require_same_executable(exe_id)
                 account_fp = claude_account_fingerprint(pre_id["orgId"], pre_id["email"])
                 payload = {
                     "ok": False,
@@ -463,19 +502,21 @@ class NativeClaudeProducer:
                     activation=activation,
                     log=log,
                     login_expires_at=pre_id["login_expires_at"],
+                    executable=exe_id,
                 )
             raise ClaudeProducerHold(f"pre-status hold: {pre_state}")
 
-        usage_rc, usage_out = self._call_runner(list(_USAGE_ARGV), env, stage="usage")
+        usage_rc, usage_out = self._call_runner(self._argv(_USAGE_ARGS), env, stage="usage")
         acquired_at = self._clock()
         if not _is_pos_num(acquired_at):
             raise ClaudeProducerHold("invalid clock sample after usage")
         observed_at = acquired_at
 
-        post_rc, post_out = self._call_runner(list(_AUTH_STATUS_ARGV), env, stage="post_status")
+        post_rc, post_out = self._call_runner(self._argv(_AUTH_STATUS_ARGS), env, stage="post_status")
         post_cred_snap = _snapshot_credential_metadata(self._config_dir)
         if post_cred_snap != pre_cred_snap:
             raise ClaudeProducerHold("credential_changed_during_bracket")
+        self._require_same_executable(exe_id)
         post_now = self._clock()
         if not _is_pos_num(post_now):
             raise ClaudeProducerHold("invalid clock sample after post-status")
@@ -507,6 +548,7 @@ class NativeClaudeProducer:
                 activation=activation,
                 log=log,
                 login_expires_at=pre_id["login_expires_at"],
+                executable=exe_id,
             )
 
         windows = _parse_usage_response(usage_rc, usage_out, acquired_at)
@@ -526,6 +568,7 @@ class NativeClaudeProducer:
                 activation=activation,
                 log=log,
                 login_expires_at=pre_id["login_expires_at"],
+                executable=exe_id,
             )
 
         payload = {
@@ -544,4 +587,5 @@ class NativeClaudeProducer:
             activation=activation,
             log=log,
             login_expires_at=pre_id["login_expires_at"],
+            executable=exe_id,
         )

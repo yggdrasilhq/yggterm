@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import threading
 import time
@@ -28,6 +29,7 @@ try:
         producer_instance_digest,
         register_provenance_verifier,
         registered_instance_is,
+        resolve_executable_identity,
         require_activation_evidence,
         seal_report,
     )
@@ -44,6 +46,7 @@ except ImportError:  # pragma: no cover - direct local import fallback
         producer_instance_digest,
         register_provenance_verifier,
         registered_instance_is,
+        resolve_executable_identity,
         require_activation_evidence,
         seal_report,
     )
@@ -130,6 +133,7 @@ def _codex_envelope(binding, *, activation=None, acquisition_log=None, **prov_ov
             observed_at=OBSERVED_AT,
             binding_id=binding["binding_id"],
             account_fingerprint=prov["account_fingerprint"],
+            executable=resolve_executable_identity(sys.executable),
         )["acquisition_id"]
     return {
         "identity": dict(binding),
@@ -172,6 +176,7 @@ def _ag_envelope(binding, *, activation=None, acquisition_log=None, **prov_overr
             observed_at=OBSERVED_AT,
             binding_id=binding["binding_id"],
             account_fingerprint=prov["account_fingerprint"],
+            executable=resolve_executable_identity(sys.executable),
         )["acquisition_id"]
     return {"identity": dict(binding), "provenance": prov, "payload": payload}
 
@@ -229,7 +234,7 @@ class HarnessCaseMixin:
         claude_fp = claude_account_fingerprint("org-ex-1", "worker1@example.test")
 
         def runner(argv, env):
-            if argv[:3] == ["claude", "auth", "status"]:
+            if argv[1:3] == ["auth", "status"]:
                 return 0, json.dumps({
                     "loggedIn": True, "authMethod": "claude.ai", "apiProvider": "firstParty",
                     "loginExpiresAt": "2026-12-10T08:57:22.678Z", "email": "worker1@example.test",
@@ -263,7 +268,7 @@ class HarnessCaseMixin:
 
         def make_producer(log):
             return NativeClaudeProducer(runner=runner, config_dir=cfg, acquisition_log=log,
-                                        clock=lambda: NOW)
+                                        clock=lambda: NOW, executable=sys.executable)
 
         return binding, "claude_native", "claude-default", None, make_producer, make_verifier
 
@@ -275,9 +280,9 @@ class HarnessCaseMixin:
 
         return [
             ("codex", _codex_binding(), "codex_ro", "codex-default", None,
-             lambda log: TrustedProducer(_codex_envelope, log), plain_verifier),
+             lambda log: TrustedProducer(_codex_envelope, log, executable=sys.executable), plain_verifier),
             ("antigravity", _ag_binding(), "ag_native", "ag-four-group", AG_BUCKETS,
-             lambda log: TrustedProducer(_ag_envelope, log), plain_verifier),
+             lambda log: TrustedProducer(_ag_envelope, log, executable=sys.executable), plain_verifier),
             ("claude", *self._claude_case()),
         ]
 
@@ -346,10 +351,17 @@ class NativeAuthObservationTests(HarnessCaseMixin, unittest.TestCase):
         defaults.update(kw)
         if defaults.get("purpose") == "activation" and "activation_challenge" not in defaults:
             defaults["activation_challenge"] = "chal-1"
+        # The observer samples the producer log's trusted clock after acquisition, so a
+        # bare acquisition function is paired with a log on the suite's fixed clock.
+        trusted = {
+            code: fn if hasattr(fn, "acquisition_log") else TrustedProducer(
+                fn, TrustedAcquisitionLog(clock=lambda: NOW))
+            for code, fn in (producers or TRUSTED_PRODUCERS).items()
+        }
         return observe_native_auth(
             binding,
             producer_code=producer_code,
-            trusted_producers=producers or TRUSTED_PRODUCERS,
+            trusted_producers=trusted,
             provenance_verifier=verifier,
             now=NOW,
             **defaults,

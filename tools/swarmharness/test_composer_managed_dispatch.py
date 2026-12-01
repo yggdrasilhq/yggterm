@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+from pathlib import Path
 import stat
 import sys
 import time
@@ -294,6 +295,13 @@ class ManagedComposerTests(TestCase):
                 stdout_sha256=hashlib.sha256(data).hexdigest(),
                 native_stdout_sha256=hashlib.sha256(data.split(b"\n", 1)[1]).hexdigest(),
                 exit_code=outcome.exit,
+                session=native["session"], account_id=native["account_id"],
+                host_id=native["host_id"],
+                binding_id=lease.get_lease(attempt).binding_id,
+                attestation_sha256=hashlib.sha256(json.dumps(
+                    asdict(cr.br.Attestation(native["source"], outcome.attested["model"],
+                                             outcome.attested["effort"])),
+                    sort_keys=True, separators=(",", ":")).encode()).hexdigest(),
             )
             terminal_digest = hashlib.sha256(json.dumps(
                 evidence_payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
@@ -330,12 +338,19 @@ class ManagedComposerTests(TestCase):
         # re-derives it from the dispatch journal and the pinned lease row; the runner
         # object contributes nothing to that verification.
         authority = cr.ManagedReceiptAuthority(
-            dispatch_root=self.worker.dispatcher.root, lease_store=lease)
+            dispatch_root=self.worker.dispatcher.root.parent, lease_store=lease)
         self.assertEqual(cr.main(managed_review=_PinnedFixtureRunner(run),
                                  receipt_authority=authority), 0)
         self.assertEqual(cr.read_marker()["status"], "advisory-ok")
-        # The batch is bound to the verified native session carried in its route record.
-        self.assertEqual(cr.read_marker()["route"]["native"]["session"], FIXTURE_NATIVE_SESSION)
+        # The batch is bound to the verified native session by DIGEST in its route
+        # record; the raw session lives only in the batch's private evidence.
+        native_record = cr.read_marker()["route"]["native"]
+        self.assertNotIn("session", native_record)
+        self.assertEqual(native_record["session_sha256"],
+                         hashlib.sha256(FIXTURE_NATIVE_SESSION.encode()).hexdigest())
+        private_session = (Path(cr.read_marker()["review_dir"]) / "private-evidence"
+                           / "native-session.json")
+        self.assertEqual(json.loads(private_session.read_text())["session"], FIXTURE_NATIVE_SESSION)
         self.assertEqual(len(attempts), 1)
         released_lease = lease.get_lease(attempts[0])
         self.assertEqual(released_lease.state, LeaseState.RELEASED)
@@ -492,7 +507,7 @@ class ManagedComposerTests(TestCase):
                            terminal_verifier=lambda _rec, _ref: True)
         lease.initialize(1, 0)
         return cr.ManagedReceiptAuthority(
-            dispatch_root=self.worker.dispatcher.root, lease_store=lease)
+            dispatch_root=self.worker.dispatcher.root.parent, lease_store=lease)
 
     def test_managed_entry_holds_fabricated_released_receipt(self):
         # A plain callable issues a self-consistent "released" receipt that no journal
@@ -545,7 +560,7 @@ class ManagedComposerTests(TestCase):
         # An unpinned lease store cannot become an authority.
         with self.assertRaises(ValueError):
             cr.ManagedReceiptAuthority(
-                dispatch_root=self.worker.dispatcher.root,
+                dispatch_root=self.worker.dispatcher.root.parent,
                 lease_store=LeaseStore(self.paths / "unpinned.sqlite"))
 
     def test_managed_review_redacts_board_stdout_and_holds_and_stores_private_evidence(self):

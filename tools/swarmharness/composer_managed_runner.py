@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
 
@@ -13,7 +14,12 @@ from . import broker_worker_adapter as bwa
 from . import composer_review as cr
 from . import review_jobs as jobs
 from .auth_run_lease import LeaseState, ReleaseReceipt
-from .native_auth_observation import PRODUCER_CONTRACTS, producer_instance_digest, registered_instance_is
+from .native_auth_observation import (
+    PRODUCER_CONTRACTS,
+    producer_instance_digest,
+    registered_instance_is,
+    resolve_executable_identity,
+)
 
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _REQUESTED_KEYS = ("model", "provider", "effort")
@@ -127,22 +133,46 @@ def _canonical_digest(payload: Any) -> str:
 
 
 def _write_terminal_evidence(record_path: Path, payload: Mapping[str, Any], expected_digest: str) -> None:
-    """Durably write the terminal evidence record, then prove it: every byte written
-    (a short write is continued, never assumed complete), the file and its directory
-    fsynced, and the bytes read BACK from disk must canonically digest to the lease
-    terminal reference. Anything else raises OSError."""
+    """Publish the terminal evidence record ONCE, atomically, and prove it.
+
+    A record already published is compared and never rewritten: a replay whose
+    evidence digests to the expected reference is accepted untouched, any other
+    existing content is refused (OSError). A new record is written to a private
+    ``O_EXCL`` temp file (every byte, short writes continued), fsynced, published
+    by a no-replace atomic link, the temp name removed and the directory fsynced;
+    the bytes read BACK from disk must canonically digest to the lease terminal
+    reference. An interruption therefore leaves either no record or a complete
+    one, never a truncated record beside a released lease."""
     data = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    fd = os.open(str(record_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    if os.path.lexists(str(record_path)):
+        if _terminal_evidence_digest(record_path) != expected_digest:
+            raise OSError("terminal evidence already published with different content")
+        cr._sync_dir_path(record_path.parent)
+        return
+    temp = record_path.with_name(f".tmp-{secrets.token_hex(8)}-{record_path.name}")
+    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
-        view = memoryview(data)
-        while view:
-            written = os.write(fd, view)
-            if type(written) is not int or written <= 0:
-                raise OSError("terminal evidence write made no progress")
-            view = view[written:]
-        os.fsync(fd)
+        try:
+            view = memoryview(data)
+            while view:
+                written = os.write(fd, view)
+                if type(written) is not int or written <= 0:
+                    raise OSError("terminal evidence write made no progress")
+                view = view[written:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        try:
+            os.link(str(temp), str(record_path))
+        except FileExistsError:
+            # A concurrent publisher won: accept only identical evidence.
+            if _terminal_evidence_digest(record_path) != expected_digest:
+                raise OSError("terminal evidence already published with different content") from None
     finally:
-        os.close(fd)
+        try:
+            os.unlink(str(temp))
+        except OSError:
+            pass
     cr._sync_dir_path(record_path.parent)
     if _terminal_evidence_digest(record_path) != expected_digest:
         raise OSError("terminal evidence read-back digest mismatch")
@@ -188,6 +218,78 @@ def _verify_streams(reaped_exit: dict[str, Any], stdout: bytes, stderr: bytes) -
             raise ManagedRunnerHold("waiter_receipt_unverified", reason="missing_stream_digests")
         if size != len(raw) or digest != _sha256(raw):
             raise ManagedRunnerHold("waiter_receipt_mismatch", reason="capture_mismatch")
+
+
+_CREDENTIAL_PREFIXES = ("CLAUDE_", "ANTHROPIC_")
+
+
+def _credential_context_refusal(producer: Any, environment: Mapping[str, str]) -> str | None:
+    """None when the launch environment carries exactly the credential context the
+    producer observed (its pinned config directory and credential-bearing keys);
+    a fixed reason otherwise. A producer without a credential context imposes none."""
+    context = getattr(producer, "credential_context", None)
+    if not callable(context):
+        return None
+    try:
+        observed = context()
+    except Exception:  # noqa: BLE001 - an unreadable context refuses
+        return "credential_context_unreadable"
+    if not isinstance(observed, dict) or not observed:
+        return "credential_context_unreadable"
+    launch = {k: v for k, v in environment.items() if k.startswith(_CREDENTIAL_PREFIXES)}
+    if launch != observed:
+        return "credential_context_mismatch"
+    return None
+
+
+def _recorded_executable(producer: Any, challenge: Any) -> dict[str, Any] | None:
+    """The executable identity sealed in the producer's acquisition record for this
+    activation challenge; None when no single record seals a well-formed one."""
+    log = getattr(producer, "acquisition_log", None)
+    finder = getattr(log, "lookup_by_nonce", None)
+    if not callable(finder) or type(challenge) is not str:
+        return None
+    try:
+        rec = finder(challenge)
+    except Exception:  # noqa: BLE001 - an unreadable record seals nothing
+        return None
+    sealed = rec.get("executable") if isinstance(rec, dict) else None
+    if (not isinstance(sealed, dict) or type(sealed.get("path")) is not str
+            or type(sealed.get("dev")) is not int or type(sealed.get("inode")) is not int):
+        return None
+    return sealed
+
+
+def _executable_refusal(producer: Any, command: Any, challenge: Any = None) -> str | None:
+    """None only when the launched argv[0] resolves (realpath, device, inode) to the
+    very executable the producer observed; a fixed reason otherwise. A registered
+    producer that cannot name its executable refuses."""
+    identity_fn = getattr(producer, "executable_identity", None)
+    if not callable(identity_fn):
+        return "executable_unobserved"
+    try:
+        observed = identity_fn()
+    except Exception:  # noqa: BLE001 - an unreadable observation refuses
+        return "executable_unobserved"
+    if (not isinstance(observed, dict) or type(observed.get("path")) is not str
+            or type(observed.get("dev")) is not int or type(observed.get("inode")) is not int):
+        return "executable_unobserved"
+    if not isinstance(command, (list, tuple)) or not command:
+        return "executable_mismatch"
+    launched = resolve_executable_identity(command[0])
+    # the same FILE: device and inode (a second path to it, e.g. a hard link, is the
+    # same executable; the observed path re-created with a new inode is not)
+    if (launched is None or launched["dev"] != observed["dev"]
+            or launched["inode"] != observed["inode"]):
+        return "executable_mismatch"
+    # The acquisition record seals the identity of the CLI that was actually run to
+    # observe the credentials; the launched argv[0] must be that same file.
+    recorded = _recorded_executable(producer, challenge)
+    if recorded is None:
+        return "executable_unrecorded"
+    if launched["dev"] != recorded["dev"] or launched["inode"] != recorded["inode"]:
+        return "executable_mismatch"
+    return None
 
 
 def _find_admission_binding(admission_packet: Any, binding_id: str) -> dict[str, Any]:
@@ -269,7 +371,8 @@ class ManagedComposerRunner:
                  native_decoder: Callable[[bytes], QualifiedNativeEvidence] | None = None,
                  qualified_producers: Mapping[str, str | QualifiedProducerRegistration] | None = None,
                  authorizer: Callable[[dict[str, Any], dict[str, Any]], bool] | None = None,
-                 lease_authority: Any = None) -> None:
+                 lease_authority: Any = None,
+                 receipt_authority: Any = None) -> None:
         """qualified_producers maps a route harness to the configured producer code
         or QualifiedProducerRegistration this caller qualifies for it. A harness with
         no configured producer is unqualified, whatever the producer contract list says.
@@ -294,6 +397,10 @@ class ManagedComposerRunner:
         self._issued: dict[str, dict[str, Any]] = {}
         self.authorizer = authorizer
         self.lease_authority = lease_authority
+        # The factory-built independent receipt authority, pinned to the enrolled
+        # dispatch root and lease database. It, never the dispatcher or verifier a
+        # preparation callback supplies, decides whether a release may happen.
+        self.receipt_authority = receipt_authority
 
     def verify_terminal_receipt(self, receipt: Any) -> bool:
         """Re-derive a receipt this runner issued from its pinned journal (reaped exit
@@ -337,6 +444,25 @@ class ManagedComposerRunner:
                 or getattr(lease_release, "__self__", None) is not lease_store
                 or getattr(lease_release, "__name__", None) != "release"):
             raise ManagedRunnerHold("pre_effect_refused", reason="lease_authority_mismatch")
+
+    def _require_dispatch_bound(self, dispatcher: Any) -> None:
+        """With a pinned receipt authority, the dispatcher must write under exactly
+        the enrolled evidence root: evidence a preparation callback keeps elsewhere
+        can never back a release."""
+        authority = self.receipt_authority
+        if authority is None:
+            if self.lease_authority is not None:
+                raise ManagedRunnerHold("pre_effect_refused", reason="receipt_authority_required")
+            return
+        try:
+            root = getattr(dispatcher, "root", None)
+            bound = (root is not None
+                     and os.path.samestat(os.lstat(os.fspath(root)),
+                                          os.lstat(os.fspath(authority.ops_root))))
+        except (OSError, TypeError, ValueError):
+            bound = False
+        if not bound:
+            raise ManagedRunnerHold("pre_effect_refused", reason="dispatch_root_mismatch")
 
     def _require_configured_harness(self, harness: Any) -> str | QualifiedProducerRegistration:
         if not _nonempty_str(harness) or harness not in self.qualified_producers:
@@ -444,6 +570,7 @@ class ManagedComposerRunner:
         if lease_store is None or not hasattr(lease_store, "get_lease"):
             raise ManagedRunnerHold("pre_effect_refused", reason="missing_lease_store")
         self._require_lease_bound(lease_store, lease_release)
+        self._require_dispatch_bound(dispatcher)
         lease_rec = _lease_row(lease_store, attempt_id, "pre_effect_refused")
         if lease_rec is None:
             raise ManagedRunnerHold("pre_effect_refused", reason="missing_admitted_lease")
@@ -505,6 +632,15 @@ class ManagedComposerRunner:
                 and not _CODE_ONLY_REGISTRATIONS_ALLOWED):
             raise ManagedRunnerHold("pre_effect_refused", reason="admission_instance_binding_required")
 
+        credential_producer = (configured_entry.producer
+                               if isinstance(configured_entry, QualifiedProducerRegistration) else None)
+        if _credential_context_refusal(credential_producer, frozen_environment) is not None:
+            raise ManagedRunnerHold("pre_effect_refused", reason="credential_context_mismatch")
+        if credential_producer is not None:
+            exe_reason = _executable_refusal(credential_producer, frozen_command, challenge)
+            if exe_reason is not None:
+                raise ManagedRunnerHold("pre_effect_refused", reason=exe_reason)
+
         expected_command_digest = jobs.digest(frozen_command)
         expected_env_digest = jobs.digest(dict(frozen_environment))
 
@@ -517,6 +653,13 @@ class ManagedComposerRunner:
             if plan.get("command_digest") != expected_command_digest:
                 return False
             if plan.get("environment_digest") != expected_env_digest:
+                return False
+            # The grant re-reads the credential context the producer observed and
+            # refuses a launch whose environment diverges from it.
+            if _credential_context_refusal(credential_producer, frozen_environment) is not None:
+                return False
+            if (credential_producer is not None
+                    and _executable_refusal(credential_producer, frozen_command, challenge) is not None):
                 return False
             plan_cwd = plan.get("cwd")
             if not isinstance(plan_cwd, list) or not plan_cwd or plan_cwd[0] != str(dispatch_cwd):
@@ -675,12 +818,17 @@ class ManagedComposerRunner:
             if len(raw_stderr) > _MAX_STDOUT_BYTES:
                 raise ManagedRunnerHold("unknown_native_identity", reason="stderr_output_cap")
             _verify_streams(reaped_exit, raw_stdout, raw_stderr)
+            decoder_failure = None
             try:
                 native = decoder(raw_stdout)
             except ManagedRunnerHold:
                 raise
-            except Exception as exc:
-                raise ManagedRunnerHold("unknown_native_identity", reason=type(exc).__name__) from None
+            except (Exception, SystemExit) as exc:
+                # A payload-bearing SystemExit is a decoder failure like any other:
+                # only the exception type name leaves this handler.
+                decoder_failure = type(exc).__name__
+            if decoder_failure is not None:
+                raise ManagedRunnerHold("unknown_native_identity", reason=decoder_failure)
 
             if type(native) is not QualifiedNativeEvidence or type(native.attestation) is not cr.br.Attestation:
                 raise ManagedRunnerHold("unknown_native_identity", reason="invalid_native_attestation")
@@ -771,6 +919,31 @@ class ManagedComposerRunner:
             except (OSError, bwa.Hold):
                 raise ManagedRunnerHold("lease_release_failed", reason="evidence_ancestry_unsynced") from None
             self._require_lease_bound(lease_store, lease_release)
+            # The factory's independent authority, pinned to the enrolled dispatch
+            # root, re-derives the terminal record from disk and compares the native
+            # session and attestation to it BEFORE the lease may change state.
+            self._require_dispatch_bound(dispatcher)
+            if self.receipt_authority is not None:
+                prospective = cr.ManagedTerminalReceipt(
+                    terminal_digest=terminal_digest,
+                    journal_digest=outcome.journal_digest,
+                    invocation_sha256=invocation_sha256,
+                    child_exit_sha256=child_exit_sha256,
+                    start_receipt_sha256=start_receipt_sha256,
+                    job_id=job_id,
+                    attempt_id=attempt_id,
+                    operation_id=operation_id,
+                    lease_state="pending",
+                    lease_terminal_ref=terminal_digest,
+                )
+                try:
+                    authorised = self.receipt_authority.verify_for_release(
+                        prospective, request_digest=request.digest,
+                        stdout=native.stdout, returncode=outcome.exit, native=receipt) is True
+                except Exception:  # noqa: BLE001 - an unreadable authority refuses
+                    authorised = False
+                if not authorised:
+                    raise ManagedRunnerHold("lease_release_failed", reason="receipt_authority_refused")
             try:
                 # A remote authority cannot read this controller's evidence root: it
                 # verifies the digest against the record sent with the release.

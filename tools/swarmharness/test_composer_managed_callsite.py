@@ -153,7 +153,8 @@ class _CallsiteBase(unittest.TestCase):
             "qualified_producers": {"codex": "codex_ro"},
             "lease_authority_path": str(self.lease_path),
             "dispatch_root": str(self.dispatch_root),
-            "authorizer_policy": {"mode": "strict", "require_plan_binding": True},
+            "authorizer_policy": {"mode": "strict", "require_plan_binding": True,
+                                  "allowed_executables": [os.path.realpath(sys.executable)]},
         }
         data.update(overrides)
         return data
@@ -408,7 +409,8 @@ class BootstrapVerifyBeforeLoadTests(_CallsiteBase):
         gen = staged.generation_dir
         manifest = json.loads((gen / "MANIFEST.json").read_text())
         del manifest["modules"]["worker_entry.py"]
-        manifest["package_digest"] = tick_mod._compute_package_digest(manifest["layout"], manifest["modules"])
+        manifest["package_digest"] = tick_mod._compute_package_digest(
+            manifest["layout"], manifest["modules"], manifest["provenance"]["tick_sha256"])
         os.chmod(gen, 0o755)
         os.chmod(gen / "MANIFEST.json", 0o644)
         (gen / "MANIFEST.json").write_text(json.dumps(manifest))
@@ -594,6 +596,7 @@ class EnrollmentTests(_CallsiteBase):
             {"mode": "strict", "require_plan_binding": True, "unknown": 1},
             {"mode": "strict", "require_plan_binding": True, "allowed_executables": ["relative"]},
             {"mode": "strict", "require_plan_binding": True, "allowed_executables": []},
+            {"mode": "strict", "require_plan_binding": True},
             {"mode": "strict"},
             {"anything": "goes"},
         ):
@@ -673,11 +676,12 @@ class EnrollmentTests(_CallsiteBase):
 
     def test_policy_authorizer_decides_from_the_enrolled_policy(self) -> None:
         auth = cme.build_policy_authorizer(
-            {"mode": "strict", "require_plan_binding": True, "allowed_executables": ["/usr/bin/ok"]}, "codex")
-        plan = {"route": {"harness": "codex"}, "argv": ["/usr/bin/ok", "x"], "env": {}, "cwd": "/w",
+            {"mode": "strict", "require_plan_binding": True,
+             "allowed_executables": [os.path.realpath(sys.executable)]}, "codex")
+        plan = {"route": {"harness": "codex"}, "argv": [os.path.realpath(sys.executable), "x"], "env": {}, "cwd": "/w",
                 "job_id": "j", "attempt_id": "a"}
         self.assertTrue(auth(plan, {}))
-        self.assertFalse(auth({**plan, "argv": ["/usr/bin/other"]}, {}))
+        self.assertFalse(auth({**plan, "argv": ["/usr/bin/other-nonexistent"]}, {}))
         self.assertFalse(auth({**plan, "route": {"harness": "claude"}}, {}))
         self.assertFalse(auth({**plan, "attempt_id": ""}, {}))
         self.assertFalse(auth({}, {}))
@@ -689,10 +693,12 @@ class EnrollmentTests(_CallsiteBase):
         # the fixture's own state tree is this test's trusted $HOME
         os.chmod(rt.worker.base, 0o700)
         os.environ["HOME"] = str(rt.worker.base)
-        evidence_root = rt.worker.base / "dispatch-evidence"
-        evidence_root.mkdir(mode=0o700)
         req = rt._request("callsite-ok")
         ctx = rt._prepare_context(req)
+        # the enrolled dispatch root is the evidence root the dispatcher is built on
+        # (its operations live under <root>/ops): the runner refuses any other layout
+        evidence_root = ctx["dispatcher"].root.parent
+        self.assertEqual(ctx["dispatcher"].root, evidence_root / "ops")
         lease_file = Path(rt.last_lease.authority_path)
         lease_file.chmod(0o600)
 

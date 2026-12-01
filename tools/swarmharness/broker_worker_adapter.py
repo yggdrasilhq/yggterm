@@ -77,6 +77,8 @@ OUTPUT_CAP = broker_module.OUTPUT_CAP
 FINAL_DRAIN_BYTE_LIMIT = 1024 * 1024
 FINAL_DRAIN_TIMEOUT = 0.25
 READBACK_CAP = 1024 * 1024
+READBACK_DEPTH = 64
+READBACK_FAILED = 'readback_decoder_failed'
 # Bound on the group-termination and reap of a broker-released child whose
 # identity, journal record or hold record could not be completed.
 RELEASED_CLEANUP_SECONDS = 5.0
@@ -126,13 +128,37 @@ def json_readback(data):
         text = data.decode('utf-8', 'strict').strip()
     except (UnicodeError, AttributeError):
         return None
-    if not text:
+    if not text or len(text) > READBACK_CAP or _json_depth_exceeds(text, READBACK_DEPTH):
         return None
     try:
         value = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return value if type(value) is dict else None
+
+
+def _json_depth_exceeds(text, limit):
+    """True when bracket nesting outside strings passes ``limit``: a bounded
+    pre-scan, so the decoder is never handed input that can exhaust its stack."""
+    depth = 0
+    in_string = escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in '[{':
+            depth += 1
+            if depth > limit:
+                return True
+        elif char in ']}':
+            depth -= 1
+    return False
 
 
 def _now():
@@ -298,11 +324,13 @@ def _discard(path):
 
 
 def _mkdir_durable(path, mode=0o700):
-    """mkdir whose new directory entry is synced in its parent before use."""
-    created = not os.path.lexists(str(path))
+    """mkdir whose directory entry is synced in its parent before use.
+
+    The parent is synced on EVERY call, whether or not this call created the
+    directory: a retry after a failed parent sync finds the directory present
+    and must still re-establish its durability, never skip the sync."""
     path.mkdir(mode=mode, exist_ok=True)
-    if created:
-        storage._syncdir(str(path.parent))
+    storage._syncdir(str(path.parent))
 
 
 def _sealed_stdout(evidence_directory, capture_seal, captured=None):
@@ -632,7 +660,7 @@ class Dispatcher:
                 journal.append('replay', outcome_digest=jobs.digest(finished))
                 return self._outcome_from(finished)
             if journal.last('child_started') is not None:
-                return self._converge(journal, plan, wait_timeout)
+                return self._converge(journal, plan, wait_timeout, store=store)
             recorded = journal.last('child_exited')
             if recorded is not None:
                 return self._replay_broker_exit(journal, plan, recorded)
@@ -1173,7 +1201,7 @@ class Dispatcher:
 
     def _evaluate(self, journal, plan, identity, exit_code, evidence_directory,
                   reasons, *, broker_cause=None, native_effect=None,
-                  captured_stdout=None, capture_seal=None):
+                  captured_stdout=None, capture_seal=None, exit_check=None):
         """Every evaluation path, recovery included, reads the readback only
         through _sealed_stdout: bytes verified against the capture seal of the
         recorded exit. An unsealed exit yields no readback at all."""
@@ -1181,15 +1209,48 @@ class Dispatcher:
         warnings = []
         attested = {key: 'UNKNOWN' for key in plan.requested}
         report = None
+        decoder_failed = False
         if 'capture_incomplete' not in reasons:
+            data = None
             try:
                 data = _sealed_stdout(evidence_directory, capture_seal, captured_stdout)
-                report = self.readback(data)
             except OSError:
                 report = None
             except Hold as held:
                 reasons.append(held.code)
                 report = None
+            if data is not None:
+                sealed_sha = _sha(data)
+                prior = journal.last('readback_failed')
+                if isinstance(prior, dict) and prior.get('stdout_sha256') == sealed_sha:
+                    # The decoder already failed on exactly these sealed bytes:
+                    # recovery never re-invokes it.
+                    decoder_failed = True
+                else:
+                    try:
+                        report = self.readback(data)
+                    except Hold as held:
+                        reasons.append(held.code)
+                        report = None
+                    except OSError:
+                        report = None
+                    except (Exception, SystemExit):
+                        # Any decoder failure, a payload-bearing SystemExit
+                        # included, settles to the fixed code below. The
+                        # exception is neither logged nor retained.
+                        decoder_failed = True
+                    if decoder_failed:
+                        try:
+                            journal.append('readback_failed', stdout_sha256=sealed_sha,
+                                           code=READBACK_FAILED)
+                        except Exception:
+                            pass
+        if decoder_failed:
+            return self._record_unresolved_outcome(
+                journal, plan, child=identity, exit_code=exit_code,
+                evidence_directory=str(evidence_directory),
+                reasons=tuple(reasons) + (READBACK_FAILED,),
+                broker_cause=broker_cause or READBACK_FAILED)
         if type(report) is dict:
             for key, value in report.items():
                 if key in attested and type(value) is str:
@@ -1212,6 +1273,16 @@ class Dispatcher:
                 reasons.append('child_signal_%d' % -exit_code)
         elif exit_code != 0:
             reasons.append('child_exit_%d' % exit_code)
+        if not reasons and exit_check is not None:
+            # A recovered ok needs the matching durable job-store exit receipt
+            # and both sealed streams; anything less settles as unresolved.
+            unproven = exit_check()
+            if unproven is not None:
+                return self._record_unresolved_outcome(
+                    journal, plan, child=identity, exit_code=exit_code,
+                    evidence_directory=str(evidence_directory),
+                    reasons=('child_exited_unresolved', unproven),
+                    broker_cause='child_exited_unresolved')
         outcome = dict(requested=plan.requested, attested=attested, child=identity,
                        exit=exit_code,
                        result_status='ok' if not reasons else 'not_accepted',
@@ -1230,6 +1301,45 @@ class Dispatcher:
                        reasons=tuple(reasons), warnings=tuple(warnings),
                        **{key: value for key, value in outcome.items()
                           if key not in ('reasons', 'warnings')})
+
+    def _exit_unproven(self, started, exited, plan, store):
+        """None when the recorded exit is proven durable: both captured streams
+        match the seal journaled with the exit, and the job store holds the
+        matching exit receipt. Otherwise a fixed reason code."""
+        seal = exited.get('capture_seal')
+        evidence = Path(str(started.get('broker_evidence') or ''))
+        if not isinstance(seal, dict):
+            return 'capture_seal_missing'
+        for name in ('stdout', 'stderr'):
+            record = seal.get(name)
+            if (not isinstance(record, dict) or type(record.get('bytes')) is not int
+                    or not isinstance(record.get('sha256'), str)):
+                return 'capture_seal_missing'
+            try:
+                observed = _stream_record(evidence / name)
+            except OSError:
+                return 'capture_stream_unavailable'
+            if observed != (record['bytes'], record['sha256']):
+                return 'capture_seal_mismatch'
+        if store is None:
+            return 'exit_receipt_unverifiable'
+        try:
+            attempt = store.get().state.get('attempt') or {}
+            receipt = attempt.get('reaped_exit')
+        except Exception:
+            return 'exit_receipt_unverifiable'
+        if not isinstance(receipt, dict):
+            return 'exit_receipt_missing'
+        expected = dict(
+            dispatch_operation_id=plan.operation_id,
+            invocation_sha256=started.get('invocation_digest'),
+            child_exit_sha256=_sha(jobs._bytes(exited)),
+            exit_code=exited.get('exit'),
+            stdout_bytes=seal['stdout']['bytes'], stdout_sha256=seal['stdout']['sha256'],
+            stderr_bytes=seal['stderr']['bytes'], stderr_sha256=seal['stderr']['sha256'])
+        if any(receipt.get(key) != value for key, value in expected.items()):
+            return 'exit_receipt_mismatch'
+        return None
 
     def _outcome_from(self, row):
         outcome = dict(row['outcome'])
@@ -1250,7 +1360,8 @@ class Dispatcher:
                               native_effect=recorded.get('native_effect'),
                               capture_seal=recorded.get('capture_seal'))
 
-    def _converge(self, journal, plan, wait_timeout, *, settle_reuse=False):
+    def _converge(self, journal, plan, wait_timeout, *, settle_reuse=False,
+                  store=None):
         """Controller died after child_started: verify identity, converge
         without spawning and WITHOUT SIGNALLING. An unverifiable or reused
         identity refuses. A journaled child_exited row is the recorded exit:
@@ -1274,7 +1385,9 @@ class Dispatcher:
                                   tuple(row_reasons),
                                   broker_cause=exited.get('broker_cause'),
                                   native_effect=exited.get('native_effect'),
-                                  capture_seal=exited.get('capture_seal'))
+                                  capture_seal=exited.get('capture_seal'),
+                                  exit_check=lambda: self._exit_unproven(
+                                      started, exited, plan, store))
         boot = _boot_id()
         if boot is None:
             raise Hold('child_identity_unverifiable', cause='boot_id')
@@ -1365,7 +1478,7 @@ class Dispatcher:
             **{k: v for k, v in outcome.items() if k not in ('reasons', 'warnings')},
         )
 
-    def recover(self, operation_id, *, wait_timeout=900):
+    def recover(self, operation_id, *, wait_timeout=900, store=None):
         """Re-entry after controller loss for a started dispatch; never spawns.
 
         A finished operation replays its recorded outcome. An ambiguous
@@ -1466,7 +1579,8 @@ class Dispatcher:
                     raise Hold('launch_effect_unresolved', operation=operation_id)
                 raise Hold('unknown_operation', operation=operation_id,
                            cause='no_child_started')
-            return self._converge(journal, plan, wait_timeout, settle_reuse=True)
+            return self._converge(journal, plan, wait_timeout, settle_reuse=True,
+                                  store=store)
         except Hold:
             raise
         except (OSError, ValueError, TypeError, KeyError, AttributeError,

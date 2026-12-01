@@ -969,14 +969,20 @@ class M1JoinedPilot(unittest.TestCase):
             with self.assertRaises(DispatchHold) as held:
                 pilot.dispatch_worker(dispatcher, store, **args)
         self.assertEqual(held.exception.code, 'exit_receipt_unrecorded')
-        outcome = dispatcher.recover(args['operation_id'])
-        self.assertTrue(outcome.review_ready)
-        self.assertEqual(outcome.exit, 0)
+        # Hardening round A (item 6): a recovered exit is journaled ok only with
+        # the matching durable job-store exit receipt; with none it settles
+        # unresolved, so a replayed journal can never promote the attempt.
+        bare = dispatcher.recover(args['operation_id'])
+        self.assertFalse(bare.review_ready)
+        outcome = dispatcher.recover(args['operation_id'], store=store)
+        self.assertFalse(outcome.review_ready)
+        self.assertEqual(outcome.result_status, 'unresolved')
         self.assertNotIn('reaped_exit', store.get().state['attempt'])
         journal = evidence / 'ops' / args['operation_id'] / 'journal.jsonl'
         subject = staging.mapping['local_job']['subject_digest']
         handoff = pilot.handoff_record(outcome, staging, staging.job_state)
-        self.accept_with(unit, subject, journal, handoff)
+        # An unresolved recovery is never review-ready, so no acceptance can be
+        # staged for it; the completion decision still holds on the journal.
         decision = pilot.completion_decision(
             store, unit['joined']['admission'], subject, self.review(unit),
             handoff=handoff, dispatch_operation_id=args['operation_id'],

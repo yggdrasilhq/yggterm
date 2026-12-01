@@ -29,7 +29,9 @@ others; it is opened ``O_NOFOLLOW`` and read from the validated descriptor.
   terminal evidence). It is the root the receipt authority re-derives every
   terminal receipt from.
 - ``authorizer_policy`` (object): ``mode`` (``"strict"``), ``require_plan_binding``
-  (``true``) and optional ``allowed_executables`` (absolute paths, at most 16).
+  (``true``) and REQUIRED ``allowed_executables`` (non-empty, absolute paths, at most 16).
+  The launched ``argv[0]`` must resolve (realpath, device, inode) to one of them, and the
+  runner further requires it to be the executable the registered producer observed.
   The dispatch authorizer is CONSTRUCTED from this policy.
 
 Production mode takes NO injected callbacks: the lease authority, the policy
@@ -371,17 +373,34 @@ def _validate_policy(policy: Any) -> dict[str, Any] | None:
     if policy.get("mode") != "strict" or policy.get("require_plan_binding") is not True:
         return None
     allowed = policy.get("allowed_executables")
-    if "allowed_executables" in policy:
-        if (type(allowed) is not list or not allowed
-                or len(allowed) > _MAX_ALLOWED_EXECUTABLES
-                or any(type(item) is not str or not item.startswith("/") for item in allowed)):
-            return None
+    # REQUIRED: a policy without an executable allowlist authorizes nothing.
+    if (type(allowed) is not list or not allowed
+            or len(allowed) > _MAX_ALLOWED_EXECUTABLES
+            or any(type(item) is not str or not item.startswith("/") for item in allowed)):
+        return None
     return dict(policy)
+
+
+def _executable_identity(path: Any) -> tuple[int, int] | None:
+    """(dev, inode) of the regular executable file ``path`` resolves to (realpath
+    first, so a symlink is judged by what it reaches); None when it does not."""
+    if type(path) is not str or not os.path.isabs(path):
+        return None
+    try:
+        st = os.stat(os.path.realpath(path))
+    except OSError:
+        return None
+    if not stat.S_ISREG(st.st_mode):
+        return None
+    return st.st_dev, st.st_ino
 
 
 def build_policy_authorizer(policy: Mapping[str, Any], route_harness: str) -> Callable[[dict, dict], bool]:
     """The dispatch authorizer, constructed from the validated policy only."""
-    allowed = tuple(policy.get("allowed_executables") or ())
+    allowed = policy.get("allowed_executables")
+    if (type(allowed) is not list and type(allowed) is not tuple) or not allowed:
+        raise ValueError("the policy must carry a non-empty executable allowlist")
+    allowed = tuple(allowed)
 
     def authorize(plan: Any, state: Any) -> bool:
         # The runner hands the authorizer an immutable view of the plan: mappings,
@@ -405,7 +424,10 @@ def build_policy_authorizer(policy: Mapping[str, Any], route_harness: str) -> Ca
                 return False
             if not _nonempty_str(plan.get("job_id")) or not _nonempty_str(plan.get("attempt_id")):
                 return False
-            if allowed and argv[0] not in allowed:
+            # argv[0] must reach, by realpath + (device, inode), an allowlisted file
+            launched = _executable_identity(argv[0])
+            if launched is None or launched not in {
+                    ident for ident in map(_executable_identity, allowed) if ident is not None}:
                 return False
             return True
         except Exception:  # noqa: BLE001 - refuse on anything unexpected
@@ -563,6 +585,7 @@ def build_managed_dispatch(
             qualified_producers={route_harness: registration},
             authorizer=build_policy_authorizer(policy, route_harness),
             lease_authority=lease_authority,
+            receipt_authority=receipt_authority,
         )
     except _Untrusted as refused:
         return _hold("managed_not_enrolled", refused.reason)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import ctypes
 import errno
 import fcntl
@@ -119,6 +120,16 @@ class MissingInputError(StagingError):
 
 class ManifestError(StagingError):
     """Raised when a manifest is malformed, incomplete, or contains unlisted modules."""
+
+
+class ManifestTickUnpinnedError(ManifestError):
+    """A manifest that does not pin the managed tick finder source inside its
+    authenticated package digest (a pre-pin manifest) is refused, typed."""
+
+    code = "manifest_tick_unpinned"
+
+    def __init__(self, detail: str = "") -> None:
+        super().__init__(f"{self.code}: {detail}" if detail else self.code)
 
 
 class ByteMismatchError(StagingError):
@@ -496,11 +507,15 @@ def _compute_package_digest(
     schema_version: int,
     layout: dict[str, dict[str, Any]],
     modules: dict[str, dict[str, Any]],
+    tick_sha256: str,
 ) -> str:
+    """The canonical digest the external pin covers. It binds the managed tick
+    finder source hash, which executes before any module hash is trusted."""
     payload = {
         "schema_version": schema_version,
         "layout": layout,
         "modules": modules,
+        "tick_sha256": tick_sha256,
     }
     return _sha256_hex(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -545,7 +560,8 @@ def build_manifest(
         }
 
     layout_entry = _layout_manifest_entries()
-    package_digest = _compute_package_digest(SCHEMA_VERSION, layout_entry, modules_entry)
+    tick_sha256 = _sha256_hex(_read_tick_source_once())
+    package_digest = _compute_package_digest(SCHEMA_VERSION, layout_entry, modules_entry, tick_sha256)
     rev = source_revision.strip() if source_revision else _detect_source_revision(pkg_src)
     if not rev:
         raise ManifestError("source_revision must be non-empty")
@@ -557,6 +573,7 @@ def build_manifest(
         "provenance": {
             "source_revision": rev,
             "asset_warnings": sorted(set(asset_warnings)),
+            "tick_sha256": tick_sha256,
         },
         "layout": layout_entry,
         "package_digest": package_digest,
@@ -583,6 +600,10 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
     rev = provenance.get("source_revision")
     if not isinstance(rev, str) or not rev.strip():
         raise ManifestError("Manifest provenance.source_revision must be a non-empty string")
+    if "tick_sha256" not in provenance:
+        raise ManifestTickUnpinnedError("manifest does not pin the managed tick finder source")
+    if not _is_valid_sha256(provenance["tick_sha256"]):
+        raise ManifestError("Manifest provenance.tick_sha256 must be a lowercase-hex sha256")
 
     layout = manifest.get("layout")
     if not isinstance(layout, dict) or set(layout.keys()) != set(_LAYOUT_RELPATHS):
@@ -616,7 +637,8 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
         if not _is_positive_int(meta.get("size")):
             raise ManifestError(f"Invalid byte size in manifest for {filename}")
 
-    expected_pkg_digest = _compute_package_digest(SCHEMA_VERSION, layout, modules)
+    expected_pkg_digest = _compute_package_digest(
+        SCHEMA_VERSION, layout, modules, provenance["tick_sha256"])
     if manifest.get("package_digest") != expected_pkg_digest:
         raise ManifestError("Manifest package_digest does not match layout and module entries")
     return manifest
@@ -693,28 +715,84 @@ def verify_legacy_loader_intact(
         )
 
 
-def run_import_smoke(stage_root: Path) -> None:
-    """Import ``tools.swarmharness`` and every closed-set module in an isolated ``-B -I`` subprocess."""
-    modules_csv = ",".join(sorted(m[:-3] for m in CLOSED_MODULE_SET))
-    smoke_script = (
-        "import importlib, pathlib, sys\n"
-        "assert sys.dont_write_bytecode is True\n"
-        "stage_root = pathlib.Path(sys.argv[1]).resolve()\n"
-        "sys.path.insert(0, str(stage_root))\n"
-        "pkg = importlib.import_module('tools.swarmharness')\n"
-        "pkg_file = pathlib.Path(pkg.__file__).resolve()\n"
-        "if stage_root not in pkg_file.parents:\n"
-        "    raise RuntimeError(f'Imported package outside stage root: {pkg_file}')\n"
-        "for name in sys.argv[2].split(','):\n"
-        "    mod = importlib.import_module(f'tools.swarmharness.{name}')\n"
-        "    mod_file = pathlib.Path(mod.__file__).resolve()\n"
-        "    if stage_root not in mod_file.parents:\n"
-        "        raise RuntimeError(f'Module {name} imported outside stage root: {mod_file}')\n"
-    )
+_TICK_FILENAME = "composer-managed-tick.py"
+
+
+def _read_tick_source_once() -> bytes:
+    """The managed tick finder source, read exactly once from the sibling file."""
+    tick_path = Path(__file__).resolve().with_name(_TICK_FILENAME)
+    try:
+        return tick_path.read_bytes()
+    except OSError as exc:
+        raise SmokeTestError("Managed tick finder source unavailable for import smoke") from exc
+
+
+_SMOKE_CHILD = (
+    "import base64, importlib, json, sys, types\n"
+    "assert sys.dont_write_bytecode is True\n"
+    "payload = json.loads(sys.stdin.read())\n"
+    "tick = types.ModuleType('verified_tick')\n"
+    "exec(compile(payload['tick'], '<managed-tick>', 'exec'), tick.__dict__)\n"
+    "sources = {name: (base64.b64decode(data), bool(pkg))\n"
+    "           for name, (data, pkg) in payload['modules'].items()}\n"
+    "tick.install_verified_finder(sources)\n"
+    "importlib.import_module('tools.swarmharness')\n"
+    "for name in payload['names']:\n"
+    "    mod = importlib.import_module('tools.swarmharness.' + name)\n"
+    "    if not str(mod.__spec__.origin).startswith('<verified:'):\n"
+    "        raise RuntimeError('Module ' + name + ' imported outside verified bytes')\n"
+)
+
+
+def _read_stage_bytes_once(stage_root: Path) -> dict[str, tuple[bytes, bool]]:
+    """Every staged module's bytes, read once (used only when the caller has no
+    manifest-verified bytes of its own)."""
+    pkg_dir = stage_root / "tools" / "swarmharness"
+    files: dict[str, tuple[bytes, bool]] = {
+        "tools": ((stage_root / "tools" / "__init__.py").read_bytes(), True),
+        "tools.swarmharness": ((pkg_dir / "__init__.py").read_bytes(), True),
+    }
+    for name in sorted(CLOSED_MODULE_SET):
+        files["tools.swarmharness." + name[:-3]] = ((pkg_dir / name).read_bytes(), False)
+    return files
+
+
+def run_import_smoke(
+    stage_root: Path,
+    verified: dict[str, tuple[bytes, bool]] | None = None,
+    tick_source: bytes | None = None,
+) -> None:
+    """Import ``tools.swarmharness`` and every closed-set module in an isolated ``-B -I``
+    subprocess, from IN-MEMORY bytes only.
+
+    ``verified`` maps each dotted module name to the (bytes, is_package) the caller
+    hashed against the manifest, and ``tick_source`` is the managed tick finder source
+    the caller hashed against the manifest pin. The child serves exactly those bytes
+    through that finder, so replacing a staged file, a directory or the sibling tick
+    file after verification cannot make the smoke test execute unverified bytes.
+    Without them the tree and the sibling are read once here and those bytes are used."""
+    if verified is None:
+        verified = _read_stage_bytes_once(stage_root)
+    if tick_source is None:
+        tick_source = _read_tick_source_once()
+    try:
+        tick_text = bytes(tick_source).decode("utf-8")
+    except UnicodeError as exc:
+        raise SmokeTestError("Managed tick finder source is not valid UTF-8") from exc
+    names = sorted(m[:-3] for m in CLOSED_MODULE_SET)
+    request = json.dumps({
+        "tick": tick_text,
+        "names": names,
+        "modules": {
+            name: [base64.b64encode(data).decode("ascii"), is_pkg]
+            for name, (data, is_pkg) in verified.items()
+        },
+    })
     proc = subprocess.run(
-        [sys.executable, "-B", "-I", "-c", smoke_script, str(stage_root), modules_csv],
+        [sys.executable, "-B", "-I", "-c", _SMOKE_CHILD],
         env={"PATH": os.environ.get("PATH", "")},
-        cwd=str(stage_root),
+        cwd="/",
+        input=request,
         capture_output=True,
         text=True,
         check=False,
@@ -798,6 +876,7 @@ def verify_staged_generation(
         "tools/__init__.py": (tools_dir / "__init__.py", _TOOLS_INIT_BYTES),
         "tools/swarmharness/__init__.py": (pkg_dir / "__init__.py", _SWARMHARNESS_INIT_BYTES),
     }
+    verified_sources: dict[str, tuple[bytes, bool]] = {}
     for relpath, (init_path, canonical_bytes) in expected_inits.items():
         _require_real_file(init_path)
         data = init_path.read_bytes()
@@ -808,6 +887,7 @@ def verify_staged_generation(
             or _sha256_hex(data) != meta["sha256"]
         ):
             raise ByteMismatchError(f"Byte/hash mismatch for staged initializer {relpath}")
+        verified_sources[relpath[: -len("/__init__.py")].replace("/", ".")] = (data, True)
 
     for filename, meta in manifest["modules"].items():
         staged_file = pkg_dir / filename
@@ -815,9 +895,19 @@ def verify_staged_generation(
         data = staged_file.read_bytes()
         if len(data) != meta["size"] or _sha256_hex(data) != meta["sha256"]:
             raise ByteMismatchError(f"Byte/hash mismatch for staged module {filename}")
+        verified_sources["tools.swarmharness." + filename[:-3]] = (data, False)
 
     if run_smoke:
-        run_import_smoke(generation_dir)
+        # The smoke runs ONLY the bytes hashed above, never the filesystem again:
+        # the tick finder source is read once and hash-checked against the pin the
+        # manifest carries INSIDE its package digest. That digest equals the
+        # caller's expected one (checked above), so replacing the staged pin and the
+        # sibling tick together cannot pass.
+        tick_pin = manifest["provenance"]["tick_sha256"]
+        tick_source = _read_tick_source_once()
+        if _sha256_hex(tick_source) != tick_pin:
+            raise ByteMismatchError("Managed tick finder source does not match its manifest pin")
+        run_import_smoke(generation_dir, verified_sources, tick_source)
 
     return manifest
 
