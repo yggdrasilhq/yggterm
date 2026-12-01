@@ -7362,6 +7362,7 @@ name = "ynpm"
 version = "3.2.120"
 dependencies = [
  "anyhow",
+ "libc",
  "serde",
  "serde_json",
  "sha2 0.11.0",
