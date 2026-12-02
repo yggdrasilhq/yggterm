@@ -1789,6 +1789,44 @@ class ManagedEnrollmentOverRemote(_CallsiteBase):
         self.assertEqual(started.state, LeaseState.STARTING)
         self.assertEqual(remote.get_lease(attempt).terminal_ref, digest)
 
+    def test_g2a_recovery_cancel_tombstones_attempt_and_refuses_late_reserve(self) -> None:
+        dispatch = self.build()
+        remote = dispatch.receipt_authority.lease_store
+        # 1. Confirming absence of an unreserved attempt writes a cancelled tombstone:
+        att_absent = "attempt-g2a-absent"
+        rel1 = remote.release(att_absent)
+        self.assertFalse(rel1.ok)
+        late1 = remote.reserve(
+            att_absent, "job-g2a-1", provider="anthropic", pool_id="pool-m",
+            host_id="host-m", slot_id="slot-m", binding_id="bind-1",
+            evidence_digest="a" * 64, valid_until=int(time.time()) + 600,
+            policy_revision=1, stop_generation=0,
+            producer_code="claude_native", producer_instance_id="0" * 64,
+        )
+        self.assertFalse(late1.ok)
+        self.assertEqual(late1.hold.detail, "attempt_cancelled")
+        # 2. Cancelling a reserved attempt also writes a cancelled tombstone:
+        att_res = "attempt-g2a-reserved"
+        res2 = remote.reserve(
+            att_res, "job-g2a-2", provider="anthropic", pool_id="pool-m",
+            host_id="host-m", slot_id="slot-m", binding_id="bind-2",
+            evidence_digest="a" * 64, valid_until=int(time.time()) + 600,
+            policy_revision=1, stop_generation=0,
+            producer_code="claude_native", producer_instance_id="0" * 64,
+        )
+        self.assertTrue(res2.ok)
+        rel2 = remote.release(att_res)
+        self.assertTrue(rel2.ok)
+        late2 = remote.reserve(
+            att_res, "job-g2a-2", provider="anthropic", pool_id="pool-m",
+            host_id="host-m", slot_id="slot-m", binding_id="bind-2",
+            evidence_digest="a" * 64, valid_until=int(time.time()) + 600,
+            policy_revision=1, stop_generation=0,
+            producer_code="claude_native", producer_instance_id="0" * 64,
+        )
+        self.assertFalse(late2.ok)
+        self.assertEqual(late2.hold.detail, "attempt_cancelled")
+
 
 if __name__ == "__main__":
     unittest.main()

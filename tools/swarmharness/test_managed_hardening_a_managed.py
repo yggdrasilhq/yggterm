@@ -367,11 +367,12 @@ class PrivateSessionAndFixedDiagnostics(callsite._ManagedRunBase):
         native = marker["route"]["native"]
         self.assertNotIn("session", native)
         self.assertEqual(native["session_sha256"], hashlib.sha256(self.SESSION.encode()).hexdigest())
-        batch_dir = Path(marker["review_dir"])
-        private = batch_dir / "private-evidence" / "native-session.json"
+        batch_dir = cr.STATE / marker["review_dir"]
+        attempt_dir = batch_dir / "private-evidence" / "attempts" / marker["attempt_id"]
+        private = attempt_dir / "native-session.json"
         self.assertEqual(json.loads(private.read_text())["session"], self.SESSION)
         self.assertEqual(oct(private.stat().st_mode & 0o777), oct(0o600))
-        for leaked in (batch_dir / "verdict.json", batch_dir / "private-evidence" / "verdict.json"):
+        for leaked in (batch_dir / "verdict.json", attempt_dir / "verdict.json"):
             if leaked.exists():
                 self.assertNotIn(self.SESSION, leaked.read_text())
 

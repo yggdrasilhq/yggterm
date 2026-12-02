@@ -383,6 +383,9 @@ class _Ledger:
             "state TEXT NOT NULL CHECK (state IN ('pending','done','unknown','expired')), "
             "outcome TEXT, created_at INTEGER NOT NULL, op TEXT NOT NULL, attempt_id TEXT, "
             "pre TEXT, request TEXT, token_digest TEXT)")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS cancelled_attempts ("
+            "attempt_id TEXT PRIMARY KEY, cancelled_at INTEGER NOT NULL)")
         try:
             os.chmod(self._path, 0o600)
         except OSError:
@@ -493,6 +496,30 @@ class _Ledger:
         try:
             conn.execute("UPDATE ops SET state = 'unknown' WHERE op_id = ? AND state = 'pending'",
                          (op_id,))
+        finally:
+            conn.close()
+
+    def mark_cancelled(self, attempt_id: str, now: int) -> None:
+        """Write a durable cancelled tombstone for ``attempt_id``."""
+        conn = self._conn()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(
+                "INSERT OR IGNORE INTO cancelled_attempts (attempt_id, cancelled_at) VALUES (?, ?)",
+                (attempt_id, now),
+            )
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    def is_cancelled(self, attempt_id: str) -> bool:
+        """True when ``attempt_id`` has a durable cancelled tombstone."""
+        conn = self._conn()
+        try:
+            row = conn.execute(
+                "SELECT 1 FROM cancelled_attempts WHERE attempt_id = ?", (attempt_id,)
+            ).fetchone()
+            return row is not None
         finally:
             conn.close()
 
@@ -893,6 +920,10 @@ class LeaseAuthorityServer:
             if (_INSTANCE_DIGEST_RE.fullmatch(a["producer_instance_id"]) is None
                     or not a["producer_code"]):
                 raise ValueError("instance binding")
+            if self._ledger.is_cancelled(a["attempt_id"]):
+                return {"ok": False, "created": False, "launch_granted": False,
+                        "lease": encode_lease(s.get_lease(a["attempt_id"])),
+                        "hold": {"cause": HoldCause.INVALID_STATE.value, "detail": "attempt_cancelled"}}
             r = s.reserve(
                 a["attempt_id"], a["job_id"], provider=a["provider"], pool_id=a["pool_id"],
                 host_id=a["host_id"], slot_id=a["slot_id"], binding_id=a["binding_id"],
@@ -925,6 +956,10 @@ class LeaseAuthorityServer:
                     "launch_token": token if r.launch_granted else None}
         if op == "release":
             r = s.release(a["attempt_id"], terminal_ref=a.get("terminal_ref"), op_id=op_id)
+            if a.get("terminal_ref") is None and (
+                r.ok or (r.hold is not None and r.hold.cause == HoldCause.NOT_FOUND)
+            ):
+                self._ledger.mark_cancelled(a["attempt_id"], int(self._clock()))
             return {"ok": r.ok, "released": r.released,
                     "lease": encode_lease(r.lease), "hold": _encode_hold(r.hold)}
         if op == "expire_if_due":

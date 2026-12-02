@@ -497,15 +497,11 @@ def run_managed_tick(config: dict) -> int:
         raise Refusal(DIAG_GENERATION_UNVERIFIED) from None
     if cr.legacy_review_active():
         raise Refusal(DIAG_LEGACY_ACTIVE, EXIT_LEGACY_ACTIVE)
-    dispatch = cme.build_managed_dispatch({"enrollment_path": config.get("enrollment_path")})
-    if isinstance(dispatch, cme.ManagedDispatch):
-        # the receipt authority is pinned here, from the validated enrollment, and
-        # passed NEXT TO the runner, never through it
-        return int(cr.main(managed_review=dispatch.runner,
-                           receipt_authority=dispatch.receipt_authority,
-                           quota_source_factory=dispatch.quota_source_factory))
-    # a typed hold: it cannot dispatch, so it needs no receipt authority
-    return int(cr.main(managed_review=dispatch))
+    return int(cr.main(
+        dispatch_factory=lambda: cme.build_managed_dispatch(
+            {"enrollment_path": config.get("enrollment_path")}
+        )
+    ))
 
 
 def _bounded_exit_code(escaped) -> int:

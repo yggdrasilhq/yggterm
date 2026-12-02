@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import weakref
 
 try:
@@ -1296,6 +1297,135 @@ class NativeAuthObservationTests(HarnessCaseMixin, unittest.TestCase):
             register_provenance_verifier("not-callable")  # type: ignore[arg-type]
         with self.assertRaises(ValueError):
             register_provenance_verifier(len)  # builtins cannot take an instance_id
+
+
+    def test_g2a_torn_last_row_truncated_under_lock_and_recorded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / "priv"
+            pdir.mkdir(mode=0o700)
+            log_path = pdir / "acq.jsonl"
+            log = TrustedAcquisitionLog(log_path, clock=lambda: 1000.0)
+            r1 = log.append(nonce="n1", payload={"a": 1})
+            before_size = log_path.stat().st_size
+            with log_path.open("ab") as fh:
+                fh.write(b'{"acquisition_id":"partial-torn')
+            calls = []
+            real_fsync, real_truncate = os.fsync, os.ftruncate
+
+            def fsync(fd):
+                calls.append(("fsync", os.fstat(fd).st_ino))
+                return real_fsync(fd)
+
+            def truncate(fd, size):
+                calls.append(("truncate", os.fstat(fd).st_ino))
+                return real_truncate(fd, size)
+
+            with mock.patch.object(os, "fsync", side_effect=fsync), \
+                    mock.patch.object(os, "ftruncate", side_effect=truncate):
+                reloaded = TrustedAcquisitionLog(log_path, clock=lambda: 1001.0)
+            self.assertEqual(len(reloaded.truncations), 1)
+            self.assertEqual(reloaded.last_truncation["kept_bytes"], before_size)
+            self.assertEqual(log_path.stat().st_size, before_size)
+            self.assertEqual(reloaded.lookup(r1["acquisition_id"])["nonce"], "n1")
+            repair_path = log_path.with_name(log_path.name + ".repairs.jsonl")
+            self.assertEqual(json.loads(repair_path.read_text()), reloaded.last_truncation)
+            truncate_index = calls.index(("truncate", log_path.stat().st_ino))
+            self.assertIn(("fsync", repair_path.stat().st_ino), calls[:truncate_index])
+            self.assertIn(("fsync", pdir.stat().st_ino), calls[:truncate_index])
+            self.assertIn(("fsync", log_path.stat().st_ino), calls[truncate_index + 1:])
+
+    def test_complete_corrupt_last_row_is_not_truncated(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / "priv"
+            pdir.mkdir(mode=0o700)
+            log_path = pdir / "acq.jsonl"
+            log = TrustedAcquisitionLog(log_path)
+            log.append(nonce="n1", payload={"a": 1})
+            with log_path.open("ab") as fh:
+                fh.write(b'{"acquisition_id":\n')
+            original = log_path.read_bytes()
+            with self.assertRaisesRegex(ValueError, "corrupt acquisition log row"):
+                TrustedAcquisitionLog(log_path)
+            self.assertEqual(log_path.read_bytes(), original)
+            self.assertFalse(log_path.with_name(log_path.name + ".repairs.jsonl").exists())
+
+    def test_failed_repair_log_sync_does_not_truncate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / "priv"
+            pdir.mkdir(mode=0o700)
+            log_path = pdir / "acq.jsonl"
+            log = TrustedAcquisitionLog(log_path)
+            log.append(nonce="n1", payload={"a": 1})
+            with log_path.open("ab") as fh:
+                fh.write(b'{"partial"')
+            original = log_path.read_bytes()
+            with mock.patch.object(os, "fsync", side_effect=OSError("sync failed")):
+                with self.assertRaises(OSError):
+                    TrustedAcquisitionLog(log_path)
+            self.assertEqual(log_path.read_bytes(), original)
+
+    def test_partial_repair_write_is_removed_before_verified_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / "priv"
+            pdir.mkdir(mode=0o700)
+            log_path = pdir / "acq.jsonl"
+            log = TrustedAcquisitionLog(log_path)
+            log.append(nonce="n1", payload={"a": 1})
+            kept = log_path.read_bytes()
+            with log_path.open("ab") as fh:
+                fh.write(b'{"partial"')
+            original = log_path.read_bytes()
+            repair_path = log_path.with_name(log_path.name + ".repairs.jsonl")
+            real_write, real_truncate = os.write, os.ftruncate
+
+            def short_write(fd, data):
+                if os.fstat(fd).st_ino == repair_path.stat().st_ino:
+                    return real_write(fd, data[:10])
+                return real_write(fd, data)
+
+            with mock.patch.object(os, "write", side_effect=short_write):
+                with self.assertRaisesRegex(OSError, "short write"):
+                    TrustedAcquisitionLog(log_path)
+            self.assertEqual(log_path.read_bytes(), original)
+            self.assertFalse(repair_path.read_bytes().endswith(b"\n"))
+
+            def truncate(fd, size):
+                if os.fstat(fd).st_ino == log_path.stat().st_ino:
+                    lines = repair_path.read_bytes().splitlines()
+                    self.assertEqual(len(lines), 1)
+                    self.assertEqual(json.loads(lines[-1])["kept_bytes"], len(kept))
+                return real_truncate(fd, size)
+
+            with mock.patch.object(os, "ftruncate", side_effect=truncate):
+                reloaded = TrustedAcquisitionLog(log_path)
+            self.assertEqual(log_path.read_bytes(), kept)
+            lines = repair_path.read_bytes().splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(json.loads(lines[0]), reloaded.last_truncation)
+
+    def test_failed_repair_record_readback_does_not_truncate(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pdir = Path(tmp) / "priv"
+            pdir.mkdir(mode=0o700)
+            log_path = pdir / "acq.jsonl"
+            log = TrustedAcquisitionLog(log_path)
+            log.append(nonce="n1", payload={"a": 1})
+            with log_path.open("ab") as fh:
+                fh.write(b'{"partial"')
+            original = log_path.read_bytes()
+            repair_path = log_path.with_name(log_path.name + ".repairs.jsonl")
+            real_read = os.read
+
+            def corrupt_read(fd, size):
+                data = real_read(fd, size)
+                if data and repair_path.exists() and os.fstat(fd).st_ino == repair_path.stat().st_ino:
+                    return b'{}\n'
+                return data
+
+            with mock.patch.object(os, "read", side_effect=corrupt_read):
+                with self.assertRaisesRegex(ValueError, "record mismatch"):
+                    TrustedAcquisitionLog(log_path)
+            self.assertEqual(log_path.read_bytes(), original)
 
 
 class InstanceBoundAdmissionTests(HarnessCaseMixin, unittest.TestCase):

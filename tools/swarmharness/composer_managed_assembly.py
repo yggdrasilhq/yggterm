@@ -224,6 +224,23 @@ def _private_mkdir(path: Path) -> None:
         raise OSError("unsafe run directory")
 
 
+def _private_mkdir_durable(path: Path, *, floor: Path) -> None:
+    """Create ``path`` (and any missing ancestors below ``floor``) as private 0700
+    directories, fsyncing each newly created directory's parent in order."""
+    missing: list[Path] = []
+    cur = path
+    while cur != floor and not os.path.lexists(cur) and cur != cur.parent:
+        missing.append(cur)
+        cur = cur.parent
+    if not missing:
+        _private_mkdir(path)
+        cr._sync_dir_path(path.parent)
+        return
+    for target in reversed(missing):
+        _private_mkdir(target)
+        cr._sync_dir_path(target.parent)
+
+
 def _write_brief(directory: Path, brief: bytes) -> Path:
     """The broker's immutable stdin artifact: 0400, one link, private directory."""
     path = directory / f"brief-{_sha(brief)}.txt"
@@ -328,8 +345,10 @@ class ClaudePreparation:
             raise AssemblyHold("dispatch_assembly_gate_unavailable") from None
         self._reviews_root = Path(self._dispatch_root) / REVIEWS_DIR
         try:
-            if not os.path.lexists(self._reviews_root):
+            try:
                 os.mkdir(self._reviews_root, 0o700)
+            except FileExistsError:
+                pass
             info = os.lstat(self._reviews_root)
             if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
                     or info.st_mode & 0o077):
@@ -342,8 +361,10 @@ class ClaudePreparation:
         # directory; this probe root is never launched through.
         probe = Path(spec.state_root) / INVOCATION_DIR
         try:
-            if not os.path.lexists(probe):
+            try:
                 os.mkdir(probe, 0o700)
+            except FileExistsError:
+                pass
             probe_broker = invocation.Broker(
                 probe, worker_workspace=self._reviews_root, qualified_local=True)
         except (invocation.Hold, OSError, ValueError):
@@ -459,6 +480,8 @@ class ClaudePreparation:
         route = self._route(request)
         if type(request.batch) is not str or _BATCH_RE.fullmatch(request.batch) is None:
             raise _fail("dispatch_assembly_batch_invalid")
+        if not cr.brief_contains_snapshot(request.brief, request.snapshot):
+            raise _fail("dispatch_assembly_snapshot_not_in_brief")
         brief_sha = _sha(request.brief)
 
         # authority fence: the job's stop generation is the authority's, never invented
@@ -475,9 +498,10 @@ class ClaudePreparation:
         # one private run directory per prepare: a retry after an operator
         # reconciliation gets a fresh store, never a half-used one
         run_root = Path(spec.state_root) / f"run-{secrets.token_hex(8)}"
-        _private_mkdir(run_root)
+        _private_mkdir_durable(run_root, floor=Path(self._dispatch_root))
         _private_mkdir(run_root / "stdin")
         _private_mkdir(run_root / INVOCATION_DIR)
+        cr._sync_dir_path(run_root)
         stdin_path = _write_brief(run_root / "stdin", request.brief)
 
         admission = Admission(
@@ -492,6 +516,7 @@ class ClaudePreparation:
             review_policy_sha256=selection.policy_digest, protocol=review_stage.PROTOCOL)
         try:
             store = jobs.Store(run_root / "job")
+            cr._sync_dir_path(run_root)
             store.admit(envelope)
             claim = store.change(
                 "claim", operation_id=str(uuid.uuid4()), expected_revision=0,
@@ -515,6 +540,7 @@ class ClaudePreparation:
         try:
             cr.write_managed_binding(self._dispatch_root, request.batch, {
                 "schema": 1, "batch": request.batch, "intent_sha256": request.digest,
+                "intent_id": getattr(request, "intent_id", "") or "",
                 "operation_id": operation_id, "job_id": staged["job_id"],
                 "attempt_id": attempt_id, "lease_binding_id": binding["binding_id"],
                 "store_root": str(store.root), "dispatch_root": str(self._dispatch_root),
@@ -637,6 +663,9 @@ class ClaudePreparation:
             # request is bound to. The reviewer's copy must still be the one file
             # staged for it (same inode, read-only, digest equal to the request's);
             # a missing or substituted snapshot never yields a receipt.
+            if not cr.brief_contains_snapshot(request.brief, request.snapshot):
+                raise ManagedRunnerHold(
+                    "native_binding_mismatch", reason="snapshot_missing_from_brief")
             if _snapshot_identity(snapshot_path, request.snapshot_sha256) != snapshot_identity:
                 raise ManagedRunnerHold(
                     "native_binding_mismatch", reason="snapshot_binding_mismatch")

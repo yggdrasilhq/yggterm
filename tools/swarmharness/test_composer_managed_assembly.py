@@ -739,7 +739,7 @@ class ProductionTickRecoveryTests(_AssemblyBase):
         bdir = self._batch_dir()
         bdir.mkdir(parents=True, mode=0o700)
         digest = hashlib.sha256(b"example-intent").hexdigest()
-        (bdir / cr._MANAGED_INTENT).write_text(json.dumps({"schema": 1, "request_sha256": digest, "binding": True}) + "\n")
+        (bdir / cr._MANAGED_INTENT).write_text(json.dumps({"schema": 1, "request_sha256": digest, "intent_id": "i1", "binding": True}) + "\n")
         proc = self._run_real_tick(cfg)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         # the stale intent was settled with no effect, then the tick did its own work
@@ -767,7 +767,7 @@ class ProductionTickRecoveryTests(_AssemblyBase):
         bdir = self._batch_dir()
         bdir.mkdir(parents=True, mode=0o700)
         digest = hashlib.sha256(b"prelaunch-intent").hexdigest()
-        (bdir / cr._MANAGED_INTENT).write_text(json.dumps({"schema": 1, "request_sha256": digest, "binding": True}) + "\n")
+        (bdir / cr._MANAGED_INTENT).write_text(json.dumps({"schema": 1, "request_sha256": digest, "intent_id": "i1", "binding": True}) + "\n")
         op_id = "11111111-1111-4111-8111-111111111111"
         att_id = "22222222-2222-4222-8222-222222222222"
         job_id = "33333333-3333-4333-8333-333333333333"
@@ -780,7 +780,7 @@ class ProductionTickRecoveryTests(_AssemblyBase):
             policy_revision=1, stop_generation=0, valid_until=int(time.time()) + 600,
             producer_code="claude_native", producer_instance_id="inst")
         cr.write_managed_binding(self.dispatch_root, bdir.name[len("batch-"):], {
-            "schema": 1, "batch": bdir.name[len("batch-"):], "intent_sha256": digest,
+            "schema": 1, "batch": bdir.name[len("batch-"):], "intent_sha256": digest, "intent_id": "i1",
             "operation_id": op_id, "job_id": job_id, "attempt_id": att_id,
             "lease_binding_id": BINDING, "store_root": str(run_job),
             "dispatch_root": str(self.dispatch_root), "broker_root": "",
@@ -807,10 +807,10 @@ class ProductionTickRecoveryTests(_AssemblyBase):
         (self.composer_state / "dispatch.json").unlink()
         bdir = self._batch_dir()
         (bdir / cr._MANAGED_INTENT).write_text(
-            json.dumps({"schema": 1, "request_sha256": evidence["request_sha256"], "binding": True}) + "\n")
+            json.dumps({"schema": 1, "request_sha256": evidence["request_sha256"], "intent_id": "i1", "binding": True}) + "\n")
         cr.write_managed_binding(self.dispatch_root, bdir.name[len("batch-"):], {
             "schema": 1, "batch": bdir.name[len("batch-"):],
-            "intent_sha256": evidence["request_sha256"],
+            "intent_sha256": evidence["request_sha256"], "intent_id": "i1",
             "operation_id": evidence["operation_id"], "job_id": evidence["job_id"],
             "attempt_id": evidence["attempt_id"], "lease_binding_id": evidence["binding_id"],
             "store_root": str(list(self.state_root.glob("run-*"))[0] / "job"),
@@ -842,10 +842,10 @@ class ProductionTickRecoveryTests(_AssemblyBase):
         (self.composer_state / "dispatch.json").unlink()
         bdir = self._batch_dir()
         (bdir / cr._MANAGED_INTENT).write_text(
-            json.dumps({"schema": 1, "request_sha256": evidence["request_sha256"], "binding": True}) + "\n")
+            json.dumps({"schema": 1, "request_sha256": evidence["request_sha256"], "intent_id": "i1", "binding": True}) + "\n")
         cr.write_managed_binding(self.dispatch_root, bdir.name[len("batch-"):], {
             "schema": 1, "batch": bdir.name[len("batch-"):],
-            "intent_sha256": evidence["request_sha256"],
+            "intent_sha256": evidence["request_sha256"], "intent_id": "i1",
             "operation_id": evidence["operation_id"], "job_id": evidence["job_id"],
             "attempt_id": evidence["attempt_id"], "lease_binding_id": evidence["binding_id"],
             "store_root": str(list(self.state_root.glob("run-*"))[0] / "job"),
@@ -871,6 +871,234 @@ class ProductionTickRecoveryTests(_AssemblyBase):
         self.assertTrue((bdir / cr._MANAGED_INTENT).exists())      # preserved, not re-reviewed
         self.assertEqual(LeaseStore(self.store_path).get_lease(evidence["attempt_id"]).state,
                          LeaseState.RELEASED)
+
+    def test_g2a_run_dir_parent_fsynced_before_reserve_and_missing_record_holds_without_launch(self) -> None:
+        cfg = self._setup_tick()
+        enrollment_path = json.loads(cfg.read_text())["enrollment_path"]
+        with mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": f"{self.bindir}:/usr/bin:/bin"}):
+            dispatch = __import__("tools.swarmharness.composer_managed_entry", fromlist=["build_managed_dispatch"]).build_managed_dispatch(
+                {"enrollment_path": enrollment_path}
+            )
+            sync_targets: list[str] = []
+            reserve_at: list[int] = []
+            real_sync = cr._sync_dir_path
+            real_reserve = dispatch.receipt_authority.lease_store.reserve
+
+            def spy_sync(path):
+                sync_targets.append(str(path))
+                return real_sync(path)
+
+            def spy_reserve(*args, **kwargs):
+                reserve_at.append(len(sync_targets))
+                return real_reserve(*args, **kwargs)
+
+            with mock.patch.object(cr, "_sync_dir_path", spy_sync), \
+                 mock.patch.object(dispatch.receipt_authority.lease_store, "reserve", spy_reserve):
+                snap = b"{}"
+                snap_sha = hashlib.sha256(snap).hexdigest()
+                brief_with_snap = cr.embed_snapshot_in_brief(b"brief", snap)
+                ctx = dispatch.runner.prepare(cr.ManagedReviewRequest(
+                    "b-g2a-1", self._batch_dir(), "a" * 64, snap_sha, snap, brief_with_snap,
+                    json.dumps({
+                        "harness": "claude", "host_id": HOST, "native_source": "claude_output_config",
+                        "binding_ref": BINDING, "account_id": ACCOUNT, "model": "claude-opus-4-6",
+                        "native_effort": "high",
+                    }).encode(),
+                    intent_id="i-g2a-1",
+                ))
+            self.assertIsNotNone(ctx)
+            self.assertEqual(len(reserve_at), 1)
+            self.assertIn(str(self.state_root), sync_targets[:reserve_at[0]])
+            dispatch.receipt_authority.lease_store.release(ctx["attempt_id"])
+
+            # Now verify that missing broker.json before launch holds with dispatch_assembly_storage_failed without launch
+            dispatch2 = __import__("tools.swarmharness.composer_managed_entry", fromlist=["build_managed_dispatch"]).build_managed_dispatch(
+                {"enrollment_path": enrollment_path}
+            )
+            from tools.swarmharness import review_invocation as ri
+            real_cp = ri.Broker._checkpoint
+
+            def drop_broker_record(self_broker, name):
+                if name == "before_authorize":
+                    (self_broker.storage.root / "broker.json").unlink()
+                return real_cp(self_broker, name)
+
+            from tools.swarmharness.composer_managed_runner import ManagedRunnerHold
+            with mock.patch.object(ri.Broker, "_checkpoint", drop_broker_record):
+                with self.assertRaises((cr.ManagedHold, ManagedRunnerHold)) as raised:
+                    dispatch2.runner(cr.ManagedReviewRequest(
+                        "b-g2a-1b", self._batch_dir(), "a" * 64, snap_sha, snap, brief_with_snap,
+                        json.dumps({
+                            "harness": "claude", "host_id": HOST, "native_source": "claude_output_config",
+                            "binding_ref": BINDING, "account_id": ACCOUNT, "model": "claude-opus-4-6",
+                            "native_effort": "high",
+                        }).encode(),
+                        intent_id="i-g2a-1b",
+                    ))
+            self.assertEqual(raised.exception.detail["reason"], "dispatch_assembly_storage_failed")
+
+    def test_g2a_recovery_runs_under_lock_when_outbox_removed_after_crash(self) -> None:
+        cfg = self._setup_tick()
+        proc = self._run_real_tick(cfg)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        op_dir = list((self.dispatch_root / "ops").iterdir())[0]
+        evidence = json.loads((op_dir / cr._TERMINAL_EVIDENCE).read_text())
+        with sqlite3.connect(self.store_path) as conn:
+            conn.execute("UPDATE leases SET state = 'starting', terminal_ref = NULL WHERE attempt_id = ?",
+                         (evidence["attempt_id"],))
+            conn.commit()
+        (self.composer_state / "dispatch.json").unlink()
+        bdir = self._batch_dir()
+        (bdir / cr._MANAGED_INTENT).write_text(
+            json.dumps({"schema": 1, "request_sha256": evidence["request_sha256"], "intent_id": "i-outbox", "binding": True}) + "\n")
+        cr.write_managed_binding(self.dispatch_root, bdir.name[len("batch-"):], {
+            "schema": 1, "batch": bdir.name[len("batch-"):],
+            "intent_sha256": evidence["request_sha256"], "intent_id": "i-outbox",
+            "operation_id": evidence["operation_id"], "job_id": evidence["job_id"],
+            "attempt_id": evidence["attempt_id"], "lease_binding_id": evidence["binding_id"],
+            "store_root": str(list(self.state_root.glob("run-*"))[0] / "job"),
+            "dispatch_root": str(self.dispatch_root), "broker_root": "",
+        })
+        # Remove the outbox after the crash: recovery must still settle the attempt!
+        cr.OUTBOX.unlink()
+        proc2 = self._run_real_tick(cfg)
+        self.assertEqual(self._recovered(proc2)["outcome"], "released_unaccepted")
+        self.assertEqual(LeaseStore(self.store_path).get_lease(evidence["attempt_id"]).state, LeaseState.RELEASED)
+
+    def test_g2a_recovery_refuses_release_when_sealed_stderr_tampered_after_crash(self) -> None:
+        cfg = self._setup_tick()
+        proc = self._run_real_tick(cfg)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        op_dir = list((self.dispatch_root / "ops").iterdir())[0]
+        evidence = json.loads((op_dir / cr._TERMINAL_EVIDENCE).read_text())
+        with sqlite3.connect(self.store_path) as conn:
+            conn.execute("UPDATE leases SET state = 'starting', terminal_ref = NULL WHERE attempt_id = ?",
+                         (evidence["attempt_id"],))
+            conn.commit()
+        (self.composer_state / "dispatch.json").unlink()
+        bdir = self._batch_dir()
+        (bdir / cr._MANAGED_INTENT).write_text(
+            json.dumps({"schema": 1, "request_sha256": evidence["request_sha256"], "intent_id": "i-stderr", "binding": True}) + "\n")
+        cr.write_managed_binding(self.dispatch_root, bdir.name[len("batch-"):], {
+            "schema": 1, "batch": bdir.name[len("batch-"):],
+            "intent_sha256": evidence["request_sha256"], "intent_id": "i-stderr",
+            "operation_id": evidence["operation_id"], "job_id": evidence["job_id"],
+            "attempt_id": evidence["attempt_id"], "lease_binding_id": evidence["binding_id"],
+            "store_root": str(list(self.state_root.glob("run-*"))[0] / "job"),
+            "dispatch_root": str(self.dispatch_root), "broker_root": "",
+        })
+        # Tamper the sealed stderr after crash:
+        ev_dir = list(self.state_root.glob("run-*"))[0] / "invocation"
+        (ev_dir / "stderr").write_bytes(b"tampered-stderr")
+        proc2 = self._run_real_tick(cfg)
+        self.assertEqual(proc2.returncode, 2, proc2.stdout + proc2.stderr)
+        self.assertEqual(self._emitted(proc2)[-1]["status"], "hold:managed-reconciliation")
+        self.assertTrue((bdir / cr._MANAGED_INTENT).exists())
+        self.assertEqual(LeaseStore(self.store_path).get_lease(evidence["attempt_id"]).state, LeaseState.STARTING)
+
+    def test_g2a_installed_tick_recovers_with_torn_log_and_while_acquisition_held(self) -> None:
+        cfg = self._setup_tick()
+        proc = self._run_real_tick(cfg)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        op_dir = list((self.dispatch_root / "ops").iterdir())[0]
+        evidence = json.loads((op_dir / cr._TERMINAL_EVIDENCE).read_text())
+        with sqlite3.connect(self.store_path) as conn:
+            conn.execute("UPDATE leases SET state = 'starting', terminal_ref = NULL WHERE attempt_id = ?",
+                         (evidence["attempt_id"],))
+            conn.commit()
+        (self.composer_state / "dispatch.json").unlink()
+        bdir = self._batch_dir()
+        (bdir / cr._MANAGED_INTENT).write_text(
+            json.dumps({"schema": 1, "request_sha256": evidence["request_sha256"], "intent_id": "i-torn", "binding": True}) + "\n")
+        cr.write_managed_binding(self.dispatch_root, bdir.name[len("batch-"):], {
+            "schema": 1, "batch": bdir.name[len("batch-"):],
+            "intent_sha256": evidence["request_sha256"], "intent_id": "i-torn",
+            "operation_id": evidence["operation_id"], "job_id": evidence["job_id"],
+            "attempt_id": evidence["attempt_id"], "lease_binding_id": evidence["binding_id"],
+            "store_root": str(list(self.state_root.glob("run-*"))[0] / "job"),
+            "dispatch_root": str(self.dispatch_root), "broker_root": "",
+        })
+        # Append a torn partial row to the acquisition log AND break executable so new acquisition is held
+        acq_log = self.state_root / "claude-acquisitions.jsonl"
+        with acq_log.open("ab") as fh:
+            fh.write(b'{"acquisition_id":"torn-partial')
+        self.claude.unlink()
+        proc2 = self._run_real_tick(cfg)
+        # Recovery still ran and released the lease even while new acquisition is held!
+        self.assertEqual(self._recovered(proc2)["outcome"], "released_unaccepted")
+        self.assertEqual(LeaseStore(self.store_path).get_lease(evidence["attempt_id"]).state, LeaseState.RELEASED)
+        # And the torn acquisition log loads cleanly after truncation:
+        from tools.swarmharness.native_auth_observation import TrustedAcquisitionLog
+        loaded = TrustedAcquisitionLog(acq_log)
+        self.assertGreaterEqual(len(loaded._records), 1)
+
+    def test_g2b_snapshot_in_brief_binds_request_digest_and_refuses_brief_without_snapshot(self) -> None:
+        cfg = self._setup_tick()
+        enrollment_path = json.loads(cfg.read_text())["enrollment_path"]
+        from tools.swarmharness import composer_managed_entry as cme
+        with mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": f"{self.bindir}:/usr/bin:/bin"}):
+            dispatch = cme.build_managed_dispatch({"enrollment_path": enrollment_path})
+            snap1 = b'{"id":"p1","val":1}\n'
+            snap2 = b'{"id":"p1","val":2}\n'
+            route_bytes = json.dumps({
+                "harness": "claude", "host_id": HOST, "native_source": "claude_output_config",
+                "binding_ref": BINDING, "account_id": ACCOUNT, "model": "claude-opus-4-6",
+                "native_effort": "high",
+            }).encode()
+            req1 = cr.ManagedReviewRequest(
+                "b-g2b-7", self._batch_dir(), "a" * 64,
+                hashlib.sha256(snap1).hexdigest(), snap1,
+                cr.embed_snapshot_in_brief(b"brief", snap1), route_bytes, intent_id="i-7a",
+            )
+            req2 = cr.ManagedReviewRequest(
+                "b-g2b-7", self._batch_dir(), "a" * 64,
+                hashlib.sha256(snap2).hexdigest(), snap2,
+                cr.embed_snapshot_in_brief(b"brief", snap2), route_bytes, intent_id="i-7b",
+            )
+            self.assertNotEqual(req1.digest, req2.digest)
+            req_no_snap = cr.ManagedReviewRequest(
+                "b-g2b-7", self._batch_dir(), "a" * 64,
+                hashlib.sha256(snap1).hexdigest(), snap1,
+                b"brief-without-snapshot", route_bytes, intent_id="i-7c",
+            )
+            with self.assertRaises(cr.ManagedHold) as raised:
+                dispatch.runner.prepare(req_no_snap)
+            self.assertEqual(raised.exception.detail["reason"], "dispatch_assembly_snapshot_not_in_brief")
+
+            # Decoder also refuses a brief without the snapshot
+            ctx = dispatch.runner.prepare(req1)
+            try:
+                bad_decoder = dispatch.runner.prepare._decoder(
+                    req_no_snap, json.loads(route_bytes), ctx["operation_id"],
+                    "00000000-0000-4000-8000-000000000001",
+                    ctx["dispatcher"], Path(ctx["cwd"]) / cr.SNAPSHOT_NAME,
+                    (0, 0, hashlib.sha256(snap1).hexdigest()),
+                )
+                from tools.swarmharness.composer_managed_runner import ManagedRunnerHold
+                with self.assertRaises(ManagedRunnerHold) as dec_raised:
+                    bad_decoder(b"stdout")
+                self.assertEqual(dec_raised.exception.detail["reason"], "snapshot_missing_from_brief")
+            finally:
+                dispatch.receipt_authority.lease_store.release(ctx["attempt_id"])
+                ctx["cleanup"]()
+
+    def test_g2b_concurrent_first_use_ticks_one_dispatches_one_busy(self) -> None:
+        cfg = self._setup_tick()
+        # Add a short delay to the fake claude executable so both ticks overlap
+        claude_text = self.claude.read_text(encoding="utf-8")
+        self.claude.write_text(claude_text.replace("import sys", "import sys, time; time.sleep(0.6)", 1),
+                               encoding="utf-8")
+        os.chmod(self.claude, 0o700)
+        cmd = [sys.executable, "-I", "-B", str(self.bootstrap), "--config", str(cfg)]
+        env = {"HOME": str(self.home), "PATH": f"{self.bindir}:/usr/bin:/bin"}
+        p1 = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p2 = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        out1, err1 = p1.communicate(timeout=30)
+        out2, err2 = p2.communicate(timeout=30)
+        rcs = sorted([p1.returncode, p2.returncode])
+        self.assertEqual(rcs, [0, 3], f"expected [0, 3], got {(p1.returncode, out1, err1)} and {(p2.returncode, out2, err2)}")
+        loser_out = out1 if p1.returncode == 3 else out2
+        self.assertEqual(json.loads(loser_out.strip().splitlines()[-1])["review"], "busy")
 
 
 def _digest(payload) -> str:

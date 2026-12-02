@@ -18,6 +18,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
+import fcntl
 import hashlib
 import hmac
 import inspect
@@ -264,13 +265,126 @@ class TrustedAcquisitionLog:
             else (str(self._path.resolve()) if self._path is not None else f"mem:{uuid.uuid4()}")
         )
         self._records: dict[str, dict[str, Any]] = {}
+        self.truncations: list[dict[str, Any]] = []
+        self.last_truncation: dict[str, Any] | None = None
         if self._path is not None and os.path.lexists(self._path):
-            for line in _read_private_log_lines(self._path):
-                if not line.strip():
-                    continue
-                rec = json.loads(line)
-                if isinstance(rec, dict) and _is_nonempty_str(rec.get("acquisition_id")):
-                    self._records[rec["acquisition_id"]] = rec
+            self._load_and_repair()
+
+    def _lock(self):
+        """Acquire an exclusive flock on the acquisition log's sibling lockfile."""
+        assert self._path is not None
+        _ensure_private_dir(self._path.parent)
+        lock_path = self._path.with_name(self._path.name + ".lock")
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except Exception:
+            os.close(fd)
+            raise
+        return fd
+
+    def _load_and_repair(self) -> None:
+        assert self._path is not None
+        lock_fd = self._lock()
+        try:
+            _validate_private_dir(self._path.parent)
+            fd = os.open(str(self._path), os.O_RDWR | os.O_NOFOLLOW)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError("acquisition log path is not a regular file")
+                if st.st_uid != os.geteuid():
+                    raise ValueError("acquisition log file owner mismatch")
+                if stat.S_IMODE(st.st_mode) & 0o077 != 0:
+                    raise ValueError("acquisition log file permissions too permissive")
+                chunks: list[bytes] = []
+                while True:
+                    chunk = os.read(fd, 65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
+                raw_lines = raw.splitlines(keepends=True)
+                keep_bytes = 0
+                for idx, raw_line in enumerate(raw_lines):
+                    is_last = idx == len(raw_lines) - 1
+                    stripped = raw_line.rstrip(b"\r\n")
+                    torn = is_last and not raw_line.endswith(b"\n")
+                    if not stripped and not torn:
+                        keep_bytes += len(raw_line)
+                        continue
+                    if not torn:
+                        try:
+                            rec = json.loads(stripped.decode("utf-8"))
+                        except (UnicodeError, ValueError):
+                            raise ValueError("corrupt acquisition log row") from None
+                        else:
+                            if not isinstance(rec, dict) or not _is_nonempty_str(rec.get("acquisition_id")):
+                                raise ValueError("corrupt acquisition log row")
+                            else:
+                                self._records[rec["acquisition_id"]] = rec
+                                keep_bytes += len(raw_line)
+                    if torn:
+                        event = {
+                            "truncated_bytes": len(raw) - keep_bytes,
+                            "kept_bytes": keep_bytes,
+                            "truncated_sha256": hashlib.sha256(raw[keep_bytes:]).hexdigest(),
+                        }
+                        repair_path = self._path.with_name(self._path.name + ".repairs.jsonl")
+                        repair_fd = os.open(str(repair_path),
+                                            os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+                                            0o600)
+                        try:
+                            repair_stat = os.fstat(repair_fd)
+                            if (not stat.S_ISREG(repair_stat.st_mode)
+                                    or repair_stat.st_uid != os.geteuid()
+                                    or stat.S_IMODE(repair_stat.st_mode) & 0o077):
+                                raise ValueError("acquisition repair log is not private")
+                            def read_repairs():
+                                os.lseek(repair_fd, 0, os.SEEK_SET)
+                                chunks = []
+                                while True:
+                                    chunk = os.read(repair_fd, 65536)
+                                    if not chunk:
+                                        return b"".join(chunks)
+                                    chunks.append(chunk)
+
+                            previous = read_repairs()
+                            if previous and not previous.endswith(b"\n"):
+                                os.ftruncate(repair_fd, previous.rfind(b"\n") + 1)
+                            line = (json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n").encode()
+                            if os.write(repair_fd, line) != len(line):
+                                raise OSError("short write to acquisition repair log")
+                            os.fsync(repair_fd)
+                            dir_fd = os.open(str(self._path.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                            try:
+                                os.fsync(dir_fd)
+                            finally:
+                                os.close(dir_fd)
+                            verified = read_repairs()
+                            if not verified.endswith(b"\n"):
+                                raise ValueError("acquisition repair record incomplete")
+                            try:
+                                last_record = json.loads(verified.splitlines()[-1])
+                            except (IndexError, UnicodeError, ValueError):
+                                raise ValueError("acquisition repair record unreadable") from None
+                            if last_record != event:
+                                raise ValueError("acquisition repair record mismatch")
+                        finally:
+                            os.close(repair_fd)
+                        os.ftruncate(fd, keep_bytes)
+                        os.fsync(fd)
+                        self.truncations.append(event)
+                        self.last_truncation = event
+                        break
+            finally:
+                os.close(fd)
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
 
     @property
     def log_id(self) -> str:
@@ -338,39 +452,46 @@ class TrustedAcquisitionLog:
         if sealed_exe is not None:
             rec["executable"] = sealed_exe
         if self._path is not None:
-            _ensure_private_dir(self._path.parent)
-            existed = os.path.lexists(self._path)
-            fd = os.open(
-                str(self._path),
-                os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
-                0o600,
-            )
+            lock_fd = self._lock()
             try:
-                if not existed:
-                    os.fchmod(fd, 0o600)
-                st = os.fstat(fd)
-                if not stat.S_ISREG(st.st_mode):
-                    raise ValueError("acquisition log path is not a regular file")
-                if st.st_uid != os.geteuid():
-                    raise ValueError("acquisition log file owner mismatch")
-                if stat.S_IMODE(st.st_mode) & 0o077 != 0:
-                    raise ValueError("acquisition log file permissions too permissive")
-                line = (
-                    json.dumps(
-                        rec,
-                        sort_keys=True,
-                        separators=(",", ":"),
-                        allow_nan=False,
-                        ensure_ascii=True,
-                    )
-                    + "\n"
-                ).encode("utf-8")
-                written = 0
-                while written < len(line):
-                    written += os.write(fd, line[written:])
-                os.fsync(fd)
+                _ensure_private_dir(self._path.parent)
+                existed = os.path.lexists(self._path)
+                fd = os.open(
+                    str(self._path),
+                    os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
+                    0o600,
+                )
+                try:
+                    if not existed:
+                        os.fchmod(fd, 0o600)
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise ValueError("acquisition log path is not a regular file")
+                    if st.st_uid != os.geteuid():
+                        raise ValueError("acquisition log file owner mismatch")
+                    if stat.S_IMODE(st.st_mode) & 0o077 != 0:
+                        raise ValueError("acquisition log file permissions too permissive")
+                    line = (
+                        json.dumps(
+                            rec,
+                            sort_keys=True,
+                            separators=(",", ":"),
+                            allow_nan=False,
+                            ensure_ascii=True,
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                    written = 0
+                    while written < len(line):
+                        written += os.write(fd, line[written:])
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
             finally:
-                os.close(fd)
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(lock_fd)
         self._records[acq_id] = rec
         return dict(rec)
 

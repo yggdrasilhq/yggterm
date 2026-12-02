@@ -657,8 +657,24 @@ class ManagedComposerRunner:
 
         expected_command_digest = jobs.digest(frozen_command)
         expected_env_digest = jobs.digest(dict(frozen_environment))
+        broker_root = getattr(getattr(getattr(dispatcher, "broker", None), "storage", None), "root", None)
+        storage_failed = [False]
 
         def _authorize(plan: dict[str, Any], state: dict[str, Any]) -> bool:
+            if state.get("revision") == expected_revision + 1 or state.get("state") in ("intent", "apply-intent"):
+                try:
+                    job_state_disk = store.get().state
+                    if not isinstance(job_state_disk, dict) or job_state_disk.get("revision") != expected_revision + 1:
+                        storage_failed[0] = True
+                        return False
+                    if broker_root is not None:
+                        broot = Path(broker_root)
+                        if not (broot / "intent.json").is_file() or not (broot / "broker.json").is_file():
+                            storage_failed[0] = True
+                            return False
+                except Exception:
+                    storage_failed[0] = True
+                    return False
             env = state.get("envelope") or {}
             if plan.get("job_id") != lease_rec.job_id or plan.get("attempt_id") != lease_rec.attempt_id:
                 return False
@@ -757,81 +773,32 @@ class ManagedComposerRunner:
             if expected_job_id is not None and job_id != expected_job_id:
                 raise ManagedRunnerHold("waiter_receipt_mismatch", reason="job_id_mismatch")
             store_revision = job_state.get("revision")
-            if not isinstance(store_revision, int) or store_revision < expected_revision + 2:
-                raise ManagedRunnerHold("waiter_receipt_unverified", reason="missing_exit_revision")
-            attempt = job_state.get("attempt") or {}
-            start_receipt_sha256 = attempt.get("receipt_sha256")
-            if attempt.get("attempt_id") != attempt_id or not _is_sha256(start_receipt_sha256):
-                raise ManagedRunnerHold("waiter_receipt_mismatch", reason="attempt_receipt_mismatch")
-            reaped_exit = attempt.get("reaped_exit")
-            if not isinstance(reaped_exit, dict):
-                raise ManagedRunnerHold("waiter_receipt_unverified", reason="missing_reaped_exit")
-            try:
-                journal = bwa.Journal(Path(dispatcher._op_dir(operation_id)) / "journal.jsonl")
-                journal.read()
-            except Exception:
-                raise ManagedRunnerHold("waiter_receipt_unverified", reason="missing_or_unreadable_journal") from None
-            started_row = journal.last("child_started")
-            if not isinstance(started_row, dict):
-                raise ManagedRunnerHold("waiter_receipt_unverified", reason="missing_journal_child_started")
-            journal_invocation_sha256 = started_row.get("invocation_digest")
-            if (not _is_sha256(journal_invocation_sha256)
-                    or (started_row.get("child") or {}).get("operation_id") != operation_id):
-                raise ManagedRunnerHold("waiter_receipt_mismatch", reason="journal_child_started_mismatch")
-            child_pid = (started_row.get("child") or {}).get("pid")
-            if type(child_pid) is not int or child_pid <= 0:
-                raise ManagedRunnerHold("waiter_receipt_mismatch", reason="journal_child_pid_invalid")
-            exited_row = journal.last("child_exited")
-            if not isinstance(exited_row, dict):
-                raise ManagedRunnerHold("waiter_receipt_unverified", reason="missing_journal_child_exited")
-            journal_exit_sha256 = _sha256(jobs._bytes(exited_row))
-            if ((exited_row.get("child") or {}).get("operation_id") != operation_id
-                    or exited_row.get("exit") != outcome.exit):
-                raise ManagedRunnerHold("waiter_receipt_mismatch", reason="journal_child_exited_mismatch")
-            outcome_row = journal.last("outcome")
-            if not isinstance(outcome_row, dict) or _sha256(jobs._bytes(outcome_row)) != outcome.journal_digest:
-                raise ManagedRunnerHold("waiter_receipt_mismatch", reason="journal_outcome_mismatch")
-
-            invocation_sha256 = reaped_exit.get("invocation_sha256")
-            child_exit_sha256 = reaped_exit.get("child_exit_sha256")
-            if (reaped_exit.get("dispatch_operation_id") != operation_id
-                    or reaped_exit.get("start_receipt_sha256") != start_receipt_sha256
-                    or reaped_exit.get("exit_code") != outcome.exit
-                    or invocation_sha256 != journal_invocation_sha256
-                    or child_exit_sha256 != journal_exit_sha256):
-                raise ManagedRunnerHold("waiter_receipt_mismatch", reason="reaped_exit_mismatch")
-            env = job_state.get("envelope") or {}
-            if (env.get("original_request_sha256") != request.digest
-                    or env.get("artifact_sha256") != request.snapshot_sha256):
-                raise ManagedRunnerHold("waiter_receipt_mismatch", reason="envelope_mismatch")
-            intent_path = Path(outcome.evidence_directory) / "intent.json"
-            try:
-                intent_plan = json.loads(intent_path.read_bytes())
-            except Exception:
-                raise ManagedRunnerHold("waiter_receipt_unverified", reason="missing_or_unreadable_intent") from None
-            if (not isinstance(intent_plan, dict)
-                    or intent_plan.get("job_id") != lease_rec.job_id
-                    or intent_plan.get("attempt_id") != lease_rec.attempt_id
-                    or jobs.digest(intent_plan) != invocation_sha256):
-                raise ManagedRunnerHold("waiter_receipt_mismatch", reason="intent_lease_mismatch")
-
-            stdout_path = Path(outcome.evidence_directory) / "stdout"
-            try:
-                with stdout_path.open("rb") as source:
-                    raw_stdout = source.read(_MAX_STDOUT_BYTES + 1)
-            except OSError:
-                raise ManagedRunnerHold("unknown_native_identity", reason="missing_evidence_stdout") from None
-            if len(raw_stdout) > _MAX_STDOUT_BYTES:
-                raise ManagedRunnerHold("unknown_native_identity", reason="stdout_output_cap")
-            stderr_path = Path(outcome.evidence_directory) / "stderr"
-            try:
-                with stderr_path.open("rb") as source:
-                    raw_stderr = source.read(_MAX_STDOUT_BYTES + 1)
-            except OSError:
-                raise ManagedRunnerHold("unknown_native_identity", reason="missing_evidence_stderr") from None
-            if len(raw_stderr) > _MAX_STDOUT_BYTES:
-                raise ManagedRunnerHold("unknown_native_identity", reason="stderr_output_cap")
-            _verify_streams(reaped_exit, raw_stdout, raw_stderr)
+            op_dir = Path(dispatcher._op_dir(operation_id))
+            ok_verified, v_hold, v_reason, verified_info = cr.verify_job_exit_and_captures(
+                store,
+                operation_id=operation_id,
+                job_id=lease_rec.job_id,
+                attempt_id=attempt_id,
+                request_digest=request.digest,
+                snapshot_sha256=request.snapshot_sha256,
+                expected_revision=expected_revision,
+                expected_exit=outcome.exit,
+                outcome_status=outcome.result_status,
+                outcome_journal_digest=outcome.journal_digest,
+                journal_dir=op_dir,
+                evidence_dir=outcome.evidence_directory,
+                max_output_bytes=_MAX_STDOUT_BYTES,
+                allow_unattested=True,
+            )
+            if not ok_verified or verified_info is None:
+                raise ManagedRunnerHold(v_hold, reason=v_reason)
+            journal = bwa.Journal(op_dir / "journal.jsonl")
+            child_pid = verified_info["child_pid"]
+            start_receipt_sha256 = verified_info["start_receipt_sha256"]
+            invocation_sha256 = verified_info["invocation_sha256"]
+            child_exit_sha256 = verified_info["child_exit_sha256"]
+            raw_stdout = verified_info["raw_stdout"]
+            raw_stderr = verified_info["raw_stderr"]
             decoder_failure = None
             try:
                 native = decoder(raw_stdout)
@@ -890,6 +857,34 @@ class ManagedComposerRunner:
             receipt = cr.ManagedNativeReceipt(native.session, native.account_id, native.host_id, native.attestation)
 
             attestation_sha256 = _canonical_digest(asdict(native.attestation))
+            # Bind native session id and attestation digest in the durable journal
+            # BEFORE publishing terminal evidence so crash recovery verifies against
+            # the journal, never against terminal-evidence.json itself.
+            try:
+                existing_rows = journal.read()
+            except (OSError, bwa.Hold):
+                raise ManagedRunnerHold("lease_release_failed", reason="native_journal_read_failed") from None
+            existing_native = next(
+                (r for r in reversed(existing_rows)
+                 if isinstance(r, dict) and r.get("event") == "native_attested"),
+                None,
+            )
+            if existing_native is None:
+                try:
+                    journal.append(
+                        "native_attested",
+                        session=native.session,
+                        account_id=native.account_id,
+                        host_id=native.host_id,
+                        attestation_sha256=attestation_sha256,
+                    )
+                except (OSError, bwa.Hold):
+                    raise ManagedRunnerHold("lease_release_failed", reason="native_journal_append_failed") from None
+            elif (existing_native.get("session") != native.session
+                  or existing_native.get("account_id") != native.account_id
+                  or existing_native.get("host_id") != native.host_id
+                  or existing_native.get("attestation_sha256") != attestation_sha256):
+                raise ManagedRunnerHold("native_binding_mismatch", reason="native_journal_mismatch")
             evidence_payload = dict(
                 job_id=job_id,
                 attempt_id=attempt_id,
@@ -1025,6 +1020,7 @@ class ManagedComposerRunner:
                     "schema": 1,
                     "batch": request.batch,
                     "intent_sha256": request.digest,
+                    "intent_id": getattr(request, "intent_id", "") or "",
                     "operation_id": operation_id,
                     "job_id": lease_rec.job_id,
                     "attempt_id": attempt_id,
@@ -1053,7 +1049,29 @@ class ManagedComposerRunner:
                 admission_packet=admission_packet,
                 activation_evidence=activation_evidence,
             )
+        except ManagedRunnerHold as held:
+            if held.code in cr._TYPED_RUNNER_HOLDS:
+                try:
+                    receipt = lease_release(attempt_id)
+                    cancelled = getattr(receipt, "ok", False) is True
+                except Exception:
+                    cancelled = False
+                if not cancelled:
+                    raise ManagedRunnerHold("pre_effect_refused",
+                                            reason="reservation_cancel_failed") from None
+            raise
         except Exception as exc:
+            if storage_failed[0]:
+                try:
+                    receipt = lease_release(attempt_id)
+                    cancelled = getattr(receipt, "ok", False) is True
+                except Exception:
+                    cancelled = False
+                if not cancelled:
+                    raise ManagedRunnerHold("pre_effect_refused",
+                                            reason="reservation_cancel_failed") from None
+                raise ManagedRunnerHold("managed_dispatch_unavailable",
+                                        reason="dispatch_assembly_storage_failed") from None
             code = str(getattr(exc, "code", type(exc).__name__))
             if code == "launch_reconciliation_required":
                 try:
@@ -1104,4 +1122,15 @@ class ManagedComposerRunner:
                 raise ManagedRunnerHold("ambiguous_launch", dispatcher_code=code) from None
             raise ManagedRunnerHold("dispatch_failed", dispatcher_code=code) from None
 
+        if storage_failed[0]:
+            try:
+                receipt = lease_release(attempt_id)
+                cancelled = getattr(receipt, "ok", False) is True
+            except Exception:
+                cancelled = False
+            if not cancelled:
+                raise ManagedRunnerHold("pre_effect_refused",
+                                        reason="reservation_cancel_failed") from None
+            raise ManagedRunnerHold("managed_dispatch_unavailable",
+                                    reason="dispatch_assembly_storage_failed")
         return _verify_and_release(outcome)

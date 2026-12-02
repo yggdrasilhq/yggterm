@@ -168,10 +168,18 @@ def load_reviewed_batch(composer_state):
         raise Hold('marker_unreadable', detail=str(e)[:120]) from None
     if marker.get('protocol') != cr.REVIEW_PROTOCOL or marker.get('status') != 'advisory-ok':
         raise Hold('batch_not_reviewed', status=str(marker.get('status'))[:60])
-    batch_dir = state / 'reviews' / ('batch-' + marker['batch'])
     try:
-        verdict = json.loads(_read(batch_dir / 'verdict.json'))
-        snapshot_bytes = (batch_dir / cr.SNAPSHOT_NAME).read_bytes()
+        batch_id = marker.get('batch')
+        if (type(batch_id) is not str or len(batch_id) != 16
+                or any(c not in '0123456789abcdef' for c in batch_id)):
+            raise ValueError('marker_invalid_batch')
+        batch_dir = state / 'reviews' / ('batch-' + batch_id)
+        snapshot_path = (batch_dir / cr.SNAPSHOT_NAME).resolve()
+        if not snapshot_path.is_relative_to(state.resolve()):
+            raise ValueError('marker_snapshot_outside_state')
+        verdict = json.loads(cr.read_managed_artifact('verdict.json', marker=marker,
+                                                       state_root=state))
+        snapshot_bytes = snapshot_path.read_bytes()
         outbox_bytes = (state / 'outbox.jsonl').read_bytes()
     except (OSError, ValueError) as e:
         raise Hold('batch_artifacts_unreadable', detail=str(e)[:120]) from None

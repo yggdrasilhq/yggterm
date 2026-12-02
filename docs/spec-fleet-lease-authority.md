@@ -151,3 +151,4 @@ authority and holds if it is down. Nothing is opened until the enrollment's
   frees the slot. There is no automatic expiry of STARTING.
 - Local out-of-band edits of the store bypass the ledger (same-UID trust, R6).
 - Tombstones and `unknown` rows grow without bound (ids and digests; N2).
+- **Cancelled attempt tombstones (G2-A item 11):** cancelling a reservation (`release` with `terminal_ref=None`) or confirming absence of an attempt (`NOT_FOUND` on `release` with `terminal_ref=None`) records a durable `cancelled` tombstone for `attempt_id` in the authority ledger; any later `reserve` for a tombstoned `attempt_id` is refused (`attempt_cancelled`).

@@ -138,8 +138,9 @@ HOLD_DISPATCH_UNAVAILABLE = "managed_dispatch_unavailable"
 UnavailableManagedRunner = cr.ManagedHoldRunner
 
 
-def _hold(code: str, reason: str, **detail: Any) -> UnavailableManagedRunner:
-    return UnavailableManagedRunner(code, reason=reason, detail=detail)
+def _hold(code: str, reason: str, receipt_authority: Any = None, **detail: Any) -> UnavailableManagedRunner:
+    return UnavailableManagedRunner(code, reason=reason, detail=detail,
+                                  receipt_authority=receipt_authority)
 
 
 @dataclass(frozen=True)
@@ -668,34 +669,63 @@ def build_managed_dispatch(
     deps = dependencies or ManagedDependencies()
     injected = (callable(deps.prepare) and callable(deps.native_decoder)
                 and deps.producer is not None and deps.verifier is not None)
+    if not injected and enrollment.get("dispatch_assembly") is None:
+        return _hold(HOLD_DISPATCH_UNAVAILABLE, "dispatch_assembly_unavailable")
+
+    # The receipt authority is built from the enrolled evidence root and a lease
+    # store pinned to the enrolled database identity; the runner is never its source.
+    # Built BEFORE producer/assembly qualification so start-of-tick recovery still
+    # runs even while new acquisition is held.
+    receipt_authority = None
+    try:
+        if remote_route is not None:
+            lease_authority, lease_store = _open_remote_authority(
+                *remote_route, deps.lease_transport_factory)
+        else:
+            lease_store = LeaseStore(lease_authority.path, pin_authority=True,
+                                     bound_identity=(lease_authority.dev, lease_authority.ino))
+        receipt_authority = cr.ManagedReceiptAuthority(dispatch_root=dispatch_root,
+                                                       lease_store=lease_store)
+    except _Untrusted as refused:
+        return _hold("managed_not_enrolled", refused.reason)
+    except (ValueError, TypeError, OSError):
+        return _hold("managed_not_enrolled", "receipt_authority_unavailable")
+
     spec: cma.AssemblySpec | None = None
     if not injected:
         # Whatever the seam does not supply is built from the enrollment. Without the
         # operator inputs there is nothing to build from: one typed hold, no marker.
         raw_assembly = enrollment.get("dispatch_assembly")
         if raw_assembly is None:
-            return _hold(HOLD_DISPATCH_UNAVAILABLE, "dispatch_assembly_unavailable")
+            return _hold(HOLD_DISPATCH_UNAVAILABLE, "dispatch_assembly_unavailable",
+                         receipt_authority=receipt_authority)
         try:
             spec = _parse_assembly_spec(raw_assembly, policy, dispatch_root)
         except _Untrusted as refused:
-            return _hold("managed_not_enrolled", refused.reason)
+            return _hold("managed_not_enrolled", refused.reason,
+                         receipt_authority=receipt_authority)
         except OSError:
-            return _hold("managed_not_enrolled", "dispatch_assembly_schema")
+            return _hold("managed_not_enrolled", "dispatch_assembly_schema",
+                         receipt_authority=receipt_authority)
         if remote_route is None:
-            return _hold(HOLD_DISPATCH_UNAVAILABLE, "dispatch_assembly_requires_remote_authority")
+            return _hold(HOLD_DISPATCH_UNAVAILABLE, "dispatch_assembly_requires_remote_authority",
+                         receipt_authority=receipt_authority)
         if producer_code != CLAUDE_PRODUCER_CODE:
-            return _hold(HOLD_DISPATCH_UNAVAILABLE, "dispatch_assembly_producer_unsupported")
+            return _hold(HOLD_DISPATCH_UNAVAILABLE, "dispatch_assembly_producer_unsupported",
+                         receipt_authority=receipt_authority)
 
     producer, verifier = deps.producer, deps.verifier
     if (producer is None) != (verifier is None):
         return _hold("activation_route_unqualified", "producer_registration_unbound",
+                     receipt_authority=receipt_authority,
                      harness=route_harness, producer_code=producer_code)
     if producer is None:
         assert spec is not None
         try:
             producer, verifier = cma.build_claude_stack(spec)
         except cma.AssemblyHold as refused:
-            return _hold(HOLD_DISPATCH_UNAVAILABLE, refused.reason)
+            return _hold(HOLD_DISPATCH_UNAVAILABLE, refused.reason,
+                         receipt_authority=receipt_authority)
 
     # The instance-bound registration is CONSTRUCTED from the enrolled
     # (harness, producer) pair and the registered objects; a label never qualifies.
@@ -707,19 +737,12 @@ def build_managed_dispatch(
         return _hold(
             "activation_route_unqualified",
             "producer_registration_unbound",
+            receipt_authority=receipt_authority,
             harness=route_harness,
             producer_code=producer_code,
         )
 
-    # The receipt authority is built from the enrolled evidence root and a lease
-    # store pinned to the enrolled database identity; the runner is never its source.
     try:
-        if remote_route is not None:
-            lease_authority, lease_store = _open_remote_authority(
-                *remote_route, deps.lease_transport_factory)
-        else:
-            lease_store = LeaseStore(lease_authority.path, pin_authority=True,
-                                     bound_identity=(lease_authority.dev, lease_authority.ino))
         prepare, decoder = deps.prepare, deps.native_decoder
         if prepare is None:
             assert spec is not None and remote_route is not None
@@ -731,8 +754,6 @@ def build_managed_dispatch(
                 bind_decoder=decoder is None)
         if decoder is None:
             decoder = cma.unbound_native_decoder
-        receipt_authority = cr.ManagedReceiptAuthority(dispatch_root=dispatch_root,
-                                                       lease_store=lease_store)
         runner = ManagedComposerRunner(
             prepare=prepare,
             native_decoder=decoder,
@@ -742,11 +763,14 @@ def build_managed_dispatch(
             receipt_authority=receipt_authority,
         )
     except _Untrusted as refused:
-        return _hold("managed_not_enrolled", refused.reason)
+        return _hold("managed_not_enrolled", refused.reason,
+                     receipt_authority=receipt_authority)
     except cma.AssemblyHold as refused:
-        return _hold(HOLD_DISPATCH_UNAVAILABLE, refused.reason)
+        return _hold(HOLD_DISPATCH_UNAVAILABLE, refused.reason,
+                     receipt_authority=receipt_authority)
     except (ValueError, TypeError, OSError):
-        return _hold("managed_not_enrolled", "receipt_authority_unavailable")
+        return _hold("managed_not_enrolled", "receipt_authority_unavailable",
+                     receipt_authority=receipt_authority)
 
     try:
         cr.record_managed_enrollment({

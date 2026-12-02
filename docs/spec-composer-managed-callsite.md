@@ -160,7 +160,13 @@ The enrollment file follows the trusted file rule. Allowed keys only:
     command (`claude -p --model M --effort E --session-id <fresh uuid> --tools Read`,
     brief on the broker's 0400 stdin artifact, environment = fixed base plus exactly
     the producer's credential context), and returns the context
-    `ManagedComposerRunner.run` consumes. The reviewer's working directory is a fresh
+    `ManagedComposerRunner.run` consumes. The brief given to the reviewer on stdin embeds
+    the full `outbox-snapshot.jsonl` bytes inline between delimiters bound to the
+    snapshot's SHA-256 and byte length; verification checks the length and digest,
+    and `request.digest` binds that full
+    brief; `ClaudePreparation._prepare` (`dispatch_assembly_snapshot_not_in_brief`) and
+    `_decoder` (`snapshot_missing_from_brief`) refuse any request or receipt whose brief lacks
+    the exact snapshot. The reviewer's working directory is a fresh
     private `review-<random>` directory in `<dispatch_root>/reviews` (0700, inside the
     enrolled private evidence root, not under `ops`) holding the EXACT staged
     snapshot as `outbox-snapshot.jsonl` (0400, read back and digest-checked before
@@ -202,10 +208,14 @@ The enrollment file follows the trusted file rule. Allowed keys only:
   prepare-time defect raises a typed `managed_dispatch_unavailable` hold with
   `dispatch_assembly_{route_mismatch,account_unenrolled,batch_invalid,
   job_unavailable,planning_held,reservation_held,activation_held,
-  authority_unavailable,storage_failed,prepare_failed}`. No fixture or stand-in lives
+  snapshot_not_in_brief,authority_unavailable,storage_failed,prepare_failed}`. No fixture or stand-in lives
   in production code, and the marker is never published before the whole assembly is
   built and its readiness proven (policy loads, gate hash matches, broker and
-  dispatcher construct).
+  dispatcher construct). `composer-managed-tick.py` acquires the review lock via
+  `composer_review.main(dispatch_factory=...)` before calling `build_managed_dispatch` /
+  `ClaudePreparation._verify_ready()`, and `_verify_ready()` uses race-safe `mkdir`
+  (`FileExistsError` tolerated before `lstat` private-directory verification), so
+  concurrent first-use ticks yield one dispatch and one `busy` (rc 3), never an assembly hold.
   **Remaining limitations (recorded, none can cause B1-B5):**
   - *Native identity of account and host is controller-bound, not child-attested (N1).*
     The Claude CLI transcript attests model and effort; it carries no account or host.

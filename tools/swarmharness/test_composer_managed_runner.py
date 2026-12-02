@@ -175,6 +175,14 @@ class _LazyReceiptAuthority(cr.ManagedReceiptAuthority):
     def __init__(self, owner):
         object.__setattr__(self, "_owner", owner)
 
+    @property
+    def dispatch_root(self):
+        return self._owner.last_dispatch_root.parent
+
+    @property
+    def lease_store(self):
+        return self._owner.last_lease
+
     def verify(self, term, **current):
         owner = self._owner
         return cr.ManagedReceiptAuthority(

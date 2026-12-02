@@ -119,3 +119,4 @@ every harness:
   runner and admission (`RunnerInstanceBindingAllHarnessTests`), (the end-to-end gap is closed by the assembly test above).
 
 - **Filesystem requirement (R6).** Bracket stability relies on nanosecond `st_mtime_ns` and `st_ctime_ns` of the pinned config directory and credential files. Run the producer only on filesystems with nanosecond timestamps (ext4, ZFS, btrfs, XFS). On coarse-timestamp or attribute-caching filesystems, an add-use-remove inside one timestamp tick is undetectable. Such tampering requires the controller's own UID and is out of scope under the same-UID trust boundary (C12).
+- **Torn acquisition-log tail repair (G2-A item 13):** `TrustedAcquisitionLog` detects a torn last row on load, truncates it to the last complete row under the log's exclusive `flock` with `fsync`, and records the truncation (`truncations` / `last_truncation`). The managed tick still runs start-of-tick recovery even when new acquisition/assembly is held.

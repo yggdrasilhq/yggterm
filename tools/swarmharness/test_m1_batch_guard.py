@@ -21,12 +21,17 @@ def reviewed_state(base, name):
     batch_dir = state / 'reviews' / ('batch-' + batch_id)
     batch_dir.mkdir(parents=True)
     (state / 'outbox.jsonl').write_bytes(snapshot)
-    (state / 'dispatch.json').write_text(json.dumps({
-        'protocol': cr.REVIEW_PROTOCOL, 'status': 'advisory-ok', 'batch': batch_id}))
     (batch_dir / cr.SNAPSHOT_NAME).write_bytes(snapshot)
-    (batch_dir / 'verdict.json').write_text(json.dumps({
+    verdict = json.dumps({
         'protocol': cr.REVIEW_PROTOCOL, 'batch': batch_id, 'proposal_ids': ids,
-        'snapshot_sha256': digest, 'outbox_sha256': digest}))
+        'snapshot_sha256': digest, 'outbox_sha256': digest})
+    attempt = batch_dir / 'private-evidence' / 'attempts' / 'attempt-1'
+    attempt.mkdir(parents=True)
+    (attempt / 'verdict.json').write_text(verdict)
+    (state / 'dispatch.json').write_text(json.dumps({
+        'protocol': cr.REVIEW_PROTOCOL, 'status': 'advisory-ok', 'batch': batch_id,
+        'review_dir': str(batch_dir), 'attempt_id': 'attempt-1',
+        'artifacts': {'verdict_json_sha256': hashlib.sha256(verdict.encode()).hexdigest()}}))
     return adapter.load_reviewed_batch(state)
 
 
@@ -52,6 +57,31 @@ class ReviewedBatchGuard(unittest.TestCase):
             cwd=self.cwd, repo=self.base, request={'paths': []}, roots=self.roots,
             gate=None, policy_refs={}, selection=None, criteria=(), task_id='fixture',
             requested={}, environment={}, attempt=0)
+
+    def test_stale_old_verdict_cannot_replace_marker_artifact(self):
+        state = self.base / 'first'
+        batch_dir = state / 'reviews' / ('batch-' + self.first['batch'])
+        artifact = batch_dir / 'private-evidence' / 'attempts' / 'attempt-1' / 'verdict.json'
+        (batch_dir / 'verdict.json').write_bytes(artifact.read_bytes())
+        original = artifact.read_bytes()
+        marker_path = state / 'dispatch.json'
+        marker = json.loads(marker_path.read_text())
+        for scenario in ('missing', 'tampered', 'missing_digest', 'missing_attempt'):
+            with self.subTest(scenario=scenario):
+                artifact.write_bytes(original)
+                changed = json.loads(json.dumps(marker))
+                if scenario == 'missing':
+                    artifact.unlink()
+                elif scenario == 'tampered':
+                    artifact.write_bytes(original + b' ')
+                elif scenario == 'missing_digest':
+                    changed['artifacts'].clear()
+                else:
+                    del changed['attempt_id']
+                marker_path.write_text(json.dumps(changed))
+                with self.assertRaises(adapter.Hold) as held:
+                    adapter.load_reviewed_batch(state)
+                self.assertEqual(held.exception.code, 'batch_artifacts_unreadable')
 
     def test_rejects_unknown_inconsistent_and_unverified_before_side_effects(self):
         other_snapshot = dict(self.first, snapshot_bytes=self.second['snapshot_bytes'],

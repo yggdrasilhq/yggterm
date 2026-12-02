@@ -369,15 +369,19 @@ class T6EvidenceTreeModesTests(_GateMatrixBase):
 
     def test_ops_recovery_and_sealed_capture_modes(self) -> None:
         cfg = self._setup_tick()
-        # Seed a stale intent so start-of-tick recovery writes recovery/ledger.jsonl too.
+        # A current writer always assigns an intent ID before persisting the intent.
+        # Seed its pre-binding crash state so recovery also writes the ledger.
         bdir = self._batch_dir()
         bdir.mkdir(parents=True, mode=0o700)
         (bdir / cr._MANAGED_INTENT).write_text(
-            json.dumps({"schema": 1, "request_sha256": "a" * 64, "binding": True}) + "\n",
+            json.dumps({"schema": 1, "request_sha256": "a" * 64,
+                        "intent_id": "stale-t6-intent", "binding": True}) + "\n",
             encoding="utf-8",
         )
         proc = self._run_real_tick(cfg)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertTrue(any(row.get("outcome") == "intent_without_binding_cleared"
+                            for row in self._emitted(proc)))
 
         ops = self._ops_dirs()
         self.assertEqual(len(ops), 1)
@@ -540,64 +544,114 @@ class T8RealSigkillTransitionsTests(_GateMatrixBase):
                 pass
         return False
 
-    def _assert_killed_and_recovered(self, cfg: Path, predicate, *, claude_delay: float = 0.0) -> None:
+    def _launches(self) -> list[tuple[str, dict]]:
+        # Count starts across the entire durable ops tree, not merely per journal.
+        launches = []
+        for op in self._ops_dirs():
+            journal = op / "journal.jsonl"
+            if journal.exists():
+                launches.extend((op.name, row) for row in bwa.Journal(journal).read()
+                                if row.get("event") == "child_started")
+        return launches
+
+    def _kill_at(self, cfg: Path, predicate, *, claude_delay: float = 0.0) -> None:
         res = self._kill_on_trigger(cfg, predicate, claude_delay=claude_delay)
         self.assertTrue(res["triggered"], f"trigger never fired: {res}")
-        self.assertEqual(res["returncode"], -signal.SIGKILL)
+        self.assertEqual(res["returncode"], -signal.SIGKILL, res)
 
-        # Next tick must recover cleanly with no second effect for the same (job, attempt).
-        proc2 = self._run_real_tick(cfg)
-        self.assertIn(proc2.returncode, (0, 2), proc2.stdout + proc2.stderr)
-        leases = self._leases()
-        # Each distinct attempt_id can have at most one child_started in ops/.
-        seen_ops = set()
-        for op in self._ops_dirs():
-            self.assertNotIn(op.name, seen_ops)
-            seen_ops.add(op.name)
-            rows = bwa.Journal(op / "journal.jsonl").read()
-            starts = [r for r in rows if r.get("event") == "child_started"]
-            self.assertLessEqual(len(starts), 1)
-        if proc2.returncode == 0:
-            emitted = self._emitted(proc2)
-            self.assertIn(emitted[-1]["review"], ("advisory-ok", "noop"))
+    def _assert_pre_effect_recovery(self, cfg: Path, predicate, *, outcome: str,
+                                    binding_expected: bool) -> None:
+        self._kill_at(cfg, predicate)
+        binding = cr._batch_file(self.dispatch_root, "binding", self._batch_id())
+        self.assertEqual(binding.exists(), binding_expected, "cut crossed the binding boundary")
+        self.assertEqual(self._ops_dirs(), [], "cut crossed the operation boundary")
+        self.assertEqual(len(self._launches()), 0)
+        proc = self._run_real_tick(cfg)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        emitted = self._emitted(proc)
+        self.assertEqual([row["outcome"] for row in emitted if row.get("review") == "recovered"],
+                         [outcome])
+        ledger = self.dispatch_root / cr._RECOVERY_DIR / cr._RECOVERY_LEDGER_NAME
+        decisions = [json.loads(line) for line in ledger.read_text().splitlines()]
+        self.assertIn(outcome, [row["outcome"] for row in decisions])
+        self.assertEqual(emitted[-1]["review"], "advisory-ok")
+        self.assertEqual(len(self._launches()), 1)
+
+    def _assert_effect_recovery(self, cfg: Path, predicate, *, started: bool,
+                                claude_delay: float = 0.0) -> None:
+        self._kill_at(cfg, predicate, claude_delay=claude_delay)
+        before = self._launches()
+        if started:
+            self.assertEqual(len(before), 1, "cut did not reach child_started")
         else:
-            self.assertTrue(any(state in (LeaseState.STARTING.value, LeaseState.RELEASED.value) for _, state in leases))
+            # The externally observed opened boundary can race with child_started.
+            self.assertLessEqual(len(before), 1)
+        marker_exists = (self.composer_state / "dispatch.json").exists()
+        proc = self._run_real_tick(cfg)
+        emitted = self._emitted(proc)
+        if not started and not before and proc.returncode == 0 and not marker_exists:
+            self.assertEqual([row["outcome"] for row in emitted if row.get("review") == "recovered"],
+                             ["no_effect_cleared"], proc.stdout + proc.stderr)
+            self.assertEqual(emitted[-1].get("review"), "advisory-ok")
+            self.assertEqual(len(self._launches()), 1)
+            return
+        if proc.returncode == 2:
+            self.assertIn(emitted[-1].get("status"),
+                          ("hold:managed-reconciliation", "hold:managed-recovery-pending"),
+                          proc.stdout + proc.stderr)
+        else:
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertTrue(marker_exists, "settlement requires a pre-existing dispatch marker")
+            self.assertEqual(emitted[-1].get("review"), "noop")
+        # Comparing complete durable launch records also preserves operation identity.
+        self.assertEqual(self._launches(), before)
+        if started:
+            self.assertEqual(len(self._launches()), 1)
 
     def test_p4_sigkill_at_managed_intent(self) -> None:
         cfg = self._setup_tick()
         intent = self._batch_dir() / cr._MANAGED_INTENT
-        self._assert_killed_and_recovered(cfg, lambda: os.path.lexists(intent))
+        self._assert_pre_effect_recovery(
+            cfg, lambda: os.path.lexists(intent),
+            outcome="intent_without_binding_cleared", binding_expected=False)
 
     def test_p5_sigkill_at_binding_write(self) -> None:
         cfg = self._setup_tick()
         binding = cr._batch_file(self.dispatch_root, "binding", self._batch_id())
-        self._assert_killed_and_recovered(cfg, lambda: os.path.lexists(binding))
+        self._assert_pre_effect_recovery(
+            cfg, lambda: os.path.lexists(binding),
+            outcome="no_effect_cleared", binding_expected=True)
 
     def test_p7_sigkill_at_journal_opened(self) -> None:
         cfg = self._setup_tick(claude_delay=0.3)
-        self._assert_killed_and_recovered(cfg, lambda: self._journal_has("opened"), claude_delay=0.3)
+        self._assert_effect_recovery(
+            cfg, lambda: self._journal_has("opened"), started=False, claude_delay=0.3)
 
     def test_p8_sigkill_at_journal_child_started(self) -> None:
         cfg = self._setup_tick(claude_delay=0.4)
-        self._assert_killed_and_recovered(cfg, lambda: self._journal_has("child_started"), claude_delay=0.4)
+        self._assert_effect_recovery(
+            cfg, lambda: self._journal_has("child_started"), started=True, claude_delay=0.4)
 
     def test_p9_sigkill_at_journal_child_exited(self) -> None:
         cfg = self._setup_tick(claude_delay=0.2)
-        self._assert_killed_and_recovered(cfg, lambda: self._journal_has("child_exited"), claude_delay=0.2)
+        self._assert_effect_recovery(
+            cfg, lambda: self._journal_has("child_exited"), started=True, claude_delay=0.2)
 
     def test_p11_sigkill_at_journal_outcome(self) -> None:
         cfg = self._setup_tick(claude_delay=0.2)
-        self._assert_killed_and_recovered(cfg, lambda: self._journal_has("outcome"), claude_delay=0.2)
+        self._assert_effect_recovery(
+            cfg, lambda: self._journal_has("outcome"), started=True, claude_delay=0.2)
 
     def test_p12_sigkill_at_terminal_evidence(self) -> None:
         cfg = self._setup_tick(claude_delay=0.2)
-        self._assert_killed_and_recovered(
+        self._assert_effect_recovery(
             cfg,
             lambda: any((op / cr._TERMINAL_EVIDENCE).exists() for op in self._ops_dirs()),
-            claude_delay=0.2,
+            started=True, claude_delay=0.2,
         )
 
     def test_p14_sigkill_at_dispatch_marker(self) -> None:
         cfg = self._setup_tick(claude_delay=0.2)
         marker = self.composer_state / "dispatch.json"
-        self._assert_killed_and_recovered(cfg, lambda: os.path.lexists(marker), claude_delay=0.2)
+        self._assert_effect_recovery(
+            cfg, lambda: os.path.lexists(marker), started=True, claude_delay=0.2)
