@@ -555,11 +555,21 @@ def claude_projects_dir():
     return Path.home() / ".claude" / "projects"
 
 
+# The production quota source, supplied by the managed entry (never by a runner): a
+# factory ``(cfg, host, now_epoch) -> (profile_ref -> quota mapping | None)`` built
+# over the registered native producer. Set by ``main`` for the duration of one run.
+_QUOTA_SOURCE_FACTORY = None
+
+
 def observation_source(cfg, now_epoch, host):
     """Local evidence -> typed route observations (brain_observations.collect).
-    No quota source is wired in production, so every route HOLDs until one is."""
+    Without a quota source (the legacy direct path) every route HOLDs
+    (``observation_missing``); the managed tick supplies one built from the native
+    observation path, which holds the same way when no fresh observation exists."""
+    factory = _QUOTA_SOURCE_FACTORY
+    quota_source = factory(cfg, host, now_epoch) if factory is not None else None
     return bo.collect(cfg, role="reviewer", now_epoch=now_epoch, host_id=host,
-                      projects_dir=claude_projects_dir())
+                      projects_dir=claude_projects_dir(), quota_source=quota_source)
 
 
 def select_route(host, now_epoch):
@@ -616,6 +626,10 @@ def select_route(host, now_epoch):
         raise br.BrainHold("config_not_active", f"mode={mode} faults={codes}")
     cfg = loaded["config"]
     observations = observation_source(cfg, now_epoch, host)
+    if _QUOTA_SOURCE_FACTORY is not None:
+        # a native quota acquisition takes real time: freshness is judged at the
+        # moment the observations are USED, never at a sample taken before them
+        now_epoch = max(now_epoch, int(time.time()))
     ledger = br.load_ledger(LEDGER)
     pins = {}
     for key, env_name in (("model", "COMPOSER_REVIEW_MODEL"),
@@ -1027,9 +1041,28 @@ _FIXED_HOLD_REASONS = frozenset(
      "dispatch_root_unreadable",
      "qualification_decision_absent", "unqualified_harness_or_producer",
      "dispatch_assembly_unavailable", "producer_registration_unbound",
-     "receipt_authority_unavailable", "enrollment_marker_unwritable"}
+     "receipt_authority_unavailable", "enrollment_marker_unwritable",
+     # O5: the local lease authority form is refused on the installed path
+     "lease_authority_local_refused",
+     # production dispatch assembly (composer_managed_assembly): build-time holds
+     "dispatch_assembly_schema", "dispatch_assembly_roots_overlap",
+     "dispatch_assembly_config_outside_evidence", "dispatch_assembly_state_outside_evidence",
+     "dispatch_assembly_requires_remote_authority",
+     "dispatch_assembly_producer_unsupported", "dispatch_assembly_executable_unallowed",
+     "dispatch_assembly_executable_unresolved", "dispatch_assembly_producer_unavailable",
+     "dispatch_assembly_log_unavailable", "dispatch_assembly_policy_unavailable",
+     "dispatch_assembly_gate_unavailable", "dispatch_assembly_broker_unavailable",
+     "dispatch_assembly_reviews_unavailable",
+     "dispatch_assembly_dispatcher_unavailable",
+     # ... and prepare-time holds (a typed pre-effect refusal of one dispatch)
+     "dispatch_assembly_authority_unavailable", "dispatch_assembly_storage_failed",
+     "dispatch_assembly_prepare_failed", "dispatch_assembly_route_mismatch",
+     "dispatch_assembly_account_unenrolled", "dispatch_assembly_batch_invalid",
+     "dispatch_assembly_job_unavailable", "dispatch_assembly_planning_held",
+     "dispatch_assembly_reservation_held", "dispatch_assembly_activation_held"}
     | {f"{prefix}_{suffix}"
-       for prefix in ("enrollment", "lease_authority", "dispatch_root")
+       for prefix in ("enrollment", "lease_authority", "dispatch_root",
+                      "assembly_state_root", "assembly_claude_config_dir")
        for suffix in ("not_absolute", "outside_home", "path_components",
                       "home_unavailable", "ancestor_untrusted",
                       "ancestor_unavailable", "parent_not_private", "absent",
@@ -1492,6 +1525,15 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
         return _hold_exit("hold:managed-receipt-authority-unpinned",
                           "journal and lease authorities must be pinned independently of the runner", batch)
 
+    if type(managed_review) is ManagedHoldRunner and managed_review.hold_code in _TYPED_RUNNER_HOLDS:
+        # A runner that can only refuse has nothing to route: its named hold (the
+        # enrollment's own diagnosis) is reported as it is, never masked by a route
+        # hold that comes from selecting a brain it will never dispatch to.
+        reason = managed_review.reason
+        if type(reason) is not str or reason not in _FIXED_HOLD_REASONS:
+            reason = "refused_before_dispatch"
+        return _hold_exit(f"hold:{managed_review.hold_code}", _Fixed("reason=" + reason), batch)
+
     ledger_fault = attempts_ledger_usable()
     if ledger_fault:
         return _hold_exit("hold:retry-ledger-unavailable", ledger_fault,
@@ -1827,14 +1869,18 @@ def legacy_review_active():
     return _legacy_timer_marked() or _legacy_lock_held()
 
 
-def main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None):
-    global _MANAGED_REDACT
+def main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None, quota_source_factory=None):
+    global _MANAGED_REDACT, _QUOTA_SOURCE_FACTORY
     previous = _MANAGED_REDACT
+    previous_factory = _QUOTA_SOURCE_FACTORY
     _MANAGED_REDACT = managed_review is not _DIRECT_REVIEW
+    # only a managed run may carry a quota source; the direct path never does
+    _QUOTA_SOURCE_FACTORY = quota_source_factory if _MANAGED_REDACT else None
     try:
         return _main(managed_review=managed_review, receipt_authority=receipt_authority)
     finally:
         _MANAGED_REDACT = previous
+        _QUOTA_SOURCE_FACTORY = previous_factory
 
 
 def _main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None):

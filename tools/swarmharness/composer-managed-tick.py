@@ -76,7 +76,7 @@ LEGACY_REVIEW_INSTALL = ".local/bin/composer_review.py"
 CONFIG_SCHEMA = "composer-managed-callsite-config-v1"
 _CONFIG_KEYS = frozenset({"config_schema", "generation_dir", "expected_digest", "enrollment_path"})
 
-# Embedded copy of the stager's CLOSED_MODULE_SET (23 modules). A drift test
+# Embedded copy of the stager's CLOSED_MODULE_SET (24 modules). A drift test
 # compares this against stage_managed_composer.CLOSED_MODULE_SET.
 CLOSED_MODULE_SET = frozenset({
     "auth_lease_authority.py",
@@ -88,6 +88,7 @@ CLOSED_MODULE_SET = frozenset({
     "brain_observations.py",
     "brain_route.py",
     "broker_worker_adapter.py",
+    "composer_managed_assembly.py",
     "composer_managed_entry.py",
     "composer_managed_runner.py",
     "composer_review.py",
@@ -501,7 +502,8 @@ def run_managed_tick(config: dict) -> int:
         # the receipt authority is pinned here, from the validated enrollment, and
         # passed NEXT TO the runner, never through it
         return int(cr.main(managed_review=dispatch.runner,
-                           receipt_authority=dispatch.receipt_authority))
+                           receipt_authority=dispatch.receipt_authority,
+                           quota_source_factory=dispatch.quota_source_factory))
     # a typed hold: it cannot dispatch, so it needs no receipt authority
     return int(cr.main(managed_review=dispatch))
 

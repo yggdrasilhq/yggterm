@@ -135,6 +135,12 @@ def collect(cfg, *, role, now_epoch, host_id, projects_dir, quota_source=None):
         needed = ("quota_remaining", "quota_reset_epoch_s", "rate_limited")
         if not all(k in quota for k in needed):
             continue
+        # A quota source that observed the account through a verified native
+        # acquisition (the managed entry's producer) states the auth it saw; the
+        # transcript heuristic above is only the fallback when it states none.
+        stated = quota.get("auth_state")
+        if stated in br._AUTH_STATES:
+            auth_state = stated
         out.append(dict(
             profile_ref=profile_ref, host_id=host_id, account_id=prof["account_id"],
             auth_state=auth_state,

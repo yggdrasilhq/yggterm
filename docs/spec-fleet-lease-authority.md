@@ -91,18 +91,22 @@ learned on first use. A lost reply is retried with the same `op_id`; every
 decoded receipt is checked against the request it answers. Timeout, spawn
 failure, non-zero exit, malformed or oversized output hold with
 `lease_authority_unavailable`; record reads raise it. No local fallback.
-`release` may carry `terminal_evidence`: the authority accepts a terminal
-reference only if it is the canonical digest of a record naming that attempt, job
-and binding. Routing: `RoutingTable.load(path)` (private config, trusted read):
+`release` may carry `terminal_evidence`, which is exactly
+`{attempt_id, job_id, binding_id, terminal_digest}`: the authority accepts a terminal
+reference only if the identifiers are the lease's own and `terminal_digest` equals
+the reference. The controller's private terminal record (it holds the native
+session) never crosses the wire and so never reaches the operation ledger. Routing: `RoutingTable.load(path)` (private config, trusted read):
 `controller_id`, `authorities` and `routes`; resolution is by exact tuple;
 `authority_config()` generates each server's config from the table.
 
 ## Managed enrollment
 `lease_authority_remote` (`routing_path`, `pool_id`, `host_id`, `slot_id`) replaces
-`lease_authority_path` (exactly one). When dependencies are present the factory
-builds one `RemoteLeaseStore` from the enrollment (authority, controller and
-identity from the routing file) and admission, the runner and the receipt
-authority all use it; build probes the authority and holds if it is down.
+`lease_authority_path` (exactly one). The factory builds one `RemoteLeaseStore` from the
+enrollment (authority, controller and identity from the routing file) and the
+production dispatch assembly (`composer_managed_assembly`), the admission
+controller, the runner and the receipt authority all use it; build probes the
+authority and holds if it is down. Nothing is opened until the enrollment's
+`dispatch_assembly` object (or every injected piece) is present.
 
 ## Operator setup
 1. Authority host: `chmod 700` the store directory; `chmod 600` the store and config.
@@ -112,10 +116,25 @@ authority all use it; build probes the authority and holds if it is down.
 
 ## Out of scope, known limits (non-blocking, recorded)
 - No consensus or failover: one authority by design; an unreachable one holds.
-- **Production dispatch assembly is not wired (N1).** The production tick passes no
-  dependencies, so enrollment holds `dispatch_assembly_unavailable` before it opens
-  the authority. The enrolled authority is the store admission uses once assembly
-  exists; the factory path is tested with injected dependencies.
+- **The local enrollment form is refused (O5).** Only `lease_authority_remote` is
+  audited. `lease_authority_path` holds `lease_authority_local_refused` on the
+  installed path; only the test seam `ManagedDependencies.allow_local_lease_authority`
+  admits it.
+- **The authority accepts a caller-supplied terminal digest (N1, ruling R7).** A
+  release carries `terminal_digest` and the authority checks that it equals the
+  `terminal_ref` and that the attempt, job and binding identifiers are the lease's
+  own; it does not bind the digest to a terminal record it can read. A caller who can
+  reach the forced command (an ssh key holder in the fleet trust domain) can supply
+  any SHA-256 as both and release a STARTING lease. This is classified N1, not B4,
+  because the check it replaced was equally caller-supplied: the caller sent the
+  record AND its digest, so a forger could always send a self-consistent pair naming
+  the lease's identifiers; it never protected against that caller. It protected
+  against nothing the identifier match does not, while it put the controller's
+  private record (the native session) into the authority's ledger (HM-1, B5). Real
+  protection needs the fleet signing key of R7 (the authority verifying a
+  controller-signed receipt), which is deferred with the independent native signing
+  item. The controller itself still re-derives the terminal record from its own
+  journal and lease row before it ever asks for the release.
 - **Evidence authentication is not the authority's job (N1, ruling R7).** Authenticating
   producer activation evidence across hosts needs a fleet signing key, which is the open
   independent-native-signing item. Until it exists, the controller's AdmissionController

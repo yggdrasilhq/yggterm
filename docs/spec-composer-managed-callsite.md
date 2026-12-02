@@ -9,7 +9,7 @@ keeps working only until a managed enrollment exists for the same state.
 ## Trust model
 
 Everything the bootstrap trusts before verification is in the bootstrap file
-itself: the closed 22-module set (the lane's managed review modules, `composer_managed_entry.py` and `native_claude_producer.py`), the canonical initializer bytes and the
+itself: the closed 24-module set (the lane's managed review modules, `composer_managed_entry.py`, `composer_managed_assembly.py` and `native_claude_producer.py`), the canonical initializer bytes and the
 trusted-file rules. It runs as `python3 -I -B composer-managed-tick.py`
 (isolated: no user site, no `PYTHON*` environment, no working or script
 directory on `sys.path`, no bytecode). A unit that launches it without `-I -B`
@@ -86,26 +86,26 @@ path or input-derived name): `managed-tick-refused:` + `config-invalid` |
 
 The enrollment file follows the trusted file rule. Allowed keys only:
 `schema_version` (`1`), `enabled` (`true`), `route_harness`, `producer_code`,
-`qualified_producers`, `lease_authority_path` or `lease_authority_remote` (exactly one; see `docs/spec-fleet-lease-authority.md`), `dispatch_root`, `authorizer_policy`.
+`qualified_producers`, `lease_authority_path` or `lease_authority_remote` (exactly one; see `docs/spec-fleet-lease-authority.md`; the local form is refused, below), `dispatch_root`, `authorizer_policy`, `dispatch_assembly`.
 
 - `qualified_producers`: the explicit trusted qualification decision,
   `{route_harness: producer_code}`. Absent, or not naming the enrolled pair,
   or contradicting the producer contract: hold `activation_route_unqualified`.
-- `lease_authority_path`: absolute, under `$HOME`, regular uid-owned `0600`
-  file in a `0700`-class private parent, on a LOCAL filesystem (statfs type is
-  an ALLOWLIST: ext2/3/4, XFS, Btrfs, ZFS, F2FS, tmpfs, overlayfs, JFS,
-  ReiserFS; any other type, including a network or userspace filesystem or an
-  unrecognized one, and an unknowable type, refuses
-  `lease_authority_not_local_filesystem` / `..._filesystem_unverified`).
-  The `(dev, inode)` of that file is bound into the runner and into the lease
-  store the receipt authority re-reads. Dispatch and
-  release are accepted only through a lease store whose pinned database has
-  that identity AND whose store object carries that same bound identity
-  (`LeaseStore.bind_identity`), and whose `release` is bound to the same store;
-  anything else refuses `lease_authority_mismatch`. The store verifies the
-  identity of the descriptor SQLite actually opened (`/proc/self/fd`, `fstat`)
-  on every transaction, so a database replaced after the pathname checks raises
-  `LeaseIdentityError` (Linux only; an unobservable descriptor refuses).
+- `lease_authority_remote` is the ONE audited lease authority (`docs/spec-fleet-lease-authority.md`).
+- `lease_authority_path` (the local lease file form) is accepted by the schema but
+  **refused on the installed path**: hold `managed_not_enrolled` /
+  `lease_authority_local_refused`, no marker. Only the explicit test seam
+  `ManagedDependencies.allow_local_lease_authority` admits it; the tick never passes
+  it. Behind the seam the form keeps its checks: absolute, under `$HOME`, regular
+  uid-owned `0600` file in a `0700`-class private parent, on a LOCAL filesystem
+  (statfs allowlist: ext2/3/4, XFS, Btrfs, ZFS, F2FS, tmpfs, overlayfs, JFS,
+  ReiserFS; any other or unknowable type refuses
+  `lease_authority_not_local_filesystem` / `..._filesystem_unverified`). Its
+  `(dev, inode)` is bound into the runner and the receipt authority's lease store;
+  dispatch and release are accepted only through a store carrying that identity
+  (`LeaseStore.bind_identity`) whose `release` is bound to the same store, else
+  `lease_authority_mismatch`; the store verifies the descriptor SQLite opened on
+  every transaction (`LeaseIdentityError`, Linux only).
 - `dispatch_root`: absolute path of the private (`0700`-class, uid-owned, no
   symlink component) directory under `$HOME` that the dispatcher is built on
   (its `evidence_root`). The dispatcher writes per-operation evidence (journal,
@@ -133,26 +133,109 @@ The enrollment file follows the trusted file rule. Allowed keys only:
   `composer_review.main(managed_review=runner, receipt_authority=...)` NEXT TO
   the runner, never through it. `build_managed_runner` returns only the runner
   (or the typed hold) for callers that do not dispatch.
-- **Known limitation (explicit, fail-closed, not faked):** the production
-  factory cannot yet assemble the dispatch preparation (job store, dispatcher,
-  admission reservation), a native decoder, or the registered producer and
-  verifier objects (the Claude producer needs an operator-pinned CLI runner and
-  config directory). Without all of them, `build_managed_dispatch` returns
-  exactly ONE typed hold, `managed_dispatch_unavailable`
-  (`reason=dispatch_assembly_unavailable`), after every enrollment check has
-  passed, and no effect can run. No fixture or stand-in lives in production
-  code; `ManagedDependencies` is a test-only seam for them. A production
-  enrollment therefore reports `hold:managed_dispatch_unavailable` until the
-  assembly lands. Tracked in the campaign ledger as a hardening item. The
-  typed-hold runner (`composer_review.ManagedHoldRunner`, exact class only) can
+- **Production dispatch assembly (`composer_managed_assembly.py`, round D1).** The
+  tick passes no dependencies; every piece the runner needs is built from the
+  enrollment's `dispatch_assembly` object (strict schema): `claude_executable`
+  (absolute, also in `allowed_executables`), `claude_config_dir` (private directory,
+  pinned as `CLAUDE_CONFIG_DIR`), `account_fingerprints` (`{account_id: sha256}`),
+  `state_root` (private directory INSIDE `dispatch_root`, its own subtree: acquisition log, stdin artifacts, job and broker stores; outside it or under `ops`/`reviews` holds `dispatch_assembly_state_outside_evidence`), `policy` (`state_dir`, `live_yaml`,
+  `host_ref` of the activated swarm config) and `gate` (`harness`, `namespace`,
+  `source`, `source_sha256`). The config directory and `state_root` are distinct and not nested. There is no `workspace` key: the reviewers' working area is the evidence root's own `reviews` subtree.
+  One construction path serves production and tests: a piece the test seam
+  (`ManagedDependencies`) supplies replaces the production piece, every other piece
+  is built here. Built:
+  - the REGISTERED producer (`NativeClaudeProducer` over a bounded subprocess runner
+    with a fixed environment, its trusted acquisition log under `state_root`) and the
+    REGISTERED provenance verifier (admits a report only when its fingerprint equals
+    the enrolled fingerprint of the binding's account, and for activation the sealed
+    acquisition record names the same binding and fingerprint); the
+    `QualifiedProducerRegistration` is constructed from them;
+  - `ClaudePreparation`, the runner's `prepare`. Per request it: checks the route is
+    the enrolled one (harness, host, `claude_output_config`, enrolled account), admits,
+    claims and stages the job from the activated policy (editor identity and digests),
+    reads the authority fence, takes a planning quota observation, reserves the lease
+    bound to the producer instance, takes the lease-bound activation evidence, builds
+    the dispatcher (shared broker, enrolled evidence root, the gate, a readback that
+    reads model and effort from the CLI's own session transcript) and the launch
+    command (`claude -p --model M --effort E --session-id <fresh uuid> --tools Read`,
+    brief on the broker's 0400 stdin artifact, environment = fixed base plus exactly
+    the producer's credential context), and returns the context
+    `ManagedComposerRunner.run` consumes. The reviewer's working directory is a fresh
+    private `review-<random>` directory in `<dispatch_root>/reviews` (0700, inside the
+    enrolled private evidence root, not under `ops`) holding the EXACT staged
+    snapshot as `outbox-snapshot.jsonl` (0400, read back and digest-checked before
+    launch), where the brief says it is; that directory is the broker's worker
+    workspace and the reviewer's cwd. Once the terminal record is durable and the
+    lease released the runner calls the preparation's cleanup and the copy is removed
+    (best effort; a leftover is a sweepable N2). Every holder of proposal text is inside
+    the enrolled evidence root (snapshot copy, stdin artifact, job and broker stores,
+    transcripts) except the composer's own batch `private-evidence` tree; The authority is the enrolled remote one;
+    the lease store, the admission controller and the release are all that one store;
+  - the production quota source of route selection (`ClaudePreparation.
+    quota_source_factory`, handed by the tick to `composer_review.main` next to the
+    runner): for an admitted Claude lane of an enrolled account on this enrolled host
+    it runs the same registered producer's planning observation and reports
+    `auth_state=valid` (it states the auth it verified; `brain_observations.collect`
+    otherwise falls back to transcript heuristics), capacity as 1/0, and the
+    observation's own times; its expiry is judged at USE time with a clock sample taken after the acquisition (an expired or future-dated observation is dropped), and route selection itself re-samples its clock after the observations are collected. Any other lane, host or account, or no fresh verified
+    observation, yields no observation and the route HOLDs `observation_missing`;
+    when the typed-hold runner is all there is, the enrollment's own named hold is
+    reported before route selection;
+  - the per-dispatch native decoder: the session is the controller-generated UUID, the
+    attestation (source, model, effort) is read from the transcript the CLI wrote
+    (`brain_route.claude_attestation_for_session`; only that minimal attestation is
+    taken from it), the record key is `(operation_id, pid from the journal's
+    child_started row)`. Before it returns anything it requires the staged snapshot
+    to be STILL the same file (inode, 0400, one link) with the digest the request is
+    bound to; a missing or substituted snapshot is `native_binding_mismatch` /
+    `snapshot_binding_mismatch`, so no receipt, no release and no `advisory-ok`.
+  Every missing or invalid piece is one typed hold with a fixed reason from
+  `composer_review._FIXED_HOLD_REASONS`: `lease_authority_local_refused`;
+  `dispatch_assembly_unavailable` (no `dispatch_assembly` object and not every piece
+  injected); `dispatch_assembly_schema`; `assembly_{state_root,
+  claude_config_dir}_*` (trusted-directory checks); `dispatch_assembly_roots_overlap`;
+  `dispatch_assembly_{config,state}_outside_evidence`;
+  `dispatch_assembly_executable_{unresolved,unallowed}`;
+  `dispatch_assembly_requires_remote_authority`;
+  `dispatch_assembly_producer_unsupported` (only `claude_native` is assemblable);
+  `dispatch_assembly_{log,producer,policy,gate,reviews,broker,dispatcher}_unavailable`. A
+  prepare-time defect raises a typed `managed_dispatch_unavailable` hold with
+  `dispatch_assembly_{route_mismatch,account_unenrolled,batch_invalid,
+  job_unavailable,planning_held,reservation_held,activation_held,
+  authority_unavailable,storage_failed,prepare_failed}`. No fixture or stand-in lives
+  in production code, and the marker is never published before the whole assembly is
+  built and its readiness proven (policy loads, gate hash matches, broker and
+  dispatcher construct).
+  **Remaining limitations (recorded, none can cause B1-B5):**
+  - *Native identity of account and host is controller-bound, not child-attested (N1).*
+    The Claude CLI transcript attests model and effort; it carries no account or host.
+    The decoder reports the enrolled route's account and host, and the binding rests
+    on the activation bracket (fingerprint bound to `account_id`), the pinned
+    credential context, and the executable inode checked at the grant.
+  - *Capacity is categorical (N1).* The native observation reports capacity as
+    available or exhausted, not a remaining quantity, so the route's `quota_remaining`
+    is 1 or 0 and a multi-lane tie-break by remaining quota is not meaningful. A route
+    with any lane that is not an enrolled Claude lane holds `observation_missing`.
+  - *A pre-effect hold after the intent is sticky (N1, O4).* The batch intent is
+    written before the runner is called, so a prepare-time hold (for example
+    `dispatch_assembly_planning_held`) leaves the batch at `hold:managed-reconciliation`
+    until an operator reconciles; recovery wiring and the batch-to-operation binding
+    are the deferred O4 item.
+  - Each dispatch creates one private `run-<random>` directory under `state_root`
+    (job store, stdin artifact); nothing sweeps them (N2).
+  - A dispatch costs three quota brackets (route selection, planning, activation) and one transcript per session stays in the config directory.
+  The typed-hold runner (`composer_review.ManagedHoldRunner`, exact class only) can
   only refuse: it needs no receipt authority and records no start intent, so it
   leaves nothing that would later hold a tick as `managed-reconciliation`.
 
 The **managed enrollment marker** (`<state>/managed-review-enrolled.json`),
 which switches the legacy review off for the state, is published only once
-dispatch readiness is proven (every dependency present and the registration bound). A production
-enrollment, a valid noop, or a hold never publishes it, so legacy review keeps
-running until managed dispatch can actually run.
+dispatch readiness is proven (the whole assembly built, the registration bound). A
+valid noop or any hold never publishes it, so legacy review keeps running until
+managed dispatch can actually run. Once it exists the direct (legacy) reviewer
+refuses (`hold:managed-enrolled-legacy-refused`) and runs no subprocess; that is
+pinned by `test_composer_managed_assembly`. The direct path itself stays in
+`composer_review.py` for current production and is OUT of the audited surface.
 
 ## Legacy / managed coexistence
 
@@ -187,16 +270,17 @@ The shared review lock only serializes callers. For one review state:
    `~/.yggterm/swarm/composer/managed/bin`). It prints the exact `ExecStart`.
 5. **Pin:** write the callsite config (private `0600`, under `$HOME`) with the
    schema above, `generation_dir` and the manifest's `package_digest`.
-6. **Enroll:** create the private lease authority file (`chmod 700` dir, `chmod
-   600` file) on local storage and write the enrollment JSON with
-   `qualified_producers`, `enabled: true`, and a strict `authorizer_policy`.
+6. **Enroll:** write the enrollment JSON with `qualified_producers`,
+   `enabled: true`, `lease_authority_remote` (routing file and the exact
+   pool/host/slot), `dispatch_root`, a strict `authorizer_policy` and the
+   `dispatch_assembly` object.
 7. **Enable managed timer:** a systemd user timer whose service runs the line
    printed in step 4, i.e. `ExecStart=/usr/bin/python3 -I -B
    %h/.yggterm/swarm/composer/managed/bin/composer-managed-tick.py --config
    %h/.yggterm/config/swarm/composer-managed.json` (absolute interpreter and
-   script; no `COMPOSER_MANAGED_CONFIG`). Until the production dispatch assembly
-   exists (see Enrollment) the tick holds `managed_dispatch_unavailable` and the
-   legacy review stays authoritative.
+   script; no `COMPOSER_MANAGED_CONFIG`). A tick whose enrollment lacks the
+   `dispatch_assembly` object holds `managed_dispatch_unavailable` and the legacy
+   review stays authoritative.
 
 ## Durability and evidence storage
 

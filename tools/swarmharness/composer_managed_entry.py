@@ -12,10 +12,13 @@ others; it is opened ``O_NOFOLLOW`` and read from the validated descriptor.
 - ``qualified_producers`` (object): the explicit trusted qualification
   decision, ``{route_harness: producer_code}``. Absent or not naming the
   enrolled pair means ``activation_route_unqualified``.
-- ``lease_authority_path`` (str): absolute path of the private local SQLite
-  lease file under ``$HOME`` (private parent, local filesystem). Its
-  ``(dev, inode)`` is bound into the runner as the only lease authority, and
-  into the lease store the receipt authority re-reads.
+- ``lease_authority_path`` (str): the LOCAL lease file form. It is accepted by the
+  schema but REFUSED on the installed path (hold ``lease_authority_local_refused``):
+  only ``lease_authority_remote`` is the audited authority. Tests reach the local
+  form only through the explicit seam ``ManagedDependencies.allow_local_lease_authority``;
+  the tick never passes it. (When the seam admits it: absolute path of the private
+  local SQLite lease file under ``$HOME``, private parent, local filesystem, whose
+  ``(dev, inode)`` is bound into the runner and the receipt authority's store.)
 - ``lease_authority_remote`` (object, INSTEAD of ``lease_authority_path``; exactly
   one of the two): ``routing_path`` (absolute path of the private routing file
   under ``$HOME``) and the exact ``pool_id``/``host_id``/``slot_id`` this
@@ -28,6 +31,15 @@ others; it is opened ``O_NOFOLLOW`` and read from the validated descriptor.
   ``$HOME`` that holds the dispatcher's per-operation evidence (journal and
   terminal evidence). It is the root the receipt authority re-derives every
   terminal receipt from.
+- ``dispatch_assembly`` (object, strict; required unless every piece is injected
+  through the test seam): the operator inputs of the production assembly
+  (``composer_managed_assembly``): ``claude_executable`` (absolute; must also be in
+  ``allowed_executables``), ``claude_config_dir`` (private directory INSIDE ``dispatch_root``,
+  pinned as ``CLAUDE_CONFIG_DIR``: the CLI's session transcripts live there), ``account_fingerprints`` (``{account_id: sha256}`` of the
+  enrolled Claude accounts), ``state_root`` (private directory INSIDE ``dispatch_root``, own subtree: job stores, stdin
+  artifacts, invocation storage, acquisition log), ``policy`` (``state_dir``, ``live_yaml``, ``host_ref`` of the
+  activated swarm config) and ``gate`` (``harness``, ``namespace``, ``source``,
+  ``source_sha256`` of the memory gate). The config directory and the state root are distinct, not nested, and neither is under the evidence root's own ``ops`` or ``reviews`` subtrees.
 - ``authorizer_policy`` (object): ``mode`` (``"strict"``), ``require_plan_binding``
   (``true``) and REQUIRED ``allowed_executables`` (non-empty, absolute paths, at most 16).
   The launched ``argv[0]`` must resolve (realpath, device, inode) to one of them, and the
@@ -35,25 +47,22 @@ others; it is opened ``O_NOFOLLOW`` and read from the validated descriptor.
   The dispatch authorizer is CONSTRUCTED from this policy.
 
 Production mode takes NO injected callbacks: the lease authority, the policy
-authorizer, the instance-bound producer registration and the receipt authority
-are all CONSTRUCTED here from the validated enrollment. ``dependencies`` is an
-explicit test seam that supplies only the dispatch preparation, the native
-decoder and the registered producer and provenance-verifier objects the
-enrollment qualifies; the managed tick never passes it.
+authorizer, the instance-bound producer registration, the dispatch preparation,
+the native decoder and the receipt authority are all CONSTRUCTED here from the
+validated enrollment. ``dependencies`` is an explicit test seam: each piece it
+supplies replaces the production piece, every piece it does not supply is built
+by ``composer_managed_assembly`` from ``dispatch_assembly`` (one construction path
+for production and tests). The managed tick never passes it.
 
 The receipt authority (``composer_review.ManagedReceiptAuthority``) is built from
 the enrolled ``dispatch_root`` and a lease store pinned to the enrolled database
 identity, and is handed to ``composer_review.main(receipt_authority=...)`` next
 to, never through, the runner (``build_managed_dispatch`` returns both).
 
-KNOWN LIMITATION (fail-closed, spec-recorded): the production factory cannot
-yet assemble the dispatch preparation (job store, dispatcher, admission), a
-native decoder, or the registered producer and verifier objects. Without them,
-``build_managed_dispatch`` returns exactly one typed hold,
-``managed_dispatch_unavailable``, and the managed enrollment marker is NOT
-published: the marker (which switches legacy review off) is written only once
-dispatch readiness is proven, i.e. every dependency is present and the
-registration binds the enrolled (harness, producer) pair.
+Every missing or invalid piece is one typed hold with a fixed reason from
+``composer_review._FIXED_HOLD_REASONS``; the managed enrollment marker (which
+switches legacy review off) is published only after the whole assembly is built
+and its readiness proven.
 """
 
 from __future__ import annotations
@@ -63,6 +72,7 @@ from dataclasses import dataclass
 import json
 import os
 import pwd
+import re
 import stat
 import sys
 from typing import Any, Callable
@@ -73,11 +83,13 @@ from .auth_lease_authority import (
     RouteError, RoutingTable,
 )
 from .auth_run_lease import LeaseStore
+from . import composer_managed_assembly as cma
 from .composer_managed_runner import (
     ManagedComposerRunner,
     QualifiedProducerRegistration,
 )
 from .native_auth_observation import PRODUCER_CONTRACTS
+from .worker_entry import Gate as MemoryGate
 from .native_claude_producer import CLAUDE_PRODUCER_CODE, NativeClaudeProducer
 
 ENROLLMENT_SCHEMA_VERSION = 1
@@ -85,8 +97,19 @@ _MAX_ENROLLMENT_BYTES = 64 * 1024
 _ENROLLMENT_KEYS = frozenset({
     "schema_version", "enabled", "route_harness", "producer_code",
     "qualified_producers", "lease_authority_path", "lease_authority_remote", "dispatch_root",
-    "authorizer_policy",
+    "authorizer_policy", "dispatch_assembly",
 })
+_ASSEMBLY_KEYS = frozenset({
+    "claude_executable", "claude_config_dir", "account_fingerprints", "state_root",
+    "policy", "gate",
+})
+_ASSEMBLY_POLICY_KEYS = frozenset({"state_dir", "live_yaml", "host_ref"})
+_ASSEMBLY_GATE_KEYS = frozenset({"harness", "namespace", "source", "source_sha256"})
+_GATE_HARNESS_RE = re.compile(r"[a-z][a-z0-9_-]{0,63}")
+_GATE_NAMESPACE_RE = re.compile(r"_global|-[A-Za-z0-9_.-]+")
+_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_MAX_FINGERPRINTS = 64
+_EVIDENCE_SUBTREES = frozenset({"ops", "reviews"})
 _REMOTE_KEYS = frozenset({"routing_path", "pool_id", "host_id", "slot_id"})
 _POLICY_KEYS = frozenset({"mode", "require_plan_binding", "allowed_executables"})
 _MAX_ALLOWED_EXECUTABLES = 16
@@ -168,6 +191,9 @@ class ManagedDependencies:
     # Test seam: builds the transport to a remote lease authority (production
     # builds the ssh transport from the routing endpoint).
     lease_transport_factory: Callable[[AuthorityEndpoint], Any] | None = None
+    # Test seam: admit the LOCAL lease authority form (``lease_authority_path``), which
+    # the installed path refuses. The tick never passes it.
+    allow_local_lease_authority: bool = False
 
 
 @dataclass(frozen=True)
@@ -177,6 +203,9 @@ class ManagedDispatch:
 
     runner: ManagedComposerRunner
     receipt_authority: cr.ManagedReceiptAuthority
+    # the production quota source for route selection (None when the preparation
+    # is a test seam): the tick hands it to ``composer_review.main`` next to the runner
+    quota_source_factory: Any = None
 
 
 # --------------------------------------------------------------------------
@@ -359,6 +388,89 @@ def _open_remote_authority(table: RoutingTable, endpoint: AuthorityEndpoint,
     return RemoteLeaseAuthority(store.authority_path, *endpoint.db_identity), store
 
 
+def _assembly_dir(path: Any, prefix: str, *, private_parent: bool) -> str:
+    """A private uid-owned directory under ``$HOME`` named by the assembly spec."""
+    fd, _st = _open_trusted_file(path, private_parent=private_parent, prefix=prefix,
+                                 directory=True)
+    os.close(fd)
+    return path
+
+
+def _evidence_subtree(path: str, dispatch_root: str) -> bool:
+    """``path`` is strictly inside ``dispatch_root`` and not within the evidence
+    root's reserved subtrees (``ops``, ``reviews``)."""
+    root = os.path.realpath(dispatch_root)
+    real = os.path.realpath(path)
+    if not real.startswith(root + os.sep):
+        return False
+    return real.split(os.sep)[len(root.split(os.sep))] not in _EVIDENCE_SUBTREES
+
+
+def _roots_overlap(paths: list[str]) -> bool:
+    real = [os.path.realpath(path) for path in paths]
+    for i, first in enumerate(real):
+        for second in real[i + 1:]:
+            if (first == second or first.startswith(second + os.sep)
+                    or second.startswith(first + os.sep)):
+                return True
+    return False
+
+
+def _parse_assembly_spec(raw: Any, policy: Mapping[str, Any], dispatch_root: str) -> cma.AssemblySpec:
+    """Validate the ``dispatch_assembly`` object (strict schema, trusted directories)
+    and bind it to the enrolled authorizer policy and evidence root."""
+    if type(raw) is not dict or set(raw) != _ASSEMBLY_KEYS:
+        raise _Untrusted("dispatch_assembly_schema")
+    exe = raw["claude_executable"]
+    prints = raw["account_fingerprints"]
+    refs = raw["policy"]
+    gate = raw["gate"]
+    if (type(exe) is not str or not os.path.isabs(exe)
+            or type(prints) is not dict or not prints or len(prints) > _MAX_FINGERPRINTS
+            or any(not _nonempty_str(k) or type(v) is not str or _SHA256_RE.fullmatch(v) is None
+                   for k, v in prints.items())
+            or type(refs) is not dict or set(refs) != _ASSEMBLY_POLICY_KEYS
+            or not all(_nonempty_str(v) for v in refs.values())
+            or not all(os.path.isabs(refs[k]) for k in ("state_dir", "live_yaml"))
+            or type(gate) is not dict or set(gate) != _ASSEMBLY_GATE_KEYS
+            or type(gate["harness"]) is not str or _GATE_HARNESS_RE.fullmatch(gate["harness"]) is None
+            or type(gate["namespace"]) is not str
+            or _GATE_NAMESPACE_RE.fullmatch(gate["namespace"]) is None
+            or type(gate["source"]) is not str or not os.path.isabs(gate["source"])
+            or type(gate["source_sha256"]) is not str
+            or _SHA256_RE.fullmatch(gate["source_sha256"]) is None):
+        raise _Untrusted("dispatch_assembly_schema")
+    state_root = _assembly_dir(raw["state_root"], "assembly_state_root", private_parent=True)
+    # B5: the Claude CLI writes its session transcript (the whole conversation) under
+    # CLAUDE_CONFIG_DIR, and the native attestation is read from it. That directory
+    # must therefore be inside the enrolled private evidence root (0700 chain), not
+    # a separate sink; it may not be the dispatcher's own ``ops`` tree.
+    config_dir = _assembly_dir(raw["claude_config_dir"], "assembly_claude_config_dir",
+                               private_parent=True)
+    # Everything that ever holds proposal text lives INSIDE the enrolled private
+    # evidence root, each in its own subtree: the dispatcher's ``ops``, the
+    # reviewers' ``reviews``, the CLI config directory and the managed state.
+    if not _evidence_subtree(config_dir, dispatch_root):
+        raise _Untrusted("dispatch_assembly_config_outside_evidence")
+    if not _evidence_subtree(state_root, dispatch_root):
+        raise _Untrusted("dispatch_assembly_state_outside_evidence")
+    if _roots_overlap([config_dir, state_root]):
+        raise _Untrusted("dispatch_assembly_roots_overlap")
+    allowed = {ident for ident in map(_executable_identity, policy["allowed_executables"])
+               if ident is not None}
+    identity = _executable_identity(exe)
+    if identity is None:
+        raise _Untrusted("dispatch_assembly_executable_unresolved")
+    if identity not in allowed:
+        raise _Untrusted("dispatch_assembly_executable_unallowed")
+    return cma.AssemblySpec(
+        claude_executable=exe, claude_config_dir=config_dir,
+        account_fingerprints=dict(prints), state_root=state_root,
+        policy_refs=dict(refs),
+        gate=MemoryGate(gate["harness"], gate["namespace"], gate["source"],
+                            gate["source_sha256"]))
+
+
 # --------------------------------------------------------------------------
 # Enrollment schema
 # --------------------------------------------------------------------------
@@ -509,6 +621,11 @@ def build_managed_dispatch(
     if policy is None:
         return _hold("managed_not_enrolled", "enrollment_invalid_authorizer_policy")
 
+    if (lease_authority_path is not None
+            and not (dependencies is not None and dependencies.allow_local_lease_authority is True)):
+        # O5: only the remote authority is audited; the local form is a test seam
+        return _hold("managed_not_enrolled", "lease_authority_local_refused")
+
     remote_route = None
     lease_authority: Any = None
     try:
@@ -549,17 +666,43 @@ def build_managed_dispatch(
         )
 
     deps = dependencies or ManagedDependencies()
-    if (not callable(deps.prepare) or not callable(deps.native_decoder)
-            or deps.producer is None or deps.verifier is None):
-        # one typed hold; no marker: legacy review stays on until dispatch can run
-        return _hold(HOLD_DISPATCH_UNAVAILABLE, "dispatch_assembly_unavailable")
+    injected = (callable(deps.prepare) and callable(deps.native_decoder)
+                and deps.producer is not None and deps.verifier is not None)
+    spec: cma.AssemblySpec | None = None
+    if not injected:
+        # Whatever the seam does not supply is built from the enrollment. Without the
+        # operator inputs there is nothing to build from: one typed hold, no marker.
+        raw_assembly = enrollment.get("dispatch_assembly")
+        if raw_assembly is None:
+            return _hold(HOLD_DISPATCH_UNAVAILABLE, "dispatch_assembly_unavailable")
+        try:
+            spec = _parse_assembly_spec(raw_assembly, policy, dispatch_root)
+        except _Untrusted as refused:
+            return _hold("managed_not_enrolled", refused.reason)
+        except OSError:
+            return _hold("managed_not_enrolled", "dispatch_assembly_schema")
+        if remote_route is None:
+            return _hold(HOLD_DISPATCH_UNAVAILABLE, "dispatch_assembly_requires_remote_authority")
+        if producer_code != CLAUDE_PRODUCER_CODE:
+            return _hold(HOLD_DISPATCH_UNAVAILABLE, "dispatch_assembly_producer_unsupported")
+
+    producer, verifier = deps.producer, deps.verifier
+    if (producer is None) != (verifier is None):
+        return _hold("activation_route_unqualified", "producer_registration_unbound",
+                     harness=route_harness, producer_code=producer_code)
+    if producer is None:
+        assert spec is not None
+        try:
+            producer, verifier = cma.build_claude_stack(spec)
+        except cma.AssemblyHold as refused:
+            return _hold(HOLD_DISPATCH_UNAVAILABLE, refused.reason)
 
     # The instance-bound registration is CONSTRUCTED from the enrolled
     # (harness, producer) pair and the registered objects; a label never qualifies.
     try:
-        if producer_code == CLAUDE_PRODUCER_CODE and not isinstance(deps.producer, NativeClaudeProducer):
+        if producer_code == CLAUDE_PRODUCER_CODE and not isinstance(producer, NativeClaudeProducer):
             raise ValueError("claude route needs the native Claude producer")
-        registration = QualifiedProducerRegistration(producer_code, deps.producer, deps.verifier)
+        registration = QualifiedProducerRegistration(producer_code, producer, verifier)
     except (ValueError, TypeError, AttributeError):
         return _hold(
             "activation_route_unqualified",
@@ -577,11 +720,22 @@ def build_managed_dispatch(
         else:
             lease_store = LeaseStore(lease_authority.path, pin_authority=True,
                                      bound_identity=(lease_authority.dev, lease_authority.ino))
+        prepare, decoder = deps.prepare, deps.native_decoder
+        if prepare is None:
+            assert spec is not None and remote_route is not None
+            remote = enrollment["lease_authority_remote"]
+            prepare = cma.ClaudePreparation(
+                spec, registration=registration, lease_store=lease_store,
+                remote=(remote["pool_id"], remote["host_id"], remote["slot_id"]),
+                dispatch_root=dispatch_root, route_harness=route_harness,
+                bind_decoder=decoder is None)
+        if decoder is None:
+            decoder = cma.unbound_native_decoder
         receipt_authority = cr.ManagedReceiptAuthority(dispatch_root=dispatch_root,
                                                        lease_store=lease_store)
         runner = ManagedComposerRunner(
-            prepare=deps.prepare,
-            native_decoder=deps.native_decoder,
+            prepare=prepare,
+            native_decoder=decoder,
             qualified_producers={route_harness: registration},
             authorizer=build_policy_authorizer(policy, route_harness),
             lease_authority=lease_authority,
@@ -589,6 +743,8 @@ def build_managed_dispatch(
         )
     except _Untrusted as refused:
         return _hold("managed_not_enrolled", refused.reason)
+    except cma.AssemblyHold as refused:
+        return _hold(HOLD_DISPATCH_UNAVAILABLE, refused.reason)
     except (ValueError, TypeError, OSError):
         return _hold("managed_not_enrolled", "receipt_authority_unavailable")
 
@@ -602,7 +758,9 @@ def build_managed_dispatch(
     except (OSError, UnicodeError):
         return _hold("managed_not_enrolled", "enrollment_marker_unwritable")
 
-    return ManagedDispatch(runner=runner, receipt_authority=receipt_authority)
+    return ManagedDispatch(
+        runner=runner, receipt_authority=receipt_authority,
+        quota_source_factory=getattr(prepare, "quota_source_factory", None))
 
 
 def build_managed_runner(

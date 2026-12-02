@@ -111,10 +111,11 @@ every harness:
   Hash lookup raises `TypeError` for an unhashable `str` subclass that prior
   equality checks accepted (deferred N3).
 - **Route-gate test realism (`test_composer_managed_runner.py`, `ClaudeRouteQualificationTests`):** The
-  route test registers an instance-bound registration and stops at `prepare`.
+  route test registers an instance-bound registration and stops at `prepare`; the
+  full production run (planning and activation brackets, dispatch, transcript
+  attestation, release) is exercised by `test_composer_managed_assembly` against an
+  invented CLI.
   Substitution of the claude producer, log or verifier is rejected through the
-  runner and admission (`RunnerInstanceBindingAllHarnessTests`), but the full
-  claude run through dispatch, native readback and lease release inside
-  `ManagedComposerRunner` stays unexercised end-to-end (deferred N3).
+  runner and admission (`RunnerInstanceBindingAllHarnessTests`), (the end-to-end gap is closed by the assembly test above).
 
 - **Filesystem requirement (R6).** Bracket stability relies on nanosecond `st_mtime_ns` and `st_ctime_ns` of the pinned config directory and credential files. Run the producer only on filesystems with nanosecond timestamps (ext4, ZFS, btrfs, XFS). On coarse-timestamp or attribute-caching filesystems, an add-use-remove inside one timestamp tick is undetectable. Such tampering requires the controller's own UID and is out of scope under the same-UID trust boundary (C12).

@@ -235,6 +235,9 @@ _OPS: dict[str, _Op] = {
 }
 _RECORD_ARGS = frozenset({"expected_reservation"})
 _JSON_ARGS = frozenset({"terminal_evidence", "activation_evidence"})
+# The ONLY terminal evidence a release carries: the identifiers the authority binds
+# and the digest of the controller's private record. Never the record itself.
+TERMINAL_BINDING_KEYS = frozenset({"attempt_id", "job_id", "binding_id", "terminal_digest"})
 _EVIDENCE_KEYS = frozenset({
     "lease_id", "lease_expires_at", "activation_challenge", "producer_code",
     "producer_instance_id", "report_seal", "acquired_at", "observed_at", "valid_until",
@@ -526,23 +529,22 @@ class LeaseAuthorityServer:
     # -- terminal verification ---------------------------------------------
 
     def _verify_terminal(self, rec: LeaseRecord, ref: str) -> bool:
-        """The terminal reference must be the canonical digest of an evidence record
-        that names THIS attempt, job and binding. (The authority binds; it does not
-        re-derive the controller's journal. See the spec's trust boundary.)"""
+        """The terminal reference must be the digest the controller claims for a
+        record that names THIS attempt, job and binding. Only that minimal binding
+        crosses the wire (never the record: it carries the native session, which
+        stays in the controller's private evidence). The authority binds; it does
+        not re-derive the controller's journal. See the spec's trust boundary."""
         if self._injected_verifier is not None:
             return self._injected_verifier(rec, ref) is True
         ev = self._evidence
-        if type(ev) is not dict:
+        if type(ev) is not dict or set(ev) != TERMINAL_BINDING_KEYS:
             return False
         if (ev.get("attempt_id") != rec.attempt_id or ev.get("job_id") != rec.job_id
                 or ev.get("binding_id") != rec.binding_id):
             return False
-        try:
-            digest = hashlib.sha256(json.dumps(ev, sort_keys=True,
-                                               separators=(",", ":")).encode()).hexdigest()
-        except (TypeError, ValueError):
-            return False
-        return hmac.compare_digest(digest, ref)
+        claimed = ev.get("terminal_digest")
+        return (type(claimed) is str and type(ref) is str
+                and hmac.compare_digest(claimed, ref))
 
     # -- envelope -----------------------------------------------------------
 

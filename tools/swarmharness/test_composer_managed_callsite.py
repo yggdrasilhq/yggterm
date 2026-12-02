@@ -196,7 +196,8 @@ class _CallsiteBase(unittest.TestCase):
         preparation, the decoder and the registered producer and verifier objects."""
         return cme.ManagedDependencies(
             prepare=lambda _req: {}, native_decoder=lambda _raw: None,
-            producer=runner_tests._STACK_PRODUCER, verifier=runner_tests._STACK_VERIFIER)
+            producer=runner_tests._STACK_PRODUCER, verifier=runner_tests._STACK_VERIFIER,
+            allow_local_lease_authority=True)
 
     def _stage_generation(self) -> smc.StagedResult:
         staging_root = self.base / "staging"
@@ -424,7 +425,7 @@ class BootstrapVerifyBeforeLoadTests(_CallsiteBase):
     def test_embedded_closed_set_and_initializers_match_the_stager(self) -> None:
         tick_mod = _load_managed_tick_module()
         self.assertEqual(tick_mod.CLOSED_MODULE_SET, smc.CLOSED_MODULE_SET)
-        self.assertEqual(len(tick_mod.CLOSED_MODULE_SET), 23)
+        self.assertEqual(len(tick_mod.CLOSED_MODULE_SET), 24)
         self.assertEqual(tick_mod._TOOLS_INIT_BYTES, smc._TOOLS_INIT_BYTES)
         self.assertEqual(tick_mod._SWARMHARNESS_INIT_BYTES, smc._SWARMHARNESS_INIT_BYTES)
 
@@ -521,6 +522,9 @@ class LegacyCoexistenceTests(_CallsiteBase):
 
 class EnrollmentTests(_CallsiteBase):
     def _runner(self, deps=None):
+        # these enrollments use the LOCAL lease form, which only the test seam admits
+        # (the installed path refuses it: see test_composer_managed_assembly)
+        deps = deps or cme.ManagedDependencies(allow_local_lease_authority=True)
         return cme.build_managed_runner({"enrollment_path": str(self.enrollment_path)},
                                         dependencies=deps)
 
@@ -652,12 +656,14 @@ class EnrollmentTests(_CallsiteBase):
     def test_production_without_dispatch_assembly_is_one_typed_hold_and_no_marker(self) -> None:
         self._patch_review_env()
         self._write_enrollment()
-        for deps in (None, cme.ManagedDependencies(),
-                     cme.ManagedDependencies(prepare=lambda _r: {}),
-                     cme.ManagedDependencies(native_decoder=lambda _b: None),
-                     cme.ManagedDependencies(prepare=lambda _r: {}, native_decoder=lambda _b: None),
+        local = dict(allow_local_lease_authority=True)
+        for deps in (None, cme.ManagedDependencies(**local),
+                     cme.ManagedDependencies(prepare=lambda _r: {}, **local),
+                     cme.ManagedDependencies(native_decoder=lambda _b: None, **local),
                      cme.ManagedDependencies(prepare=lambda _r: {}, native_decoder=lambda _b: None,
-                                             producer=runner_tests._STACK_PRODUCER)):
+                                             **local),
+                     cme.ManagedDependencies(prepare=lambda _r: {}, native_decoder=lambda _b: None,
+                                             producer=runner_tests._STACK_PRODUCER, **local)):
             with self.subTest(deps=deps):
                 runner = self._runner(deps)
                 self._assert_hold(runner, "managed_dispatch_unavailable", "dispatch_assembly_unavailable")
@@ -714,7 +720,8 @@ class EnrollmentTests(_CallsiteBase):
             return cme.ManagedDependencies(prepare=lambda _req: dict(context),
                                            native_decoder=rt._decode_native,
                                            producer=runner_tests._STACK_PRODUCER,
-                                           verifier=runner_tests._STACK_VERIFIER)
+                                           verifier=runner_tests._STACK_VERIFIER,
+                                           allow_local_lease_authority=True)
 
         # a lease store that does not carry the enrolled identity is refused
         ctx_unbound = {k: v for k, v in ctx.items() if k != "authorize"}
@@ -1066,7 +1073,9 @@ class Round3ManagedRunTests(_ManagedRunBase):
     def test_typed_runner_hold_reason_is_a_fixed_code(self) -> None:
         self._patch_review_env()
         self._write_enrollment(qualified_producers={})
-        runner = cme.build_managed_runner({"enrollment_path": str(self.enrollment_path)})
+        runner = cme.build_managed_runner(
+            {"enrollment_path": str(self.enrollment_path)},
+            dependencies=cme.ManagedDependencies(allow_local_lease_authority=True))
         self.assertEqual(cr.main(managed_review=runner), 2)
         last = cr._emit.call_args[0][0]
         self.assertEqual((last["status"], last["detail"]),
@@ -1248,7 +1257,8 @@ class FifoSafeOpenTests(_CallsiteBase):
         script = (
             "import json, os, sys\n"
             "from tools.swarmharness import composer_managed_entry as cme\n"
-            "runner = cme.build_managed_runner({'enrollment_path': sys.argv[1]})\n"
+            "runner = cme.build_managed_runner({'enrollment_path': sys.argv[1]},\n"
+            "    dependencies=cme.ManagedDependencies(allow_local_lease_authority=True))\n"
             "print(json.dumps([runner.hold_code, runner.reason]))\n")
         env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", ""), "COMPOSER_STATE": str(self.composer_state)}
 
@@ -1286,7 +1296,8 @@ class LeaseIdentityBindingTests(_CallsiteBase):
     def _ready(self):
         return cme.ManagedDependencies(
             prepare=lambda _r: {}, native_decoder=lambda _b: None,
-            producer=runner_tests._STACK_PRODUCER, verifier=runner_tests._STACK_VERIFIER)
+            producer=runner_tests._STACK_PRODUCER, verifier=runner_tests._STACK_VERIFIER,
+            allow_local_lease_authority=True)
 
     def test_lease_store_checks_the_descriptor_sqlite_actually_opened(self) -> None:
         from . import auth_run_lease as arl

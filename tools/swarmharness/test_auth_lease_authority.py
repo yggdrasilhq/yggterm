@@ -312,12 +312,13 @@ class AdmissionOverRemote(Fixture):
     def test_terminal_release_through_the_real_cli_verifier(self):
         remote = self.remote()
         lease = self.granted(remote)
+        digest = hashlib.sha256(b"private terminal record").hexdigest()
         evidence = {"attempt_id": "attempt", "job_id": "job", "binding_id": "binding-1",
-                    "exit_code": 0, "operation_id": "op-1"}
-        digest = hashlib.sha256(json.dumps(evidence, sort_keys=True,
-                                           separators=(",", ":")).encode()).hexdigest()
+                    "terminal_digest": digest}
         for bad, why in ((dict(evidence, attempt_id="other"), "evidence for another attempt"),
-                         (dict(evidence, exit_code=1), "digest of different evidence")):
+                         (dict(evidence, terminal_digest="0" * 64), "digest of another record"),
+                         (dict(evidence, exit_code=0), "more than the minimal binding"),
+                         ({k: v for k, v in evidence.items() if k != "job_id"}, "no job")):
             with self.subTest(why):
                 refused = remote.release("attempt", terminal_ref=digest, terminal_evidence=bad)
                 self.assertFalse(refused.ok)
@@ -390,10 +391,10 @@ class LaunchAuthorization(Fixture):
         with remote.guard_start(lease):          # still the granted, committed STARTING lease
             pass
         self.assertEqual(remote.get_lease("attempt").state, LeaseState.STARTING)
+        digest = cmr._canonical_digest({"private": "record"})
         evidence = {"attempt_id": "attempt", "job_id": "job", "binding_id": "binding-1",
-                    "exit_code": 0}
-        released = remote.release("attempt", terminal_ref=cmr._canonical_digest(evidence),
-                                  terminal_evidence=evidence)
+                    "terminal_digest": digest}
+        released = remote.release("attempt", terminal_ref=digest, terminal_evidence=evidence)
         self.assertTrue(released.ok and released.released)       # terminal release settles it
 
     def test_the_guard_refuses_a_lease_this_client_was_not_granted(self):
@@ -1780,8 +1781,9 @@ class ManagedEnrollmentOverRemote(_CallsiteBase):
                                activation_challenge=lease.activation_challenge,
                                activation_valid_until=lease.valid_until,
                                activation_evidence=Fixture.evidence_fields(lease)).lease
-        evidence = {"attempt_id": attempt, "job_id": job, "binding_id": "binding-m", "exit_code": 0}
-        digest = cmr._canonical_digest(evidence)
+        digest = cmr._canonical_digest({"private": "record"})
+        evidence = {"attempt_id": attempt, "job_id": job, "binding_id": "binding-m",
+                    "terminal_digest": digest}
         released = remote.release(attempt, terminal_ref=digest, terminal_evidence=evidence)
         self.assertTrue(released.ok and released.released)
         self.assertEqual(started.state, LeaseState.STARTING)

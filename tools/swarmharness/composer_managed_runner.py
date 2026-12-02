@@ -480,8 +480,18 @@ class ManagedComposerRunner:
         except (TypeError, ValueError):
             raise ManagedRunnerHold("pre_effect_refused", reason="invalid_request_route") from None
         self._require_configured_harness(route.get("harness") if isinstance(route, dict) else None)
-        ctx = self.prepare(request)
-        return self.run(request=request, **ctx).review_result
+        ctx = dict(self.prepare(request))
+        # an optional post-release hook (the preparation's own scratch): it runs only
+        # after ``run`` returned, i.e. the terminal record is durable and the lease
+        # released; a failing hook never changes the verified result
+        cleanup = ctx.pop("cleanup", None)
+        result = self.run(request=request, **ctx).review_result
+        if callable(cleanup):
+            try:
+                cleanup()
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+        return result
 
     def run(
         self,
@@ -945,9 +955,13 @@ class ManagedComposerRunner:
                 if not authorised:
                     raise ManagedRunnerHold("lease_release_failed", reason="receipt_authority_refused")
             try:
-                # A remote authority cannot read this controller's evidence root: it
-                # verifies the digest against the record sent with the release.
-                extra = ({"terminal_evidence": evidence_payload}
+                # A remote authority cannot read this controller's evidence root. It is
+                # sent ONLY the identifiers it binds and the digest of the private
+                # record; the record itself (it holds the native session) never leaves.
+                extra = ({"terminal_evidence": {
+                    "attempt_id": attempt_id, "job_id": job_id,
+                    "binding_id": current_lease.binding_id,
+                    "terminal_digest": terminal_digest}}
                          if getattr(lease_store, "accepts_terminal_evidence", False) else {})
                 release_receipt = lease_release(attempt_id, terminal_ref=terminal_digest, **extra)
             except Exception as exc:

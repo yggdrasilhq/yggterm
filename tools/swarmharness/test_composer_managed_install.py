@@ -62,7 +62,25 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "from .composer_managed_runner import ManagedComposerRunner, QualifiedProducerRegistration\n"
         "from .native_auth_observation import PRODUCER_CONTRACTS\n"
         "from .native_claude_producer import CLAUDE_PRODUCER_CODE, NativeClaudeProducer\n"
+        "from . import composer_managed_assembly as cma\n"
+        "from . import worker_entry as _entry\n"
         "def build_managed_runner(config):\n    return ManagedComposerRunner()\n"
+    ),
+    "composer_managed_assembly.py": (
+        "from . import brain_route as br\n"
+        "from . import broker_worker_adapter as bwa\n"
+        "from . import composer_review as cr\n"
+        "from . import review_invocation as invocation\n"
+        "from . import review_jobs as jobs\n"
+        "from . import review_policy as policy_module\n"
+        "from . import review_stage\n"
+        "from . import worker_entry as entry\n"
+        "from . import auth_lease_authority as ala\n"
+        "from .auth_run_admission import AdmissionController\n"
+        "from .composer_managed_runner import ManagedComposerRunner\n"
+        "from . import native_auth_observation as nao\n"
+        "from .native_claude_producer import NativeClaudeProducer\n"
+        "from .review_completion import Admission\n"
     ),
     "native_claude_producer.py": (
         "from .native_auth_observation import PRODUCER_CONTRACTS\n"
@@ -179,7 +197,7 @@ class ManagedComposerInstallTests(unittest.TestCase):
     def test_closed_module_set_matches_transitive_closure(self) -> None:
         closure = smc.compute_transitive_closure()
         self.assertEqual(closure, smc.CLOSED_MODULE_SET)
-        self.assertEqual(len(closure), 23)
+        self.assertEqual(len(closure), 24)
         self.assertEqual(set(FAKE_MODULE_SOURCES.keys()), closure)
 
     def test_ast_closure_derivation_and_import_forms(self) -> None:
@@ -232,7 +250,7 @@ class ManagedComposerInstallTests(unittest.TestCase):
         )
 
         self.assertEqual(result.generation_id, "gen-001")
-        self.assertEqual(result.module_count, 23)
+        self.assertEqual(result.module_count, 24)
         pkg_dir = result.generation_dir / "tools" / "swarmharness"
         self.assertFalse((pkg_dir / "unlisted_extra.py").exists())
         self.assertFalse((pkg_dir / "subdir").exists())

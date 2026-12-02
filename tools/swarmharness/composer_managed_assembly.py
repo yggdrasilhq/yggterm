@@ -1,0 +1,601 @@
+# tools/swarmharness/composer_managed_assembly.py
+"""Production dispatch assembly for the managed Composer review route (Claude).
+
+``composer_managed_entry.build_managed_dispatch`` validates the enrollment and
+builds the lease authority, the receipt authority and the policy authorizer.
+This module builds what the runner still needs, from the validated
+``dispatch_assembly`` enrollment object (``AssemblySpec``) and nothing else:
+
+- the REGISTERED producer (``NativeClaudeProducer`` over a subprocess CLI runner,
+  with its trusted acquisition log) and the REGISTERED provenance verifier that
+  binds the observed account fingerprint to the enrolled account id;
+- ``ClaudePreparation``: the runner's ``prepare`` callable. Per request it admits
+  and stages the job, observes quota (planning), reserves the lease, issues the
+  activation evidence, builds the dispatcher and the launch command, and returns
+  the context ``ManagedComposerRunner.run`` consumes;
+- the per-dispatch native decoder, which reads the identity from the Claude
+  session transcript the CLI itself wrote (``brain_route``), never from a
+  self-report.
+
+Fail closed: a build-time defect raises ``AssemblyHold(reason)`` and the entry
+turns it into one typed hold; a prepare-time defect raises ``cr.ManagedHold``.
+Every reason is in ``composer_review._FIXED_HOLD_REASONS``. Nothing here falls
+back to a fixture or a code-only registration.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import subprocess
+import time
+from typing import Any, Callable
+import uuid
+
+from . import brain_route as br
+from . import broker_worker_adapter as bwa
+from . import composer_review as cr
+from . import review_invocation as invocation
+from . import review_jobs as jobs
+from . import review_policy as policy_module
+from . import review_stage
+from . import worker_entry as entry
+from .auth_lease_authority import LeaseAuthorityUnavailable
+from .auth_run_admission import AdmissionController
+from .composer_managed_runner import (
+    ExpectedNativeIdentity,
+    ManagedRunnerHold,
+    QualifiedNativeEvidence,
+    QualifiedProducerRegistration,
+)
+from .native_auth_observation import (
+    TrustedAcquisitionLog,
+    observe_native_auth,
+    register_provenance_verifier,
+    seal_report,
+)
+from .native_claude_producer import (
+    CLAUDE_GROUP,
+    CLAUDE_PLAN,
+    CLAUDE_PRODUCER_CODE,
+    NativeClaudeProducer,
+)
+from .review_completion import Admission
+
+CLAUDE_NATIVE_SOURCE = "claude_output_config"
+CLAUDE_PROVIDER = "anthropic"
+ACQUISITION_LOG_NAME = "claude-acquisitions.jsonl"
+INVOCATION_DIR = "invocation"
+REVIEWS_DIR = "reviews"       # inside the enrolled evidence root: the reviewers' cwds
+_CLI_TIMEOUT_S = 90.0
+_CLI_OUTPUT_CAP = 1024 * 1024
+_LEASE_SECONDS = 3600
+_MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
+_PARENT_REF = "composer-managed-review"
+_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "urn:yggterm:composer-managed-assembly:v1")
+_BATCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+
+
+class AssemblyHold(Exception):
+    """Build-time refusal carrying one fixed reason (never payload)."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+def _fail(reason: str) -> cr.ManagedHold:
+    """Prepare-time refusal: a typed pre-effect hold with a fixed reason."""
+    return cr.ManagedHold("managed_dispatch_unavailable", reason=reason)
+
+
+@dataclass(frozen=True)
+class AssemblySpec:
+    """The validated ``dispatch_assembly`` enrollment object. Paths are already
+    checked as private, uid-owned directories under ``$HOME`` by the entry."""
+
+    claude_executable: str
+    claude_config_dir: str
+    account_fingerprints: Mapping[str, str]
+    state_root: str
+    policy_refs: Mapping[str, str]
+    gate: entry.Gate
+
+
+# --------------------------------------------------------------------------
+# Producer and verifier
+# --------------------------------------------------------------------------
+
+def _base_environment() -> dict[str, str]:
+    """The fixed environment of every Claude CLI process: no inherited secrets."""
+    environment = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8"}
+    home = os.environ.get("HOME")
+    if home and os.path.isabs(home):
+        environment["HOME"] = home
+    return environment
+
+
+def _cli_runner(argv: list[str], env: dict[str, str]) -> tuple[int, bytes]:
+    """Run one bracket call of the Claude CLI (no stdin, bounded time and output)."""
+    proc = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                          timeout=_CLI_TIMEOUT_S, check=False)
+    return proc.returncode, proc.stdout[:_CLI_OUTPUT_CAP]
+
+
+def make_claude_verifier(fingerprints: Mapping[str, str]) -> Callable[..., Any]:
+    """The registered provenance verifier for the Claude producer. It admits a
+    report only when its account fingerprint equals the ENROLLED fingerprint of
+    the binding's account (constant time) and, for activation, the acquisition
+    record sealed in the trusted log names the same binding and fingerprint."""
+    table = dict(fingerprints)
+
+    def verifier(envelope, contract, binding, *, activation=None, acquisition_log=None):
+        refused = {"verified": False}
+        try:
+            expected = table.get(binding["account_id"])
+            prov = envelope["provenance"]
+            fingerprint = prov.get("account_fingerprint")
+            if (contract.producer_code != CLAUDE_PRODUCER_CODE
+                    or type(expected) is not str or type(fingerprint) is not str
+                    or not hmac.compare_digest(expected, fingerprint)
+                    or prov.get("host_id") != binding["host_id"]
+                    or prov.get("producer_code") != contract.producer_code):
+                return refused
+            out = {
+                "verified": True,
+                "report_seal": seal_report(envelope["identity"], prov, envelope["payload"]),
+                "account_fingerprint": expected,
+                "host_id": binding["host_id"],
+                "trust_class": contract.trust_class,
+            }
+            if activation is not None:
+                acq_id = prov.get("acquisition_id")
+                rec = (acquisition_log.lookup(acq_id)
+                       if acquisition_log is not None and isinstance(acq_id, str) else None)
+                if (rec is None or rec.get("binding_id") != binding["binding_id"]
+                        or rec.get("account_fingerprint") != expected):
+                    return refused
+                out.update(lease_id=activation["lease_id"],
+                           lease_expires_at=activation["expires_at"],
+                           acquisition_id=acq_id, nonce=rec["nonce"],
+                           acquired_at=rec["acquired_at"],
+                           payload_sha256=rec["payload_sha256"])
+            return out
+        except (KeyError, TypeError, AttributeError, ValueError, OSError):
+            return refused
+
+    return register_provenance_verifier(verifier)
+
+
+def build_claude_stack(spec: AssemblySpec) -> tuple[NativeClaudeProducer, Callable[..., Any]]:
+    """The registered (producer, verifier) pair for the enrolled Claude route."""
+    try:
+        log = TrustedAcquisitionLog(Path(spec.state_root) / ACQUISITION_LOG_NAME)
+    except (OSError, ValueError, UnicodeError):
+        raise AssemblyHold("dispatch_assembly_log_unavailable") from None
+    try:
+        producer = NativeClaudeProducer(
+            runner=_cli_runner, config_dir=spec.claude_config_dir, acquisition_log=log,
+            expected_fingerprints=dict(spec.account_fingerprints),
+            base_env=_base_environment(), executable=spec.claude_executable)
+    except ValueError:
+        raise AssemblyHold("dispatch_assembly_producer_unavailable") from None
+    if producer.executable_identity() is None:
+        raise AssemblyHold("dispatch_assembly_executable_unresolved")
+    return producer, make_claude_verifier(spec.account_fingerprints)
+
+
+def unbound_native_decoder(_raw: bytes) -> QualifiedNativeEvidence:
+    """Runner-level default decoder: refuses. The real decoder is bound to one
+    dispatch (operation, session, pid) and arrives through the prepared context."""
+    raise ManagedRunnerHold("unknown_native_identity", reason="decoder_unbound")
+
+
+# --------------------------------------------------------------------------
+# Preparation
+# --------------------------------------------------------------------------
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _thaw(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {k: _thaw(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw(v) for v in value]
+    return value
+
+
+def _private_mkdir(path: Path) -> None:
+    os.mkdir(path, 0o700)
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise OSError("unsafe run directory")
+
+
+def _write_brief(directory: Path, brief: bytes) -> Path:
+    """The broker's immutable stdin artifact: 0400, one link, private directory."""
+    path = directory / f"brief-{_sha(brief)}.txt"
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
+    try:
+        view = memoryview(brief)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    cr._sync_dir_path(directory)
+    return path
+
+
+def _stage_snapshot(reviews_root: Path, snapshot: bytes) -> tuple[Path, Path, tuple[int, int]]:
+    """The reviewer's working directory for ONE dispatch: a fresh private directory
+    in the enrolled evidence root's ``reviews`` subtree holding the exact staged
+    snapshot (0400), where the brief says it is. Returns ``(cwd, snapshot_path,
+    (dev, inode))``; the file is read back and its digest checked before anything
+    launches."""
+    cwd = reviews_root / f"review-{secrets.token_hex(8)}"
+    _private_mkdir(cwd)
+    path = cwd / cr.SNAPSHOT_NAME
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
+    try:
+        view = memoryview(snapshot)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    cr._sync_dir_path(cwd)
+    identity = _snapshot_identity(path, _sha(snapshot))
+    if identity is None:
+        raise OSError("staged snapshot does not read back")
+    return cwd, path, identity
+
+
+def _remove_snapshot(cwd: Path, path: Path) -> None:
+    """Best effort, after the dispatch's terminal record is durable: the proposal
+    copy has no further use. A leftover is a sweepable N2, never an error."""
+    for remove, target in ((os.unlink, path), (os.rmdir, cwd)):
+        try:
+            remove(target)
+        except OSError:
+            return
+
+
+def _snapshot_identity(path: Path, expected_sha: str) -> tuple[int, int] | None:
+    """``(dev, inode)`` of the staged snapshot iff it is still the one regular,
+    single-link, read-only file whose bytes digest to ``expected_sha``."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o400
+                or info.st_size > _MAX_SNAPSHOT_BYTES):
+            return None
+        data = os.read(fd, info.st_size + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    return (info.st_dev, info.st_ino) if _sha(data) == expected_sha else None
+
+
+class ClaudePreparation:
+    """The production ``prepare`` of the managed runner for the Claude route."""
+
+    def __init__(self, spec: AssemblySpec, *, registration: QualifiedProducerRegistration,
+                 lease_store: Any, remote: tuple[str, str, str], dispatch_root: str,
+                 route_harness: str, bind_decoder: bool = True) -> None:
+        self._spec = spec
+        self._registration = registration
+        self._lease_store = lease_store
+        self._pool_id, self._host_id, self._slot_id = remote
+        self._dispatch_root = dispatch_root
+        self._route_harness = route_harness
+        self._bind_decoder = bind_decoder
+        self._projects_dir = Path(spec.claude_config_dir) / "projects"
+        self._verify_ready()
+
+    # -- readiness, proven at build time ------------------------------------
+
+    def _verify_ready(self) -> None:
+        spec = self._spec
+        try:
+            policy_module.observe_default_editor(
+                spec.policy_refs["state_dir"], spec.policy_refs["live_yaml"],
+                spec.policy_refs["host_ref"])
+        except policy_module.Hold:
+            raise AssemblyHold("dispatch_assembly_policy_unavailable") from None
+        try:
+            with open(spec.gate.source, "rb") as source:
+                if _sha(source.read(8 * 1024 * 1024)) != spec.gate.source_sha256:
+                    raise AssemblyHold("dispatch_assembly_gate_unavailable")
+        except OSError:
+            raise AssemblyHold("dispatch_assembly_gate_unavailable") from None
+        self._reviews_root = Path(self._dispatch_root) / REVIEWS_DIR
+        try:
+            if not os.path.lexists(self._reviews_root):
+                os.mkdir(self._reviews_root, 0o700)
+            info = os.lstat(self._reviews_root)
+            if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                    or info.st_mode & 0o077):
+                raise OSError("reviews root is not a private directory")
+        except OSError:
+            raise AssemblyHold("dispatch_assembly_reviews_unavailable") from None
+        root = Path(spec.state_root) / INVOCATION_DIR
+        try:
+            if not os.path.lexists(root):
+                os.mkdir(root, 0o700)
+            # the worker's area is the reviews subtree of the evidence root
+            self._broker = invocation.Broker(
+                root, worker_workspace=self._reviews_root, qualified_local=True)
+        except (invocation.Hold, OSError, ValueError):
+            raise AssemblyHold("dispatch_assembly_broker_unavailable") from None
+        try:
+            self._new_dispatcher(lambda _data: None)
+        except (bwa.Hold, OSError, ValueError):
+            raise AssemblyHold("dispatch_assembly_dispatcher_unavailable") from None
+
+    def _new_dispatcher(self, readback: Callable[[bytes], Any]) -> bwa.Dispatcher:
+        return bwa.Dispatcher(
+            self._dispatch_root, broker=self._broker,
+            policy_refs=dict(self._spec.policy_refs), gate=self._spec.gate,
+            readback=readback)
+
+    # -- quota: the production source of route selection and the planning packet --
+
+    def _binding(self, binding_ref: str, account_id: str, host_id: str) -> dict[str, str]:
+        return dict(binding_id=binding_ref, provider=CLAUDE_PROVIDER, account_id=account_id,
+                    host_id=host_id, harness=self._route_harness, pool_id=self._pool_id)
+
+    def _planning_observation(self, binding: dict[str, str]) -> dict[str, Any] | None:
+        """One fresh planning observation of the account through the registered
+        native producer and verifier (no network beyond the CLI's own); the pool
+        observation dict, or None when the account is not verifiably usable."""
+        try:
+            observed = observe_native_auth(
+                binding, producer_code=CLAUDE_PRODUCER_CODE,
+                trusted_producers={CLAUDE_PRODUCER_CODE: self._registration.producer},
+                provenance_verifier=self._registration.verifier, now=time.time(),
+                purpose="planning", requested_group=CLAUDE_GROUP, requested_plan=CLAUDE_PLAN)
+            observation = _thaw(observed.observation)
+            if observation.get("auth") != "valid" or observation.get("capacity") != "available":
+                return None
+            # the pool decision takes whole epoch seconds; flooring both can only
+            # shorten the observation's life, never extend it
+            observation["observed_at"] = int(observation["observed_at"])
+            observation["valid_until"] = int(observation["valid_until"])
+        except (ValueError, TypeError, KeyError, OSError):
+            return None
+        return observation
+
+    def quota_source_factory(self, cfg: Any, host: str, now_epoch: int) -> Callable[[str], Any]:
+        """The quota source ``composer_review`` hands to route selection. For a
+        lane that is an admitted Claude profile of an enrolled account on THIS
+        enrolled host it returns what a fresh native observation says; for any
+        other lane, or when no fresh observation exists, it returns None and the
+        route HOLDs as ``observation_missing`` (a lane never drops out silently)."""
+        catalog = (cfg.get("catalog") if isinstance(cfg, dict) else None) or {}
+
+        def source(profile_ref: str) -> dict[str, Any] | None:
+            try:
+                profile = br._admitted_brain_profile(catalog, profile_ref)
+            except br.BrainHold:
+                return None
+            if (profile["adapter_ref"] != "consult-claude-v1" or host != self._host_id
+                    or profile["account_id"] not in self._spec.account_fingerprints):
+                return None
+            observation = self._planning_observation(
+                self._binding(profile["binding_ref"], profile["account_id"], host))
+            if observation is None:
+                return None
+            # Expiry is judged at USE time with a sample taken AFTER the (slow)
+            # acquisition: an observation that has expired, or is dated in the
+            # future, is no observation.
+            used_at = time.time()
+            if not observation["observed_at"] <= used_at < observation["valid_until"]:
+                return None
+            return {
+                "auth_state": "valid",
+                # the native observation states capacity categorically
+                "quota_remaining": 1,
+                "quota_reset_epoch_s": observation["valid_until"],
+                "rate_limited": False,
+                "observed_at_epoch_s": observation["observed_at"],
+            }
+
+        return source
+
+    # -- one dispatch -------------------------------------------------------
+
+    def __call__(self, request: cr.ManagedReviewRequest) -> dict[str, Any]:
+        try:
+            return self._prepare(request)
+        except (cr.ManagedHold, ManagedRunnerHold):
+            raise
+        except LeaseAuthorityUnavailable:
+            raise _fail("dispatch_assembly_authority_unavailable") from None
+        except (OSError, UnicodeError):
+            raise _fail("dispatch_assembly_storage_failed") from None
+        except Exception:  # noqa: BLE001 - only a fixed reason leaves this module
+            raise _fail("dispatch_assembly_prepare_failed") from None
+
+    def _route(self, request: cr.ManagedReviewRequest) -> dict[str, Any]:
+        try:
+            route = json.loads(request.route)
+        except (TypeError, ValueError):
+            raise _fail("dispatch_assembly_route_mismatch") from None
+        if (not isinstance(route, dict) or route.get("harness") != self._route_harness
+                or route.get("host_id") != self._host_id
+                or route.get("native_source") != CLAUDE_NATIVE_SOURCE
+                or any(type(route.get(key)) is not str or not route[key]
+                       for key in ("binding_ref", "account_id", "model", "native_effort"))):
+            raise _fail("dispatch_assembly_route_mismatch")
+        if route["account_id"] not in self._spec.account_fingerprints:
+            raise _fail("dispatch_assembly_account_unenrolled")
+        return route
+
+    def _prepare(self, request: cr.ManagedReviewRequest) -> dict[str, Any]:
+        spec = self._spec
+        producer = self._registration.producer
+        verifier = self._registration.verifier
+        route = self._route(request)
+        if type(request.batch) is not str or _BATCH_RE.fullmatch(request.batch) is None:
+            raise _fail("dispatch_assembly_batch_invalid")
+        brief_sha = _sha(request.brief)
+
+        # authority fence: the job's stop generation is the authority's, never invented
+        fence = self._lease_store.get_metadata()
+        generation = fence.stop_generation
+
+        try:
+            selection = policy_module.observe_default_editor(
+                spec.policy_refs["state_dir"], spec.policy_refs["live_yaml"],
+                spec.policy_refs["host_ref"])
+        except policy_module.Hold:
+            raise _fail("dispatch_assembly_policy_unavailable") from None
+
+        # one private run directory per prepare: a retry after an operator
+        # reconciliation gets a fresh store, never a half-used one
+        run_root = Path(spec.state_root) / f"run-{secrets.token_hex(8)}"
+        _private_mkdir(run_root)
+        _private_mkdir(run_root / "stdin")
+        stdin_path = _write_brief(run_root / "stdin", request.brief)
+
+        admission = Admission(
+            1, "composer-managed-review", str(uuid.uuid4()), brief_sha,
+            ("composer advisory batch review",), "claude", str(uuid.uuid4()),
+            selection.editor_identity, selection.editor_binding_digest,
+            selection.config_digest, generation)
+        envelope = dict(
+            schema=1, original_request_sha256=request.digest, parent_ref=_PARENT_REF,
+            admission=asdict(admission), admission_digest=admission.digest,
+            artifact_sha256=request.snapshot_sha256, source_scope=["composer-batch"],
+            review_policy_sha256=selection.policy_digest, protocol=review_stage.PROTOCOL)
+        try:
+            store = jobs.Store(run_root / "job")
+            store.admit(envelope)
+            claim = store.change(
+                "claim", operation_id=str(uuid.uuid4()), expected_revision=0,
+                generation=generation, data={"lease_seconds": _LEASE_SECONDS}).state
+            token = claim["attempt"]["token"]
+            staged = store.change(
+                "stage", operation_id=str(uuid.uuid4()), expected_revision=claim["revision"],
+                token=token, generation=generation,
+                data={"local_subject_digest": request.snapshot_sha256}).state
+        except jobs.Hold:
+            raise _fail("dispatch_assembly_job_unavailable") from None
+        attempt_id = claim["attempt"]["attempt_id"]
+
+        binding = self._binding(route["binding_ref"], route["account_id"], route["host_id"])
+        observation = self._planning_observation(binding)
+        if observation is None:
+            raise _fail("dispatch_assembly_planning_held")
+        packet = dict(
+            current=binding["binding_id"], candidates=[binding], pool_witnesses=[],
+            slots={binding["binding_id"]: self._slot_id},
+            policy_revision=fence.policy_revision, stop_generation=fence.stop_generation,
+            observations=[observation])
+
+        controller = AdmissionController(self._lease_store)
+        reserved = controller.reserve(
+            attempt_id, staged["job_id"], packet,
+            producer_code=CLAUDE_PRODUCER_CODE,
+            producer_instance_id=self._registration.instance_id)
+        reservation = reserved.reservation
+        if reservation is None or not reservation.ok or reservation.lease is None:
+            raise _fail("dispatch_assembly_reservation_held")
+        lease = reservation.lease
+        activation = observe_native_auth(
+            binding, producer_code=CLAUDE_PRODUCER_CODE,
+            trusted_producers={CLAUDE_PRODUCER_CODE: producer},
+            provenance_verifier=verifier, now=time.time(), purpose="activation",
+            lease={"lease_id": attempt_id, "binding_id": binding["binding_id"],
+                   "account_id": binding["account_id"], "host_id": binding["host_id"],
+                   "active": True, "expires_at": lease.valid_until},
+            activation_challenge=lease.activation_challenge,
+            requested_group=CLAUDE_GROUP, requested_plan=CLAUDE_PLAN)
+        if activation.evidence != "lease_bound":
+            raise _fail("dispatch_assembly_activation_held")
+
+        session_id = str(uuid.uuid4())
+        operation_id = str(uuid.uuid4())
+        command = [spec.claude_executable, "-p", "--model", route["model"],
+                   "--effort", route["native_effort"], "--session-id", session_id,
+                   "--tools", "Read"]
+        environment = {**_base_environment(), **producer.credential_context()}
+
+        def readback(_data: bytes) -> dict[str, str]:
+            # the CLI's own session transcript attests model and effort
+            att = br.claude_attestation_for_session(session_id, self._projects_dir)
+            return {"model": att.model, "provider": CLAUDE_PROVIDER, "effort": att.effort}
+
+        # the reviewer reads the EXACT staged snapshot from its own working
+        # directory, where the brief says it is; verified here and again after exit
+        cwd, snapshot_path, snapshot_identity = _stage_snapshot(self._reviews_root, request.snapshot)
+
+        dispatcher = self._new_dispatcher(readback)
+        ctx: dict[str, Any] = dict(
+            dispatcher=dispatcher, store=store, admission=controller,
+            admission_packet=packet, lease_release=self._lease_store.release,
+            attempt_id=attempt_id, operation_id=operation_id,
+            expected_revision=staged["revision"], token=token, generation=generation,
+            command=command, environment=environment, cwd=str(cwd),
+            stdin_path=str(stdin_path),
+            expected_identity=ExpectedNativeIdentity(
+                account_id=route["account_id"], host_id=route["host_id"],
+                provider=CLAUDE_PROVIDER, harness=self._route_harness,
+                binding_id=binding["binding_id"], pool_id=self._pool_id),
+            expected_job_id=staged["job_id"], activation_evidence=activation,
+            # run by the runner once the terminal record is durable and the lease released
+            cleanup=lambda: _remove_snapshot(cwd, snapshot_path))
+        if self._bind_decoder:
+            ctx["native_decoder"] = self._decoder(
+                request, route, operation_id, session_id, dispatcher,
+                snapshot_path, snapshot_identity)
+        return ctx
+
+    def _decoder(self, request, route, operation_id, session_id, dispatcher,
+                 snapshot_path, snapshot_identity):
+        def decode(raw: bytes) -> QualifiedNativeEvidence:
+            # B3: the verdict is admitted only against the exact snapshot the
+            # request is bound to. The reviewer's copy must still be the one file
+            # staged for it (same inode, read-only, digest equal to the request's);
+            # a missing or substituted snapshot never yields a receipt.
+            if _snapshot_identity(snapshot_path, request.snapshot_sha256) != snapshot_identity:
+                raise ManagedRunnerHold(
+                    "native_binding_mismatch", reason="snapshot_binding_mismatch")
+            try:
+                att = br.claude_attestation_for_session(session_id, self._projects_dir)
+                journal = bwa.Journal(Path(dispatcher._op_dir(operation_id)) / "journal.jsonl")
+                journal.read()
+                pid = ((journal.last("child_started") or {}).get("child") or {}).get("pid")
+            except (br.BrainHold, bwa.Hold, OSError, ValueError):
+                raise ManagedRunnerHold(
+                    "unknown_native_identity", reason="native_attestation_unavailable") from None
+            # only the minimal decoded attestation leaves the transcript
+            return QualifiedNativeEvidence(
+                session=session_id, account_id=route["account_id"], host_id=route["host_id"],
+                attestation=att, request_sha256=request.digest, stdout=raw,
+                record_key=(operation_id, pid))
+        return decode
+
+
+__all__ = [
+    "AssemblyHold", "AssemblySpec", "ClaudePreparation", "build_claude_stack",
+    "make_claude_verifier", "unbound_native_decoder",
+]

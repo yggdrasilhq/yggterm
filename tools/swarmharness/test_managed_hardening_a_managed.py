@@ -760,7 +760,8 @@ class EnrollmentThroughTheReceiptAuthority(callsite._CallsiteBase):
             {"enrollment_path": str(enrollment)},
             dependencies=cme.ManagedDependencies(
                 prepare=lambda _req: dict(ctx), native_decoder=world._decode_native,
-                producer=rt._STACK_PRODUCER, verifier=rt._STACK_VERIFIER))
+                producer=rt._STACK_PRODUCER, verifier=rt._STACK_VERIFIER,
+                allow_local_lease_authority=True))
         self.assertIsInstance(built, cme.ManagedDispatch)
         self.assertEqual(built.receipt_authority.ops_root, ctx["dispatcher"].root)
         self.assertIs(built.runner.receipt_authority, built.receipt_authority)
