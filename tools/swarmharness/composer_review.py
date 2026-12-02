@@ -1861,11 +1861,24 @@ def _recover_one_managed_intent(batch_dir: Path, receipt_authority: ManagedRecei
                                   "started lease without journal requires reconciliation", batch)
             if lease_state == "reserved":
                 try:
-                    lease_store.release(attempt_id)
+                    rel = lease_store.release(attempt_id)
+                    rel_ok = bool(getattr(rel, "ok", False))
+                    rel_lease_state = getattr(getattr(getattr(rel, "lease", None), "state", None), "value", None)
+                    released = rel_ok and (
+                        bool(getattr(rel, "released", False)) or rel_lease_state == "released"
+                    )
+                    if not released:
+                        durable = lease_store.get_lease(attempt_id)
+                        d_state = getattr(getattr(durable, "state", None), "value", None)
+                        released = durable is None or d_state == "released"
                 except (LeaseAuthorityUnavailable, OSError):
                     _record_recovery_decision(root, batch, intent_sha256, binding, "authority_unreachable")
                     return _RecoveryHold("hold:managed-recovery-pending",
                                       "lease authority unreachable during recovery", batch)
+                if not released:
+                    _record_recovery_decision(root, batch, intent_sha256, binding, "release_failed")
+                    return _RecoveryHold("hold:managed-recovery-pending",
+                                      "lease release pending during recovery", batch)
             _record_recovery_decision(root, batch, intent_sha256, binding, "no_effect_cleared")
             _clear_managed_intent(batch_dir, root)
             _emit({"review": "recovered", "outcome": "no_effect_cleared",

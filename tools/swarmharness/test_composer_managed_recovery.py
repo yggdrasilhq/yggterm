@@ -15,11 +15,12 @@ import signal
 import subprocess
 import sys
 import time
+from unittest import mock
 
 from . import broker_worker_adapter as bwa
 from . import composer_review as cr
 from . import test_composer_managed_assembly as asm
-from .auth_run_lease import LeaseState, LeaseStore
+from .auth_run_lease import Hold, HoldCause, LeaseState, LeaseStore, ReleaseReceipt
 
 
 class _TickBase(asm._AssemblyBase):
@@ -226,6 +227,112 @@ class CrashWindowTests(_TickBase):
         self.assertFalse(orphan_binding.exists())
         self.assertFalse(cr._batch_file(self.dispatch_root, "refused", orphan).exists())
         self.assertEqual(self._emitted(tick.stdout)[-1]["review"], "advisory-ok")
+
+    def test_failed_release_receipt_without_exception_keeps_intent_and_holds_until_working_authority(self) -> None:
+        cfg = self._config()
+        self.ssh_kill.write_text("reserve")
+        crashed = self._run_real_tick(cfg)
+        self.assertEqual(crashed.returncode, -signal.SIGKILL, crashed.stdout + crashed.stderr)
+        binding = self._binding()
+        self.assertTrue(self._intent().exists())
+        self.assertEqual(self._lease(binding["attempt_id"]).state, LeaseState.RESERVED)
+
+        real_store = LeaseStore(self.store_path)
+
+        store_path = self.store_path
+
+        class _FailedReleaseAuthority:
+            authority_path = store_path
+
+            def get_lease(self, attempt_id: str):
+                return real_store.get_lease(attempt_id)
+
+            def release(self, attempt_id: str, **_kwargs):
+                return ReleaseReceipt(False, False, None, Hold(HoldCause.CONFLICT, "authority_unavailable"))
+
+        fake_authority = cr.ManagedReceiptAuthority(self.dispatch_root, _FailedReleaseAuthority())
+
+        class _UnusedRunner:
+            writes_managed_binding = True
+
+            def __call__(self, _request):
+                raise AssertionError("runner must not run while recovery is pending")
+
+        emitted = []
+        with mock.patch.multiple(
+            cr,
+            STATE=self.composer_state,
+            OUTBOX=self.composer_state / "outbox.jsonl",
+            MARKER=self.composer_state / "dispatch.json",
+            REVIEWS=self.composer_state / "reviews",
+            LOCK=self.composer_state / "lock",
+            ATTEMPTS=self.composer_state / "review-attempts.json",
+            HOLDS=self.composer_state / "holds.jsonl",
+            LEDGER=self.composer_state / "route.json",
+        ), mock.patch.object(cr, "_emit", side_effect=emitted.append):
+            rc = cr.main(managed_review=_UnusedRunner(), receipt_authority=fake_authority)
+        self.assertEqual(rc, 2, emitted)
+        self.assertEqual(emitted[-1]["status"], "hold:managed-recovery-pending")
+        self.assertTrue(self._intent().exists())
+        self.assertTrue(self._record("binding").exists())
+        self.assertEqual(self._lease(binding["attempt_id"]).state, LeaseState.RESERVED)
+        self.assertEqual(self._ledger()[-1], "release_failed")
+
+        again = self._run_real_tick(cfg)
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        recovered = [e for e in self._emitted(again.stdout) if e.get("review") == "recovered"]
+        self.assertEqual([e["outcome"] for e in recovered], ["no_effect_cleared"])
+        self.assertEqual(self._lease(binding["attempt_id"]).state, LeaseState.RELEASED)
+        self.assertFalse(self._intent().exists())
+        self.assertFalse(self._record("binding").exists())
+        self.assertEqual(self._emitted(again.stdout)[-1]["review"], "advisory-ok")
+        self.assertEqual(len(self._ops()), 1)
+
+    def test_unsynced_matching_marker_is_synced_and_accepted_on_recovery_while_nonmatching_is_ignored(self) -> None:
+        cfg = self._config()
+        self.ssh_kill.write_text("release")
+        crashed = self._run_real_tick(cfg)
+        self.assertEqual(crashed.returncode, -signal.SIGKILL, crashed.stdout + crashed.stderr)
+        marker_path = self.composer_state / "dispatch.json"
+        self.assertFalse(marker_path.exists())
+        binding = self._binding()
+        self.assertEqual(self._lease(binding["attempt_id"]).state, LeaseState.RELEASED)
+
+        # Simulate crash before original sync with a NON-matching marker: ignored.
+        marker_path.write_text(json.dumps({
+            "protocol": cr.REVIEW_PROTOCOL,
+            "batch": self._batch(),
+            "status": "advisory-ok",
+            "acceptance": {
+                "lease_binding_id": binding["lease_binding_id"],
+                "attempt_id": "an-older-attempt",
+                "request_sha256": binding["intent_sha256"],
+            },
+        }) + "\n")
+        ignored = self._run_real_tick(cfg)
+        self.assertEqual(ignored.returncode, 2, ignored.stdout + ignored.stderr)
+        self.assertEqual(self._emitted(ignored.stdout)[-1]["status"], "hold:managed-reconciliation")
+        self.assertTrue(self._intent().exists())
+        self.assertEqual(len(self._ops()), 1)
+
+        # Simulate crash before original sync with a MATCHING marker: recovery syncs & accepts it.
+        marker_path.write_text(json.dumps({
+            "protocol": cr.REVIEW_PROTOCOL,
+            "batch": self._batch(),
+            "status": "advisory-ok",
+            "acceptance": {
+                "lease_binding_id": binding["lease_binding_id"],
+                "attempt_id": binding["attempt_id"],
+                "request_sha256": binding["intent_sha256"],
+            },
+        }) + "\n")
+        accepted = self._run_real_tick(cfg)
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        recovered = [e for e in self._emitted(accepted.stdout) if e.get("review") == "recovered"]
+        self.assertEqual([e["outcome"] for e in recovered], ["released"])
+        self.assertIn("terminal_already_released", self._ledger())
+        self.assertFalse(self._intent().exists())
+        self.assertFalse(self._record("binding").exists())
 
 
 class RealKillTests(_TickBase):
