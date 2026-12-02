@@ -216,11 +216,58 @@ The enrollment file follows the trusted file rule. Allowed keys only:
     available or exhausted, not a remaining quantity, so the route's `quota_remaining`
     is 1 or 0 and a multi-lane tie-break by remaining quota is not meaningful. A route
     with any lane that is not an enrolled Claude lane holds `observation_missing`.
-  - *A pre-effect hold after the intent is sticky (N1, O4).* The batch intent is
-    written before the runner is called, so a prepare-time hold (for example
-    `dispatch_assembly_planning_held`) leaves the batch at `hold:managed-reconciliation`
-    until an operator reconciles; recovery wiring and the batch-to-operation binding
-    are the deferred O4 item.
+  - *Automatic restart and recovery (rounds D2, D2b, D2c).* The batch -> operation
+    binding (`operation_id, job_id, attempt_id, lease_binding_id, store_root,
+    dispatch_root, broker_root`) lives in `<dispatch_root>/recovery/binding-<batch>.json`
+    INSIDE the enrolled private evidence root (`recovery` is a reserved subtree like
+    `ops` and `reviews`, as are the decision ledger `ledger.jsonl` and the preserved-decision
+    markers `refused-<batch>.json` / `unresolved-<batch>.json`). It is written by the
+    preparation BEFORE the lease is reserved, so a crash after the reservation leaves a
+    record that names it, and again, identically, by the runner before launch. Every binding
+    attempt syncs the evidence root FIRST (not only when `recovery` is created), then the
+    file, then the `recovery` directory; if any sync or write fails the runner refuses to
+    launch (`binding_unwritten`). The intent file records whether its runner promises the
+    binding (`"binding": true`; only `ManagedComposerRunner` does).
+    At the start of every managed tick, before selecting new work, orphan records (a
+    binding or marker whose batch has no intent: an interrupted cleanup) are swept and each
+    stale `managed-review-intent.json` is settled from its binding alone:
+    an intent WITHOUT a binding from a binding-promising runner, or a binding whose lease
+    was never reserved or is still only RESERVED with no journal (a crash before any
+    launch), is cleared as no-effect and the reservation cancelled (a reserve whose reply is lost is
+    NOT a typed refusal: the intent and binding stay, a non-typed hold, and recovery asks the
+    authority for that attempt and releases it); a prepare-time typed
+    hold clears its own intent. A bound intent runs `Dispatcher.recover(operation_id,
+    store=...)`: an unreachable authority or a pending settlement or live child holds the
+    tick (`hold:managed-recovery-pending`, retried next tick); a verified terminal record
+    finishes the lease release, and clears the intent ONLY if the controller durably
+    accepted that result: the advisory marker records the `lease_binding_id`, `attempt_id`
+    and `request_sha256` of THIS dispatch (`acceptance`), is written with fsync of the file
+    and its directory BEFORE the intent may be cleared, and recovery treats the batch as
+    accepted only when a marker matches the CURRENT binding in all three fields and is
+    re-synced at that moment; any other marker (an older attempt, another request, missing
+    fields, one that cannot be proven durable) is ignored for acceptance and a refusal
+    marker always outranks it -- otherwise the intent stays;
+    a crashed or non-successful attempt is settled in the journal, recorded ONCE as a
+    failure for the retry policy, and PRESERVED (`unresolved-<batch>` marker, intent and
+    binding kept, lease left STARTING). Everything else recovery cannot prove (an intent
+    from a runner that never binds, an invalid binding, failed verification) stays a named
+    hold. The only things that clear an intent are a durably accepted result and a
+    provably-no-effect state. A result the controller REFUSES after the runner returned
+    it (wrong request, receipt for another binding, bad session, unreleased lease,
+    verdict-schema rejection, ...) writes `refused-<batch>.json` (file, rename and
+    directory fsynced) BEFORE the refusal is reported; if that cannot be made durable the
+    tick holds `hold:managed-refusal-unpersisted` and the intent is kept. Preserved
+    decisions are reported when their own batch comes up again
+    (`hold:managed-reconciliation`) and never block other batches; recovery does not
+    stand in for the tick's work (once the stale intents are settled the tick reviews the
+    outbox as a NEW job and attempt). ONE cleanup serves the normal path and the orphan sweep, with every sync
+    mandatory: unlink the intent, fsync the batch directory, unlink the binding and
+    markers, fsync the recovery directory (the sweep syncs the batch directory FIRST, so
+    the intent's absence is durable before any record it protected is removed); an
+    interruption leaves (intent + binding) or (no intent), never an intent without its
+    binding. An operator reconciles a preserved batch by reconciling its
+    STARTING lease with the authority and removing the intent and
+    `<dispatch_root>/recovery/*-<batch>.json`.
   - Each dispatch creates one private `run-<random>` directory under `state_root`
     (job store, stdin artifact); nothing sweeps them (N2).
   - A dispatch costs three quota brackets (route selection, planning, activation) and one transcript per session stays in the config directory.
@@ -320,9 +367,13 @@ reviewer text or path. The legacy (direct) review output is unchanged.
   findings and a live isolated proof; unqualified harnesses (including Claude
   until qualified) remain held.
 - **Rollback:** stop and disable the managed timer, wait for the service to
-  finish, remove `<state>/managed-review-enrolled.json` and any
-  `managed-review-intent.json` left by an interrupted dispatch after reconciling
-  it (an intent reports `hold:managed-reconciliation` on later ticks and blocks
-  retry until it is reconciled; a typed pre-dispatch hold such as
-  `managed_dispatch_unavailable` records none), then re-enable
-  `composer-tick.timer`. `composer_deploy.sh` is untouched.
+  finish, let one final managed tick (or automatic recovery on the next tick)
+  settle any pending `managed-review-intent.json` (binding-less intents of the
+  binding runner and prepare-time holds clear automatically; a refused result or an
+  unprovable intent stays a named hold until an operator removes the intent, the
+  `<dispatch_root>/recovery/*-<batch>.json` records; durable terminal records finish lease
+  release; crashed post-grant attempts settle to `unresolved` and leave the
+  `STARTING` lease for operator/authority reconciliation; `settlement_pending` or
+  unreachable-authority holds retry on the next tick), remove
+  `<state>/managed-review-enrolled.json`, then re-enable `composer-tick.timer`.
+  `composer_deploy.sh` is untouched.

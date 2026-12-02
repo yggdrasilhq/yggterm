@@ -499,6 +499,34 @@ class Dispatcher:
             raise Hold('invalid_dispatch_input', field='readback')
         self.readback = readback or json_readback
 
+    @classmethod
+    def for_recovery(cls, evidence_root, *, broker_root=None, readback=None):
+        """Construct a read/recover-only Dispatcher for controller recovery."""
+        root = Path(evidence_root)
+        try:
+            info = root.lstat()
+        except OSError:
+            raise Hold('missing_evidence_root') from None
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077):
+            raise Hold('unsafe_evidence_root')
+        self = cls.__new__(cls)
+        self.root = root / 'ops'
+        try:
+            _mkdir_durable(self.root)
+        except OSError:
+            raise Hold('evidence_root_unsynced') from None
+        storage_root = Path(broker_root) if broker_root else self.root
+        self.broker = type('_RecoveryBroker', (), {
+            'storage': type('_RecoveryStorage', (), {'root': storage_root})(),
+        })()
+        self.policy_refs = None
+        self.gate = None
+        if readback is not None and not callable(readback):
+            raise Hold('invalid_dispatch_input', field='readback')
+        self.readback = readback or json_readback
+        return self
+
     def _op_dir(self, operation_id):
         self._check_uuid(operation_id)
         path = self.root / operation_id

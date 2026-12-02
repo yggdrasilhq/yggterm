@@ -348,8 +348,11 @@ class MarkerReplay(callsite._ManagedRunBase):
         cr.OUTBOX.write_bytes(original * 2)
         rc = self._managed_main(self._stub_runner())
         self.assertNotEqual(cr._emit.call_args[0][0].get("why"), "already-reviewed")
-        self.assertEqual(rc, 2)
-        self.assertEqual(self.statuses()[-1], "hold:managed-reconciliation")
+        # The first run completed cleanly (marker durable), so it cleared its own start
+        # intent: nothing is pending, and the changed outbox is reviewed afresh. (Before
+        # the intent was cleared on success this held as managed-reconciliation.)
+        self.assertEqual(rc, 0)
+        self.assertEqual(cr._emit.call_args[0][0].get("review"), "advisory-ok")
 
 
 class PrivateSessionAndFixedDiagnostics(callsite._ManagedRunBase):

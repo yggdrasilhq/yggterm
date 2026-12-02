@@ -78,6 +78,10 @@ elif "--session-id" in args:
     snapshot = open("outbox-snapshot.jsonl", "rb").read()
     assert hashlib.sha256(snapshot).hexdigest() == settings["snapshot_sha256"], "wrong snapshot"
     open(settings["read_log"], "w").write(hashlib.sha256(snapshot).hexdigest())
+    if mode == "hang":                   # a real child that stays alive until it is killed
+        time.sleep(300)
+    if mode == "pause":                  # a slow but healthy review (competing ticks)
+        time.sleep(settings.get("pause_s", 8))
     sid = args[args.index("--session-id") + 1]
     model = args[args.index("--model") + 1]
     effort = args[args.index("--effort") + 1]
@@ -86,6 +90,11 @@ elif "--session-id" in args:
     with open(os.path.join(proj, sid + ".jsonl"), "w") as out:
         out.write(json.dumps({{"type": "api-request", "params": {{
             "model": model, "output_config": {{"effort": effort}}}}}}) + "\n")
+    if mode in ("garbage", "garbage_lock"):      # a result the controller must refuse
+        if mode == "garbage_lock":               # ... while the recovery records are unwritable
+            os.chmod(settings["lock_dir"], 0o500)
+        print("no verdict lines here")
+        sys.exit(0)
     if mode == "remove":                 # the snapshot disappears under the reviewer
         os.unlink("outbox-snapshot.jsonl")
     if mode == "tamper":                 # ... or is replaced by another file
@@ -131,14 +140,36 @@ class _AssemblyBase(_CallsiteBase):
         self.bindir.mkdir()
         self.ssh_log = self.base / "ssh-requests.log"
         ssh = self.bindir / "ssh"
+        self.ssh_kill = self.base / "ssh-kill-after"
+        self.ssh_drop = self.base / "ssh-drop-reply"
         ssh.write_text(
-            f"#!{sys.executable}\nimport os, subprocess, sys\nos.chdir({str(REPO_ROOT)!r})\n"
+            f"#!{sys.executable}\nimport json, os, signal, subprocess, sys\n"
+            f"os.chdir({str(REPO_ROOT)!r})\n"
             f"data = sys.stdin.buffer.read()\n"
             f"open({str(self.ssh_log)!r}, 'ab').write(data + b'\\n')\n"
+            f"try:\n"
+            f"    op = json.loads(data).get('op')\n"
+            f"except Exception:\n"
+            f"    op = None\n"
             f"out = subprocess.run([sys.executable, '-B', '-m', "
             f"'tools.swarmharness.auth_lease_authority', 'serve-one', '--config', "
             f"{str(self.server_config_path)!r}], input=data, capture_output=True)\n"
-            f"sys.stdout.buffer.write(out.stdout)\nsys.exit(out.returncode)\n")
+            # a LOST RESPONSE: the authority committed, the reply never arrives ("op:count")
+            f"drop = {str(self.ssh_drop)!r}\n"
+            f"if os.path.exists(drop):\n"
+            f"    name, _, count = open(drop).read().strip().partition(':')\n"
+            f"    if name == op and int(count or 1) > 0:\n"
+            f"        left = int(count or 1) - 1\n"
+            f"        if left: open(drop, 'w').write('%s:%d' % (name, left))\n"
+            f"        else: os.unlink(drop)\n"
+            f"        sys.exit(255)\n"
+            f"sys.stdout.buffer.write(out.stdout)\nsys.stdout.flush()\n"
+            # a crash of the CONTROLLER (our parent) right after the authority answered
+            f"trigger = {str(self.ssh_kill)!r}\n"
+            f"if os.path.exists(trigger) and open(trigger).read().strip() == op:\n"
+            f"    os.unlink(trigger)\n"
+            f"    os.kill(os.getppid(), signal.SIGKILL)\n"
+            f"sys.exit(out.returncode)\n")
         ssh.chmod(0o700)
         # the claude CLI, its config directory and state
         self.claude_dir = self.home / "claude-bin"
@@ -191,6 +222,7 @@ class _AssemblyBase(_CallsiteBase):
              "snapshot_sha256": hashlib.sha256("".join(
                  cr._canonical(e["row"]) + "\n" for e in entries).encode()).hexdigest(),
              "read_log": str(self.base / "snapshot-read.log"),
+             "lock_dir": str(self.dispatch_root / "recovery"),
              # fixed at write time: the identity must be identical before and after /usage
              "login_expires_at": time.strftime("%Y-%m-%dT%H:%M:%S.000Z",
                                                time.gmtime(time.time() + 86400 * 30))}))
@@ -293,6 +325,28 @@ class ProductionTickTests(_AssemblyBase):
         again = self._run_real_tick(self._write_config(staged))
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
         self.assertEqual(len(list((self.dispatch_root / "ops").iterdir())), 1)
+
+    def test_a_second_batch_dispatches_after_the_first(self) -> None:
+        """A broker's invocation storage is single-use: every dispatch needs its own,
+        or the second batch of any deployment would hold for reconciliation forever."""
+        staged, proc = self._tick()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        other = dict(self.proposal, pattern_id="example-second-batch")
+        cr.OUTBOX.write_bytes(json.dumps(other).encode() + b"\n")
+        self._write_claude()
+        again = self._run_real_tick(self._write_config(staged))
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self.assertEqual(self._emitted(again)[-1]["review"], "advisory-ok")
+        ops = list((self.dispatch_root / "ops").iterdir())
+        self.assertEqual(len(ops), 2)
+        for op in ops:
+            evidence = json.loads((op / cr._TERMINAL_EVIDENCE).read_text())
+            row = LeaseStore(self.store_path).get_lease(evidence["attempt_id"])
+            self.assertEqual(row.state, LeaseState.RELEASED)
+
+    @staticmethod
+    def _emitted(proc) -> list[dict]:
+        return [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]
 
     def test_the_reviewer_reads_the_exact_staged_snapshot(self) -> None:
         _staged, proc = self._tick()
@@ -647,6 +701,176 @@ class MissingPieceTests(_AssemblyBase):
 
         self.assertIn("composer_managed_assembly.py", smc.CLOSED_MODULE_SET)
         self.assertEqual(_load_managed_tick_module().CLOSED_MODULE_SET, smc.CLOSED_MODULE_SET)
+
+
+class ProductionTickRecoveryTests(_AssemblyBase):
+    """D2: restart and recovery through the installed tick with NO injected dependencies."""
+
+    def _setup_tick(self, mode: str = "normal"):
+        staged = self._stage_generation()
+        self._enroll()
+        self._write_claude(mode)
+        return self._write_config(staged)
+
+    @staticmethod
+    def _emitted(proc) -> list[dict]:
+        return [json.loads(line) for line in proc.stdout.splitlines() if line.startswith("{")]
+
+    @classmethod
+    def _recovered(cls, proc) -> dict:
+        found = [e for e in cls._emitted(proc) if e.get("review") == "recovered"]
+        assert len(found) == 1, proc.stdout
+        return found[0]
+
+    def _batch_dir(self) -> Path:
+        rows, _faults = cr.load_outbox_bytes(cr.OUTBOX.read_bytes())
+        batch, _entries = cr.build_batch(rows)
+        return self.composer_state / "reviews" / f"batch-{batch}"
+
+    def _ledger_entries(self) -> list[dict]:
+        # inside the enrolled private evidence root, with the bindings
+        path = self.dispatch_root / cr._RECOVERY_DIR / cr._RECOVERY_LEDGER_NAME
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def test_intent_without_binding_is_cleared_with_no_effect(self) -> None:
+        cfg = self._setup_tick()
+        bdir = self._batch_dir()
+        bdir.mkdir(parents=True, mode=0o700)
+        digest = hashlib.sha256(b"example-intent").hexdigest()
+        (bdir / cr._MANAGED_INTENT).write_text(json.dumps({"schema": 1, "request_sha256": digest, "binding": True}) + "\n")
+        proc = self._run_real_tick(cfg)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        # the stale intent was settled with no effect, then the tick did its own work
+        self.assertEqual(self._recovered(proc)["outcome"], "intent_without_binding_cleared")
+        self.assertEqual(self._emitted(proc)[-1]["review"], "advisory-ok")
+        self.assertFalse((bdir / cr._MANAGED_INTENT).exists())
+        self.assertEqual(len(list((self.dispatch_root / "ops").iterdir())), 1)   # only that one
+        entries = self._ledger_entries()
+        self.assertEqual(entries[0]["outcome"], "intent_without_binding_cleared")
+
+    def test_prepare_time_hold_clears_intent_and_next_tick_proceeds(self) -> None:
+        cfg = self._setup_tick("logged_out")
+        proc = self._run_real_tick(cfg)
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        bdir = self._batch_dir()
+        self.assertFalse((bdir / cr._MANAGED_INTENT).exists())
+        self._write_claude("normal")
+        proc2 = self._run_real_tick(cfg)
+        self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+        emitted = [json.loads(line) for line in proc2.stdout.splitlines() if line.startswith("{")]
+        self.assertEqual(emitted[-1]["review"], "advisory-ok", emitted)
+
+    def test_crash_after_binding_before_launch_recovers_with_no_effect(self) -> None:
+        cfg = self._setup_tick()
+        bdir = self._batch_dir()
+        bdir.mkdir(parents=True, mode=0o700)
+        digest = hashlib.sha256(b"prelaunch-intent").hexdigest()
+        (bdir / cr._MANAGED_INTENT).write_text(json.dumps({"schema": 1, "request_sha256": digest, "binding": True}) + "\n")
+        op_id = "11111111-1111-4111-8111-111111111111"
+        att_id = "22222222-2222-4222-8222-222222222222"
+        job_id = "33333333-3333-4333-8333-333333333333"
+        run_job = self.state_root / "run-deadbeef" / "job"
+        run_job.mkdir(parents=True, mode=0o700)
+        LeaseStore(self.store_path).reserve(
+            att_id, job_id, binding_id=BINDING, host_id=HOST,
+            provider="anthropic", pool_id=POOL, slot_id=SLOT,
+            evidence_digest="a" * 64,
+            policy_revision=1, stop_generation=0, valid_until=int(time.time()) + 600,
+            producer_code="claude_native", producer_instance_id="inst")
+        cr.write_managed_binding(self.dispatch_root, bdir.name[len("batch-"):], {
+            "schema": 1, "batch": bdir.name[len("batch-"):], "intent_sha256": digest,
+            "operation_id": op_id, "job_id": job_id, "attempt_id": att_id,
+            "lease_binding_id": BINDING, "store_root": str(run_job),
+            "dispatch_root": str(self.dispatch_root), "broker_root": "",
+        })
+        proc = self._run_real_tick(cfg)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(self._recovered(proc)["outcome"], "no_effect_cleared")
+        self.assertFalse((bdir / cr._MANAGED_INTENT).exists())
+        self.assertFalse(cr._batch_file(self.dispatch_root, "binding", bdir.name[len("batch-"):]).exists())
+        self.assertEqual(LeaseStore(self.store_path).get_lease(att_id).state, LeaseState.RELEASED)
+
+    def test_crash_after_terminal_evidence_before_release_finishes_release(self) -> None:
+        cfg = self._setup_tick()
+        proc = self._run_real_tick(cfg)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        op_dir = list((self.dispatch_root / "ops").iterdir())[0]
+        evidence = json.loads((op_dir / cr._TERMINAL_EVIDENCE).read_text())
+        term_digest = _digest(evidence)
+        # Simulate crash right after terminal evidence was published, before release & marker:
+        with sqlite3.connect(self.store_path) as conn:
+            conn.execute("UPDATE leases SET state = 'starting', terminal_ref = NULL WHERE attempt_id = ?",
+                         (evidence["attempt_id"],))
+            conn.commit()
+        (self.composer_state / "dispatch.json").unlink()
+        bdir = self._batch_dir()
+        (bdir / cr._MANAGED_INTENT).write_text(
+            json.dumps({"schema": 1, "request_sha256": evidence["request_sha256"], "binding": True}) + "\n")
+        cr.write_managed_binding(self.dispatch_root, bdir.name[len("batch-"):], {
+            "schema": 1, "batch": bdir.name[len("batch-"):],
+            "intent_sha256": evidence["request_sha256"],
+            "operation_id": evidence["operation_id"], "job_id": evidence["job_id"],
+            "attempt_id": evidence["attempt_id"], "lease_binding_id": evidence["binding_id"],
+            "store_root": str(list(self.state_root.glob("run-*"))[0] / "job"),
+            "dispatch_root": str(self.dispatch_root), "broker_root": "",
+        })
+        proc2 = self._run_real_tick(cfg)
+        # the release is finished once, with the exact digest ...
+        self.assertEqual(self._recovered(proc2)["outcome"], "released_unaccepted")
+        row = LeaseStore(self.store_path).get_lease(evidence["attempt_id"])
+        self.assertEqual(row.state, LeaseState.RELEASED)
+        self.assertEqual(row.terminal_ref, term_digest)
+        # ... but the controller never accepted that result (its marker was lost), so
+        # the intent is PRESERVED and the batch is not reviewed again until reconciled
+        self.assertEqual(proc2.returncode, 2, proc2.stdout + proc2.stderr)
+        self.assertEqual(self._emitted(proc2)[-1]["status"], "hold:managed-reconciliation")
+        self.assertTrue((bdir / cr._MANAGED_INTENT).exists())
+        self.assertEqual(len(list((self.dispatch_root / "ops").iterdir())), 1)
+
+    def test_authority_unreachable_during_recovery_holds_then_recovers(self) -> None:
+        cfg = self._setup_tick()
+        proc = self._run_real_tick(cfg)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        op_dir = list((self.dispatch_root / "ops").iterdir())[0]
+        evidence = json.loads((op_dir / cr._TERMINAL_EVIDENCE).read_text())
+        with sqlite3.connect(self.store_path) as conn:
+            conn.execute("UPDATE leases SET state = 'starting', terminal_ref = NULL WHERE attempt_id = ?",
+                         (evidence["attempt_id"],))
+            conn.commit()
+        (self.composer_state / "dispatch.json").unlink()
+        bdir = self._batch_dir()
+        (bdir / cr._MANAGED_INTENT).write_text(
+            json.dumps({"schema": 1, "request_sha256": evidence["request_sha256"], "binding": True}) + "\n")
+        cr.write_managed_binding(self.dispatch_root, bdir.name[len("batch-"):], {
+            "schema": 1, "batch": bdir.name[len("batch-"):],
+            "intent_sha256": evidence["request_sha256"],
+            "operation_id": evidence["operation_id"], "job_id": evidence["job_id"],
+            "attempt_id": evidence["attempt_id"], "lease_binding_id": evidence["binding_id"],
+            "store_root": str(list(self.state_root.glob("run-*"))[0] / "job"),
+            "dispatch_root": str(self.dispatch_root), "broker_root": "",
+        })
+        ssh = self.bindir / "ssh"
+        orig_ssh = ssh.read_text()
+        ssh.write_text("#!/bin/sh\nexit 255\n")
+        ssh.chmod(0o700)
+        held = self._run_real_tick(cfg)
+        self.assertEqual(held.returncode, 2, held.stdout + held.stderr)
+        self.assertTrue((bdir / cr._MANAGED_INTENT).exists())
+        # Idempotent while unreachable: running again holds with intent kept.
+        held2 = self._run_real_tick(cfg)
+        self.assertEqual(held2.returncode, 2, held2.stdout + held2.stderr)
+        self.assertTrue((bdir / cr._MANAGED_INTENT).exists())
+        # Restore authority: next tick recovers.
+        ssh.write_text(orig_ssh)
+        ssh.chmod(0o700)
+        recovered = self._run_real_tick(cfg)
+        self.assertEqual(self._recovered(recovered)["outcome"], "released_unaccepted")
+        self.assertEqual(recovered.returncode, 2, recovered.stdout + recovered.stderr)
+        self.assertTrue((bdir / cr._MANAGED_INTENT).exists())      # preserved, not re-reviewed
+        self.assertEqual(LeaseStore(self.store_path).get_lease(evidence["attempt_id"]).state,
+                         LeaseState.RELEASED)
 
 
 def _digest(payload) -> str:

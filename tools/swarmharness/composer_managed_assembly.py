@@ -48,7 +48,7 @@ from . import review_jobs as jobs
 from . import review_policy as policy_module
 from . import review_stage
 from . import worker_entry as entry
-from .auth_lease_authority import LeaseAuthorityUnavailable
+from .auth_lease_authority import AuthorityHoldCause, LeaseAuthorityUnavailable
 from .auth_run_admission import AdmissionController
 from .composer_managed_runner import (
     ExpectedNativeIdentity,
@@ -336,23 +336,26 @@ class ClaudePreparation:
                 raise OSError("reviews root is not a private directory")
         except OSError:
             raise AssemblyHold("dispatch_assembly_reviews_unavailable") from None
-        root = Path(spec.state_root) / INVOCATION_DIR
+        # Readiness only: the platform supports the broker and its storage can be
+        # opened. A broker's storage is SINGLE-USE (a second launch through the same
+        # root needs reconciliation), so every dispatch builds its own under its run
+        # directory; this probe root is never launched through.
+        probe = Path(spec.state_root) / INVOCATION_DIR
         try:
-            if not os.path.lexists(root):
-                os.mkdir(root, 0o700)
-            # the worker's area is the reviews subtree of the evidence root
-            self._broker = invocation.Broker(
-                root, worker_workspace=self._reviews_root, qualified_local=True)
+            if not os.path.lexists(probe):
+                os.mkdir(probe, 0o700)
+            probe_broker = invocation.Broker(
+                probe, worker_workspace=self._reviews_root, qualified_local=True)
         except (invocation.Hold, OSError, ValueError):
             raise AssemblyHold("dispatch_assembly_broker_unavailable") from None
         try:
-            self._new_dispatcher(lambda _data: None)
+            self._new_dispatcher(lambda _data: None, probe_broker)
         except (bwa.Hold, OSError, ValueError):
             raise AssemblyHold("dispatch_assembly_dispatcher_unavailable") from None
 
-    def _new_dispatcher(self, readback: Callable[[bytes], Any]) -> bwa.Dispatcher:
+    def _new_dispatcher(self, readback: Callable[[bytes], Any], broker: Any) -> bwa.Dispatcher:
         return bwa.Dispatcher(
-            self._dispatch_root, broker=self._broker,
+            self._dispatch_root, broker=broker,
             policy_refs=dict(self._spec.policy_refs), gate=self._spec.gate,
             readback=readback)
 
@@ -474,6 +477,7 @@ class ClaudePreparation:
         run_root = Path(spec.state_root) / f"run-{secrets.token_hex(8)}"
         _private_mkdir(run_root)
         _private_mkdir(run_root / "stdin")
+        _private_mkdir(run_root / INVOCATION_DIR)
         stdin_path = _write_brief(run_root / "stdin", request.brief)
 
         admission = Admission(
@@ -500,8 +504,27 @@ class ClaudePreparation:
         except jobs.Hold:
             raise _fail("dispatch_assembly_job_unavailable") from None
         attempt_id = claim["attempt"]["attempt_id"]
+        session_id = str(uuid.uuid4())
+        operation_id = str(uuid.uuid4())
 
         binding = self._binding(route["binding_ref"], route["account_id"], route["host_id"])
+        # Bind the batch to this job, attempt and operation BEFORE the lease is reserved
+        # (and again, identically, by the runner before launch): a crash anywhere after
+        # the reservation then leaves a durable record that names it, so recovery can
+        # find the reservation and cancel it instead of leaving the slot occupied.
+        try:
+            cr.write_managed_binding(self._dispatch_root, request.batch, {
+                "schema": 1, "batch": request.batch, "intent_sha256": request.digest,
+                "operation_id": operation_id, "job_id": staged["job_id"],
+                "attempt_id": attempt_id, "lease_binding_id": binding["binding_id"],
+                "store_root": str(store.root), "dispatch_root": str(self._dispatch_root),
+                "broker_root": os.path.realpath(run_root / INVOCATION_DIR),
+            })
+        except OSError:
+            # nothing is reserved and nothing launched: a named pre-effect hold, so the
+            # reason (the binding could not be made durable) is visible, never generic
+            raise _fail("binding_unwritten") from None
+
         observation = self._planning_observation(binding)
         if observation is None:
             raise _fail("dispatch_assembly_planning_held")
@@ -512,14 +535,49 @@ class ClaudePreparation:
             observations=[observation])
 
         controller = AdmissionController(self._lease_store)
-        reserved = controller.reserve(
-            attempt_id, staged["job_id"], packet,
-            producer_code=CLAUDE_PRODUCER_CODE,
-            producer_instance_id=self._registration.instance_id)
+        unconfirmed = ManagedRunnerHold("pre_effect_refused", reason="reservation_unconfirmed")
+        try:
+            reserved = controller.reserve(
+                attempt_id, staged["job_id"], packet,
+                producer_code=CLAUDE_PRODUCER_CODE,
+                producer_instance_id=self._registration.instance_id)
+        except LeaseAuthorityUnavailable:
+            raise unconfirmed from None
         reservation = reserved.reservation
         if reservation is None or not reservation.ok or reservation.lease is None:
+            cause = getattr(getattr(reservation, "hold", None), "cause", None)
+            if getattr(cause, "value", cause) == AuthorityHoldCause.LEASE_AUTHORITY_UNAVAILABLE.value:
+                # The authority may have COMMITTED this reservation and lost the reply
+                # (timeout, transport failure after the send): that is not a refusal. The
+                # intent and the binding stay (a non-typed hold), and the next tick's
+                # recovery asks the authority for this attempt and releases it.
+                raise unconfirmed
             raise _fail("dispatch_assembly_reservation_held")
         lease = reservation.lease
+        try:
+            return self._context(
+                request, route, binding, packet, controller, lease, store, staged, token,
+                generation, attempt_id, operation_id, session_id, run_root, stdin_path)
+        except Exception:
+            # the reservation is ours and nothing launched: cancel it. If it cannot be
+            # cancelled the failure is NOT a typed pre-effect hold (which would clear
+            # the intent and binding): the intent and binding stay, and the next tick's
+            # recovery finds the reservation through them.
+            try:
+                receipt = self._lease_store.release(attempt_id)
+                cancelled = getattr(receipt, "ok", False) is True
+            except Exception:
+                cancelled = False
+            if not cancelled:
+                raise ManagedRunnerHold("pre_effect_refused",
+                                        reason="reservation_cancel_failed") from None
+            raise
+
+    def _context(self, request, route, binding, packet, controller, lease, store, staged,
+                 token, generation, attempt_id, operation_id, session_id, run_root, stdin_path):
+        spec = self._spec
+        producer = self._registration.producer
+        verifier = self._registration.verifier
         activation = observe_native_auth(
             binding, producer_code=CLAUDE_PRODUCER_CODE,
             trusted_producers={CLAUDE_PRODUCER_CODE: producer},
@@ -532,8 +590,6 @@ class ClaudePreparation:
         if activation.evidence != "lease_bound":
             raise _fail("dispatch_assembly_activation_held")
 
-        session_id = str(uuid.uuid4())
-        operation_id = str(uuid.uuid4())
         command = [spec.claude_executable, "-p", "--model", route["model"],
                    "--effort", route["native_effort"], "--session-id", session_id,
                    "--tools", "Read"]
@@ -548,7 +604,12 @@ class ClaudePreparation:
         # directory, where the brief says it is; verified here and again after exit
         cwd, snapshot_path, snapshot_identity = _stage_snapshot(self._reviews_root, request.snapshot)
 
-        dispatcher = self._new_dispatcher(readback)
+        try:
+            broker = invocation.Broker(run_root / INVOCATION_DIR,
+                                       worker_workspace=self._reviews_root, qualified_local=True)
+        except invocation.Hold:
+            raise _fail("dispatch_assembly_broker_unavailable") from None
+        dispatcher = self._new_dispatcher(readback, broker)
         ctx: dict[str, Any] = dict(
             dispatcher=dispatcher, store=store, admission=controller,
             admission_packet=packet, lease_release=self._lease_store.release,

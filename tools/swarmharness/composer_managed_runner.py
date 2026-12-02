@@ -367,6 +367,10 @@ def _freeze_value(value: Any) -> Any:
 class ManagedComposerRunner:
     """Executes a ManagedReviewRequest through Dispatcher and verifies native proof."""
 
+    # It durably binds the batch to its operation BEFORE any launch (see ``run``), so
+    # the controller may treat "intent without binding" as "nothing ran" for it only.
+    writes_managed_binding = True
+
     def __init__(self, *, prepare: Callable[[cr.ManagedReviewRequest], dict[str, Any]] | None = None,
                  native_decoder: Callable[[bytes], QualifiedNativeEvidence] | None = None,
                  qualified_producers: Mapping[str, str | QualifiedProducerRegistration] | None = None,
@@ -1003,6 +1007,34 @@ class ManagedComposerRunner:
                 request.digest, outcome.exit, native.stdout, receipt, terminal_receipt,
             )
             return ManagedRunnerResult(review_result, outcome, evidence, terminal_digest, release_receipt)
+
+        # Durable batch -> operation binding, in the enrolled private evidence root and
+        # BEFORE the launch: recovery reads only this record to find what to settle.
+        # With a pinned receipt authority (production) the binding is mandatory and goes
+        # to ITS evidence root (the dispatcher was already proven to be built on it);
+        # a runner without one (test-only construction) binds only a dispatcher that
+        # names a root.
+        authority = self.receipt_authority
+        evidence_root = (authority.dispatch_root if authority is not None
+                         else getattr(getattr(dispatcher, "root", None), "parent", None))
+        if evidence_root is not None:
+            try:
+                broker_root = getattr(getattr(getattr(dispatcher, "broker", None), "storage", None),
+                                      "root", None)
+                cr.write_managed_binding(evidence_root, request.batch, {
+                    "schema": 1,
+                    "batch": request.batch,
+                    "intent_sha256": request.digest,
+                    "operation_id": operation_id,
+                    "job_id": lease_rec.job_id,
+                    "attempt_id": attempt_id,
+                    "lease_binding_id": lease_rec.binding_id,
+                    "store_root": str(store.root),
+                    "dispatch_root": str(evidence_root),
+                    "broker_root": str(broker_root) if broker_root is not None else "",
+                })
+            except OSError:
+                raise ManagedRunnerHold("pre_effect_refused", reason="binding_unwritten") from None
 
         try:
             outcome = dispatcher.dispatch(

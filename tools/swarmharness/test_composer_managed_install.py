@@ -35,8 +35,11 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "def observe():\n    return br.route()\n"
     ),
     "composer_review.py": (
+        "from . import auth_lease_authority as ala\n"
         "from . import brain_observations as bo\n"
         "from . import brain_route as br\n"
+        "from . import broker_worker_adapter as bwa\n"
+        "from . import review_jobs as jobs\n"
         "from . import swarmconfig as sc\n"
         "def startup_check():\n    return (bo.observe(), br.route(), sc.CONFIG_VERSION)\n"
     ),

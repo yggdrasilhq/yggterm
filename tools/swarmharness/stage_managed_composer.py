@@ -41,7 +41,14 @@ RUNTIME_ROOTS: tuple[str, ...] = (
 )
 
 TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
-    "composer_review.py": ("brain_observations.py", "brain_route.py", "swarmconfig.py"),
+    "composer_review.py": (
+        "auth_lease_authority.py",
+        "brain_observations.py",
+        "brain_route.py",
+        "broker_worker_adapter.py",
+        "review_jobs.py",
+        "swarmconfig.py",
+    ),
     "composer_managed_runner.py": (
         "broker_worker_adapter.py",
         "composer_review.py",

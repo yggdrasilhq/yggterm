@@ -1006,9 +1006,12 @@ class Round3ManagedRunTests(_ManagedRunBase):
             stack.enter_context(mock.patch.object(cr, "cooldown_active", return_value=None))
             emit = stack.enter_context(mock.patch.object(cr, "_emit"))
             # the retracted marker no longer short-circuits the batch as reviewed: the
-            # next tick reaches the managed path (and stops at the failed run's intent)
-            self.assertEqual(self._managed_main(self._stub_runner()), 2)
-            self.assertEqual(emit.call_args[0][0]["status"], "hold:managed-reconciliation")
+            # next tick reviews it again. (The failed fsync is now the cleanup's own: the
+            # intent was unlinked BEFORE it, in the one cleanup order, so there is no
+            # intent left to stop at; with a binding runner the marker is not accepted
+            # either way, so recovery keeps any intent a power loss restores.)
+            self.assertEqual(self._managed_main(self._stub_runner()), 0)
+            self.assertEqual(emit.call_args[0][0]["review"], "advisory-ok")
 
     def test_managed_holds_emit_and_log_fixed_codes_only(self) -> None:
         secret = self.SECRET
@@ -1349,6 +1352,720 @@ class BatchPathParentFsyncTests(unittest.TestCase):
         # although none of them was created by this run
         for d in (state, state / "reviews", batch):
             self.assertIn(d.parent, calls, d)
+
+
+class ManagedRecoveryCallsiteTests(unittest.TestCase):
+    """D2 recovery tests runnable without pyyaml or /tmp root ownership."""
+
+    def setUp(self) -> None:
+        from . import auth_run_lease as arl
+        from . import broker_worker_adapter as bwa
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.base = Path(td.name)
+        self.state = self.base / "state"
+        self.state.mkdir(mode=0o700)
+        self.dispatch_root = self.base / "dispatch"
+        self.dispatch_root.mkdir(mode=0o700)
+        (self.dispatch_root / "ops").mkdir(mode=0o700)
+        self.lease_path = self.base / "leases.sqlite"
+        arl.LeaseStore(str(self.lease_path)).initialize(1, 0)
+        os.chmod(self.lease_path, 0o600)
+        st = os.stat(self.lease_path)
+        self.lease_store = arl.LeaseStore(str(self.lease_path), pin_authority=True,
+                                          bound_identity=(st.st_dev, st.st_ino),
+                                          terminal_verifier=lambda _rec, _ref: True)
+        self.authority = cr.ManagedReceiptAuthority(self.dispatch_root, self.lease_store)
+        self.proposal = {"pattern_id": "d2-recovery-example", "note": "example"}
+        (self.state / "outbox.jsonl").write_bytes(json.dumps(self.proposal).encode() + b"\n")
+        rows, _ = cr.load_outbox_bytes((self.state / "outbox.jsonl").read_bytes())
+        self.batch, _ = cr.build_batch(rows)
+        self.batch_dir = self.state / "reviews" / f"batch-{self.batch}"
+        self.bwa = bwa
+        self.arl = arl
+
+    def _run_managed(self, runner, selection=None):
+        sel = selection or {
+            "role": "reviewer", "profile_ref": "p1", "harness": "claude",
+            "binding_ref": "b1", "adapter_ref": "consult-claude-v1",
+            "model": "claude-opus-5-5", "reasoning": "high", "native_effort": "high",
+            "account_id": "acct-1", "host_id": "example-host",
+            "digest": "0" * 64, "native_source": "claude_output_config",
+            "skipped": [],
+        }
+        emitted = []
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.multiple(
+                cr, STATE=self.state, OUTBOX=self.state / "outbox.jsonl",
+                MARKER=self.state / "dispatch.json", REVIEWS=self.state / "reviews",
+                LOCK=self.state / "lock", ATTEMPTS=self.state / "attempts.json",
+                HOLDS=self.state / "holds.jsonl", LEDGER=self.state / "route.json"))
+            stack.enter_context(mock.patch.object(cr, "host_id", return_value="example-host"))
+            stack.enter_context(mock.patch.object(cr, "select_route", return_value=(sel, {}, 1)))
+            stack.enter_context(mock.patch.object(cr, "post_board", return_value="fixture"))
+            stack.enter_context(mock.patch.object(cr, "_emit", side_effect=emitted.append))
+            rc = cr.main(managed_review=runner, receipt_authority=self.authority)
+        return rc, emitted
+
+    def _fresh(self):
+        """The tick's OWN new work: a binding runner that refuses before any effect.
+        Recovery must settle the old operation without relaunching it, and then the
+        tick goes on to this."""
+        class Fresh:
+            writes_managed_binding = True
+
+            def __init__(self):
+                self.calls = 0
+
+            def __call__(self, request):
+                self.calls += 1
+                raise cr.ManagedHold("managed_dispatch_unavailable",
+                                     reason="dispatch_assembly_planning_held")
+        return Fresh()
+
+    @staticmethod
+    def _recovered(emitted):
+        found = [e for e in emitted if isinstance(e, dict) and e.get("review") == "recovered"]
+        assert len(found) == 1, emitted
+        return found[0]
+
+    def _binding_path(self):
+        return cr._batch_file(self.dispatch_root, "binding", self.batch)
+
+    def _ledger(self):
+        # the ledger and the bindings live INSIDE the enrolled private evidence root
+        p = self.dispatch_root / cr._RECOVERY_DIR / cr._RECOVERY_LEDGER_NAME
+        if not p.exists():
+            return []
+        return [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
+
+    def test_intent_without_binding_cleared_no_effect(self) -> None:
+        self.batch_dir.mkdir(parents=True, mode=0o700)
+        digest = hashlib.sha256(b"unbound").hexdigest()
+        (self.batch_dir / cr._MANAGED_INTENT).write_text(
+            json.dumps({"schema": 1, "request_sha256": digest, "binding": True}) + "\n")
+        runner = self._fresh()
+        rc, emitted = self._run_managed(runner)
+        self.assertEqual(self._recovered(emitted)["outcome"], "intent_without_binding_cleared")
+        self.assertFalse((self.batch_dir / cr._MANAGED_INTENT).exists())
+        self.assertEqual(runner.calls, 1)           # the tick went on to its own work
+        self.assertEqual(self._ledger()[0]["outcome"], "intent_without_binding_cleared")
+
+    def test_prepare_time_hold_clears_intent_and_next_tick_proceeds(self) -> None:
+        calls = []
+
+        class Binding:
+            """A runner that binds the batch before its effect (like the real one)."""
+            writes_managed_binding = True
+
+            def __init__(self, fn):
+                self.fn = fn
+
+            def __call__(self, request):
+                return self.fn(request)
+
+        def prepare_hold(_req):
+            calls.append("hold")
+            raise cmr.ManagedRunnerHold("managed_dispatch_unavailable",
+                                        reason="dispatch_assembly_planning_held")
+
+        rc, emitted = self._run_managed(Binding(prepare_hold))
+        self.assertEqual(rc, 2)
+        self.assertEqual(emitted[-1]["status"], "hold:managed_dispatch_unavailable")
+        self.assertFalse((self.batch_dir / cr._MANAGED_INTENT).exists())
+        self.assertEqual(self._ledger()[-1]["outcome"], "prepare_hold_cleared")
+
+        def ok_runner(req):
+            calls.append("run")
+            raise cmr.ManagedRunnerHold("managed_dispatch_unavailable",
+                                        reason="dispatch_assembly_activation_held")
+
+        rc2, _ = self._run_managed(Binding(ok_runner))
+        self.assertEqual(rc2, 2)
+        self.assertEqual(calls, ["hold", "run"])
+
+    def test_crash_after_binding_before_launch_clears_and_cancels_reservation(self) -> None:
+        self.batch_dir.mkdir(parents=True, mode=0o700)
+        digest = hashlib.sha256(b"bound-prelaunch").hexdigest()
+        (self.batch_dir / cr._MANAGED_INTENT).write_text(
+            json.dumps({"schema": 1, "request_sha256": digest, "binding": True}) + "\n")
+        op_id = "11111111-1111-4111-8111-111111111111"
+        att_id = "22222222-2222-4222-8222-222222222222"
+        job_id = "33333333-3333-4333-8333-333333333333"
+        self.lease_store.reserve(
+            att_id, job_id, binding_id="b1", host_id="example-host",
+            provider="anthropic", pool_id="p1", slot_id="s1",
+            evidence_digest="a" * 64,
+            policy_revision=1, stop_generation=0, valid_until=9999999999,
+            producer_code="claude_native", producer_instance_id="inst")
+        run_job = self.base / "run-1" / "job"
+        run_job.mkdir(parents=True, mode=0o700)
+        cr.write_managed_binding(self.dispatch_root, self.batch, {
+            "schema": 1, "batch": self.batch, "intent_sha256": digest,
+            "operation_id": op_id, "job_id": job_id, "attempt_id": att_id,
+            "lease_binding_id": "b1", "store_root": str(run_job),
+            "dispatch_root": str(self.dispatch_root), "broker_root": "",
+        })
+        runner = self._fresh()
+        rc, emitted = self._run_managed(runner)
+        self.assertEqual(self._recovered(emitted)["outcome"], "no_effect_cleared")
+        self.assertFalse((self.batch_dir / cr._MANAGED_INTENT).exists())
+        self.assertFalse(self._binding_path().exists())
+        self.assertEqual(self.lease_store.get_lease(att_id).state, self.arl.LeaseState.RELEASED)
+        self.assertEqual(runner.calls, 1)
+
+    def test_crash_after_child_started_settles_unresolved_and_idempotent(self) -> None:
+        self.batch_dir.mkdir(parents=True, mode=0o700)
+        digest = hashlib.sha256(b"child-started").hexdigest()
+        (self.batch_dir / cr._MANAGED_INTENT).write_text(
+            json.dumps({"schema": 1, "request_sha256": digest, "binding": True}) + "\n")
+        op_id = "44444444-4444-4444-8444-444444444444"
+        att_id = "55555555-5555-4555-8555-555555555555"
+        job_id = "66666666-6666-4666-8666-666666666666"
+        op_dir = self.dispatch_root / "ops" / op_id
+        op_dir.mkdir(parents=True, mode=0o700)
+        j = self.bwa.Journal(op_dir / "journal.jsonl")
+        j.append("opened", requested={"model": "m", "provider": "anthropic", "effort": "high"},
+                 fingerprint="f" * 64)
+        j.append("child_started", invocation_digest="a" * 64, broker_evidence=str(op_dir),
+                 child={"operation_id": op_id, "pid": 999999, "pgid": 999999,
+                        "starttime": 1, "boot_id": self.bwa._boot_id()})
+        res = self.lease_store.reserve(
+            att_id, job_id, binding_id="b1", host_id="example-host",
+            provider="anthropic", pool_id="p1", slot_id="s1",
+            evidence_digest="a" * 64,
+            policy_revision=1, stop_generation=0, valid_until=9999999999,
+            producer_code="claude_native", producer_instance_id="inst")
+        b1 = self.lease_store.begin(
+            att_id, policy_revision=1, stop_generation=0, evidence_digest="a" * 64,
+            activation_challenge=res.lease.activation_challenge, activation_valid_until=9999999999)
+        self.assertTrue(b1.ok, b1.hold)
+        run_job = self.base / "run-2" / "job"
+        run_job.mkdir(parents=True, mode=0o700)
+        cr.write_managed_binding(self.dispatch_root, self.batch, {
+            "schema": 1, "batch": self.batch, "intent_sha256": digest,
+            "operation_id": op_id, "job_id": job_id, "attempt_id": att_id,
+            "lease_binding_id": "b1", "store_root": str(run_job),
+            "dispatch_root": str(self.dispatch_root), "broker_root": "",
+        })
+        runner = self._fresh()
+        rc, emitted = self._run_managed(runner)
+        self.assertIn(self._recovered(emitted)["outcome"], ("settled_unresolved", "settled_not_accepted"))
+        # A crashed attempt is settled in the journal, recorded ONCE as a failed attempt,
+        # and PRESERVED: its intent, binding and an "unresolved" marker stay until an
+        # operator reconciles it with its STARTING lease. It is never cleared as
+        # "recovered", and the batch is not dispatched again meanwhile.
+        self.assertEqual(rc, 2)
+        self.assertEqual(emitted[-1]["status"], "hold:managed-reconciliation")
+        self.assertEqual(runner.calls, 0)
+        self.assertTrue((self.batch_dir / cr._MANAGED_INTENT).exists())
+        self.assertTrue(self._binding_path().exists())
+        self.assertTrue(cr._batch_file(self.dispatch_root, "unresolved", self.batch).exists())
+        self.assertEqual(json.loads((self.state / "attempts.json").read_text())
+                         .get("consecutive_failures"), 1)
+        j0 = self.bwa.Journal(op_dir / "journal.jsonl")
+        self.assertEqual(sum(1 for r in j0.read() if r.get("event") == "child_started"), 1)
+        j.read()
+        self.assertIn(j.last("outcome")["outcome"]["result_status"], ("unresolved", "not_accepted"))
+        self.assertEqual(self.lease_store.get_lease(att_id).state, self.arl.LeaseState.STARTING)
+        # a second tick keeps holding the same decision and records no second failure
+        rc2, emitted2 = self._run_managed(runner)
+        self.assertEqual(rc2, 2)
+        self.assertEqual(emitted2[-1]["status"], "hold:managed-reconciliation")
+        self.assertEqual(runner.calls, 0)
+        self.assertEqual(json.loads((self.state / "attempts.json").read_text())
+                         .get("consecutive_failures"), 1)
+        self.assertTrue((self.batch_dir / cr._MANAGED_INTENT).exists())
+        # Idempotent recover:
+        d = self.bwa.Dispatcher.for_recovery(self.dispatch_root)
+        self.assertIn(d.recover(op_id, wait_timeout=1).result_status, ("unresolved", "not_accepted"))
+
+    def test_crash_after_terminal_evidence_and_authority_unreachable(self) -> None:
+        from . import review_jobs as jobs
+        self.batch_dir.mkdir(parents=True, mode=0o700)
+        digest = hashlib.sha256(b"term-ev").hexdigest()
+        op_id = "77777777-7777-4777-8777-777777777777"
+        att_id = "88888888-8888-4888-8888-888888888888"
+        job_id = "99999999-9999-4999-8999-999999999999"
+        op_dir = self.dispatch_root / "ops" / op_id
+        op_dir.mkdir(parents=True, mode=0o700)
+        stdout_bytes = b"VERDICT p1 accept - ok\nBATCH b reviewed=1 accepts=1 rebut=0 defers=0\n"
+        (op_dir / "stdout").write_bytes(stdout_bytes)
+        (op_dir / "stderr").write_bytes(b"")
+        seal = {
+            "stdout": {"bytes": len(stdout_bytes), "sha256": hashlib.sha256(stdout_bytes).hexdigest()},
+            "stderr": {"bytes": 0, "sha256": hashlib.sha256(b"").hexdigest()},
+        }
+        j = self.bwa.Journal(op_dir / "journal.jsonl")
+        j.append("opened", requested={"model": "m", "provider": "anthropic", "effort": "high"},
+                 fingerprint="f" * 64)
+        inv_digest = hashlib.sha256(b"inv").hexdigest()
+        start_digest = hashlib.sha256(b"start").hexdigest()
+        j.append("child_started", invocation_digest=inv_digest, broker_evidence=str(op_dir),
+                 child={"operation_id": op_id, "pid": 123, "pgid": 123, "starttime": 1,
+                        "boot_id": self.bwa._boot_id()})
+        j.append("child_exited", child={"operation_id": op_id, "pid": 123},
+                 exit=0, timed_out=False, capture_seal=seal)
+        j.append("outcome", outcome={
+            "requested": {"model": "m"}, "attested": {"model": "m"},
+            "child": {"operation_id": op_id, "pid": 123}, "exit": 0,
+            "result_status": "ok", "reasons": [], "warnings": [],
+            "task_acceptance": "PENDING", "review_ready": True,
+            "evidence_directory": str(op_dir), "broker_cause": None,
+            "native_effect": "RELEASED",
+        })
+        j.read()
+        exited = j.last("child_exited")
+        outcome_row = j.last("outcome")
+        att_sha = hashlib.sha256(b"att").hexdigest()
+        ev_payload = {
+            "job_id": job_id, "attempt_id": att_id, "operation_id": op_id,
+            "start_receipt_sha256": start_digest, "invocation_sha256": inv_digest,
+            "child_exit_sha256": hashlib.sha256(jobs._bytes(exited)).hexdigest(),
+            "request_sha256": digest, "snapshot_sha256": digest,
+            "brief_sha256": digest, "route_sha256": digest, "outbox_sha256": digest,
+            "journal_digest": hashlib.sha256(jobs._bytes(outcome_row)).hexdigest(),
+            "stdout_sha256": seal["stdout"]["sha256"],
+            "native_stdout_sha256": seal["stdout"]["sha256"],
+            "exit_code": 0, "session": "sess-1", "account_id": "acct-1",
+            "host_id": "example-host", "binding_id": "b1",
+            "attestation_sha256": att_sha,
+        }
+        term_digest = hashlib.sha256(json.dumps(
+            ev_payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        (op_dir / cr._TERMINAL_EVIDENCE).write_text(
+            json.dumps(ev_payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
+        res3 = self.lease_store.reserve(
+            att_id, job_id, binding_id="b1", host_id="example-host",
+            provider="anthropic", pool_id="p1", slot_id="s1",
+            evidence_digest="a" * 64,
+            policy_revision=1, stop_generation=0, valid_until=9999999999,
+            producer_code="claude_native", producer_instance_id="inst")
+        b3 = self.lease_store.begin(
+            att_id, policy_revision=1, stop_generation=0, evidence_digest="a" * 64,
+            activation_challenge=res3.lease.activation_challenge, activation_valid_until=9999999999)
+        self.assertTrue(b3.ok, b3.hold)
+        (self.batch_dir / cr._MANAGED_INTENT).write_text(
+            json.dumps({"schema": 1, "request_sha256": digest, "binding": True}) + "\n")
+        run_job = self.base / "run-3" / "job"
+        run_job.mkdir(parents=True, mode=0o700)
+        cr.write_managed_binding(self.dispatch_root, self.batch, {
+            "schema": 1, "batch": self.batch, "intent_sha256": digest,
+            "operation_id": op_id, "job_id": job_id, "attempt_id": att_id,
+            "lease_binding_id": "b1", "store_root": str(run_job),
+            "dispatch_root": str(self.dispatch_root), "broker_root": "",
+        })
+        runner = self._fresh()
+        # Authority unreachable -> hold, intent kept (and idempotent on retry):
+        with mock.patch.object(self.lease_store, "get_lease", side_effect=OSError("down")):
+            rc_down, emitted_down = self._run_managed(runner)
+            self.assertEqual(rc_down, 2)
+            self.assertEqual(emitted_down[-1]["status"], "hold:managed-recovery-pending")
+            self.assertTrue((self.batch_dir / cr._MANAGED_INTENT).exists())
+            self.assertEqual(runner.calls, 0)        # the pending recovery held all new work
+        # Authority reachable -> releases once with the exact digest. The result was
+        # never ACCEPTED by the controller (no durable marker), so the intent is kept
+        # and the batch is not dispatched again until an operator reconciles it.
+        rc_ok, emitted_ok = self._run_managed(runner)
+        self.assertEqual(self._recovered(emitted_ok)["outcome"], "released_unaccepted")
+        row = self.lease_store.get_lease(att_id)
+        self.assertEqual(row.state, self.arl.LeaseState.RELEASED)
+        self.assertEqual(row.terminal_ref, term_digest)
+        self.assertEqual(rc_ok, 2)
+        self.assertEqual(emitted_ok[-1]["status"], "hold:managed-reconciliation")
+        self.assertTrue((self.batch_dir / cr._MANAGED_INTENT).exists())
+        self.assertEqual(runner.calls, 0)
+        # ... only a durable acceptance marker that matches the CURRENT binding in ALL
+        # THREE fields accepts it; every other marker is ignored for acceptance
+        binding = json.loads(self._binding_path().read_text())
+
+        def marker(**acceptance):
+            fields = {"lease_binding_id": binding["lease_binding_id"],
+                      "attempt_id": binding["attempt_id"],
+                      "request_sha256": binding["intent_sha256"]}
+            fields.update(acceptance)
+            (self.state / "dispatch.json").write_text(json.dumps({
+                "protocol": cr.REVIEW_PROTOCOL, "batch": self.batch, "status": "advisory-ok",
+                "acceptance": fields}) + "\n")
+
+        def held():
+            rc, emitted = self._run_managed(runner)
+            self.assertEqual(rc, 2, emitted)
+            self.assertEqual(emitted[-1]["status"], "hold:managed-reconciliation")
+            self.assertTrue((self.batch_dir / cr._MANAGED_INTENT).exists())
+
+        marker(attempt_id="an-older-attempt")                  # older attempt
+        held()
+        marker(request_sha256="e" * 64)                        # another request
+        held()
+        marker(lease_binding_id="another-binding")             # another binding
+        held()
+        (self.state / "dispatch.json").write_text(json.dumps({  # no acceptance fields at all
+            "protocol": cr.REVIEW_PROTOCOL, "batch": self.batch, "status": "advisory-ok"}) + "\n")
+        held()
+        # a refusal outranks even a matching acceptance
+        marker()
+        cr._persist_kept(self.dispatch_root, "refused", self.batch, binding["intent_sha256"])
+        held()
+        self._record_unlink("refused")
+        # a matching marker that cannot be proven durable (crash before its sync) is not
+        # accepted either
+        marker()
+        with mock.patch.object(cr, "_marker_durable", return_value=False):
+            held()
+        # ... and a matching, durable one is what finally clears the intent
+        rc_acc, emitted_acc = self._run_managed(runner)
+        self.assertEqual(self._recovered(emitted_acc)["outcome"], "released")
+        self.assertFalse((self.batch_dir / cr._MANAGED_INTENT).exists())
+        self.assertFalse(self._binding_path().exists())
+
+    def _record_unlink(self, kind):
+        cr._batch_file(self.dispatch_root, kind, self.batch).unlink()
+
+    def test_recovery_continues_the_tick_after_settling_a_stale_intent(self) -> None:
+        """Recovery is not the tick's work: a stale intent of ANOTHER batch is settled
+        and the tick still runs the batch it was asked to review."""
+        stale = self.state / "reviews" / "batch-stale0000000001"
+        stale.mkdir(parents=True, mode=0o700)
+        (stale / cr._MANAGED_INTENT).write_text(
+            json.dumps({"schema": 1, "request_sha256": "a" * 64, "binding": True}) + "\n")
+        calls = []
+
+        def runner(_req):
+            calls.append("ran")
+            raise cmr.ManagedRunnerHold("pre_effect_refused", reason="test")
+
+        rc, emitted = self._run_managed(runner)
+        self.assertEqual(calls, ["ran"])                  # the tick went on to its own batch
+        self.assertNotEqual(rc, 0)
+        self.assertFalse((stale / cr._MANAGED_INTENT).exists())
+        self.assertEqual(self._ledger()[0]["outcome"], "intent_without_binding_cleared")
+
+    def test_an_intent_from_a_runner_that_never_binds_is_not_cleared(self) -> None:
+        """No binding proves nothing unless the runner promised one before its effect."""
+        self.batch_dir.mkdir(parents=True, mode=0o700)
+        (self.batch_dir / cr._MANAGED_INTENT).write_text(
+            json.dumps({"schema": 1, "request_sha256": "b" * 64}) + "\n")
+        runner = mock.Mock(side_effect=AssertionError("must not run"))
+        rc, emitted = self._run_managed(runner)
+        self.assertEqual(rc, 2)
+        self.assertEqual(emitted[-1]["status"], "hold:managed-reconciliation")
+        self.assertTrue((self.batch_dir / cr._MANAGED_INTENT).exists())
+        self.assertEqual(self._ledger()[-1]["outcome"], "reconciliation_required")
+
+    def test_a_refused_result_is_never_forgiven_by_recovery(self) -> None:
+        """A binding runner whose returned result the controller refuses leaves a
+        durable refusal: the next tick reports it and does not clear or re-dispatch."""
+        class Binding:
+            writes_managed_binding = True
+
+            def __call__(self, request):
+                # a result that does not cover this request: refused after it returned
+                return cr.ManagedReviewResult("0" * 64, 0, b"", None, None)
+
+        rc, emitted = self._run_managed(Binding())
+        self.assertEqual(rc, 2)
+        self.assertEqual(emitted[-1]["status"], "hold:managed-receipt-unverified")
+        self.assertTrue(cr._batch_file(self.dispatch_root, "refused", self.batch).exists())
+        self.assertTrue((self.batch_dir / cr._MANAGED_INTENT).exists())
+        again = mock.Mock(side_effect=AssertionError("re-dispatch of a refused result"))
+        rc2, emitted2 = self._run_managed(again)
+        self.assertEqual(rc2, 2)
+        self.assertEqual(emitted2[-1]["status"], "hold:managed-reconciliation")
+        self.assertTrue((self.batch_dir / cr._MANAGED_INTENT).exists())
+        self.assertEqual(self._ledger()[-1]["outcome"], "refused_kept")
+        again.assert_not_called()
+
+    # ---- D2c: durability of the binding, crash-safe cleanup, refusals persisted first ----
+
+    def _payload(self, **over):
+        payload = {
+            "schema": 1, "batch": self.batch, "intent_sha256": "a" * 64,
+            "operation_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "job_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "attempt_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "lease_binding_id": "b1", "store_root": str(self.base / "store"),
+            "dispatch_root": str(self.dispatch_root), "broker_root": "",
+        }
+        payload.update(over)
+        return payload
+
+    def test_every_binding_attempt_syncs_the_evidence_root_before_the_file(self) -> None:
+        """B2 (power loss): the order of durability barriers, recorded."""
+        synced = []
+        real = os.fsync
+
+        def spy(fd):
+            synced.append(os.readlink(f"/proc/self/fd/{fd}"))
+            return real(fd)
+
+        with mock.patch.object(os, "fsync", spy):
+            cr.write_managed_binding(self.dispatch_root, self.batch, self._payload())
+            first = list(synced)
+            synced.clear()
+            cr.write_managed_binding(self.dispatch_root, self.batch, self._payload())  # a retry
+        root = str(self.dispatch_root)
+        recovery = root + "/recovery"
+        for sequence in (first, synced):
+            self.assertEqual(sequence[0], root)                   # the parent FIRST
+            self.assertTrue(sequence[1].startswith(recovery + "/.binding-"), sequence)
+            self.assertEqual(sequence[-1], recovery)              # then the directory entry
+
+    def test_a_failed_parent_sync_then_a_retry_still_syncs_before_launch(self) -> None:
+        real = cr._sync_dir_path
+
+        def failing(path):
+            raise OSError("injected parent sync failure")
+
+        with mock.patch.object(cr, "_sync_dir_path", failing):
+            with self.assertRaises(OSError):
+                cr.write_managed_binding(self.dispatch_root, self.batch, self._payload())
+        self.assertFalse(self._binding_path().exists())           # nothing may launch on it
+        self.assertTrue((self.dispatch_root / cr._RECOVERY_DIR).is_dir())   # the dir now exists
+        calls = []
+
+        def spy(path):
+            calls.append(str(path))
+            return real(path)
+
+        with mock.patch.object(cr, "_sync_dir_path", spy):
+            cr.write_managed_binding(self.dispatch_root, self.batch, self._payload())
+        self.assertEqual(calls[0], str(self.dispatch_root))        # the retry did NOT skip it
+        self.assertTrue(self._binding_path().exists())
+
+    def test_the_runner_never_launches_when_the_binding_is_not_durable(self) -> None:
+        from . import test_composer_managed_runner as runner_tests
+
+        rt = runner_tests.ComposerManagedRunnerTests("test_verified_exit_real_child_releases_exactly_once")
+        rt.setUp()
+        self.addCleanup(rt.doCleanups)
+        req = rt._request("sync-fail")
+        ctx = rt._prepare_context(req)
+        launched = []
+        real_dispatch = ctx["dispatcher"].dispatch
+        ctx["dispatcher"].dispatch = lambda *a, **k: (launched.append(1), real_dispatch(*a, **k))[1]
+        runner = runner_tests._runner(native_decoder=rt._decode_native)
+        with mock.patch.object(cr, "write_managed_binding", side_effect=OSError("sync failed")):
+            with self.assertRaises(cmr.ManagedRunnerHold) as raised:
+                runner.run(request=req, **ctx)
+        self.assertEqual(raised.exception.detail["reason"], "binding_unwritten")
+        self.assertEqual(launched, [])
+
+    def _seed_intent(self, *, marker: str | None = None) -> None:
+        shutil.rmtree(self.batch_dir, ignore_errors=True)
+        shutil.rmtree(self.dispatch_root / cr._RECOVERY_DIR, ignore_errors=True)
+        self.batch_dir.mkdir(parents=True, mode=0o700)
+        (self.batch_dir / cr._MANAGED_INTENT).write_text(
+            json.dumps({"schema": 1, "request_sha256": "a" * 64, "binding": True}) + "\n")
+        cr.write_managed_binding(self.dispatch_root, self.batch, self._payload())
+        if marker is not None:
+            cr._persist_kept(self.dispatch_root, marker, self.batch, "a" * 64)
+
+    def test_cleanup_interrupted_anywhere_never_strands_an_intent_without_its_binding(self) -> None:
+        """B3: the cleanup order (intent first, then binding and markers), interrupted
+        after EVERY unlink and EVERY directory sync."""
+        class Crash(BaseException):
+            pass
+
+        state = {"n": 0, "at": None}
+        real_unlink, real_sync = Path.unlink, cr._sync_dir_path
+
+        def step():
+            state["n"] += 1
+            if state["n"] == state["at"]:
+                raise Crash()
+
+        def unlink(path_self, *a, **k):
+            result = real_unlink(path_self, *a, **k)
+            step()
+            return result
+
+        def sync(path):
+            result = real_sync(path)
+            step()
+            return result
+
+        def run_cleanup():
+            with mock.patch.object(Path, "unlink", unlink), mock.patch.object(cr, "_sync_dir_path", sync):
+                cr._clear_managed_intent(self.batch_dir, self.dispatch_root)
+
+        self._seed_intent(marker="refused")
+        state.update(n=0, at=None)
+        run_cleanup()                                    # uninterrupted: count the steps
+        total = state["n"]
+        self.assertGreaterEqual(total, 4)
+        for k in range(1, total + 1):
+            with self.subTest(interrupted_after_step=k):
+                self._seed_intent(marker="refused")
+                state.update(n=0, at=k)
+                try:
+                    run_cleanup()
+                except Crash:
+                    pass
+                intent = (self.batch_dir / cr._MANAGED_INTENT).exists()
+                if intent:      # a surviving intent never lost its binding or its decision
+                    self.assertTrue(self._binding_path().exists())
+                    self.assertTrue(cr._batch_file(self.dispatch_root, "refused", self.batch).exists())
+                # the next tick finishes what was interrupted, and never reads
+                # "intent without binding" as "no effect"
+                state["at"] = None
+                with mock.patch.object(cr, "REVIEWS", self.state / "reviews"):
+                    cr._sweep_orphan_records(self.dispatch_root)
+                if not intent:
+                    self.assertFalse(self._binding_path().exists())
+                    self.assertFalse(cr._batch_file(self.dispatch_root, "refused", self.batch).exists())
+
+    def _recorded(self, fn):
+        events = []
+        real_unlink, real_sync = Path.unlink, cr._sync_dir_path
+
+        def unlink(path_self, *a, **k):
+            events.append(("unlink", str(path_self)))
+            return real_unlink(path_self, *a, **k)
+
+        def sync(path):
+            events.append(("sync", str(path)))
+            return real_sync(path)
+
+        with mock.patch.object(Path, "unlink", unlink), mock.patch.object(cr, "_sync_dir_path", sync):
+            fn()
+        return events
+
+    def test_the_normal_cleanup_and_the_orphan_sweep_run_the_same_order(self) -> None:
+        intent = self.batch_dir / cr._MANAGED_INTENT
+        binding = str(self._binding_path())
+        refused = str(cr._batch_file(self.dispatch_root, "refused", self.batch))
+        batch, recovery = str(self.batch_dir), str(self.dispatch_root / cr._RECOVERY_DIR)
+        with mock.patch.object(cr, "REVIEWS", self.state / "reviews"):
+            self._seed_intent(marker="refused")
+            normal = self._recorded(
+                lambda: cr._clear_managed_intent(self.batch_dir, self.dispatch_root))
+            self.assertEqual(normal, [("unlink", str(intent)), ("sync", batch),
+                                      ("unlink", binding), ("unlink", refused), ("sync", recovery)])
+            # an interrupted cleanup left the records but not the intent: the sweep syncs
+            # the batch directory FIRST (the intent's absence durable), only then removes
+            self._seed_intent(marker="refused")
+            intent.unlink()
+            swept = self._recorded(lambda: cr._sweep_orphan_records(self.dispatch_root))
+            self.assertEqual(swept, [("sync", batch), ("unlink", binding),
+                                     ("unlink", refused), ("sync", recovery)])
+            self.assertFalse(self._binding_path().exists())
+
+    def test_the_orphan_sweep_interrupted_anywhere_loses_nothing_it_still_needs(self) -> None:
+        class Crash(BaseException):
+            pass
+
+        state = {"n": 0, "at": None}
+        real_unlink, real_sync = Path.unlink, cr._sync_dir_path
+
+        def step():
+            state["n"] += 1
+            if state["n"] == state["at"]:
+                raise Crash()
+
+        def unlink(path_self, *a, **k):
+            result = real_unlink(path_self, *a, **k)
+            step()
+            return result
+
+        def sync(path):
+            result = real_sync(path)
+            step()
+            return result
+
+        def sweep():
+            with mock.patch.object(Path, "unlink", unlink), mock.patch.object(cr, "_sync_dir_path", sync):
+                cr._sweep_orphan_records(self.dispatch_root)
+
+        with mock.patch.object(cr, "REVIEWS", self.state / "reviews"):
+            self._seed_intent(marker="unresolved")
+            (self.batch_dir / cr._MANAGED_INTENT).unlink()
+            state.update(n=0, at=None)
+            sweep()
+            total = state["n"]
+            self.assertGreaterEqual(total, 4)
+            for k in range(1, total + 1):
+                with self.subTest(interrupted_after_step=k):
+                    self._seed_intent(marker="unresolved")
+                    (self.batch_dir / cr._MANAGED_INTENT).unlink()
+                    state.update(n=0, at=k)
+                    try:
+                        sweep()
+                    except Crash:
+                        pass
+                    # (intent + binding) or (no intent): here the intent is gone, and
+                    # whatever the interrupted sweep left, the next one finishes
+                    self.assertFalse((self.batch_dir / cr._MANAGED_INTENT).exists())
+                    state["at"] = None
+                    sweep()
+                    self.assertFalse(self._binding_path().exists())
+                    self.assertFalse(cr._batch_file(self.dispatch_root, "unresolved", self.batch).exists())
+
+    def _refusing_binding_runner(self):
+        class Binding:
+            writes_managed_binding = True
+
+            def __call__(self, request):
+                return cr.ManagedReviewResult("0" * 64, 0, b"", None, None)   # refused
+        return Binding()
+
+    def test_a_refusal_is_persisted_before_it_is_reported(self) -> None:
+        order = []
+        real = cr._hold_exit
+
+        def spy(status, detail, batch=None, rc=2):
+            order.append((status, cr._batch_file(self.dispatch_root, "refused", self.batch).exists()))
+            return real(status, detail, batch, rc)
+
+        with mock.patch.object(cr, "_hold_exit", spy):
+            rc, emitted = self._run_managed(self._refusing_binding_runner())
+        self.assertEqual(rc, 2)
+        self.assertEqual(order[-1], ("hold:managed-receipt-unverified", True))   # durable first
+
+    def test_a_refusal_that_cannot_be_persisted_is_a_named_hold_that_keeps_the_intent(self) -> None:
+        with mock.patch.object(cr, "_persist_kept", side_effect=OSError("disk full")):
+            rc, emitted = self._run_managed(self._refusing_binding_runner())
+        self.assertEqual(rc, 2)
+        self.assertEqual(emitted[-1]["status"], "hold:managed-refusal-unpersisted")
+        self.assertTrue((self.batch_dir / cr._MANAGED_INTENT).exists())          # never cleared
+        self.assertFalse(cr._batch_file(self.dispatch_root, "refused", self.batch).exists())
+
+    def test_a_binding_whose_reservation_was_never_made_clears_as_no_effect(self) -> None:
+        """A crash between the early binding and the lease reservation: nothing to cancel."""
+        self.batch_dir.mkdir(parents=True, mode=0o700)
+        (self.batch_dir / cr._MANAGED_INTENT).write_text(
+            json.dumps({"schema": 1, "request_sha256": "a" * 64, "binding": True}) + "\n")
+        (self.base / "run-9" / "job").mkdir(parents=True, mode=0o700)
+        cr.write_managed_binding(self.dispatch_root, self.batch, self._payload(
+            store_root=str(self.base / "run-9" / "job")))
+        runner = self._fresh()
+        rc, emitted = self._run_managed(runner)
+        self.assertEqual(self._recovered(emitted)["outcome"], "no_effect_cleared")
+        self.assertFalse(self._binding_path().exists())
+        self.assertEqual(runner.calls, 1)
+
+    def test_write_managed_binding_is_private_durable_and_atomic(self) -> None:
+        self.batch_dir.mkdir(parents=True, mode=0o700)
+        payload = {
+            "schema": 1, "batch": self.batch,
+            "intent_sha256": hashlib.sha256(b"x").hexdigest(),
+            "operation_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "job_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "attempt_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            "lease_binding_id": "b1",
+            "store_root": str(self.base / "store"),
+            "dispatch_root": str(self.dispatch_root),
+            "broker_root": "",
+        }
+        cr.write_managed_binding(self.dispatch_root, self.batch, payload)
+        bp = self._binding_path()
+        self.assertEqual(bp.parent, self.dispatch_root / cr._RECOVERY_DIR)
+        self.assertEqual(bp.parent.stat().st_mode & 0o777, 0o700)
+        self.assertTrue(bp.is_file())
+        self.assertEqual(bp.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(bp.read_text()), payload)
+        self.assertEqual(list(bp.parent.glob("*.tmp")), [])
+        self.assertEqual(list(self.batch_dir.glob("*binding*")), [])
 
 
 if __name__ == "__main__":

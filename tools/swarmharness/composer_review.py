@@ -56,6 +56,7 @@ import math
 import os
 import re
 import secrets
+import stat
 import subprocess
 import sys
 import tempfile
@@ -986,6 +987,11 @@ def _route_hold(h, batch=None):
 
 
 _MANAGED_INTENT = "managed-review-intent.json"
+# Recovery state lives INSIDE the enrolled private evidence root (a ``recovery``
+# subtree beside ``ops``), like the rest of the managed state: one binding file per
+# batch, one refusal marker per refused result, and the decision ledger.
+_RECOVERY_DIR = "recovery"
+_RECOVERY_LEDGER_NAME = "ledger.jsonl"
 _MANAGED_OUTPUT_CAP = 1024 * 1024
 _DIRECT_REVIEW = object()
 
@@ -1059,7 +1065,8 @@ _FIXED_HOLD_REASONS = frozenset(
      "dispatch_assembly_prepare_failed", "dispatch_assembly_route_mismatch",
      "dispatch_assembly_account_unenrolled", "dispatch_assembly_batch_invalid",
      "dispatch_assembly_job_unavailable", "dispatch_assembly_planning_held",
-     "dispatch_assembly_reservation_held", "dispatch_assembly_activation_held"}
+     "dispatch_assembly_reservation_held", "dispatch_assembly_activation_held",
+     "binding_unwritten"}
     | {f"{prefix}_{suffix}"
        for prefix in ("enrollment", "lease_authority", "dispatch_root",
                       "assembly_state_root", "assembly_claude_config_dir")
@@ -1351,6 +1358,34 @@ class ManagedReceiptAuthority:
         return (row is not None and state != "released"
                 and not getattr(row, "terminal_ref", None))
 
+    def verify_for_recovery(self, term, *, request_digest=None, stdout=None,
+                            returncode=None, session=None, account_id=None,
+                            host_id=None, attestation_sha256=None,
+                            allow_released=False) -> bool:
+        """Re-derive terminal evidence from the journal, sealed capture and
+        terminal-evidence.json during crash recovery, without needing the
+        in-process decoder."""
+        try:
+            payload = self._derive(term, request_digest, stdout, returncode, None)
+            if payload is None:
+                return False
+            if (not native_session_valid(session)
+                    or payload.get("session") != session
+                    or payload.get("account_id") != account_id
+                    or payload.get("host_id") != host_id
+                    or not _is_sha256_hex(attestation_sha256)
+                    or payload.get("attestation_sha256") != attestation_sha256):
+                return False
+            row = self._row(term, payload)
+        except Exception:
+            return False
+        if row is None:
+            return False
+        state = getattr(getattr(row, "state", None), "value", None)
+        if state == "released":
+            return allow_released and row.terminal_ref == term.terminal_digest
+        return not getattr(row, "terminal_ref", None)
+
 
 @dataclass(frozen=True)
 class ManagedReviewResult:
@@ -1361,13 +1396,589 @@ class ManagedReviewResult:
     terminal_receipt: ManagedTerminalReceipt | None = None
 
 
+def _recovery_dir(evidence_root) -> Path:
+    """``<evidence root>/recovery``: a private (0700, uid-owned, never a link)
+    directory, created on first use. Anything else raises OSError."""
+    root = Path(evidence_root)
+    path = root / _RECOVERY_DIR
+    if not os.path.lexists(path):
+        os.mkdir(path, 0o700)
+    # The parent is synced on EVERY call, not only when the directory was created: a
+    # retry after a failed sync must not find the directory and skip it, or a binding
+    # (and the launch behind it) could rest on a directory entry that is not durable.
+    _sync_dir_path(root)
+    info = os.lstat(path)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+            or info.st_mode & 0o077):
+        raise OSError("recovery directory is not private")
+    return path
+
+
+def _batch_file(evidence_root, kind: str, batch: str) -> Path:
+    if type(batch) is not str or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", batch) is None:
+        raise OSError("invalid batch name")
+    return Path(evidence_root) / _RECOVERY_DIR / f"{kind}-{batch}.json"
+
+
+def _write_recovery_file(evidence_root, name: str, payload: dict) -> None:
+    """Durably write one small JSON record into the recovery directory (exclusive
+    temp, fsync, atomic rename, directory fsync)."""
+    directory = _recovery_dir(evidence_root)
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                     allow_nan=False).encode("utf-8") + b"\n"
+    dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        tmp = f".{name}.{uuid.uuid4().hex}.tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+        try:
+            try:
+                view = memoryview(raw)
+                while view:
+                    view = view[os.write(fd, view):]
+                os.fchmod(fd, 0o600)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        except BaseException:
+            try:
+                os.unlink(tmp, dir_fd=dfd)
+            except OSError:
+                pass
+            raise
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def write_managed_binding(evidence_root, batch: str, payload: dict) -> None:
+    """Durably write the batch -> (operation, job, attempt, lease_binding) record
+    BEFORE launch, inside the enrolled private evidence root."""
+    _write_recovery_file(evidence_root, _batch_file(evidence_root, "binding", batch).name,
+                         payload)
+
+
+def _evidence_root_of(receipt_authority):
+    root = getattr(receipt_authority, "dispatch_root", None)
+    return Path(root) if isinstance(root, (str, os.PathLike)) else None
+
+
+# Decisions recovery must PRESERVE until an operator reconciles: a result the
+# controller refused, and an attempt that crashed or ended without success.
+_KEPT_KINDS = ("refused", "unresolved")
+
+
+def _persist_kept(evidence_root, kind: str, batch: str, intent_sha256) -> None:
+    """Durably record a preserved decision (file fsync, rename, directory fsync, and the
+    evidence root synced). Raises OSError when it cannot be made durable."""
+    _write_recovery_file(evidence_root, _batch_file(evidence_root, kind, batch).name,
+                         {"schema": 1, "batch": batch, "intent_sha256": intent_sha256})
+
+
+def _kept_marker(evidence_root, batch: str) -> str | None:
+    for kind in _KEPT_KINDS:
+        if os.path.lexists(_batch_file(evidence_root, kind, batch)):
+            return kind
+    return None
+
+
+def _clear_managed_intent(batch_dir: Path, evidence_root=None) -> None:
+    """THE cleanup, for the normal path and for the orphan sweep alike, in one fixed
+    order with every sync mandatory:
+
+        unlink the intent  ->  fsync the BATCH directory  ->
+        unlink the binding and the preserved-decision markers  ->  fsync the RECOVERY directory
+
+    The batch directory is synced even when the intent is already gone, so its absence
+    is durable BEFORE any record it protected is removed: a crash or power loss can
+    leave (intent + binding) or (no intent), never an intent whose binding is gone."""
+    intent = batch_dir / _MANAGED_INTENT
+    if os.path.lexists(intent):
+        try:
+            intent.unlink()
+        except FileNotFoundError:
+            pass
+    if batch_dir.is_dir():
+        _sync_dir_path(batch_dir)
+    if evidence_root is None:
+        return
+    batch = batch_dir.name[len("batch-"):]
+    for kind in ("binding",) + _KEPT_KINDS:
+        try:
+            target = _batch_file(evidence_root, kind, batch)
+        except OSError:
+            continue
+        if os.path.lexists(target):
+            try:
+                target.unlink()
+            except FileNotFoundError:
+                pass
+    recovery = Path(evidence_root) / _RECOVERY_DIR
+    if recovery.is_dir():
+        _sync_dir_path(recovery)
+
+
+def _sweep_orphan_records(evidence_root) -> None:
+    """A binding or preserved-decision marker whose batch has no intent is a cleanup
+    that was interrupted after the intent went: finish it with the SAME cleanup (which
+    first syncs the batch directory, so the intent's absence is durable before the
+    binding is removed)."""
+    directory = Path(evidence_root) / _RECOVERY_DIR
+    if not directory.is_dir():
+        return
+    orphans = set()
+    for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+        kind, _, rest = entry.name.partition("-")
+        if kind not in ("binding",) + _KEPT_KINDS or not rest.endswith(".json"):
+            continue
+        batch = rest[:-len(".json")]
+        if not os.path.lexists(REVIEWS / f"batch-{batch}" / _MANAGED_INTENT):
+            orphans.add(batch)
+    for batch in sorted(orphans):
+        _clear_managed_intent(REVIEWS / f"batch-{batch}", evidence_root)
+
+
+def _record_recovery_decision(evidence_root, batch: str, intent_sha256: str | None,
+                              binding: dict | None, outcome: str,
+                              detail: str | None = None) -> None:
+    """Append one durable recovery-ledger entry (inside the evidence root) for gate
+    readback. Without an evidence root there is nowhere private to write: nothing."""
+    if evidence_root is None:
+        return
+    directory = _recovery_dir(evidence_root)
+    entry: dict = {
+        "schema": 1,
+        "at": _now(),
+        "batch": batch,
+        "intent_sha256": intent_sha256,
+        "binding": (
+            {
+                "operation_id": binding.get("operation_id"),
+                "job_id": binding.get("job_id"),
+                "attempt_id": binding.get("attempt_id"),
+                "lease_binding_id": binding.get("lease_binding_id"),
+            }
+            if isinstance(binding, dict) else None
+        ),
+        "outcome": outcome,
+    }
+    if detail is not None:
+        entry["detail"] = detail
+    line = json.dumps(entry, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode("utf-8") + b"\n"
+    fd = os.open(directory / _RECOVERY_LEDGER_NAME,
+                 os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        view = memoryview(line)
+        while view:
+            view = view[os.write(fd, view):]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _sync_dir_path(directory)
+
+
+def _parse_json_file(path: Path, max_bytes: int) -> dict | None:
+    raw = _read_capped(path, max_bytes)
+    if raw is None:
+        return None
+    try:
+        obj = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+_ACCEPTANCE_KEYS = frozenset({"lease_binding_id", "attempt_id", "request_sha256"})
+
+
+def _acceptance_record(runner, receipt_authority, batch, request_sha256):
+    """What the advisory marker carries to say WHICH dispatch it accepts: the lease
+    binding id, attempt id and request digest of THIS dispatch, from its durable
+    binding. None when the runner makes no binding (nothing could match it anyway)."""
+    if type(runner) is ManagedHoldRunner or getattr(runner, "writes_managed_binding", False) is not True:
+        return None
+    root = _evidence_root_of(receipt_authority)
+    if root is None:
+        return None
+    try:
+        binding = _parse_json_file(_batch_file(root, "binding", batch), 65536)
+    except OSError:
+        return None
+    if not isinstance(binding, dict) or binding.get("intent_sha256") != request_sha256:
+        return None
+    return {"lease_binding_id": binding.get("lease_binding_id"),
+            "attempt_id": binding.get("attempt_id"), "request_sha256": request_sha256}
+
+
+def _accepted_durably(batch: str, binding) -> bool:
+    """True ONLY for a durable acceptance marker that matches the CURRENT binding in
+    all three fields (lease binding id, attempt id, request digest). Any other marker
+    (an older attempt, another request, missing fields) is ignored for acceptance, and
+    the marker is believed only once its bytes and directory entry are re-synced NOW."""
+    if not isinstance(binding, dict):
+        return False
+    marker = read_marker()
+    acceptance = marker.get("acceptance")
+    if (marker.get("protocol") != REVIEW_PROTOCOL or marker.get("batch") != batch
+            or marker.get("status") != "advisory-ok"
+            or not isinstance(acceptance, dict) or set(acceptance) != _ACCEPTANCE_KEYS):
+        return False
+    if (acceptance["lease_binding_id"] != binding.get("lease_binding_id")
+            or acceptance["attempt_id"] != binding.get("attempt_id")
+            or acceptance["request_sha256"] != binding.get("intent_sha256")
+            or not all(type(v) is str and v for v in acceptance.values())):
+        return False
+    return _marker_durable()
+
+
+def _finish_terminal(batch_dir, root, batch, intent_sha256, binding, operation_id, outcome):
+    """A verified terminal record whose lease is released. Only a result the controller
+    ACCEPTED durably (its marker) clears the intent. A completed result that was never
+    accepted (a refusal not yet recorded, a crash between the release and the marker)
+    is preserved: recovery cannot tell which, so it never re-dispatches silently."""
+    if _accepted_durably(batch, binding):
+        _record_recovery_decision(root, batch, intent_sha256, binding, outcome)
+        _clear_managed_intent(batch_dir, root)
+        _emit({"review": "recovered", "outcome": "released",
+               "batch": batch, "operation_id": operation_id})
+        return None
+    _record_recovery_decision(root, batch, intent_sha256, binding, outcome + "_unaccepted_kept")
+    _emit({"review": "recovered", "outcome": "released_unaccepted",
+           "batch": batch, "operation_id": operation_id})
+    return _RecoveryHold("hold:managed-reconciliation",
+                         "a completed managed result was never accepted; reconcile it", batch)
+
+
+class _RecoveryHold(tuple):
+    """A recovery outcome that is a hold, not yet emitted: ``(status, detail, batch)``.
+    ``hold:managed-recovery-pending`` is operational (the authority or a settlement is
+    not ready) and ends the tick; every other one needs an operator to reconcile THAT
+    batch and is raised only when that batch comes up again, so a stuck batch never
+    blocks unrelated work (as before recovery existed)."""
+
+    def __new__(cls, status, detail, batch):
+        return super().__new__(cls, (status, detail, batch))
+
+    @property
+    def pending(self):
+        return self[0] == "hold:managed-recovery-pending"
+
+
+def _recover_one_managed_intent(batch_dir: Path, receipt_authority: ManagedReceiptAuthority) -> int | None:
+    """Settle ONE stale intent from its durable binding. ``None``: it is settled and
+    cleared, the tick goes on to its own work. An int: a hold the tick ends with."""
+    from . import broker_worker_adapter as bwa
+    from . import review_jobs as jobs
+    from .auth_lease_authority import LeaseAuthorityUnavailable
+
+    batch = batch_dir.name[len("batch-"):]
+    root = _evidence_root_of(receipt_authority)
+    if root is None:
+        # no enrolled evidence root to read a binding from: nothing can be proven
+        return _RecoveryHold("hold:managed-reconciliation",
+                          "existing managed intent requires reconciliation", batch)
+    intent = _parse_json_file(batch_dir / _MANAGED_INTENT, 16384)
+    intent_sha256 = (
+        intent.get("request_sha256")
+        if isinstance(intent, dict) and _is_sha256_hex(intent.get("request_sha256"))
+        else None
+    )
+    # A decision recovery must preserve: a result the controller REFUSED, or an attempt
+    # that crashed or ended without success. Neither is ever cleared as "recovered";
+    # it stays a named hold for THIS batch until an operator reconciles it.
+    kept = _kept_marker(root, batch)
+    if kept is not None:
+        _record_recovery_decision(root, batch, intent_sha256, None, f"{kept}_kept")
+        return _RecoveryHold("hold:managed-reconciliation",
+                             f"a {kept} managed result requires reconciliation", batch)
+    binding_path = _batch_file(root, "binding", batch)
+    if not os.path.lexists(binding_path):
+        if not (isinstance(intent, dict) and intent.get("binding") is True):
+            # The runner that wrote this intent never promised a binding before its
+            # effect, so "no binding" proves nothing: it cannot be cleared as no-effect.
+            _record_recovery_decision(root, batch, intent_sha256, None, "reconciliation_required",
+                                      detail="runner_writes_no_binding")
+            return _RecoveryHold("hold:managed-reconciliation",
+                              "existing managed intent requires reconciliation", batch)
+        # Crash before the binding write (before launch): provably no effect ran.
+        _record_recovery_decision(root, batch, intent_sha256, None, "intent_without_binding_cleared")
+        _clear_managed_intent(batch_dir, root)
+        _emit({"review": "recovered", "outcome": "intent_without_binding_cleared", "batch": batch})
+        return None
+
+    binding = _parse_json_file(binding_path, 65536)
+    req_strs = ("batch", "intent_sha256", "operation_id", "job_id", "attempt_id",
+                "lease_binding_id", "store_root", "dispatch_root")
+    valid_binding = (
+        isinstance(binding, dict)
+        and binding.get("schema") == 1
+        and binding.get("batch") == batch
+        and all(type(binding.get(k)) is str and bool(binding.get(k)) for k in req_strs)
+        and _is_sha256_hex(binding.get("intent_sha256"))
+        and (intent_sha256 is None or binding["intent_sha256"] == intent_sha256)
+    )
+    if valid_binding:
+        try:
+            valid_binding = os.path.samestat(
+                os.lstat(binding["dispatch_root"]),
+                os.lstat(receipt_authority.dispatch_root),
+            )
+        except OSError:
+            valid_binding = False
+    if not valid_binding:
+        _record_recovery_decision(
+            root, batch, intent_sha256, binding if isinstance(binding, dict) else None, "binding_invalid")
+        return _RecoveryHold("hold:managed-reconciliation", "managed recovery binding invalid", batch)
+
+    assert binding is not None
+    operation_id = binding["operation_id"]
+    job_id = binding["job_id"]
+    attempt_id = binding["attempt_id"]
+    lease_binding_id = binding["lease_binding_id"]
+    request_digest = binding["intent_sha256"]
+    lease_store = receipt_authority.lease_store
+
+    try:
+        lease_row = lease_store.get_lease(attempt_id)
+    except (LeaseAuthorityUnavailable, OSError):
+        _record_recovery_decision(root, batch, intent_sha256, binding, "authority_unreachable")
+        return _RecoveryHold("hold:managed-recovery-pending",
+                          "lease authority unreachable during recovery", batch)
+
+    store_path = Path(binding["store_root"])
+    job_store = jobs.Store(store_path) if store_path.is_dir() else None
+    try:
+        dispatcher = bwa.Dispatcher.for_recovery(
+            receipt_authority.dispatch_root,
+            broker_root=binding.get("broker_root") or None,
+        )
+    except (bwa.Hold, OSError):
+        _record_recovery_decision(root, batch, intent_sha256, binding, "dispatcher_unavailable")
+        return _RecoveryHold("hold:managed-reconciliation",
+                          "recovery dispatcher unavailable", batch)
+
+    op_dir = receipt_authority.ops_root / operation_id
+    evidence_path = op_dir / _TERMINAL_EVIDENCE
+    if os.path.lexists(evidence_path):
+        payload = _parse_json_file(evidence_path, 1 << 20)
+        if not isinstance(payload, dict):
+            _record_recovery_decision(root, batch, intent_sha256, binding, "terminal_evidence_invalid")
+            return _RecoveryHold("hold:managed-reconciliation",
+                              "terminal evidence unreadable during recovery", batch)
+        terminal_digest = hashlib.sha256(
+            json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                       allow_nan=False).encode("utf-8")
+        ).hexdigest()
+        try:
+            dispatcher.recover(operation_id, wait_timeout=1, store=job_store)
+        except bwa.Hold as held:
+            _record_recovery_decision(root, batch, intent_sha256, binding, "settlement_pending",
+                                      detail=held.code)
+            return _RecoveryHold("hold:managed-recovery-pending",
+                              "managed recovery settlement pending", batch)
+        rows = _journal_rows(op_dir / "journal.jsonl") or []
+        started = next((r for r in reversed(rows)
+                        if isinstance(r, dict) and r.get("event") == "child_started"), None)
+        ev_dir = started.get("broker_evidence") if isinstance(started, dict) else None
+        sealed_stdout = (
+            _read_capped(Path(ev_dir) / "stdout", _MANAGED_OUTPUT_CAP * 4)
+            if type(ev_dir) is str and ev_dir else None
+        )
+        if (payload.get("operation_id") != operation_id
+                or payload.get("job_id") != job_id
+                or payload.get("attempt_id") != attempt_id
+                or payload.get("binding_id") != lease_binding_id
+                or payload.get("request_sha256") != request_digest
+                or sealed_stdout is None):
+            _record_recovery_decision(root, batch, intent_sha256, binding, "terminal_evidence_mismatch")
+            return _RecoveryHold("hold:managed-reconciliation",
+                              "terminal evidence mismatch during recovery", batch)
+        term = ManagedTerminalReceipt(
+            terminal_digest=terminal_digest,
+            journal_digest=payload.get("journal_digest", ""),
+            invocation_sha256=payload.get("invocation_sha256", ""),
+            child_exit_sha256=payload.get("child_exit_sha256", ""),
+            start_receipt_sha256=payload.get("start_receipt_sha256", ""),
+            job_id=job_id,
+            attempt_id=attempt_id,
+            operation_id=operation_id,
+            lease_state="pending",
+            lease_terminal_ref=terminal_digest,
+        )
+        verified = receipt_authority.verify_for_recovery(
+            term,
+            request_digest=request_digest,
+            stdout=sealed_stdout,
+            returncode=payload.get("exit_code"),
+            session=payload.get("session"),
+            account_id=payload.get("account_id"),
+            host_id=payload.get("host_id"),
+            attestation_sha256=payload.get("attestation_sha256"),
+            allow_released=True,
+        )
+        if not verified:
+            _record_recovery_decision(root, batch, intent_sha256, binding, "terminal_unverified")
+            return _RecoveryHold("hold:managed-terminal-unverified",
+                              "terminal evidence failed recovery verification", batch)
+        lease_state = getattr(getattr(lease_row, "state", None), "value", None)
+        if lease_state == "released":
+            return _finish_terminal(batch_dir, root, batch, intent_sha256, binding,
+                                    operation_id, "terminal_already_released")
+        try:
+            dispatcher.confirm_durable(operation_id)
+            extra = (
+                {"terminal_evidence": {
+                    "attempt_id": attempt_id, "job_id": job_id,
+                    "binding_id": lease_binding_id,
+                    "terminal_digest": terminal_digest}}
+                if getattr(lease_store, "accepts_terminal_evidence", False) else {}
+            )
+            rel = lease_store.release(attempt_id, terminal_ref=terminal_digest, **extra)
+            durable = lease_store.get_lease(attempt_id)
+        except (LeaseAuthorityUnavailable, OSError, bwa.Hold):
+            _record_recovery_decision(root, batch, intent_sha256, binding, "authority_unreachable")
+            return _RecoveryHold("hold:managed-recovery-pending",
+                              "lease authority unreachable during release", batch)
+        d_state = getattr(getattr(durable, "state", None), "value", None)
+        if not getattr(rel, "ok", False) or d_state != "released" or durable.terminal_ref != terminal_digest:
+            _record_recovery_decision(root, batch, intent_sha256, binding, "release_failed")
+            return _RecoveryHold("hold:managed-lease-unreleased",
+                              "recovery lease release failed", batch)
+        return _finish_terminal(batch_dir, root, batch, intent_sha256, binding,
+                                operation_id, "terminal_released")
+
+    try:
+        outcome = dispatcher.recover(operation_id, wait_timeout=1, store=job_store)
+    except bwa.Hold as held:
+        if held.code == "unknown_operation":
+            lease_state = getattr(getattr(lease_row, "state", None), "value", None)
+            if lease_state == "starting":
+                _record_recovery_decision(root, batch, intent_sha256, binding, "reconciliation_required",
+                                          detail="starting_without_journal")
+                return _RecoveryHold("hold:managed-reconciliation",
+                                  "started lease without journal requires reconciliation", batch)
+            if lease_state == "reserved":
+                try:
+                    lease_store.release(attempt_id)
+                except (LeaseAuthorityUnavailable, OSError):
+                    _record_recovery_decision(root, batch, intent_sha256, binding, "authority_unreachable")
+                    return _RecoveryHold("hold:managed-recovery-pending",
+                                      "lease authority unreachable during recovery", batch)
+            _record_recovery_decision(root, batch, intent_sha256, binding, "no_effect_cleared")
+            _clear_managed_intent(batch_dir, root)
+            _emit({"review": "recovered", "outcome": "no_effect_cleared",
+                   "batch": batch, "operation_id": operation_id})
+            return None
+        _record_recovery_decision(root, batch, intent_sha256, binding, "settlement_pending",
+                                  detail=held.code)
+        return _RecoveryHold("hold:managed-recovery-pending",
+                          "managed recovery settlement pending", batch)
+
+    if outcome.result_status != "ok" or outcome.exit != 0:
+        # A crashed or non-successful attempt: settled in the journal, failure recorded
+        # ONCE for the retry policy, and PRESERVED (marker + intent + binding) until an
+        # operator reconciles it with its lease. Never cleared as "recovered".
+        try:
+            _persist_kept(root, "unresolved", batch, intent_sha256)
+        except OSError:
+            _record_recovery_decision(root, batch, intent_sha256, binding, "unresolved_unpersisted")
+            return _RecoveryHold("hold:managed-reconciliation",
+                                 "managed attempt unresolved; decision not persisted", batch)
+        record_failure("managed-crash-unresolved", batch)
+        _record_recovery_decision(root, batch, intent_sha256, binding,
+                                  f"settled_{outcome.result_status}_kept")
+        _emit({"review": "recovered", "outcome": f"settled_{outcome.result_status}",
+               "batch": batch, "operation_id": operation_id})
+        return _RecoveryHold("hold:managed-reconciliation",
+                             "an unresolved managed attempt requires reconciliation", batch)
+
+    _record_recovery_decision(root, batch, intent_sha256, binding, "reconciliation_required",
+                              detail="missing_terminal_evidence")
+    return _RecoveryHold("hold:managed-reconciliation",
+                      "missing terminal evidence requires reconciliation", batch)
+
+
+def _recover_pending_managed_intents(receipt_authority: ManagedReceiptAuthority):
+    """Settle every stale managed intent from its binding, before any new work.
+    Returns ``(rc, deferred)``: ``rc`` is an exit code when the tick must end on a
+    pending recovery, else None; ``deferred`` maps a batch to the reconciliation hold
+    its own next dispatch must report. Recovery never stands in for the review the
+    tick was asked to do: a settled intent is cleared and the tick goes on."""
+    deferred = {}
+    root = _evidence_root_of(receipt_authority)
+    if root is not None:
+        try:
+            _sweep_orphan_records(root)       # finish any cleanup a crash interrupted
+        except OSError:
+            pass
+    if not REVIEWS.is_dir():
+        return None, deferred
+    for entry in sorted(REVIEWS.iterdir(), key=lambda p: p.name):
+        if (entry.is_dir() and entry.name.startswith("batch-")
+                and os.path.lexists(entry / _MANAGED_INTENT)):
+            held = _recover_one_managed_intent(entry, receipt_authority)
+            if held is None:
+                continue
+            if held.pending:
+                return _hold_exit(*held), deferred
+            deferred[held[2]] = held
+    return None, deferred
+
+
+def _persist_refusal(runner, receipt_authority, batch, intent_sha256) -> bool:
+    """Make a refusal durable BEFORE it is reported: True when it is recorded (or the
+    runner makes no binding, so recovery would hold its intent anyway), False when
+    it could not be made durable."""
+    if type(runner) is ManagedHoldRunner or getattr(runner, "writes_managed_binding", False) is not True:
+        return True
+    root = _evidence_root_of(receipt_authority)
+    if root is None:
+        return False
+    try:
+        _persist_kept(root, "refused", batch, intent_sha256)
+    except OSError:
+        return False
+    return True
+
+
+def _refusal_unpersisted(batch):
+    """The named hold when a refusal could not be recorded durably: the intent is
+    kept, never cleared."""
+    return _hold_exit("hold:managed-refusal-unpersisted",
+                      "a refused managed result could not be recorded", batch)
+
+
 def _run_managed_review(runner, request, selection, receipt_authority=None):
-    """Only a qualified local supervisor can return a native attestation."""
+    """Only a qualified local supervisor can return a native attestation.
+
+    A result the runner RETURNED but this controller refuses is recorded durably as
+    refused in the evidence root BEFORE the refusal is reported, so a later recovery
+    can never clear the intent and turn that refusal into a fresh dispatch; if the
+    record cannot be made durable the tick holds by name and the intent stays."""
+    return _run_managed_review_core(runner, request, selection, receipt_authority)
+
+
+def _run_managed_review_core(runner, request, selection, receipt_authority):
+    returned = []
+
+    def refuse(status, detail, batch):
+        # persist the decision first; only then report it
+        if returned and not _persist_refusal(runner, receipt_authority, batch, request.digest):
+            return None, None, _refusal_unpersisted(batch)
+        return None, None, _hold_exit(status, detail, batch)
+
     if type(runner) is not ManagedHoldRunner:
         # A refusal-only runner cannot have an effect, so it records no start intent
-        # (a stale intent would hold every later tick as "reconciliation").
+        # (a stale intent would hold every later tick as "reconciliation"). The intent
+        # says whether this runner promises a durable binding BEFORE its effect: only
+        # then does "intent without binding" prove that nothing ran.
         try:
-            payload = json.dumps({"schema": 1, "request_sha256": request.digest}).encode() + b"\n"
+            payload = json.dumps({
+                "schema": 1, "request_sha256": request.digest,
+                "binding": getattr(runner, "writes_managed_binding", False) is True,
+            }).encode() + b"\n"
             with (request.batch_dir / _MANAGED_INTENT).open("xb") as out:
                 out.write(payload)
                 out.flush()
@@ -1387,37 +1998,56 @@ def _run_managed_review(runner, request, selection, receipt_authority=None):
             reason = detail_map.get("reason") if isinstance(detail_map, dict) else None
             if type(reason) is not str or reason not in _FIXED_HOLD_REASONS:
                 reason = "refused_before_dispatch"
+            root = _evidence_root_of(receipt_authority)
+            if (type(runner) is not ManagedHoldRunner and root is not None
+                    and getattr(runner, "writes_managed_binding", False) is True):
+                # A typed pre-effect refusal comes from the preparation or the runner's
+                # first checks: nothing was launched, and a reservation the preparation
+                # made has been released (else it raised a non-typed hold, which keeps
+                # the intent and binding for recovery). The intent and any early binding
+                # are cleared.
+                try:
+                    _record_recovery_decision(
+                        root, request.batch, request.digest, None,
+                        "prepare_hold_cleared", detail=reason)
+                except OSError:
+                    pass
+                try:
+                    _clear_managed_intent(request.batch_dir, root)
+                except OSError:
+                    pass
             return None, None, _hold_exit(f"hold:{code}", _Fixed("reason=" + reason),
                                          request.batch)
         return None, None, _hold_exit("hold:managed-effect-unknown",
                                      "managed runner did not return a receipt", request.batch)
+    returned.append(True)
     if type(result) is not ManagedReviewResult or result.request_sha256 != request.digest:
-        return None, None, _hold_exit("hold:managed-receipt-unverified",
+        return refuse("hold:managed-receipt-unverified",
                                      "receipt does not cover this request", request.batch)
     if result.returncode is None:
-        return None, None, _hold_exit("hold:managed-reconciliation",
+        return refuse("hold:managed-reconciliation",
                                      "managed reviewer exit unavailable", request.batch)
     if type(result.returncode) is not int or result.returncode != 0:
-        return None, None, _hold_exit("review-failed:managed-exit",
+        return refuse("review-failed:managed-exit",
                                      "no successful managed reviewer exit", request.batch)
     if type(result.stdout) is not bytes or len(result.stdout) > _MANAGED_OUTPUT_CAP:
-        return None, None, _hold_exit("hold:managed-output-unverified",
+        return refuse("hold:managed-output-unverified",
                                      "managed output outside protocol bounds", request.batch)
     receipt = result.native
     if type(receipt) is not ManagedNativeReceipt or type(receipt.attestation) is not br.Attestation:
-        return None, None, _hold_exit("hold:managed-attestation-unverified",
+        return refuse("hold:managed-attestation-unverified",
                                      "invocation-bound native attestation required", request.batch)
     if (
         not native_session_valid(receipt.session)
         or (receipt.account_id, receipt.host_id) != (selection["account_id"], selection["host_id"])
     ):
-        return None, None, _hold_exit("hold:managed-native-binding-mismatch",
+        return refuse("hold:managed-native-binding-mismatch",
                                      "native session, account or host differs", request.batch)
     att = receipt.attestation
     try:
         br.verify_native_binding(att, selection)
     except br.BrainHold as held:
-        return None, None, _hold_exit(f"hold:{held.code}",
+        return refuse(f"hold:{held.code}",
                                      "native attestation mismatch", request.batch)
     term = result.terminal_receipt
     if (
@@ -1428,10 +2058,10 @@ def _run_managed_review(runner, request, selection, receipt_authority=None):
         ))
         or not all(type(v) is str and bool(v) for v in (term.job_id, term.attempt_id, term.operation_id))
     ):
-        return None, None, _hold_exit("hold:managed-terminal-unverified",
+        return refuse("hold:managed-terminal-unverified",
                                      "journal-joined terminal receipt required", request.batch)
     if term.lease_state != "released" or term.lease_terminal_ref != term.terminal_digest:
-        return None, None, _hold_exit("hold:managed-lease-unreleased",
+        return refuse("hold:managed-lease-unreleased",
                                      "confirmed durable lease release required", request.batch)
     # Fields alone are never enough, and the runner's own verifier is not authority:
     # the receipt is re-derived from the journal and lease authorities the controller
@@ -1445,7 +2075,7 @@ def _run_managed_review(runner, request, selection, receipt_authority=None):
     except Exception:
         pinned = False
     if not pinned:
-        return None, None, _hold_exit("hold:managed-terminal-unverified",
+        return refuse("hold:managed-terminal-unverified",
                                      "terminal receipt not bound to the pinned journal and lease", request.batch)
     # The verified session is carried into the batch's route record, binding the
     # batch to the native session the runner matched to this launched invocation.
@@ -1474,6 +2104,17 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None):
 
 
 def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None):
+    deferred = {}
+    if managed_review is not _DIRECT_REVIEW and type(managed_review) is not ManagedHoldRunner:
+        if not callable(managed_review):
+            return _hold_exit("hold:managed-runner-unqualified", "invalid managed runner")
+        if (not isinstance(receipt_authority, ManagedReceiptAuthority)
+                or receipt_authority is managed_review):
+            return _hold_exit("hold:managed-receipt-authority-unpinned",
+                              "journal and lease authorities must be pinned independently of the runner")
+        rec_rc, deferred = _recover_pending_managed_intents(receipt_authority)
+        if rec_rc is not None:
+            return rec_rc
     # ONE raw read binds parse and basis: rows, faults and outbox_bytes_digest
     # all derive from the same bytes, so a proposal appended between the parse
     # and the digest can never be silently stamped over (no parse/digest split).
@@ -1513,6 +2154,8 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
 
     batch_dir = REVIEWS / f"batch-{batch}"
     if os.path.lexists(batch_dir / _MANAGED_INTENT):
+        if batch in deferred:
+            return _hold_exit(*deferred[batch])      # recovery's own, more specific hold
         return _hold_exit("hold:managed-reconciliation",
                           "existing managed intent requires reconciliation", batch)
     if managed_review is not _DIRECT_REVIEW and not callable(managed_review):
@@ -1695,6 +2338,10 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
         verdicts, counts = parse_verdict(stdout, set(ids), batch)
     except ValueError as e:
         if managed:
+            # a refused result: durable BEFORE it is reported (recovery must never clear
+            # the intent and review this batch again as if nothing had been refused)
+            if not _persist_refusal(managed_review, receipt_authority, batch, request.digest):
+                return _refusal_unpersisted(batch)
             record_failure("verdict-schema: managed verdict schema rejected", batch)
             try:
                 _write_private_evidence(batch_dir, "verdict-rejected.txt", stdout)
@@ -1733,6 +2380,8 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
         # durable BEFORE advisory-ok is reported (fsync file, rename, fsync dir).
         # Managed runs keep the reviewer payload ONLY in the private evidence
         # directory; the batch directory carries no verdict text.
+        acceptance = (_acceptance_record(managed_review, receipt_authority, batch, request.digest)
+                      if managed else None)
         verdict_json = json.dumps(
             {"protocol": REVIEW_PROTOCOL, "batch": batch,
              "snapshot_sha256": digest,
@@ -1756,6 +2405,7 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
             "snapshot_sha256": digest, "outbox_sha256": outbox_bytes_digest,
             "proposal_ids": ids, "counts": counts, "route": route_record,
             "status": "advisory-ok",
+            **({"acceptance": acceptance} if acceptance is not None else {}),
             "advisory_note": "brain-pair triage only — NOT independent "
                              "worker-completion acceptance, NOT a "
                              "completion receipt, no repairs executed",
@@ -1769,6 +2419,17 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
         return _hold_exit("hold:storage-failure",
                           "verdict/marker write failed" if managed else f"verdict/marker write failed: {e}", batch)
     record_success()
+    if managed:
+        try:
+            _clear_managed_intent(batch_dir, _evidence_root_of(receipt_authority))
+        except OSError:
+            # Every sync of the cleanup is mandatory. If one fails the accepted state is
+            # not provably durable and clean, so the marker is retracted like any other
+            # uncommitted write: advisory-ok is never reported over it, and recovery (which
+            # accepts only a durable matching marker) keeps the intent.
+            _retract_marker(batch)
+            record_failure("storage-write: managed cleanup failure", batch)
+            return _hold_exit("hold:storage-failure", "managed cleanup not durable", batch)
 
     if managed:
         # no reviewer text or path leaves private evidence storage
