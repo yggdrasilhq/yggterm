@@ -8,6 +8,7 @@ invented identities only.
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -87,6 +88,21 @@ class _GateMatrixBase(_AssemblyBase):
             return [(row[0], row[1]) for row in con.execute("SELECT attempt_id, state FROM leases")]
         finally:
             con.close()
+
+    def _assert_terminal_release(self, op: Path) -> None:
+        terminal = json.loads((op / cr._TERMINAL_EVIDENCE).read_text())
+        digest = hashlib.sha256(json.dumps(terminal, sort_keys=True, separators=(",", ":"),
+                                           allow_nan=False).encode()).hexdigest()
+        lease = LeaseStore(self.store_path).get_lease(terminal["attempt_id"])
+        self.assertEqual((lease.state, lease.terminal_ref), (LeaseState.RELEASED, digest))
+        outcomes = [row["outcome"]["result_status"] for row in
+                    bwa.Journal(op / "journal.jsonl").read() if row.get("event") == "outcome"]
+        self.assertEqual(outcomes, ["ok"])
+
+    def _assert_one_terminal_release(self) -> None:
+        ops = self._ops_dirs()
+        self.assertEqual(len(ops), 1)
+        self._assert_terminal_release(ops[0])
 
     def _run_in_process_tick(self, hook_code: str = "") -> subprocess.CompletedProcess:
         # Run in a fresh Python child (no _CallsiteBase._patch_review_env) so real
@@ -219,7 +235,7 @@ sys.exit(cr.main(
         self.assertTrue(marker_path.exists())
         loaded = json.loads(marker_path.read_text(encoding="utf-8"))
         self.assertTrue(loaded.get("managed"))
-        self.assertEqual(len(self._ops_dirs()), 1)
+        self._assert_one_terminal_release()
 
 
 class T3RouteLedgerCrashTests(_GateMatrixBase):
@@ -280,7 +296,7 @@ sys.exit(cr.main(
         proc2 = self._run_real_tick(cfg)
         self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
         self.assertEqual(self._emitted(proc2)[-1]["review"], "advisory-ok")
-        self.assertEqual(len(self._ops_dirs()), 1)
+        self._assert_one_terminal_release()
 
 
 class T4AttemptsLedgerAndIntentFailureTests(_GateMatrixBase):
@@ -297,15 +313,36 @@ class T4AttemptsLedgerAndIntentFailureTests(_GateMatrixBase):
 
     def test_p15_leftover_attempts_ledger_after_durable_marker_replays_noop(self) -> None:
         cfg = self._setup_tick()
-        proc1 = self._run_real_tick(cfg)
-        self.assertEqual(proc1.returncode, 0, proc1.stdout + proc1.stderr)
-        self.assertEqual(len(self._ops_dirs()), 1)
         attempts = self.composer_state / "review-attempts.json"
-        attempts.write_text(json.dumps({"consecutive_failures": 1, "last_failure_reason": "prior"}), encoding="utf-8")
+        before = json.dumps({"consecutive_failures": 1, "last_failure_epoch": 1, "last_failure_reason": "prior"})
+        attempts.write_text(before, encoding="utf-8")
+        marker = self.composer_state / "dispatch.json"
+        proc1 = subprocess.Popen(self._tick_cmd(cfg), env=self._tick_env(),
+                                 start_new_session=True, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE)
+        deadline = time.monotonic() + 20
+        while proc1.poll() is None and not marker.exists() and time.monotonic() < deadline:
+            time.sleep(0)
+        if proc1.poll() is None:
+            os.killpg(proc1.pid, signal.SIGKILL)
+        out, err = proc1.communicate(timeout=10)
+        self.assertEqual(proc1.returncode, -signal.SIGKILL, (out, err))
+        self.assertTrue(marker.exists(), "marker was not published")
+        self.assertEqual(attempts.read_text(), before, "missed the pre-record_success window")
+        self.assertTrue((self._batch_dir() / cr._MANAGED_INTENT).exists())
+        ops = self._ops_dirs()
+        self.assertEqual(len(ops), 1)
+        terminal = json.loads((ops[0] / cr._TERMINAL_EVIDENCE).read_text())
+        digest = hashlib.sha256(json.dumps(terminal, sort_keys=True, separators=(",", ":"),
+                                           allow_nan=False).encode()).hexdigest()
+        lease = LeaseStore(self.store_path).get_lease(terminal["attempt_id"])
+        self.assertEqual((lease.state, lease.terminal_ref), (LeaseState.RELEASED, digest))
         proc2 = self._run_real_tick(cfg)
         self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
         self.assertEqual(self._emitted(proc2)[-1]["review"], "noop")
         self.assertEqual(len(self._ops_dirs()), 1)
+        self.assertEqual(attempts.read_text(), before)
+        self.assertFalse((self._batch_dir() / cr._MANAGED_INTENT).exists())
 
     def test_s2_managed_intent_write_failure_holds_explicitly_with_no_launch(self) -> None:
         self._setup_tick()
@@ -576,8 +613,18 @@ class T8RealSigkillTransitionsTests(_GateMatrixBase):
         self.assertIn(outcome, [row["outcome"] for row in decisions])
         self.assertEqual(emitted[-1]["review"], "advisory-ok")
         self.assertEqual(len(self._launches()), 1)
+        terminal_path = self._ops_dirs()[0] / cr._TERMINAL_EVIDENCE
+        terminal = json.loads(terminal_path.read_text())
+        digest = hashlib.sha256(json.dumps(terminal, sort_keys=True, separators=(",", ":"),
+                                           allow_nan=False).encode()).hexdigest()
+        lease = LeaseStore(self.store_path).get_lease(terminal["attempt_id"])
+        self.assertEqual((lease.state, lease.terminal_ref), (LeaseState.RELEASED, digest))
+        for attempt_id, state in self._leases():
+            if attempt_id != terminal["attempt_id"]:
+                previous = LeaseStore(self.store_path).get_lease(attempt_id)
+                self.assertEqual((state, previous.terminal_ref), (LeaseState.RELEASED.value, None))
 
-    def _assert_effect_recovery(self, cfg: Path, predicate, *, started: bool,
+    def _assert_effect_recovery(self, cfg: Path, predicate, *, started: bool, cut: str,
                                 claude_delay: float = 0.0) -> None:
         self._kill_at(cfg, predicate, claude_delay=claude_delay)
         before = self._launches()
@@ -587,6 +634,22 @@ class T8RealSigkillTransitionsTests(_GateMatrixBase):
             # The externally observed opened boundary can race with child_started.
             self.assertLessEqual(len(before), 1)
         marker_exists = (self.composer_state / "dispatch.json").exists()
+        binding_path = cr._batch_file(self.dispatch_root, "binding", self._batch_id())
+        old_binding = json.loads(binding_path.read_text()) if binding_path.exists() else None
+        terminals = {op: (op / cr._TERMINAL_EVIDENCE).read_bytes()
+                     for op in self._ops_dirs() if (op / cr._TERMINAL_EVIDENCE).exists()}
+        if cut == "p8":
+            self.assertFalse(self._journal_has("child_exited"), "missed the child-start cut")
+        elif cut == "p9":
+            self.assertFalse(self._journal_has("outcome"), "missed the child-exit cut")
+        elif cut == "p11":
+            self.assertFalse(terminals, "missed the outcome cut")
+        elif cut == "p12":
+            self.assertTrue(terminals, "terminal record absent at cut")
+            self.assertFalse(marker_exists, "missed the terminal-publication cut")
+        elif cut == "p14":
+            self.assertTrue(terminals, "terminal record absent at marker cut")
+            self.assertTrue(marker_exists, "marker absent at cut")
         proc = self._run_real_tick(cfg)
         emitted = self._emitted(proc)
         if not started and not before and proc.returncode == 0 and not marker_exists:
@@ -594,19 +657,60 @@ class T8RealSigkillTransitionsTests(_GateMatrixBase):
                              ["no_effect_cleared"], proc.stdout + proc.stderr)
             self.assertEqual(emitted[-1].get("review"), "advisory-ok")
             self.assertEqual(len(self._launches()), 1)
+            terminal_ops = [op for op in self._ops_dirs() if (op / cr._TERMINAL_EVIDENCE).exists()]
+            self.assertEqual(len(terminal_ops), 1)
+            self._assert_terminal_release(terminal_ops[0])
+            if old_binding:
+                old_lease = LeaseStore(self.store_path).get_lease(old_binding["attempt_id"])
+                if old_lease is not None:
+                    self.assertEqual((old_lease.state, old_lease.terminal_ref), (LeaseState.RELEASED, None))
             return
-        if proc.returncode == 2:
-            self.assertIn(emitted[-1].get("status"),
-                          ("hold:managed-reconciliation", "hold:managed-recovery-pending"),
-                          proc.stdout + proc.stderr)
-        else:
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            self.assertTrue(marker_exists, "settlement requires a pre-existing dispatch marker")
-            self.assertEqual(emitted[-1].get("review"), "noop")
-        # Comparing complete durable launch records also preserves operation identity.
         self.assertEqual(self._launches(), before)
-        if started:
-            self.assertEqual(len(self._launches()), 1)
+        ops = self._ops_dirs()
+        self.assertEqual(len(ops), 1)
+        rows = bwa.Journal(ops[0] / "journal.jsonl").read()
+        outcomes = [row["outcome"] for row in rows if row.get("event") == "outcome"]
+        self.assertEqual(len(outcomes), 1, rows)
+        binding = json.loads(cr._batch_file(self.dispatch_root, "binding", self._batch_id()).read_text()) if not marker_exists else None
+        terminal_path = ops[0] / cr._TERMINAL_EVIDENCE
+        ledger = self.dispatch_root / cr._RECOVERY_DIR / cr._RECOVERY_LEDGER_NAME
+        decisions = [json.loads(line) for line in ledger.read_text().splitlines()]
+        decision = decisions[-1]
+        if terminals:
+            self.assertEqual(terminal_path.read_bytes(), terminals[ops[0]])
+            terminal = json.loads(terminal_path.read_text())
+            digest = hashlib.sha256(json.dumps(terminal, sort_keys=True, separators=(",", ":"),
+                                               allow_nan=False).encode()).hexdigest()
+            lease = LeaseStore(self.store_path).get_lease(terminal["attempt_id"])
+            self.assertEqual((lease.state, lease.terminal_ref), (LeaseState.RELEASED, digest))
+            self.assertEqual(outcomes[0]["result_status"], "ok")
+            if marker_exists:
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                self.assertEqual(emitted[-1].get("review"), "noop")
+                self.assertIn(decision["outcome"], ("terminal_already_released", "accepted_marker_cleared"))
+            else:
+                self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+                self.assertEqual(emitted[-1].get("status"), "hold:managed-reconciliation")
+                self.assertIn(decision["outcome"], ("terminal_released_unaccepted_kept", "terminal_already_released_unaccepted_kept"))
+        else:
+            self.assertFalse(terminal_path.exists())
+            self.assertIsNotNone(binding)
+            lease = LeaseStore(self.store_path).get_lease(binding["attempt_id"])
+            self.assertEqual((lease.state, lease.terminal_ref), (LeaseState.STARTING, None))
+            self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+            self.assertEqual(emitted[-1].get("status"), "hold:managed-reconciliation")
+            status = outcomes[0]["result_status"]
+            if cut == "p8":
+                self.assertEqual(status, "unresolved")
+            if cut == "p11":
+                self.assertEqual(status, "ok")
+            if status == "ok":
+                self.assertEqual((decision["outcome"], decision.get("detail")),
+                                 ("reconciliation_required", "missing_terminal_evidence"))
+            else:
+                self.assertIn(status, ("unresolved", "not_accepted"))
+                self.assertEqual(decision["outcome"], f"settled_{status}_kept")
+                self.assertTrue(cr._batch_file(self.dispatch_root, "unresolved", self._batch_id()).exists())
 
     def test_p4_sigkill_at_managed_intent(self) -> None:
         cfg = self._setup_tick()
@@ -625,33 +729,33 @@ class T8RealSigkillTransitionsTests(_GateMatrixBase):
     def test_p7_sigkill_at_journal_opened(self) -> None:
         cfg = self._setup_tick(claude_delay=0.3)
         self._assert_effect_recovery(
-            cfg, lambda: self._journal_has("opened"), started=False, claude_delay=0.3)
+            cfg, lambda: self._journal_has("opened"), started=False, cut="p7", claude_delay=0.3)
 
     def test_p8_sigkill_at_journal_child_started(self) -> None:
         cfg = self._setup_tick(claude_delay=0.4)
         self._assert_effect_recovery(
-            cfg, lambda: self._journal_has("child_started"), started=True, claude_delay=0.4)
+            cfg, lambda: self._journal_has("child_started"), started=True, cut="p8", claude_delay=0.4)
 
     def test_p9_sigkill_at_journal_child_exited(self) -> None:
         cfg = self._setup_tick(claude_delay=0.2)
         self._assert_effect_recovery(
-            cfg, lambda: self._journal_has("child_exited"), started=True, claude_delay=0.2)
+            cfg, lambda: self._journal_has("child_exited"), started=True, cut="p9", claude_delay=0.2)
 
     def test_p11_sigkill_at_journal_outcome(self) -> None:
         cfg = self._setup_tick(claude_delay=0.2)
         self._assert_effect_recovery(
-            cfg, lambda: self._journal_has("outcome"), started=True, claude_delay=0.2)
+            cfg, lambda: self._journal_has("outcome"), started=True, cut="p11", claude_delay=0.2)
 
     def test_p12_sigkill_at_terminal_evidence(self) -> None:
         cfg = self._setup_tick(claude_delay=0.2)
         self._assert_effect_recovery(
             cfg,
             lambda: any((op / cr._TERMINAL_EVIDENCE).exists() for op in self._ops_dirs()),
-            started=True, claude_delay=0.2,
+            started=True, cut="p12", claude_delay=0.2,
         )
 
     def test_p14_sigkill_at_dispatch_marker(self) -> None:
         cfg = self._setup_tick(claude_delay=0.2)
         marker = self.composer_state / "dispatch.json"
         self._assert_effect_recovery(
-            cfg, lambda: os.path.lexists(marker), started=True, claude_delay=0.2)
+            cfg, lambda: os.path.lexists(marker), started=True, cut="p14", claude_delay=0.2)

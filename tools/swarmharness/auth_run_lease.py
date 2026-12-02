@@ -175,6 +175,9 @@ class ReleaseReceipt:
     released: bool
     lease: LeaseRecord | None = None
     hold: Hold | None = None
+    # True only when a remote authority ACKNOWLEDGED that its cancellation tombstone
+    # for this attempt is committed (a later reserve of it is refused).
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)
@@ -204,6 +207,11 @@ def _req_int(val: object, name: str, *, min_val: int = 0, max_val: int = _SQLITE
 
 class LeaseStore:
     """SQLite-backed single-authority lease arbiter."""
+
+    # Reservations are committed synchronously inside the reserving process: once
+    # that process is gone, a lease row that is absent can never appear later for its
+    # attempt (no request can still be in flight), so an absent row is final.
+    reservations_in_process = True
 
     def __init__(
         self, path: str | Path, *, clock: Callable[[], float] = time.time,

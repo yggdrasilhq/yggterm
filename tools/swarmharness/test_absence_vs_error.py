@@ -1,0 +1,461 @@
+"""Absence versus error, across the whole closed module set of the managed path.
+
+THE RULE: only ENOENT/ENOTDIR on the EXACT path means "absent". Any other lookup
+error (EIO, EACCES, ELOOP, ...) is never absence: it preserves every record and
+holds. Two enforcements:
+
+1. STRUCTURAL (an AST scan of every module in the stager's closed set):
+   - no error-swallowing predicate is called at all (``Path.exists``/``is_dir``/
+     ``is_file``/``is_symlink`` and ``os.path.exists``/``isdir``/``isfile``/
+     ``lexists``/``islink`` all turn every OSError into False);
+   - every broad handler (``OSError``/``Exception``/bare/``PermissionError``) around
+     a lookup primitive that does NOT raise is on an explicit allowlist, keyed by
+     (module, function) with an exact count and a category saying why the swallowed
+     error cannot become absence. A new handler, a changed count or a stale entry
+     fails the test: the allowlist is a reviewed inventory, not a wildcard.
+
+2. BEHAVIOURAL (EIO injected on exact paths): recovery, the orphan sweep, the
+   cleanup, the dispatch entry, the dispatcher's own journal and the configuration
+   loader each keep every record and hold.
+
+Every identity is invented.
+"""
+
+from __future__ import annotations
+
+import ast
+import collections
+import errno
+import json
+import os
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest import mock
+
+from . import broker_worker_adapter as bwa
+from . import composer_review as cr
+from . import swarmconfig as sc
+from . import test_composer_managed_dispatch as mcd
+from .auth_run_lease import LeaseState
+from .test_managed_attempt_states import BATCH, _World, lease
+
+HERE = Path(__file__).resolve().parent
+
+# Predicates that swallow every OSError into False (Python >= 3.12 delegates the
+# Path forms to os.path, which catches OSError and ValueError).
+SWALLOWING_PREDICATES = frozenset({
+    "exists", "lexists", "isdir", "isfile", "islink", "is_dir", "is_file",
+    "is_symlink", "is_mount", "is_fifo", "is_socket", "is_block_device",
+    "is_char_device",
+})
+
+# Calls that LOOK something up on the filesystem (a handler around one decides
+# what a failed lookup means).
+LOOKUP_PRIMITIVES = frozenset({
+    "stat", "lstat", "fstat", "open", "read", "read_text", "read_bytes", "listdir",
+    "scandir", "iterdir", "readlink", "realpath", "resolve", "access", "samestat",
+    "glob", "rglob", "_read_capped", "_read_exact", "_journal_load", "_lookup",
+    "_present", "_read_storage_text", "_parse_json_file",
+})
+
+BROAD = frozenset({"OSError", "IOError", "EnvironmentError", "Exception",
+                   "BaseException", "PermissionError", "<bare>"})
+
+# Why a swallowed lookup error here cannot be taken for absence:
+#   hold        - the handler returns a typed hold / hold exit, or sets a flag that does
+#   verifier    - a verifier's refusal (False/None never equals the expected value)
+#   contain     - fails closed: the error reads as PRESENT / held / deny-everything /
+#                 containment, the opposite of absence
+#   unknown     - an explicit third value ("unknown visibility", "no fresh evidence")
+#                 that blocks use and is distinct from "absent"
+#   report      - status/diagnostic text only; no decision or deletion follows
+#   best_effort - a fallback after the decision is made; it never removes a record
+#                 whose state it could not read
+CATEGORIES = frozenset({"hold", "verifier", "contain", "unknown", "report", "best_effort"})
+
+ALLOWLIST = {
+    ("auth_run_lease.py", "_verify_opened_identity"): (1, "contain"),
+    ("brain_observations.py", "_tail_has_request"): (1, "unknown"),
+    ("brain_observations.py", "claude_evidence"): (2, "unknown"),
+    ("broker_worker_adapter.py", "_boot_id"): (1, "unknown"),
+    ("broker_worker_adapter.py", "_drain_pipe"): (1, "verifier"),
+    ("broker_worker_adapter.py", "_group_running"): (2, "unknown"),
+    ("broker_worker_adapter.py", "_supervise"): (1, "verifier"),
+    ("composer_managed_assembly.py", "_snapshot_identity"): (2, "verifier"),
+    ("composer_managed_entry.py", "_executable_identity"): (1, "verifier"),
+    ("composer_managed_entry.py", "matches_path"): (1, "verifier"),
+    ("composer_managed_runner.py", "_authorize"): (1, "hold"),
+    ("composer_managed_runner.py", "_require_dispatch_bound"): (1, "hold"),
+    ("composer_managed_runner.py", "_terminal_evidence_digest"): (1, "verifier"),
+    ("composer_managed_runner.py", "run"): (1, "hold"),
+    ("composer_review.py", "_derive_attempt_state"): (1, "hold"),
+    ("composer_review.py", "_dispatch_run"): (5, "hold"),
+    ("composer_review.py", "_journal_rows"): (1, "verifier"),
+    ("composer_review.py", "_legacy_lock_held"): (1, "contain"),
+    ("composer_review.py", "_legacy_timer_marked"): (1, "contain"),
+    ("composer_review.py", "_main"): (2, "hold"),
+    ("composer_review.py", "_marker_durable_at"): (1, "verifier"),
+    ("composer_review.py", "_marker_published"): (1, "verifier"),
+    ("composer_review.py", "_read_capped"): (1, "verifier"),
+    ("composer_review.py", "_recover_pending_managed_intents"): (1, "hold"),
+    ("composer_review.py", "_retract_marker"): (2, "best_effort"),
+    ("composer_review.py", "_verify_attempt_evidence_detail"): (2, "verifier"),
+    ("composer_review.py", "attempts_ledger_usable"): (1, "hold"),
+    ("composer_review.py", "load_outbox"): (1, "report"),
+    ("composer_review.py", "managed_enrolled"): (1, "contain"),
+    ("composer_review.py", "needs_state"): (1, "report"),
+    ("composer_review.py", "observation_count"): (1, "report"),
+    ("composer_review.py", "post_board"): (1, "report"),
+    ("composer_review.py", "record_hold"): (1, "best_effort"),
+    ("composer_review.py", "resource_bound"): (1, "report"),
+    ("composer_review.py", "verify_job_exit_and_captures"): (1, "verifier"),
+    ("native_auth_observation.py", "resolve_executable_identity"): (1, "verifier"),
+    ("swarmconfig.py", "_committed_hashes"): (1, "contain"),
+    ("swarmconfig.py", "_accept_locked"): (2, "hold"),
+    ("swarmconfig.py", "acks"): (1, "report"),
+    ("swarmconfig.py", "deny_list"): (1, "contain"),
+    ("swarmconfig.py", "load"): (1, "contain"),
+}
+
+
+def closed_module_set():
+    """The stager's closed set, read from its source (no import side effects)."""
+    tree = ast.parse((HERE / "stage_managed_composer.py").read_text())
+    for node in tree.body:
+        target = (node.target if isinstance(node, ast.AnnAssign)
+                  else node.targets[0] if isinstance(node, ast.Assign) else None)
+        if getattr(target, "id", "") == "TRANSITIVE_DEPS":
+            return sorted(ast.literal_eval(node.value))
+    raise AssertionError("TRANSITIVE_DEPS not found in the stager")
+
+
+def _exception_names(node):
+    if node is None:
+        return {"<bare>"}
+    if isinstance(node, ast.Tuple):
+        return set().union(*(_exception_names(e) for e in node.elts))
+    if isinstance(node, ast.Name):
+        return {node.id}
+    if isinstance(node, ast.Attribute):
+        return {node.attr}
+    return {"?"}
+
+
+def _call_name(call):
+    f = call.func
+    return f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
+
+
+def scan(module):
+    """``(predicate_calls, swallowing_handlers)`` of one module: predicate calls as
+    ``(line, function, name)``; non-raising broad handlers around a lookup as a
+    Counter keyed by function."""
+    tree = ast.parse((HERE / module).read_text())
+    predicates, handlers = [], collections.Counter()
+
+    def visit(node, function):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            function = node.name
+        if isinstance(node, ast.Call) and _call_name(node) in SWALLOWING_PREDICATES:
+            predicates.append((node.lineno, function, _call_name(node)))
+        if isinstance(node, ast.Try):
+            looked = {_call_name(c) for stmt in node.body for c in ast.walk(stmt)
+                      if isinstance(c, ast.Call)} & LOOKUP_PRIMITIVES
+            for handler in node.handlers:
+                if not (_exception_names(handler.type) & BROAD) or not looked:
+                    continue
+                if any(isinstance(x, ast.Raise) for stmt in handler.body
+                       for x in ast.walk(stmt)):
+                    continue
+                handlers[function] += 1
+        for child in ast.iter_child_nodes(node):
+            visit(child, function)
+
+    visit(tree, "<module>")
+    return predicates, handlers
+
+
+class StructuralRule(unittest.TestCase):
+    def test_the_closed_set_is_the_stagers(self):
+        modules = closed_module_set()
+        self.assertIn("composer_review.py", modules)
+        self.assertIn("broker_worker_adapter.py", modules)
+        self.assertGreaterEqual(len(modules), 20)
+        for module in modules:
+            self.assertTrue((HERE / module).is_file(), module)
+
+    def test_no_error_swallowing_predicate_in_the_closed_set(self):
+        found = []
+        for module in closed_module_set():
+            found += [f"{module}:{line} {fn}() calls .{name}()"
+                      for line, fn, name in scan(module)[0]]
+        self.assertEqual(found, [], "an existence predicate swallows lookup errors; "
+                                   "use the module's strict lookup (None only for "
+                                   "ENOENT/ENOTDIR)")
+
+    def test_every_swallowing_handler_is_inventoried_with_a_category(self):
+        observed = {}
+        for module in closed_module_set():
+            for function, count in scan(module)[1].items():
+                observed[(module, function)] = count
+        unlisted = {k: v for k, v in observed.items() if k not in ALLOWLIST}
+        changed = {k: (v, ALLOWLIST[k][0]) for k, v in observed.items()
+                   if k in ALLOWLIST and ALLOWLIST[k][0] != v}
+        stale = sorted(k for k in ALLOWLIST if k not in observed)
+        self.assertEqual(unlisted, {}, "a new handler swallows a lookup error: re-raise "
+                                       "it, or classify it in ALLOWLIST with a reason")
+        self.assertEqual(changed, {}, "(observed, allowlisted) counts differ")
+        self.assertEqual(stale, [], "allowlist entries no longer present: remove them")
+        self.assertEqual({c for _n, c in ALLOWLIST.values()} - CATEGORIES, set())
+
+    def test_the_scanner_catches_both_failure_shapes(self):
+        # self-test on an invented module, so a broken scanner cannot pass vacuously
+        source = (
+            "import os\n"
+            "def f(p):\n"
+            "    return p.exists()\n"
+            "def g(p):\n"
+            "    try:\n"
+            "        os.lstat(p)\n"
+            "    except OSError:\n"
+            "        return None\n"
+            "def h(p):\n"
+            "    try:\n"
+            "        os.lstat(p)\n"
+            "    except OSError as e:\n"
+            "        if e.errno != 2:\n"
+            "            raise\n"
+            "        return None\n")
+        probe = HERE / "__absence_scan_probe__.py"
+        probe.write_text(source)
+        self.addCleanup(probe.unlink)
+        predicates, handlers = scan(probe.name)
+        self.assertEqual([(fn, name) for _l, fn, name in predicates], [("f", "exists")])
+        self.assertEqual(dict(handlers), {"g": 1})
+
+
+def _eio_on(*targets, func="lstat"):
+    """Patch ``os.<func>`` so it raises EIO for exactly ``targets`` (paths)."""
+    wanted = {os.fspath(t) for t in targets}
+    real = getattr(os, func)
+
+    def fake(path, *a, **k):
+        if not isinstance(path, int) and os.fspath(path) in wanted:
+            raise OSError(errno.EIO, "injected EIO")
+        return real(path, *a, **k)
+    return mock.patch.object(os, func, side_effect=fake)
+
+
+class RecoveryNeverTakesAnErrorForAbsence(_World):
+    def _bound_reserved(self):
+        self.bound(row=lease(LeaseState.RESERVED))
+
+    def _assert_untouched(self, result):
+        self.assertIsInstance(result, cr._RecoveryHold)
+        self.assertTrue(result.pending)
+        self.assertTrue(self.intent_present())
+        self.assertTrue(self.binding_present())
+        self.assertEqual([c for c in self.store.calls if c[0] == "release"], [])
+
+    def test_eio_on_the_binding_read_is_a_lookup_error(self):
+        self._bound_reserved()
+        binding = cr._batch_file(self.root, "binding", BATCH)
+        with _eio_on(binding, func="open"):
+            self.assertEqual(self.derive(), cr.ST_LOOKUP_ERROR)
+            result = self.recover()
+        self._assert_untouched(result)
+
+    def test_eio_on_the_intent_read_is_a_lookup_error(self):
+        self._bound_reserved()
+        with _eio_on(self.batch_dir / cr._MANAGED_INTENT, func="open"):
+            self.assertEqual(self.derive(), cr.ST_LOOKUP_ERROR)
+            result = self.recover()
+        self._assert_untouched(result)
+
+    def test_eio_on_either_kept_marker_is_a_lookup_error(self):
+        for kind in cr._KEPT_KINDS:
+            with self.subTest(kind=kind):
+                if not self.intent_present():
+                    self._bound_reserved()
+                with _eio_on(cr._batch_file(self.root, kind, BATCH)):
+                    result = self.recover()
+                self._assert_untouched(result)
+
+    def test_eio_on_the_journal_and_markers_is_a_lookup_error(self):
+        self.bound("opened", row=lease(LeaseState.RESERVED))
+        for path, func in ((self.journal, "open"),
+                           (self.op_dir / "journal.unresolved.json", "lstat"),
+                           (self.op_dir / cr._TERMINAL_EVIDENCE, "lstat")):
+            with self.subTest(path=path.name), _eio_on(path, func=func):
+                self.assertEqual(self.derive(), cr.ST_LOOKUP_ERROR)
+                self._assert_untouched(self.recover())
+
+    def test_eio_on_the_dispatch_root_identity_is_a_lookup_error(self):
+        self._bound_reserved()
+        with _eio_on(self.root):
+            self.assertEqual(self.derive(), cr.ST_LOOKUP_ERROR)
+
+    def test_the_orphan_sweep_removes_nothing_on_a_lookup_error(self):
+        # a binding whose intent cannot be LOOKED UP is not an orphan
+        self._bound_reserved()
+        intent = self.batch_dir / cr._MANAGED_INTENT
+        with _eio_on(intent):
+            rc, _deferred = cr._recover_pending_managed_intents(self.authority)
+        self.assertEqual(rc, 2)
+        self.assertTrue(self.binding_present())
+        self.assertTrue(self.intent_present())
+
+    def test_the_orphan_sweep_still_finishes_a_confirmed_orphan(self):
+        self._bound_reserved()
+        (self.batch_dir / cr._MANAGED_INTENT).unlink()       # confirmed absent
+        rc, _deferred = cr._recover_pending_managed_intents(self.authority)
+        self.assertIsNone(rc)
+        self.assertFalse(self.binding_present())
+
+    def test_an_unlistable_recovery_directory_holds(self):
+        self._bound_reserved()
+        with _eio_on(self.root / cr._RECOVERY_DIR, func="listdir"):
+            rc, _deferred = cr._recover_pending_managed_intents(self.authority)
+        self.assertEqual(rc, 2)
+        self.assertTrue(self.binding_present())
+
+    def test_the_cleanup_raises_before_touching_the_binding(self):
+        self._bound_reserved()
+        with _eio_on(self.batch_dir / cr._MANAGED_INTENT):
+            with self.assertRaises(OSError):
+                cr._clear_managed_intent(self.batch_dir, self.root)
+        self.assertTrue(self.intent_present())
+        self.assertTrue(self.binding_present())
+
+    def test_the_cleanup_stops_at_the_first_unreadable_record(self):
+        self._bound_reserved()
+        cr._persist_kept(self.root, "refused", BATCH, "a" * 64)
+        binding = cr._batch_file(self.root, "binding", BATCH)
+        with _eio_on(binding):
+            with self.assertRaises(OSError):
+                cr._clear_managed_intent(self.batch_dir, self.root)
+        self.assertTrue(binding.exists())
+        self.assertTrue(cr._batch_file(self.root, "refused", BATCH).exists())
+
+
+class DispatchEntryNeverTakesAnErrorForAbsence(unittest.TestCase):
+    """The dispatch entry's intent and marker lookups (a full managed dispatch world,
+    borrowed from the dispatch suite without inheriting its tests)."""
+
+    setUp = mcd.ManagedComposerTests.setUp
+    _main = mcd.ManagedComposerTests._main
+    last_hold = mcd.ManagedComposerTests.last_hold
+
+    def _intent_paths(self):
+        rows, _faults = cr.load_outbox_bytes(cr.OUTBOX.read_bytes())
+        return cr.REVIEWS / f"batch-{cr.build_batch(rows)[0]}" / cr._MANAGED_INTENT
+
+    def test_eio_on_the_intent_lookup_holds_without_dispatch(self):
+        runner = mock.Mock(side_effect=AssertionError("dispatched despite a lookup error"))
+        with _eio_on(self._intent_paths()):
+            self.assertEqual(self._main(mcd._PinnedFixtureRunner(runner)), 2)
+        self.assertEqual(self.last_hold(), "hold:storage-failure")
+        runner.assert_not_called()
+
+    def test_eio_on_the_marker_read_holds_without_dispatch(self):
+        cr.MARKER.write_text(json.dumps({"protocol": cr.REVIEW_PROTOCOL}))
+        runner = mock.Mock(side_effect=AssertionError("dispatched despite a lookup error"))
+        with _eio_on(cr.MARKER, func="open"):
+            self.assertEqual(self._main(mcd._PinnedFixtureRunner(runner)), 2)
+        self.assertEqual(self.last_hold(), "hold:storage-failure")
+        runner.assert_not_called()
+
+    def test_s1_an_authority_without_an_evidence_root_never_skips_the_barrier(self):
+        # the fixture authority has no evidence root: the barrier cannot run, so the
+        # acceptance is never published (it was skipped before, and a crash after)
+        requests = []
+
+        def run(request):
+            requests.append(request)
+            return mcd.ManagedComposerTests.valid_result(self, request)
+        self.assertEqual(self._main(mcd._PinnedFixtureRunner(run)), 2)
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(self.last_hold(), "hold:managed-terminal-unverified")
+        self.assertNotEqual(cr.read_marker().get("status"), "advisory-ok")
+
+    def test_eio_on_the_outbox_lookup_is_not_outbox_absent(self):
+        runner = mock.Mock(side_effect=AssertionError("dispatched despite a lookup error"))
+        with _eio_on(cr.OUTBOX, func="stat"):
+            self.assertEqual(self._main(mcd._PinnedFixtureRunner(runner)), 2)
+        self.assertEqual(self.last_hold(), "hold:outbox-unreadable")
+
+
+class DispatcherJournalNeverTakesAnErrorForAbsence(unittest.TestCase):
+    def setUp(self):
+        base = Path(tempfile.mkdtemp(prefix="journal-eio-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        self.op = base / "ops" / "op"
+        self.op.mkdir(parents=True)
+        self.journal = bwa.Journal(self.op / "journal.jsonl")
+        self.journal.append("opened")
+
+    def test_an_unreadable_unresolved_marker_raises_instead_of_reading_as_none(self):
+        marker = self.op / "journal.unresolved.json"
+        marker.write_text("{}")
+        with _eio_on(marker):
+            with self.assertRaises(OSError):
+                bwa._present_strict(marker)
+        self.assertTrue(bwa._present_strict(marker))
+        self.assertFalse(bwa._present_strict(self.op / "absent.json"))
+
+    def test_proc_visibility_errors_are_not_no_such_process(self):
+        target = Path("/proc") / str(os.getpid()) / "stat"
+        with mock.patch.object(Path, "read_text",
+                               side_effect=OSError(errno.EACCES, "injected")):
+            with self.assertRaises(OSError):
+                bwa._proc_stat(os.getpid())
+        with mock.patch.object(Path, "read_text",
+                               side_effect=FileNotFoundError(errno.ENOENT, "gone")):
+            self.assertIsNone(bwa._proc_stat(os.getpid()))
+        self.assertIsNotNone(bwa._proc_stat(os.getpid()))
+        del target
+
+
+class ConfigLoaderNeverTakesAnErrorForAbsence(unittest.TestCase):
+    """An unreadable activation pointer is neither genesis (accept would skip the
+    parent and authority checks) nor "no checkpoint" (load would act on an older
+    release): it is a recorded fault and containment."""
+
+    def setUp(self):
+        self.state = Path(tempfile.mkdtemp(prefix="config-eio-"))
+        self.addCleanup(shutil.rmtree, self.state, True)
+        active = self.state / "config" / "active.json"
+        active.parent.mkdir(parents=True)
+        active.write_text(json.dumps({"content_hash": "c" * 64}))
+        self.active = active
+
+    def test_head_lookup_error_raises_in_the_strict_form_and_is_none_for_display(self):
+        with _eio_on(self.active):
+            with self.assertRaises(OSError):
+                sc._active_head_strict(self.state)
+            self.assertIsNone(sc.active_head(self.state))
+        self.assertEqual(sc._active_head_strict(self.state)["content_hash"], "c" * 64)
+
+    def test_load_holds_in_containment_and_never_falls_back_on_a_lookup_error(self):
+        with _eio_on(self.active), \
+                mock.patch.object(sc, "_committed_hashes",
+                                  side_effect=AssertionError("fell back to last_good")):
+            result = sc.load(self.state)
+        self.assertEqual(result["mode"], "containment_only")
+        self.assertIn("checkpoint_unreadable", [f["code"] for f in result["faults"]])
+
+    def test_accept_refuses_on_an_unreadable_head(self):
+        with _eio_on(self.active), \
+                mock.patch.object(sc, "validate", return_value=[]):
+            receipt = sc.accept({"identity": {}}, proposed_by="example-proposer",
+                                state_dir=self.state)
+        self.assertEqual(receipt["decision"], "rejected_stale")
+        self.assertIn("active_unreadable",
+                      [f.get("code") for f in receipt.get("faults", [])])
+        self.assertEqual(json.loads(self.active.read_text())["content_hash"], "c" * 64)
+
+
+if __name__ == "__main__":
+    unittest.main()

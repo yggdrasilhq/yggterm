@@ -236,6 +236,10 @@ def _open_trusted_file(path: Any, *, private_parent: bool, prefix: str,
     """Open ``path`` under ``$HOME`` with ``O_NOFOLLOW`` at every step, validating
     each directory and the leaf descriptor (a regular file, or with ``directory``
     a directory). Returns ``(fd, fstat)``."""
+    if prefix not in {"lease_authority", "dispatch_root", "enrollment",
+                       "assembly_state_root", "assembly_claude_config_dir",
+                       "authority_config", "routing"}:
+        raise _Untrusted("composer_managed_entry:invalid_prefix")
     if type(path) is not str or not path.startswith("/"):
         raise _Untrusted(f"{prefix}_not_absolute")
     raw_home = _home_dir()
@@ -537,11 +541,19 @@ def build_policy_authorizer(policy: Mapping[str, Any], route_harness: str) -> Ca
                 return False
             if not _nonempty_str(plan.get("job_id")) or not _nonempty_str(plan.get("attempt_id")):
                 return False
-            # argv[0] must reach, by realpath + (device, inode), an allowlisted file
-            launched = _executable_identity(argv[0])
-            if launched is None or launched not in {
-                    ident for ident in map(_executable_identity, allowed) if ident is not None}:
-                return False
+            # argv[0] (or the bound descriptor identity in plan['executable']) must reach an allowlisted file
+            allowed_idents = {
+                ident for ident in map(_executable_identity, allowed) if ident is not None}
+            plan_exe = plan.get("executable")
+            if plan_exe is not None:
+                if (not isinstance(plan_exe, (list, tuple)) or len(plan_exe) < 3
+                        or type(plan_exe[1]) is not int or type(plan_exe[2]) is not int
+                        or (plan_exe[1], plan_exe[2]) not in allowed_idents):
+                    return False
+            else:
+                launched = _executable_identity(argv[0])
+                if launched is None or launched not in allowed_idents:
+                    return False
             return True
         except Exception:  # noqa: BLE001 - refuse on anything unexpected
             return False

@@ -300,6 +300,8 @@ def _load_trusted_json(path: Any, limit: int, prefix: str) -> Any:
     """Trusted read exactly as composer_managed_entry does it (under $HOME,
     O_NOFOLLOW at every step, private regular file owned by this user)."""
     from . import composer_managed_entry as entry
+    if prefix not in {"authority_config", "routing"}:
+        raise ValueError("auth_lease_authority:invalid_prefix")
     try:
         fd, _st = entry._open_trusted_file(path, private_parent=False, prefix=prefix)
     except entry._Untrusted as refused:
@@ -748,8 +750,13 @@ class LeaseAuthorityServer:
                     or post["state"] != "released"
                     or post["terminal_ref"] != args.get("terminal_ref")):
                 return None
-            return {"ok": True, "result": {"ok": True, "released": True, "lease": post,
-                                           "hold": None}}
+            result = {"ok": True, "released": True, "lease": post, "hold": None}
+            if args.get("terminal_ref") is None:
+                # a recovered cancellation acknowledges its tombstone only once it is
+                # committed (idempotent), exactly like a live one
+                self._ledger.mark_cancelled(row.attempt_id, now)
+                result["cancelled"] = True
+            return {"ok": True, "result": result}
         if row.op == "expire_if_due":
             if pre is None or pre["state"] != "reserved" or post["state"] != "expired":
                 return None
@@ -956,12 +963,21 @@ class LeaseAuthorityServer:
                     "launch_token": token if r.launch_granted else None}
         if op == "release":
             r = s.release(a["attempt_id"], terminal_ref=a.get("terminal_ref"), op_id=op_id)
+            cancelled = False
             if a.get("terminal_ref") is None and (
                 r.ok or (r.hold is not None and r.hold.cause == HoldCause.NOT_FOUND)
             ):
+                # Under the mutation flock, so no reserve interleaves. The response
+                # ACKNOWLEDGES the tombstone only after its commit returned: a caller
+                # that saw no lease may clear its own records on this ack alone, since
+                # any reserve still in flight for this attempt is now refused.
                 self._ledger.mark_cancelled(a["attempt_id"], int(self._clock()))
-            return {"ok": r.ok, "released": r.released,
-                    "lease": encode_lease(r.lease), "hold": _encode_hold(r.hold)}
+                cancelled = self._ledger.is_cancelled(a["attempt_id"])
+            result = {"ok": r.ok, "released": r.released,
+                      "lease": encode_lease(r.lease), "hold": _encode_hold(r.hold)}
+            if cancelled:
+                result["cancelled"] = True
+            return result
         if op == "expire_if_due":
             return {"lease": encode_lease(s.expire_if_due(a["attempt_id"],
                                                           observed_at=a["observed_at"],
@@ -1251,7 +1267,9 @@ class RemoteLeaseStore:
             try:
                 reply = self._transport.exchange(raw + b"\n")
             except TransportError as err:
-                last = err.kind
+                last = (err.kind if err.kind in {"spawn_failed", "timeout",
+                                                 "oversized_response", "exit_nonzero"}
+                        else "auth_lease_authority:transport_failure")
                 continue
             except Exception:  # noqa: BLE001 - an unknown transport failure is ambiguous
                 last = "transport"
@@ -1381,15 +1399,24 @@ class RemoteLeaseStore:
 
     def _dec_release(self, data: dict, attempt_id: str,
                      terminal_ref: str | None) -> ReleaseReceipt:
-        ok, lease, hold = self._decode_receipt(
-            data, {"ok", "released", "lease", "hold"}, attempt_id)
+        base = {"ok", "released", "lease", "hold"}
+        cancelled = False
+        if "cancelled" in data:
+            # the authority's acknowledgement that its cancellation tombstone committed
+            if data["cancelled"] is not True or terminal_ref is not None:
+                raise _Malformed("release cancellation acknowledgement")
+            cancelled = True
+            data = {k: v for k, v in data.items() if k != "cancelled"}
+        ok, lease, hold = self._decode_receipt(data, base, attempt_id)
+        if cancelled and not ok and (hold is None or hold.cause != HoldCause.NOT_FOUND):
+            raise _Malformed("release cancellation acknowledgement")
         released = self._bool(data, "released")
         if released and not ok:
             raise _Malformed("release flags")
         if ok and (lease is None or lease.state is not LeaseState.RELEASED
                    or lease.terminal_ref != terminal_ref):
             raise _Malformed("release does not match the request")
-        return ReleaseReceipt(ok, released, lease, hold)
+        return ReleaseReceipt(ok, released, lease, hold, cancelled)
 
     @staticmethod
     def _dec_lease(data: dict, attempt_id: str) -> LeaseRecord | None:

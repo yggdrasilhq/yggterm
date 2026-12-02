@@ -29,6 +29,41 @@ from .session_review import SessionReview, _subject_identity, _now, review_lock
 PROTOCOL = 'review-dispatch-v1'
 
 
+# Absence versus error (closed-set rule; see composer_review "Absence versus error"):
+# a lookup proves absence ONLY for ENOENT/ENOTDIR on the exact path. Any other
+# OSError propagates and is never read as "not there".
+def _strict_stat(path, *, follow=True):
+    import errno as _errno
+    import os as _os
+    try:
+        return _os.stat(path) if follow else _os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (_errno.ENOENT, _errno.ENOTDIR):
+            return None
+        raise
+
+
+def _strict_is_dir(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISDIR(info.st_mode)
+
+
+def _strict_is_file(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISREG(info.st_mode)
+
+
+def _strict_lexists(path):
+    return _strict_stat(path, follow=False) is not None
+
+
+def _strict_exists(path):
+    return _strict_stat(path, follow=True) is not None
+
+
+
 class Hold(Exception):
     """Retained unresolved staging work; no launch or completion permission."""
 
@@ -123,12 +158,12 @@ class Bridge:
         if {p.name for p in root.iterdir()} - {'.lock', 'intent.json', 'reviews'}:
             raise Hold('unknown_bridge_storage')
         intent = root / 'intent.json'
-        had_intent = os.path.lexists(intent)
+        had_intent = _strict_lexists(intent)
         if had_intent:
             raw, mode = capture._read(intent, capture.MAX_MANIFEST)
             if raw != jobs._bytes(plan) or mode != 0o400:
                 raise Hold('conflicting_or_relocated_intent')
-        elif s['state'] != 'claimed' or os.path.lexists(root / 'reviews'):
+        elif s['state'] != 'claimed' or _strict_lexists(root / 'reviews'):
             raise Hold('missing_intent')
         snapshot = self.snapshots.stage(repo, request)
         if snapshot.artifact_id != e['artifact_sha256']:
@@ -139,7 +174,7 @@ class Bridge:
             capture._syncdir(root)
         self._checkpoint('after_intent')
         base = root / 'reviews'
-        if not os.path.lexists(base):
+        if not _strict_lexists(base):
             if s['state'] != 'claimed':
                 raise Hold('missing_review_storage')
             base.mkdir(mode=0o700)
@@ -168,7 +203,7 @@ class Bridge:
             # here exactly as on the serialized paths; deeper divergence
             # refuses via the recovery error and holds as staging_unresolved.
             review._recover_intake()
-            if not os.path.lexists(review.path):
+            if not _strict_lexists(review.path):
                 if s['state'] != 'claimed':
                     raise Hold('missing_canonical_review')
                 review._chain_append(dict(opened, at=_now()))

@@ -107,6 +107,41 @@ _GENESIS = "0" * 64
 _HASH_RE = re.compile(r"[0-9a-f]{64}")
 
 
+# Absence versus error (closed-set rule; see composer_review "Absence versus error"):
+# a lookup proves absence ONLY for ENOENT/ENOTDIR on the exact path. Any other
+# OSError propagates and is never read as "not there".
+def _strict_stat(path, *, follow=True):
+    import errno as _errno
+    import os as _os
+    try:
+        return _os.stat(path) if follow else _os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (_errno.ENOENT, _errno.ENOTDIR):
+            return None
+        raise
+
+
+def _strict_is_dir(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISDIR(info.st_mode)
+
+
+def _strict_is_file(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISREG(info.st_mode)
+
+
+def _strict_lexists(path):
+    return _strict_stat(path, follow=False) is not None
+
+
+def _strict_exists(path):
+    return _strict_stat(path, follow=True) is not None
+
+
+
 class ReviewTipIntakeError(ValueError):
     """Typed refusal from review_tip_from_intake.
 
@@ -152,9 +187,7 @@ def _require_contiguous_intake(review_id, entries):
     visible by an append — fails here instead of passing on its last entry alone."""
     for i, entry in enumerate(entries):
         if entry["chain_seq"] != i:
-            raise ReviewTipIntakeError(
-                "inconsistent", review_id,
-                f"intake entry {i} claims chain_seq {entry['chain_seq']}")
+            raise ReviewTipIntakeError('inconsistent', 'session_review:redacted')
 
 
 def _now():
@@ -189,8 +222,8 @@ def _subject_identity(subject):
                 raw = bytes(item[1])
             elif isinstance(item, (str, Path)):
                 p = Path(item).absolute()
-                if not p.is_file():
-                    raise ValueError(f"missing artifact: {p}")
+                if not _strict_is_file(p):
+                    raise ValueError('session_review:missing_artifact')
                 raw = p.read_bytes()
             else:
                 raise ValueError("artifact items must be paths or (path, bytes) pairs")
@@ -284,8 +317,8 @@ def exemption_receipt(review_id, acceptance_criteria, snapshot_digest,
 
 def _load_key(key_path=None):
     p = Path(key_path).expanduser() if key_path else CONTROL_KEY.expanduser()
-    if not p.is_file():
-        raise ValueError(f"control key not found: {p}")
+    if not _strict_is_file(p):
+        raise ValueError('session_review:control_key_not_found')
     key = p.read_bytes().strip()
     if not key:
         raise ValueError("empty control key")
@@ -386,12 +419,12 @@ def _read_intake_file(review_id, path):
     intake_hash). Any torn, reordered, rewritten or mistyped entry raises
     ReviewTipIntakeError('corrupt'). Caller holds the review lock, or the shared lock."""
     path = Path(path)
-    if not path.exists():
+    if not _strict_exists(path):
         return []
     try:
         lines = path.read_text().splitlines()
     except (OSError, UnicodeDecodeError) as error:
-        raise ReviewTipIntakeError("corrupt", review_id, "unreadable") from error
+        raise ReviewTipIntakeError('corrupt', 'session_review:redacted') from None
     entries, prev = [], _GENESIS
     for seq, line in enumerate(lines):
         try:
@@ -410,8 +443,7 @@ def _read_intake_file(review_id, path):
                     or not isinstance(entry.get("at"), str)):
                 raise ValueError("invalid intake entry")
         except (ValueError, TypeError) as error:
-            raise ReviewTipIntakeError("corrupt", review_id,
-                                       f"entry {seq}") from error
+            raise ReviewTipIntakeError('corrupt', 'session_review:redacted') from None
         entries.append(entry)
         prev = entry["intake_hash"]
     return entries
@@ -430,13 +462,15 @@ def review_tip_from_intake(review_id, base=DEFAULT_REVIEWS, tips_root=None):
     """
     if (not isinstance(review_id, str) or not review_id
             or any(c not in _ID_CHARS for c in review_id)):
-        raise ReviewTipIntakeError("absent", str(review_id), "invalid review id")
+        raise ReviewTipIntakeError('absent', 'session_review:redacted')
     return SessionReview(review_id, base, tips_root=tips_root).tip_from_intake()
 
 
 @contextmanager
 def review_lock(review, *, hold_cls, busy_code='review_busy', io_code='unsafe_review_lock'):
     """Acquire nonblocking exclusive per-review lock and sync parent directory."""
+    if busy_code not in {"review_busy", "staging_unresolved"} or io_code not in {"unsafe_review_lock", "staging_unresolved"}:
+        raise ValueError("session_review:invalid_lock_code")
     parent = review.path.parent
     try:
         pinfo = os.lstat(parent)
@@ -556,12 +590,10 @@ class SessionReview:
         with open(f"{r.path}.lock", "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
-                if r.path.exists():
-                    raise ValueError(f"review {rid} already exists")
+                if _strict_exists(r.path):
+                    raise ValueError('session_review:review_exists')
                 if _read_intake_file(rid, r.intake_path):
-                    raise ReviewTipIntakeError(
-                        "inconsistent", rid,
-                        "tip intake already exists for this review id")
+                    raise ReviewTipIntakeError('inconsistent', 'session_review:redacted', 'tip intake already exists')
                 r._chain_append({"kind": "review_opened", "review_id": rid,
                                  "worker": worker,
                                  "acceptance_criteria": list(acceptance_criteria),
@@ -592,28 +624,25 @@ class SessionReview:
         intake tip: truncation, rewrite, a crash between the writes, or a writer that
         bypassed the intake).
         """
-        if not self.intake_path.exists():
-            raise ReviewTipIntakeError("absent", self.review_id, "no tip intake")
-        if not self.path.parent.is_dir():
-            raise ReviewTipIntakeError("inconsistent", self.review_id, "review store missing")
+        if not _strict_exists(self.intake_path):
+            raise ReviewTipIntakeError('absent', 'session_review:redacted')
+        if not _strict_is_dir(self.path.parent):
+            raise ReviewTipIntakeError('inconsistent', 'session_review:redacted')
         with open(f"{self.path}.lock", "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
             try:
                 entries = _read_intake_file(self.review_id, self.intake_path)
                 if not entries:
-                    raise ReviewTipIntakeError("absent", self.review_id, "empty tip intake")
+                    raise ReviewTipIntakeError('absent', 'session_review:redacted')
                 _require_contiguous_intake(self.review_id, entries)
                 tip = entries[-1]
                 try:
                     rows = self._read_rows()
                 except ValueError as error:
-                    raise ReviewTipIntakeError("inconsistent", self.review_id,
-                                               "review chain invalid") from error
+                    raise ReviewTipIntakeError('inconsistent', 'session_review:redacted') from None
                 if (not rows or rows[-1]["record_hash"] != tip["record_hash"]
                         or rows[-1]["seq"] != tip["chain_seq"]):
-                    raise ReviewTipIntakeError(
-                        "inconsistent", self.review_id,
-                        f"intake tip at chain_seq {tip['chain_seq']} is not the review tip")
+                    raise ReviewTipIntakeError('inconsistent', 'session_review:redacted')
                 return {"review_id": self.review_id, "intake_seq": tip["intake_seq"],
                         "chain_seq": tip["chain_seq"], "record_kind": tip["record_kind"],
                         "record_hash": tip["record_hash"], "at": tip["at"]}
@@ -629,16 +658,16 @@ class SessionReview:
         when the intake is present, contiguous and has no adopted entry. Raises
         ReviewTipIntakeError('absent'|'corrupt'|'inconsistent') otherwise; a chain with no
         tip intake is a legacy chain and is never 'native'."""
-        if not self.intake_path.exists():
-            raise ReviewTipIntakeError("absent", self.review_id, "no tip intake")
-        if not self.path.parent.is_dir():
-            raise ReviewTipIntakeError("inconsistent", self.review_id, "review store missing")
+        if not _strict_exists(self.intake_path):
+            raise ReviewTipIntakeError('absent', 'session_review:redacted')
+        if not _strict_is_dir(self.path.parent):
+            raise ReviewTipIntakeError('inconsistent', 'session_review:redacted')
         with open(f"{self.path}.lock", "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
             try:
                 entries = _read_intake_file(self.review_id, self.intake_path)
                 if not entries:
-                    raise ReviewTipIntakeError("absent", self.review_id, "empty tip intake")
+                    raise ReviewTipIntakeError('absent', 'session_review:redacted')
                 _require_contiguous_intake(self.review_id, entries)
                 if any("adopted" in e for e in entries):
                     return "adopted"
@@ -657,18 +686,16 @@ class SessionReview:
         chain prefix; a completed pass is a no-op. Returns a report dict; raises
         LegacyAdoptionHold with a stable reason otherwise."""
         if review_id != self.review_id:
-            raise LegacyAdoptionHold("authority_unverified", self.review_id,
-                                     "adoption names another review id")
+            raise LegacyAdoptionHold('authority_unverified', 'session_review:redacted')
         if adoption_verifier is None:
-            raise LegacyAdoptionHold("authority_unverified", self.review_id,
-                                     "no adoption verifier wired")
-        if not self.path.parent.is_dir():
-            raise LegacyAdoptionHold("no_legacy_chain", self.review_id, "review store missing")
+            raise LegacyAdoptionHold('authority_unverified', 'session_review:redacted')
+        if not _strict_is_dir(self.path.parent):
+            raise LegacyAdoptionHold('no_legacy_chain', 'session_review:redacted')
         with open(f"{self.path}.lock", "a+") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:
-                raise LegacyAdoptionHold("writer_in_flight", self.review_id) from error
+                raise LegacyAdoptionHold('writer_in_flight', 'session_review:redacted') from None
             try:
                 return self._adopt_locked(authority_receipt, adoption_verifier)
             finally:
@@ -684,18 +711,17 @@ class SessionReview:
         try:
             rows = self._read_rows()
         except ValueError as error:
-            raise LegacyAdoptionHold("legacy_chain_invalid", self.review_id) from error
+            raise LegacyAdoptionHold('legacy_chain_invalid', 'session_review:redacted') from None
         if not rows:
-            raise LegacyAdoptionHold("no_legacy_chain", self.review_id)
+            raise LegacyAdoptionHold('no_legacy_chain', 'session_review:redacted')
         try:
             entries = _read_intake_file(self.review_id, self.intake_path)
             _require_contiguous_intake(self.review_id, entries)
         except ReviewTipIntakeError as error:
-            raise LegacyAdoptionHold("intake_corrupt", self.review_id, error.reason) from error
+            raise LegacyAdoptionHold('intake_corrupt', 'session_review:redacted') from None
         if any(e.get("adopted") is not True or e.get("adoption_receipt") != authority_receipt
                for e in entries):
-            raise LegacyAdoptionHold("existing_intake", self.review_id,
-                                     "a non-adopted intake or another authority exists")
+            raise LegacyAdoptionHold('existing_intake', 'session_review:redacted')
         length, head = len(rows), rows[-1]["record_hash"]
         try:
             verified = adoption_verifier(self.review_id, rows[0], length, head,
@@ -703,13 +729,12 @@ class SessionReview:
         except Exception:
             verified = False
         if not verified:
-            raise LegacyAdoptionHold("authority_unverified", self.review_id,
-                                     "receipt does not bind this chain length and head")
+            raise LegacyAdoptionHold('authority_unverified', 'session_review:redacted')
         done = len(entries)
         if done > length or any(entries[i]["chain_seq"] != rows[i]["seq"]
                                 or entries[i]["record_hash"] != rows[i]["record_hash"]
                                 for i in range(done)):
-            raise LegacyAdoptionHold("intake_diverged", self.review_id)
+            raise LegacyAdoptionHold('intake_diverged', 'session_review:redacted')
         prev = entries[-1]["intake_hash"] if entries else _GENESIS
         self.intake_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         for i in range(done, length):
@@ -727,7 +752,7 @@ class SessionReview:
         if (len(final) != length or final[-1]["record_hash"] != head
                 or any("adopted" not in e for e in final)
                 or len(self._read_rows()) != length):
-            raise LegacyAdoptionHold("adoption_incomplete", self.review_id)
+            raise LegacyAdoptionHold('adoption_incomplete', 'session_review:redacted')
         return {"review_id": self.review_id, "chain_length": length, "chain_head": head,
                 "adopted_entries": length, "resumed_from": done,
                 "written": length - done}
@@ -784,8 +809,7 @@ class SessionReview:
         try:
             rows = self._read_rows()
         except ValueError as error:
-            raise ReviewTipIntakeError("inconsistent", self.review_id,
-                                       "review chain invalid") from error
+            raise ReviewTipIntakeError('inconsistent', 'session_review:redacted') from None
         tip = entries[-1]
         if (rows and tip["chain_seq"] == rows[-1]["seq"]
                 and tip["record_hash"] == rows[-1]["record_hash"]):
@@ -804,8 +828,7 @@ class SessionReview:
                                      if k != "record_hash"})) == tip["record_hash"]):
             _append_line(self.path, row)  # roll forward the in-flight record
             return
-        raise ReviewTipIntakeError("inconsistent", self.review_id,
-                                   "chain diverged from the intake")
+        raise ReviewTipIntakeError('inconsistent', 'session_review:redacted')
 
     def _write_intake(self, row):
         """Caller holds the review lock. Appends the tip entry for a prepared record.
@@ -819,12 +842,9 @@ class SessionReview:
         if entries:
             if (entries[-1]["chain_seq"] != row["seq"] - 1
                     or entries[-1]["record_hash"] != row["prev_hash"]):
-                raise ReviewTipIntakeError(
-                    "inconsistent", self.review_id, "intake not in step")
+                raise ReviewTipIntakeError('inconsistent', 'session_review:redacted')
         elif row["seq"] != 0:
-            raise ReviewTipIntakeError(
-                "inconsistent", self.review_id,
-                "chain exists without a tip intake")
+            raise ReviewTipIntakeError('inconsistent', 'session_review:redacted')
         self.intake_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         body = {"intake_seq": len(entries), "review_id": self.review_id,
                 "chain_seq": row["seq"], "record_kind": row["kind"],
@@ -846,7 +866,7 @@ class SessionReview:
 
     def _read_rows(self):
         rows = []
-        if not self.path.exists():
+        if not _strict_exists(self.path):
             return rows
         prev = _GENESIS
         for seq, line in enumerate(self.path.read_text().splitlines()):

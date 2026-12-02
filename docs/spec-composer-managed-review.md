@@ -45,6 +45,119 @@ reviewer stays in `composer_review.py` for current production and is out of the
 audited surface; once the managed enrollment marker exists it refuses and runs no
 subprocess.
 
+## Managed attempt lifecycle (the durable state machine)
+
+Recovery is a function of durable records and nothing else:
+`_derive_attempt_state(batch_dir, authority)` reads (never writes, never creates
+a directory) and returns ONE state; `_RECOVERY_ACTIONS[state]` is that state's
+ONE action. An action that advances the records (settling the journal,
+releasing the lease) re-derives, at most four times; every other action ends
+recovery for that batch. `test_managed_attempt_states.py` drives all 22 states.
+
+**Records.** I = batch intent `reviews/batch-X/managed-review-intent.json`;
+B = binding `<root>/recovery/binding-X.json`; K = kept decision
+`recovery/{refused,unresolved}-X.json`; J = hash-chained op journal
+`<root>/ops/<op>/journal.jsonl` (`opened`, `child_started`, `child_exited`,
+`outcome`, `native_attested`); U = `journal.unresolved.json`; T =
+`terminal-evidence.json`; L = the authority's lease row for the exact
+(attempt, job, binding) tuple: `absent`, `reserved`, `starting`, `expired`,
+`cancelled` (RELEASED, no terminal ref), `terminal` (RELEASED with ref),
+`mismatch` (any other tuple or state); M = `dispatch.json`.
+
+**Forward write order** (each write durable, file then directory, before the
+next): I (exclusive create of `managed-review-intent.json` inside a private
+0700 staging directory of the batch, fsync, `link` to the batch, never
+replacing; staging removed; then batch and reviews dirs; a crash leaves only an
+ignorable staging entry, swept by the next publish)
+→ B → L `reserved` → J `opened` → `broker.json` → store authorize → L
+`starting` → grant byte → J `child_started` → J `child_exited`, `outcome`,
+`native_attested` → T → L `terminal` (release with the journalled digest,
+read back) → M (exact bytes, temp then rename; the previous marker is never
+retracted before the new one is renamed, and only the exact attempted bytes
+are ever retracted) → recovery-ledger row `accepted_marker_cleared` (the
+forward path's acceptance decision, durable before it is accounted) →
+`record_success` → clear (unlink I, fsync batch dir, unlink B and K, fsync
+recovery dir). A kill after M therefore leaves either I (recovery settles it and
+appends its own decision) or that row; if the clear fails the marker is
+retracted and the kept intent's recovery appends the superseding row, so the
+LAST ledger row for a batch is always the truth. The barrier executes only after the grant byte and EOF, and
+the grant byte is written only after L committed `starting`.
+
+| state | durable records (derivation order) | the one recovery action |
+|---|---|---|
+| LOOKUP_ERROR | any lookup failed with an error other than ENOENT/ENOTDIR | preserve all; `hold:managed-recovery-pending` |
+| NO_EVIDENCE_ROOT | no enrolled evidence root | preserve; reconcile |
+| INTENT_ABSENT | I confirmed absent | none |
+| KEPT | I, K | preserve; reconcile (`refused_kept`/`unresolved_kept`) |
+| INTENT_UNREADABLE | I unparseable, B absent | preserve; `hold:binding_invalid` |
+| INTENT_NO_BINDING_PROMISE | I (runner writes no binding), B absent | preserve; reconcile |
+| INTENT_UNBOUND | I promising B, B confirmed absent | clear (`intent_without_binding_cleared`): B precedes every effect |
+| BINDING_INVALID | B unparseable or not bound to I / the pinned root | preserve; reconcile |
+| AUTHORITY_UNREACHABLE | I, B; L read failed | preserve; pending |
+| UNOPENED_CANCELLABLE | I, B, no `opened`; L absent/reserved | cancel, confirm, clear (`no_effect_cleared`); else pending |
+| UNOPENED_SETTLED | I, B, no `opened`; L cancelled/expired | clear: the row is itself a tombstone |
+| UNOPENED_CONFLICT | I, B, no `opened`; L starting/terminal/mismatch | preserve; reconcile (`starting_without_journal`, `terminal_release_without_journal`, `lease_tuple_mismatch`) |
+| JOURNAL_MALFORMED | J broken (a torn tail included) | settle through `Dispatcher.recover` |
+| OPENED_PRE_GRANT | J `opened` only; L absent/reserved/cancelled | cancel, confirm, clear: no grant was possible |
+| OPENED_GRANTED | J `opened` only; L starting/expired | settle with `authority_state`: live child holds, ambiguous launch settles unresolved |
+| OPENED_CONFLICT | J `opened` only; L terminal/mismatch | preserve; reconcile |
+| STARTED | J `child_started`/`child_exited` or U, no `outcome` | settle, re-derive |
+| SETTLED_NOT_OK | J `outcome` not ok/exit 0 | persist K `unresolved`, count the failure once; reconcile |
+| SETTLED_OK_NO_TERMINAL | J `outcome` ok, T absent | preserve; reconcile (`missing_terminal_evidence`) |
+| TERMINAL_UNRELEASED | ok + T; L starting | verify through the evidence barrier, release with the digest, read back, re-derive |
+| TERMINAL_RELEASED | ok + T; L terminal | verify (ref = digest); clear only with a durable binding-exact acceptance (M), else keep (`_unaccepted_kept`) |
+| TERMINAL_CONFLICT | ok + T; any other L | preserve; `hold:managed-terminal-unverified` |
+
+**Confirmed cancellation.** A cancel clears only when the cancellation is
+durable at the authority: the read-back row is this tuple `cancelled`, or the
+row is absent AND either the authority ACKNOWLEDGED its committed cancellation
+tombstone (`ReleaseReceipt.cancelled`, the remote authority's `"cancelled"`
+response key) or the store commits reservations in-process
+(`LeaseStore.reservations_in_process`). Anything else is `release_failed` and
+keeps every record.
+
+**Grant-to-`child_started` cut** (`Dispatcher.recover(authority_state=...)`):
+a lease that never left RESERVED (`absent`, `reserved`, `cancelled`) is a
+confirmed pre-grant cut (`Hold('pre_grant_cut')`, nothing written); a
+`broker.json` identity naming the same live process (pid and start token) is
+`Hold('launch_child_live')`; anything else is an ambiguous launch, which
+settles to a durable `unresolved` outcome or holds. A missing `broker.json`
+beside a STARTING lease is ambiguous, never a pre-grant proof. After
+`child_started`, a managed recovery that finds the process group gone with no
+observed exit (FROZEN-GATE §6.2 P8) records `unresolved`
+(`child_exited_unresolved`), never `not_accepted`: the child's effect is
+unknown, so the lease stays STARTING and the batch is kept for reconciliation.
+The unmanaged dispatcher keeps its `not_accepted` reading of a vanished group.
+
+## Absence versus error
+
+Across the stager's whole closed module set, only ENOENT/ENOTDIR on the exact
+path means absent. Every other lookup error raises, or is a hold, a verifier
+refusal, or a fail-closed reading; it is never absence, and no record is
+removed on it. `Path.exists`/`is_dir`/`is_file` and the `os.path` predicates
+swallow every OSError and are not used. `test_absence_vs_error.py` enforces this
+structurally (an AST scan with a counted, categorised allowlist of the handlers
+that do not raise) and behaviourally (EIO injected into recovery, the orphan
+sweep, the cleanup, the dispatch entry, the dispatcher and the configuration
+loader, where an unreadable activation pointer is neither genesis nor
+"no checkpoint").
+
+**The evidence barrier (S1, re-checked).** Every release, accept and replay
+point calls `_verify_attempt_evidence_detail` (directly, or through
+`verify_attempt_evidence`): the runner's release, the authority's `_derive`,
+`_dispatch_run` before publication and on replay, `read_managed_artifact`, and
+recovery (`_verified_terminal` for both TERMINAL actions; `_accepted_durably`,
+which now requires the attempt's artifacts, for the clear). It reads only
+durable, attempt-bound state: the journal, `terminal-evidence.json`, the
+marker and every artifact are read through one descriptor that is fsynced
+(then its directory) before the bytes are believed; the job store must be the
+one journalled in `native_attested.store_root`; the artifact reader returns
+the very bytes it verified (no fallback re-read). An authority without an
+evidence root cannot run the barrier and holds
+`hold:managed-terminal-unverified` before acceptance (it was skipped before).
+`test_managed_hardening_a_managed` checks the barrier calls on the AST call
+graph.
+
 ## Known limitations
 
 - **Pre-effect holds and automatic recovery (rounds D2, D2b):** `_run_managed_review` writes `managed-review-intent.json` before invoking the runner, and `ManagedComposerRunner.run` writes the binding durably into the evidence root's `recovery` subtree before `Dispatcher.dispatch`. A prepare-time typed hold clears its own intent immediately. At the start of every managed tick, any leftover intent without a binding is cleared durably (provably no effect ran), and any bound intent is recovered via `Dispatcher.recover(operation_id, store=...)` and `ManagedReceiptAuthority.verify_for_recovery`, recording each outcome in the evidence root's recovery ledger; the tick then goes on to its own work. Remaining limits: (1) a crashed post-grant attempt that settles to `unresolved` leaves its lease `STARTING` until operator/authority reconciliation; (2) a crash after `child_exited` (`ok`) but before `terminal-evidence.json` is written holds `hold:managed-reconciliation` because the native session/attestation is not yet published; (3) after a crash that left a verified terminal record the controller never accepted, recovery finishes the release but preserves the intent (`hold:managed-reconciliation`): the verdict is not applied and the batch is not reviewed again until an operator reconciles it (N1); however, a marker that is visible after a crash, matches the current binding exactly (`lease_binding_id`, `attempt_id`, `request_sha256`), and is fsynced (file and directory) by recovery before acceptance IS accepted (it is then durable and true), while any non-matching marker is ignored and refusal/unresolved markers take precedence; (4) a crashed or unsuccessful attempt, and every refused result, is preserved the same way (round D2c).

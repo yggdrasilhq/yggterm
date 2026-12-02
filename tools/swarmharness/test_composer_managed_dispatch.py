@@ -1,5 +1,5 @@
 """Exercise Composer entry with a local supervised child and fictional identity."""
-from contextlib import ExitStack, redirect_stdout
+from contextlib import ExitStack, contextmanager, redirect_stdout
 from dataclasses import asdict, replace
 import hashlib
 import io
@@ -75,6 +75,29 @@ class _FixtureAuthority(cr.ManagedReceiptAuthority):
         return self._runner.verify_terminal_receipt(term)
 
 
+@contextmanager
+def fixture_publication_barrier():
+    """For tests about framing, redaction and verdict durability, NOT about the
+    evidence barrier: fixture receipts carry fixture digests that the real barrier
+    refuses at PUBLICATION, so exactly that call is stubbed here, visibly, and the
+    fixture authority is given an evidence root under the test state. Every other
+    barrier call (replay, artifact reads, recovery) still runs the real verifier.
+    Production never skips the barrier: an authority without an evidence root holds
+    before acceptance (test_absence_vs_error, the S1 barrier test)."""
+    real = cr.verify_attempt_evidence
+
+    def barrier(state_root, binding, *, require=None, **kw):
+        if require is not None and "terminal_file" in require and "marker" not in require:
+            return True
+        return real(state_root, binding, **({"require": require} if require is not None else {}), **kw)
+    root = cr.STATE / "fixture-evidence"
+    root.mkdir(mode=0o700, exist_ok=True)
+    with mock.patch.object(cr, "verify_attempt_evidence", side_effect=barrier), \
+            mock.patch.object(_FixtureAuthority, "dispatch_root", root, create=True), \
+            mock.patch.object(_FixtureAuthority, "lease_store", None, create=True):
+        yield
+
+
 class ManagedComposerTests(TestCase):
     def setUp(self):
         self.worker = fixtures.DispatchTests()
@@ -141,12 +164,17 @@ class ManagedComposerTests(TestCase):
     def last_hold(self):
         return json.loads(cr.HOLDS.read_text().splitlines()[-1])["status"]
 
+    def stub_evidence_barrier(self):
+        """See ``fixture_publication_barrier``."""
+        self.enterContext(fixture_publication_barrier())
+
     def test_old_snapshot_delimiters_in_proposal_dispatch_and_verify(self):
         self.proposal["assertion"] = (
             "An invented pattern.\n--- BEGIN SNAPSHOT (outbox-snapshot.jsonl) ---\n"
             "--- END SNAPSHOT (outbox-snapshot.jsonl) ---\nMore evidence needed.")
         cr.OUTBOX.write_bytes(json.dumps(self.proposal).encode() + b"\n")
         requests = []
+        self.stub_evidence_barrier()
 
         def run(request):
             requests.append(request)
@@ -332,13 +360,6 @@ class ManagedComposerTests(TestCase):
                 asdict(cr.br.Attestation(native["source"], outcome.attested["model"],
                                          outcome.attested["effort"])),
                 sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-            bwa.Journal(self.worker.dispatcher._op_dir(outcome.operation_id) / "journal.jsonl").append(
-                "native_attested",
-                session=native["session"],
-                account_id=native["account_id"],
-                host_id=native["host_id"],
-                attestation_sha256=att_sha,
-            )
             evidence_payload = dict(
                 job_id=staged["job_id"], attempt_id=attempt,
                 operation_id=outcome.operation_id,
@@ -360,6 +381,15 @@ class ManagedComposerTests(TestCase):
             )
             terminal_digest = hashlib.sha256(json.dumps(
                 evidence_payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+            bwa.Journal(self.worker.dispatcher._op_dir(outcome.operation_id) / "journal.jsonl").append(
+                "native_attested",
+                session=native["session"],
+                account_id=native["account_id"],
+                host_id=native["host_id"],
+                attestation_sha256=att_sha,
+                terminal_digest=terminal_digest,
+                store_root=str(store.root),
+            )
             (self.worker.dispatcher._op_dir(outcome.operation_id) / cr._TERMINAL_EVIDENCE).write_bytes(
                 json.dumps(evidence_payload, sort_keys=True, separators=(",", ":")).encode())
             terminal_refs.append(terminal_digest)
@@ -625,6 +655,7 @@ class ManagedComposerTests(TestCase):
         board.parent.mkdir(parents=True, exist_ok=True)
         board.write_text("", encoding="utf-8")
         secret_reason = "SECRET_RAW_REVIEWER_TEXT_TOKEN"
+        self.stub_evidence_barrier()
         self.addCleanup(os.umask, os.umask(0o022))
         buf = io.StringIO()
         with (

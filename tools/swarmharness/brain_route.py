@@ -89,6 +89,41 @@ _PIN_KEYS = frozenset({"model", "effort"})
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 
+# Absence versus error (closed-set rule; see composer_review "Absence versus error"):
+# a lookup proves absence ONLY for ENOENT/ENOTDIR on the exact path. Any other
+# OSError propagates and is never read as "not there".
+def _strict_stat(path, *, follow=True):
+    import errno as _errno
+    import os as _os
+    try:
+        return _os.stat(path) if follow else _os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (_errno.ENOENT, _errno.ENOTDIR):
+            return None
+        raise
+
+
+def _strict_is_dir(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISDIR(info.st_mode)
+
+
+def _strict_is_file(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISREG(info.st_mode)
+
+
+def _strict_lexists(path):
+    return _strict_stat(path, follow=False) is not None
+
+
+def _strict_exists(path):
+    return _strict_stat(path, follow=True) is not None
+
+
+
 class BrainHold(Exception):
     """Typed policy HOLD. Never a reviewer failure; never a cooldown trigger."""
 
@@ -114,13 +149,13 @@ def _admitted_brain_profile(catalog, profile_ref):
     accounts = catalog.get("accounts") or {}
     prof = profiles.get(profile_ref) if isinstance(profiles, dict) else None
     if not isinstance(prof, dict):
-        raise BrainHold("brain_route_unadmitted", f"profile {profile_ref!r} missing")
+        raise BrainHold("brain_route_unadmitted", 'brain_route:detail_redacted')
     bref = prof.get("binding_ref")
     binding = bindings.get(bref) if isinstance(bindings, dict) else None
     if not isinstance(binding, dict):
-        raise BrainHold("brain_route_unadmitted", f"{profile_ref}: binding {bref!r} missing")
+        raise BrainHold("brain_route_unadmitted", 'brain_route:detail_redacted')
     if binding.get("status") != "admitted":
-        raise BrainHold("brain_route_unadmitted", f"{profile_ref}: binding not admitted")
+        raise BrainHold("brain_route_unadmitted", 'brain_route:detail_redacted')
     harness = binding.get("harness")
     adapter = (harnesses.get(harness) or {}).get("adapter_ref") \
         if isinstance(harnesses, dict) and isinstance(harness, str) else None
@@ -128,18 +163,18 @@ def _admitted_brain_profile(catalog, profile_ref):
     if native_source is None:
         # Non-brain harness (glm/zcode, agy, opencode, autoclaw): never a brain.
         raise BrainHold("brain_route_unadmitted",
-                        f"{profile_ref}: harness {harness!r} is not a brain adapter")
+                        'brain_route:detail_redacted')
     reasoning = prof.get("reasoning_override", binding.get("reasoning"))
     if not _is_str(reasoning) or reasoning not in _sc._ADAPTER_REASONING_SUPPORT.get(adapter, ()):
         raise BrainHold("harness-route-unsupported",
-                        f"{profile_ref}: adapter {adapter!r} does not support {reasoning!r}")
+                        'brain_route:detail_redacted')
     account_id = binding.get("account")
     account = accounts.get(account_id) if isinstance(accounts, dict) else None
     permitted = account.get("permitted_hosts") if isinstance(account, dict) else None
     if not isinstance(permitted, list) or not all(_is_str(h) for h in permitted):
-        raise BrainHold("pool_identity_unknown", f"{profile_ref}: account {account_id!r}")
+        raise BrainHold("pool_identity_unknown", 'brain_route:detail_redacted')
     if not _is_str(binding.get("model")):
-        raise BrainHold("brain_route_unadmitted", f"{profile_ref}: model missing")
+        raise BrainHold("brain_route_unadmitted", 'brain_route:detail_redacted')
     return dict(profile_ref=profile_ref, binding_ref=bref, harness=harness,
                 adapter_ref=adapter, model=binding["model"], reasoning=reasoning,
                 native_source=native_source, native_effort=reasoning,
@@ -176,12 +211,12 @@ def _closed_observation(raw):
         raise BrainHold("malformed_observation", "closed schema required")
     for field in ("profile_ref", "host_id", "account_id"):
         if not _is_str(raw[field]):
-            raise BrainHold("malformed_observation", f"{field} required")
+            raise BrainHold("malformed_observation", 'brain_route:detail_redacted')
     if raw["auth_state"] not in _AUTH_STATES or type(raw["rate_limited"]) is not bool:
         raise BrainHold("malformed_observation", "auth_state / rate_limited")
     for field in ("quota_remaining", "quota_reset_epoch_s", "observed_at_epoch_s"):
         if type(raw[field]) is not int:  # bool, float and NaN never pass
-            raise BrainHold("malformed_observation", f"{field} must be an integer")
+            raise BrainHold("malformed_observation", 'brain_route:detail_redacted')
     return raw
 
 
@@ -202,15 +237,31 @@ def _candidate_reasons(obs, now_epoch):
     return reasons
 
 
+def _public_reasons(reasons):
+    """Retain only known reason codes; profile and host identifiers stay private."""
+    allowed = {f"auth_{state}" for state in _AUTH_STATES} | {
+        "observation_future", "observation_stale", "observation_quota_window_ended",
+        "rate_limited", "quota_exhausted", "attestation_unproven",
+    }
+    return tuple(sorted({part for reason in reasons
+                         for part in reason.rsplit(":", 1)[-1].split("+")
+                         if part in allowed}))
+
+
 def load_ledger(path):
     """Persisted weighted-fair dispatch counts. Missing file = empty ledger;
     an unreadable or malformed ledger HOLDs (never silently reset)."""
-    if path is None or not Path(path).exists():
+    try:
+        absent = path is None or not _strict_exists(path)
+    except OSError:
+        # an unreadable ledger is never an empty one (that would reset the counts)
+        raise BrainHold("ledger_unreadable", "ledger lookup failed") from None
+    if absent:
         return {"counts": {}}
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError) as e:
-        raise BrainHold("ledger_unreadable", str(e)[:200]) from None
+        raise BrainHold("ledger_unreadable", 'brain_route:detail_redacted') from None
     counts = data.get("counts") if isinstance(data, dict) else None
     if not isinstance(counts, dict) or not all(
             _is_str(k) and type(v) is int and v >= 0 for k, v in counts.items()):
@@ -242,19 +293,19 @@ def resolve_brain_route(cfg, role, observations, *, now_epoch, ledger=None, pins
     when nothing eligible matches.
     """
     if role not in BRAIN_ROLES:
-        raise BrainHold("brain_role_required", f"{role!r} does not route a brain")
+        raise BrainHold("brain_role_required", 'brain_route:detail_redacted')
     if not isinstance(cfg, dict) or cfg.get("schema_version") != 3:
         raise BrainHold("config_not_schema_v3", "accepted schema-3 config required")
     if type(now_epoch) is not int:
         raise BrainHold("clock_unobserved", "caller must supply an integer now_epoch")
     pins = dict(pins or {})
     if set(pins) - _PIN_KEYS:
-        raise BrainHold("env_pin_unknown", f"only {sorted(_PIN_KEYS)} may narrow a route")
+        raise BrainHold("env_pin_unknown", 'brain_route:detail_redacted')
     roles = cfg.get("roles") or {}
     entry = roles.get(role) if isinstance(roles, dict) else None
     routing = entry.get("routing") if isinstance(entry, dict) else None
     if not isinstance(routing, dict):
-        raise BrainHold("no_route_for_role", f"roles.{role}.routing absent")
+        raise BrainHold("no_route_for_role", 'brain_route:detail_redacted')
     catalog = cfg.get("catalog") or {}
     fleet_hosts = set((cfg.get("fleet") or {}).get("hosts") or [])
     lanes = _route_lanes(routing)
@@ -276,15 +327,15 @@ def resolve_brain_route(cfg, role, observations, *, now_epoch, ledger=None, pins
         # missing observation = HOLD for the whole route: a lane must never
         # drop out of the weighting silently
         if not mine:
-            raise BrainHold("observation_missing", f"{pref}: no observation for this route")
+            raise BrainHold("observation_missing", 'brain_route:detail_redacted')
         best, stale = None, []
         has_fresh_observation = False
         for o in mine:
             if o["host_id"] not in fleet_hosts or o["host_id"] not in member["permitted_hosts"]:
-                raise BrainHold("forbidden_host", f"{pref} observed on {o['host_id']!r}")
+                raise BrainHold("forbidden_host", 'brain_route:detail_redacted')
             if o["account_id"] != member["account_id"]:
                 raise BrainHold("account_mismatch",
-                                f"{pref}: observed {o['account_id']!r} vs binding {member['account_id']!r}")
+                                'brain_route:detail_redacted')
             why = _candidate_reasons(o, now_epoch)
             if any(w.startswith("observation_") for w in why):
                 stale.append(f"{pref}@{o['host_id']}:" + "+".join(why))
@@ -300,8 +351,8 @@ def resolve_brain_route(cfg, role, observations, *, now_epoch, ledger=None, pins
             if best is None or (o["quota_remaining"], o["host_id"]) > (best["quota_remaining"], best["host_id"]):
                 best = o
         if not has_fresh_observation and stale:
-            raise BrainHold("observation_stale", f"{pref}: no fresh observation",
-                            reasons=stale)
+            raise BrainHold("observation_stale", 'brain_route:detail_redacted',
+                            reasons=_public_reasons(stale))
         if best is not None:
             eligible[pref] = best
 
@@ -312,8 +363,8 @@ def resolve_brain_route(cfg, role, observations, *, now_epoch, ledger=None, pins
     for account_id, prefs in by_account.items():
         if len(prefs) > 1:
             raise BrainHold("shared_account_conflict",
-                            f"account {account_id!r} eligible for {sorted(prefs)}",
-                            reasons=reasons)
+                            'brain_route:detail_redacted',
+                            reasons=_public_reasons(reasons))
 
     # an unattestable brain is named whether or not it has capacity: a route
     # must never look as if codex were simply absent
@@ -327,10 +378,10 @@ def resolve_brain_route(cfg, role, observations, *, now_epoch, ledger=None, pins
     if not attestable:
         if unproven:
             raise BrainHold("attestation-unproven",
-                            f"no attestable brain is eligible; unproven: {sorted(unproven)}",
-                            reasons=reasons)
+                            'brain_route:detail_redacted',
+                            reasons=_public_reasons(reasons))
         raise BrainHold("no_eligible_capacity", "no fresh admitted brain observation",
-                        reasons=reasons,
+                        reasons=_public_reasons(reasons),
                         next_reset_epoch_s=min(resets) if resets else None)
 
     candidates = attestable
@@ -342,12 +393,11 @@ def resolve_brain_route(cfg, role, observations, *, now_epoch, ledger=None, pins
                                and _pins_match(m, pins)]
             if pinned_unproven:
                 raise BrainHold("attestation-unproven",
-                                f"pin selects an unattestable brain: "
-                                f"{sorted(m['profile_ref'] for m in pinned_unproven)}",
-                                reasons=reasons)
+                                'brain_route:detail_redacted',
+                                reasons=_public_reasons(reasons))
             raise BrainHold("env_pin_mismatch",
-                            f"pins {sorted(pins.items())} match no eligible brain",
-                            reasons=reasons)
+                            'brain_route:detail_redacted',
+                            reasons=_public_reasons(reasons))
         candidates = matched
 
     counts = dict((ledger or {"counts": {}})["counts"])
@@ -388,7 +438,7 @@ def parse_native_attestation(record):
     if not all(_is_str(record[k]) for k in _NATIVE_KEYS):
         raise BrainHold("untrusted_native_attestation", "text fields required")
     if record["source"] not in BRAIN_ADAPTER_NATIVE_SOURCE.values():
-        raise BrainHold("untrusted_native_attestation", f"unknown source {record['source']!r}")
+        raise BrainHold("untrusted_native_attestation", "native source unknown")
     return Attestation(record["source"], record["model"], record["effort"])
 
 
@@ -399,10 +449,10 @@ def verify_native_binding(attestation, selection):
         raise BrainHold("native_source_mismatch")
     if attestation.model != selection["model"]:
         raise BrainHold("native_model_mismatch",
-                        f"actual {attestation.model!r} vs {selection['model']!r}")
+                        "native model mismatch")
     if attestation.effort != selection["native_effort"]:
         raise BrainHold("native_effort_mismatch",
-                        f"actual {attestation.effort!r} vs {selection['native_effort']!r}")
+                        "native effort mismatch")
     return selection
 
 
@@ -418,7 +468,7 @@ def claude_attestation_from_jsonl(text):
         try:
             rec = json.loads(line)
         except ValueError:
-            raise BrainHold("untrusted_native_attestation", f"line {lineno} unparseable") from None
+            raise BrainHold("untrusted_native_attestation", 'brain_route:detail_redacted') from None
         if not isinstance(rec, dict) or rec.get("type") != "api-request":
             continue
         params = rec.get("params")
@@ -430,7 +480,7 @@ def claude_attestation_from_jsonl(text):
     if not seen:
         raise BrainHold("native_attestation_missing", "no api-request params.model/output_config.effort")
     if len(seen) > 1:
-        raise BrainHold("native_attestation_conflict", f"{sorted(seen)}")
+        raise BrainHold("native_attestation_conflict", "native attestation conflict")
     model, effort = next(iter(seen))
     return {"source": "claude_output_config", "model": model, "effort": effort}
 
@@ -442,17 +492,20 @@ def claude_session_transcript(session_id, projects_dir):
         raise BrainHold("untrusted_native_attestation", "session id must be a lowercase UUID")
     root = Path(projects_dir)
     hits = []
-    if root.is_dir():
-        for d in sorted(root.iterdir()):
-            cand = d / f"{session_id}.jsonl"
-            if d.is_dir() and cand.is_file():
-                hits.append(cand)
+    try:
+        if _strict_is_dir(root):
+            for d in sorted(root.iterdir()):
+                cand = d / f"{session_id}.jsonl"
+                if _strict_is_dir(d) and _strict_is_file(cand):
+                    hits.append(cand)
+    except OSError:
+        raise BrainHold("untrusted_native_attestation", "transcript lookup failed") from None
     if len(hits) != 1:
-        raise BrainHold("native_attestation_missing", f"{len(hits)} transcripts for session")
+        raise BrainHold("native_attestation_missing", 'brain_route:detail_redacted')
     try:
         return hits[0].read_text(encoding="utf-8")
     except (OSError, UnicodeError) as e:
-        raise BrainHold("untrusted_native_attestation", f"transcript unreadable: {e}"[:200]) from None
+        raise BrainHold("untrusted_native_attestation", 'brain_route:detail_redacted') from None
 
 
 def claude_attestation_for_session(session_id, projects_dir):
@@ -497,16 +550,19 @@ def codex_rollout_for_session(session_id, sessions_dir, *, workspace,
         hits = [Path(rollout_path)]
     else:
         root = Path(sessions_dir)
-        if not root.is_dir():
-            raise BrainHold("native_attestation_missing", "sessions dir absent")
-        hits = [p for p in root.rglob(f"*{session_id}.jsonl") if p.is_file()]
+        try:
+            if not _strict_is_dir(root):
+                raise BrainHold("native_attestation_missing", "sessions dir absent")
+            hits = [p for p in root.rglob(f"*{session_id}.jsonl") if _strict_is_file(p)]
+        except OSError:
+            raise BrainHold("untrusted_native_attestation", "rollout lookup failed") from None
     if len(hits) != 1:
-        raise BrainHold("native_attestation_missing", f"{len(hits)} rollouts for session")
+        raise BrainHold("native_attestation_missing", 'brain_route:detail_redacted')
     try:
         text = hits[0].read_text(encoding="utf-8")
     except (OSError, UnicodeError) as e:
         raise BrainHold("untrusted_native_attestation",
-                        f"rollout unreadable: {e}"[:200]) from None
+                        'brain_route:detail_redacted') from None
     head = next((l for l in text.splitlines() if l.strip()), None)
     if head is None:
         raise BrainHold("native_attestation_missing", "empty rollout")
@@ -521,11 +577,10 @@ def codex_rollout_for_session(session_id, sessions_dir, *, workspace,
                         "first record is not session_meta")
     if payload.get("id") != session_id:
         raise BrainHold("native_session_mismatch",
-                        f"rollout names session {str(payload.get('id'))[:64]!r}")
+                        'brain_route:detail_redacted')
     if payload.get("cwd") != workspace:
         raise BrainHold("native_workspace_mismatch",
-                        f"rollout cwd {str(payload.get('cwd'))[:120]!r} "
-                        f"!= intended workspace")
+                        'brain_route:detail_redacted')
     for lineno, line in enumerate(text.splitlines(), 1):
         if not line.strip():
             continue
@@ -539,9 +594,7 @@ def codex_rollout_for_session(session_id, sessions_dir, *, workspace,
         if (not isinstance(later, dict) or later.get("id") != session_id
                 or later.get("cwd") != workspace):
             raise BrainHold("native_session_mismatch",
-                            f"line {lineno}: session_meta names session "
-                            f"{str((later or {}).get('id'))[:64]!r} cwd "
-                            f"{str((later or {}).get('cwd'))[:120]!r}")
+                            'brain_route:detail_redacted')
     return text
 
 
@@ -565,7 +618,7 @@ def codex_turn_context_from_rollout(text, turn_id):
             rec = json.loads(line)
         except ValueError:
             raise BrainHold("untrusted_native_attestation",
-                            f"line {lineno} unparseable") from None
+                            'brain_route:detail_redacted') from None
         if not isinstance(rec, dict) or rec.get("type") != "turn_context":
             continue
         payload = rec.get("payload")
@@ -573,16 +626,15 @@ def codex_turn_context_from_rollout(text, turn_id):
                 or not all(_is_str(payload.get(k))
                            for k in ("model", "effort", "turn_id"))):
             raise BrainHold("untrusted_native_attestation",
-                            f"line {lineno}: turn_context lacks "
-                            f"model/effort/turn_id") from None
+                            'brain_route:detail_redacted') from None
         if payload["turn_id"] != turn_id:
             continue
         seen.add((payload["model"], payload["effort"]))
     if not seen:
         raise BrainHold("native_attestation_missing",
-                        f"no turn_context for turn {turn_id[:64]!r}")
+                        'brain_route:detail_redacted')
     if len(seen) > 1:
-        raise BrainHold("native_attestation_conflict", f"{sorted(seen)}")
+        raise BrainHold("native_attestation_conflict", "native attestation conflict")
     model, effort = next(iter(seen))
     return {"source": "codex_turn_context", "model": model, "effort": effort}
 

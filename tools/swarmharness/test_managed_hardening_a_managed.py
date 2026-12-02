@@ -775,5 +775,238 @@ class EnrollmentThroughTheReceiptAuthority(callsite._CallsiteBase):
         self.assertEqual(world.last_lease.get_lease(world.last_attempt).state, LeaseState.RELEASED)
 
 
+class EvidenceBarrierSweepTests(unittest.TestCase):
+    """Class sweep S1: every barrier calls verify_attempt_evidence and fails closed."""
+
+    def test_all_barriers_call_verify_attempt_evidence(self):
+        """Every release/accept/replay point CALLS the one evidence barrier
+        (``verify_attempt_evidence`` or its detail form): directly, or (recovery)
+        through the function the state's action calls. Checked on the AST call graph
+        of the module, not by text search."""
+        import ast
+
+        barrier = {"verify_attempt_evidence", "_verify_attempt_evidence_detail"}
+
+        def graph(module):
+            """name -> (barrier-relevant calls, referenced names) for every function
+            (at any depth) and every module-level assignment (the action table)."""
+            tree = ast.parse(Path(module.__file__).read_text(encoding="utf-8"))
+            calls, refs = {}, {}
+
+            def record(name, node):
+                called = set()
+                for c in ast.walk(node):
+                    if isinstance(c, ast.Call):
+                        f = c.func
+                        called.add(f.attr if isinstance(f, ast.Attribute)
+                                   else getattr(f, "id", ""))
+                calls.setdefault(name, set()).update(called)
+                refs.setdefault(name, set()).update(
+                    n.id for n in ast.walk(node) if isinstance(n, ast.Name))
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    record(node.name, node)
+            for node in tree.body:
+                if isinstance(node, ast.Assign):
+                    for target in node.targets:
+                        if isinstance(target, ast.Name):
+                            record(target.id, node.value)
+            return calls, refs
+
+        def reaches(calls, refs, start, depth=6):
+            seen, frontier = set(), {start}
+            for _ in range(depth):
+                nxt = set()
+                for fn in frontier:
+                    if calls.get(fn, set()) & barrier:
+                        return True
+                    nxt |= (calls.get(fn, set()) | refs.get(fn, set())) & set(calls)
+                seen |= frontier
+                frontier = nxt - seen
+            return False
+
+        cr_calls, cr_refs = graph(cr)
+        cmr_calls, _ = graph(cmr)
+        direct = [
+            ("normal_release_runner", cmr_calls, "_verify_and_release"),
+            ("authority_derive", cr_calls, "_derive"),
+            ("already_reviewed_and_publish", cr_calls, "_dispatch_run"),
+            ("artifact_reader", cr_calls, "read_managed_artifact"),
+            ("recovery_terminal_verification", cr_calls, "_verified_terminal"),
+            ("recovery_acceptance", cr_calls, "_accepted_durably"),
+        ]
+        for label, calls, fn in direct:
+            with self.subTest(barrier=label):
+                self.assertTrue(calls[fn] & barrier, f"{fn} does not call the barrier")
+        # recovery: every action that RELEASES a terminal lease or CLEARS after one
+        # reaches the barrier, and the release/finish actions are the table's
+        for state, fn in ((cr.ST_TERMINAL_UNRELEASED, "_act_release_terminal"),
+                          (cr.ST_TERMINAL_RELEASED, "_act_finish_terminal")):
+            with self.subTest(barrier="recovery_release", state=state):
+                self.assertIs(cr._RECOVERY_ACTIONS[state], getattr(cr, fn))
+                self.assertIn("_verified_terminal", cr_calls[fn])
+        with self.subTest(barrier="recovery_release", state="finish_accepts_via_barrier"):
+            self.assertIn("_accepted_durably", cr_calls["_finish_terminal"])
+        self.assertTrue(reaches(cr_calls, cr_refs, "_recover_one_managed_intent"))
+        # _dispatch_run calls it at BOTH already-reviewed and pre-publication
+        d_start = Path(cr.__file__).read_text(encoding="utf-8").index("def _dispatch_run(")
+        d_src = Path(cr.__file__).read_text(encoding="utf-8")[d_start:]
+        d_src = d_src[:d_src.find("\ndef ", 10)]
+        self.assertGreaterEqual(d_src.count("verify_attempt_evidence("), 2)
+
+    def test_unreadable_exit_receipt_and_stderr_seal_refused_at_release(self):
+        for target in ("exit_receipt", "stderr_seal"):
+            with self.subTest(target=target):
+                world = _RunnerWorld()
+                world.setUp()
+                self.addCleanup(world.doCleanups)
+                self.addCleanup(world.tearDown)
+                req, ctx, _authority, runner = world.happy(f"rel-{target}")
+                dispatcher = ctx["dispatcher"]
+                real_confirm = dispatcher.confirm_durable
+
+                def break_after_runner_check(operation_id):
+                    real_confirm(operation_id)
+                    if target == "exit_receipt":
+                        for p in ctx["store"].root.iterdir():
+                            if p.is_file():
+                                p.unlink()
+                    else:
+                        (dispatcher.root / operation_id / "stderr").unlink()
+
+                with mock.patch.object(dispatcher, "confirm_durable", break_after_runner_check):
+                    with self.assertRaises(cmr.ManagedRunnerHold) as raised:
+                        runner.run(request=req, **ctx)
+                self.assertEqual(raised.exception.code, "lease_release_failed")
+                self.assertEqual(
+                    world.last_lease.get_lease(world.last_attempt).state,
+                    LeaseState.STARTING,
+                )
+
+    def test_legacy_marker_never_yields_already_reviewed_on_managed_path(self):
+        env = EnrollmentThroughTheReceiptAuthority()
+        env.setUp()
+        self.addCleanup(env.doCleanups)
+        self.addCleanup(env.tearDown)
+        env._patch_review_env()
+        data = cr.OUTBOX.read_bytes()
+        outbox_sha = hashlib.sha256(data).hexdigest()
+        rows, faults = cr.load_outbox_bytes(data)
+        self.assertEqual(faults, [])
+        batch, _ = cr.build_batch(rows)
+        cr.write_marker({
+            "protocol": cr.REVIEW_PROTOCOL,
+            "batch": batch,
+            "outbox_sha256": outbox_sha,
+            "status": "advisory-ok",
+            "review_dir": str(cr.REVIEWS / f"batch-{batch}"),
+        })
+        cr._emit.reset_mock()
+        hold_runner = cr.ManagedHoldRunner("managed-enrolled", reason="refused_before_dispatch")
+        rc = cr.main(managed_review=hold_runner)
+        self.assertEqual(rc, 2)
+        emitted = [c[0][0] for c in cr._emit.call_args_list]
+        self.assertTrue(all(e.get("why") != "already-reviewed" for e in emitted))
+
+    def test_corrupt_artifact_refused_at_already_reviewed(self):
+        env = MarkerReplay()
+        env.setUp()
+        self.addCleanup(env.doCleanups)
+        self.addCleanup(env.tearDown)
+        env.first_run()
+        marker = cr.read_marker()
+        art = (cr.STATE / marker["review_dir"] / "private-evidence" / "attempts"
+               / marker["attempt_id"] / "verdict.json")
+        art.write_text('{"corrupt": true}\n', encoding="utf-8")
+        cr._emit.reset_mock()
+        rc = env._managed_main(env._stub_runner())
+        self.assertEqual(rc, 2)
+        emitted = cr._emit.call_args[0][0]
+        self.assertEqual(emitted["status"], "hold:managed-reconciliation")
+        self.assertNotEqual(emitted.get("why"), "already-reviewed")
+
+    def test_unsynced_marker_refused_by_artifact_reader(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td) / "state"
+            state.mkdir()
+            payload = b'{"ok": true}\n'
+            marker = {
+                "protocol": cr.REVIEW_PROTOCOL,
+                "status": "advisory-ok",
+                "review_dir": "reviews/batch-test",
+                "artifacts": {
+                    "attempt_id": "attempt-1",
+                    "verdict_json_sha256": hashlib.sha256(payload).hexdigest(),
+                },
+            }
+            art = state / "reviews/batch-test/private-evidence/attempts/attempt-1/verdict.json"
+            art.parent.mkdir(parents=True)
+            art.write_bytes(payload)
+            (state / "dispatch.json").write_text(json.dumps(marker), encoding="utf-8")
+            with mock.patch.object(cr, "_marker_durable_at", return_value=False):
+                with self.assertRaises(OSError):
+                    cr.read_managed_artifact("verdict.json", state_root=state)
+
+    def test_substituted_terminal_digest_field_refused_on_recovery(self):
+        world = _RunnerWorld()
+        world.setUp()
+        self.addCleanup(world.doCleanups)
+        self.addCleanup(world.tearDown)
+        req, ctx, authority, runner = world.happy("subst")
+        dispatcher = ctx["dispatcher"]
+        ctx["lease_release"] = mock.Mock(side_effect=OSError("simulated_crash_before_release"))
+        with self.assertRaises(cmr.ManagedRunnerHold):
+            runner.run(request=req, **ctx)
+        self.assertEqual(world.last_lease.get_lease(world.last_attempt).state, LeaseState.STARTING)
+        op_dirs = list(dispatcher.root.iterdir())
+        self.assertEqual(len(op_dirs), 1)
+        op_dir = op_dirs[0]
+        term_path = op_dir / cr._TERMINAL_EVIDENCE
+        tampered = json.loads(term_path.read_text(encoding="utf-8"))
+        tampered["snapshot_sha256"] = "f" * 64
+        term_path.write_text(
+            json.dumps(tampered, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n",
+            encoding="utf-8",
+        )
+        batch = "0123456789abcdef"
+        batch_dir = world.paths / "reviews" / f"batch-{batch}"
+        batch_dir.mkdir(parents=True, exist_ok=True)
+        (batch_dir / cr._MANAGED_INTENT).write_text(
+            json.dumps({"schema": 1, "request_sha256": req.digest, "intent_id": "i1", "binding": True}) + "\n",
+            encoding="utf-8",
+        )
+        cr.write_managed_binding(authority.dispatch_root, batch, {
+            "schema": 1, "batch": batch, "intent_sha256": req.digest, "intent_id": "i1",
+            "operation_id": op_dir.name, "job_id": tampered["job_id"], "attempt_id": tampered["attempt_id"],
+            "lease_binding_id": tampered["binding_id"], "store_root": str(ctx["store"].root),
+            "dispatch_root": str(authority.dispatch_root), "broker_root": "",
+        })
+        held = cr._recover_one_managed_intent(batch_dir, authority)
+        self.assertIsNotNone(held)
+        self.assertEqual(held[0], "hold:managed-reconciliation")
+        self.assertEqual(world.last_lease.get_lease(world.last_attempt).state, LeaseState.STARTING)
+
+    def test_verdict_expanding_past_4mib_on_serialization_holds(self):
+        env = MarkerReplay()
+        env.setUp()
+        self.addCleanup(env.doCleanups)
+        self.addCleanup(env.tearDown)
+        env._patch_review_env()
+        data = cr.OUTBOX.read_bytes()
+        rows, _ = cr.load_outbox_bytes(data)
+        batch, entries = cr.build_batch(rows)
+        # < 1 MiB raw stdout (passes _MANAGED_OUTPUT_CAP), expands > 4 MiB in verdict.json
+        filler = "\x01" * 750_000
+        self.assertLess(len(filler.encode("utf-8")), cr._MANAGED_OUTPUT_CAP)
+        runner = env._stub_runner(reason=filler)
+        cr._emit.reset_mock()
+        rc = env._managed_main(runner)
+        self.assertEqual(rc, 2)
+        emitted = cr._emit.call_args[0][0]
+        self.assertEqual(emitted["status"], "hold:managed-output-cap")
+        self.assertNotEqual(cr.read_marker().get("status"), "advisory-ok")
+
+
 if __name__ == "__main__":
     unittest.main()

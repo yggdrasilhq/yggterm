@@ -8,6 +8,7 @@ the child process the dispatcher journaled.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -315,16 +316,40 @@ class CrashWindowTests(_TickBase):
         self.assertTrue(self._intent().exists())
         self.assertEqual(len(self._ops()), 1)
 
-        # Simulate crash before original sync with a MATCHING marker: recovery syncs & accepts it.
+        acceptance = {
+            "lease_binding_id": binding["lease_binding_id"],
+            "attempt_id": binding["attempt_id"],
+            "request_sha256": binding["intent_sha256"],
+        }
+        # A MATCHING marker without the attempt's artifacts is not an acceptance: the
+        # evidence barrier verifies them at every accept point.
+        marker_path.write_text(json.dumps({
+            "protocol": cr.REVIEW_PROTOCOL, "batch": self._batch(),
+            "status": "advisory-ok", "acceptance": acceptance}) + "\n")
+        bare = self._run_real_tick(cfg)
+        self.assertEqual(bare.returncode, 2, bare.stdout + bare.stderr)
+        self.assertTrue(self._intent().exists())
+        self.assertEqual(len(self._ops()), 1)
+
+        # Simulate crash before original sync with a MATCHING marker whose attempt
+        # artifacts are on disk: recovery syncs & accepts it.
+        batch_dir = self._intent().parent
+        art_dir = batch_dir / "private-evidence" / "attempts" / binding["attempt_id"]
+        art_dir.mkdir(parents=True, mode=0o700)
+        digests = {}
+        for name, key in (("verdict.md", "verdict_md_sha256"),
+                          ("verdict.json", "verdict_json_sha256")):
+            data = f"invented {name} of the accepted attempt\n".encode()
+            (art_dir / name).write_bytes(data)
+            digests[key] = hashlib.sha256(data).hexdigest()
         marker_path.write_text(json.dumps({
             "protocol": cr.REVIEW_PROTOCOL,
             "batch": self._batch(),
             "status": "advisory-ok",
-            "acceptance": {
-                "lease_binding_id": binding["lease_binding_id"],
-                "attempt_id": binding["attempt_id"],
-                "request_sha256": binding["intent_sha256"],
-            },
+            "attempt_id": binding["attempt_id"],
+            "review_dir": str(batch_dir),
+            "artifacts": {"attempt_id": binding["attempt_id"], **digests},
+            "acceptance": acceptance,
         }) + "\n")
         accepted = self._run_real_tick(cfg)
         self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)

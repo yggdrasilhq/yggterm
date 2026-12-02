@@ -39,6 +39,41 @@ MAX_MANIFEST = 128 * 1024
 TIMEOUT = 10
 
 
+# Absence versus error (closed-set rule; see composer_review "Absence versus error"):
+# a lookup proves absence ONLY for ENOENT/ENOTDIR on the exact path. Any other
+# OSError propagates and is never read as "not there".
+def _strict_stat(path, *, follow=True):
+    import errno as _errno
+    import os as _os
+    try:
+        return _os.stat(path) if follow else _os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (_errno.ENOENT, _errno.ENOTDIR):
+            return None
+        raise
+
+
+def _strict_is_dir(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISDIR(info.st_mode)
+
+
+def _strict_is_file(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISREG(info.st_mode)
+
+
+def _strict_lexists(path):
+    return _strict_stat(path, follow=False) is not None
+
+
+def _strict_exists(path):
+    return _strict_stat(path, follow=True) is not None
+
+
+
 class Hold(Exception):
     """Fail closed without exposing source bytes or Git stderr."""
 
@@ -366,7 +401,7 @@ class Store:
         visible = False
         with self._lock():
             try:
-                if not os.path.lexists(dest):
+                if not _strict_lexists(dest):
                     staging = self.root / ('.stage-' + uuid.uuid4().hex)
                     staging.mkdir(mode=0o700)
                     source = staging / 'source'
@@ -389,7 +424,7 @@ class Store:
                     self._checkpoint('before_publish')
                     # All trusted controllers share this stable nonblocking fence.
                     # Destination checked under it; never rename onto an existing entry.
-                    if os.path.lexists(dest):
+                    if _strict_lexists(dest):
                         raise Hold('publication_conflict')
                     os.rename(staging, dest)
                     visible = True
@@ -398,7 +433,7 @@ class Store:
                     visible = True
                 self._verify(dest, manifest)
                 _syncdir(self.root)
-                if os.path.lexists(receipt_path):
+                if _strict_lexists(receipt_path):
                     actual, mode = _read(receipt_path, MAX_MANIFEST)
                     if actual != receipt or mode != 0o400:
                         raise Hold('provenance_mismatch')
@@ -406,7 +441,7 @@ class Store:
                     staged_receipt = self.root / ('.stage-' + uuid.uuid4().hex)
                     _write(staged_receipt, receipt)
                     # Same stable fence and no-existing-entry rule as the artifact.
-                    if os.path.lexists(receipt_path):
+                    if _strict_lexists(receipt_path):
                         raise Hold('publication_conflict')
                     os.rename(staged_receipt, receipt_path)
                 _syncdir(self.root)

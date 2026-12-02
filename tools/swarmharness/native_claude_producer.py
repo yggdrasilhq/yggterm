@@ -130,7 +130,7 @@ def _no_duplicate_keys_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any
     obj: dict[str, Any] = {}
     for key, value in pairs:
         if key in obj:
-            raise ValueError(f"duplicate JSON key: {key!r}")
+            raise ValueError("claude:duplicate_key")
         obj[key] = value
     return obj
 

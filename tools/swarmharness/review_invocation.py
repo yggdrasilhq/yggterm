@@ -22,6 +22,7 @@ from dataclasses import dataclass
 import fcntl
 import json
 import os
+import secrets
 from pathlib import Path
 import signal
 import stat
@@ -61,12 +62,84 @@ from .review_stage import PROTOCOL
 
 
 class Hold(Exception):
-    def __init__(self, code, process=None, released=False):
+    def __init__(self, code, child_token=None, released=False):
         self.code = code
-        self.process = process
+        self.child_token = child_token
         self.native_effect = 'UNKNOWN' if released else 'NOT_RELEASED'
         self.no_retry_authorized = True
         super().__init__(code)
+
+
+_PENDING_CHILDREN: dict[str, subprocess.Popen] = {}
+_PENDING_CHILD_OWNERS: dict[str, int] = {}
+_PENDING_CHILDREN_LOCK = threading.Lock()
+
+# Only locally defined hold codes may cross the launch boundary. In particular,
+# an injected authorization callback can itself raise Hold with arbitrary text.
+_LAUNCH_HOLD_CODES = frozenset({
+    'authorization_unverified', 'barrier_release_unresolved',
+    'claim_or_stop_mismatch', 'environment_bound', 'environment_transfer_unresolved',
+    'incompatible_authority_clock', 'input_bound', 'input_changed',
+    'input_inside_worker_workspace', 'input_not_immutable', 'invalid_activation_deadline',
+    'invalid_executable', 'invalid_launch_input', 'invalid_managed_admission',
+    'invalid_working_directory', 'invocation_intent_requires_reconciliation',
+    'invocation_requires_reconciliation', 'job_storage_inside_worker_workspace',
+    'managed_admission_binding_mismatch', 'managed_admission_held',
+    'managed_prepare_unresolved', 'managed_release_held', 'operation_identity_reuse',
+    'start_receipt_requires_reconciliation', 'submission_authorization_requires_reconciliation',
+})
+
+
+def _register_pending_child(process):
+    if process is None:
+        return None
+    with _PENDING_CHILDREN_LOCK:
+        token = secrets.token_hex(16)
+        while token in _PENDING_CHILDREN:
+            token = secrets.token_hex(16)
+        _PENDING_CHILDREN[token] = process
+        _PENDING_CHILD_OWNERS[token] = threading.get_ident()
+        return token
+
+
+def claim_pending_child(token):
+    with _PENDING_CHILDREN_LOCK:
+        try:
+            process = _PENDING_CHILDREN.pop(token)
+        except (KeyError, TypeError):
+            raise Hold('pending_child_missing') from None
+        _PENDING_CHILD_OWNERS.pop(token)
+        return process
+
+
+def reap_unclaimed_children(*, current_thread_only=False):
+    """Reap pending handles; dispatch cleanup only touches its own thread."""
+    owner = threading.get_ident()
+    with _PENDING_CHILDREN_LOCK:
+        tokens = [token for token in _PENDING_CHILDREN
+                  if not current_thread_only or _PENDING_CHILD_OWNERS[token] == owner]
+        children = [(token, _PENDING_CHILDREN.pop(token), _PENDING_CHILD_OWNERS.pop(token))
+                    for token in tokens]
+    failed = []
+    for token, process, child_owner in children:
+        try:
+            if process.poll() is None:
+                try:
+                    process.kill()
+                except ProcessLookupError:
+                    pass
+            process.wait(timeout=2)
+            for stream in (process.stdout, process.stderr):
+                if stream is not None:
+                    stream.close()
+        except (OSError, subprocess.TimeoutExpired):
+            failed.append((token, process, child_owner))
+    if failed:
+        with _PENDING_CHILDREN_LOCK:
+            for token, process, child_owner in failed:
+                _PENDING_CHILDREN[token] = process
+                _PENDING_CHILD_OWNERS[token] = child_owner
+        raise Hold('pending_child_reap_unresolved')
 
 
 @dataclass(frozen=True)
@@ -89,7 +162,7 @@ OUTPUT_CAP = 1024 * 1024
 _GRANT_DEADLINE_DIGITS = 12
 _BARRIER = '''import os,sys,json,time
 fd=int(sys.argv[1])
-expected=sys.argv[3].encode()
+expected=sys.argv[4].encode()
 grant=b''
 while True:
  part=os.read(fd,64)
@@ -105,7 +178,8 @@ elif tail:os._exit(125)
 environment_fd=int(sys.argv[2])
 environment=json.loads(os.read(environment_fd,262145))
 os.close(environment_fd)
-os.execvpe(sys.argv[4],sys.argv[4:],environment)
+exec_fd=int(sys.argv[3])
+os.execve('/proc/self/fd/%d'%exec_fd,sys.argv[5:],environment)
 '''
 
 
@@ -156,7 +230,7 @@ class Broker:
         """
         process = None
         released = False
-        read_fd = write_fd = pidfd = input_fd = environment_fd = None
+        read_fd = write_fd = pidfd = input_fd = environment_fd = exec_fd = None
         try:
             if (admission is None) != (admission_packet is None) or (
                 admission is not None and not isinstance(admission, AdmissionController)
@@ -200,6 +274,14 @@ class Broker:
                     or storage._sha(os.read(input_fd, len(payload)+1)) != storage._sha(payload)):
                 raise Hold('input_changed')
             os.lseek(input_fd, 0, os.SEEK_SET)
+            try:
+                exec_fd = os.open(command[0], os.O_PATH | os.O_CLOEXEC)
+            except OSError:
+                raise Hold('invalid_executable') from None
+            exec_stat = os.fstat(exec_fd)
+            if not stat.S_ISREG(exec_stat.st_mode) or not os.access(f'/proc/self/fd/{exec_fd}', os.X_OK):
+                raise Hold('invalid_executable')
+            exec_identity = (exec_stat.st_dev, exec_stat.st_ino, exec_stat.st_size, exec_stat.st_mtime_ns)
             state = store.get().state
             job_root = Path(store.root).resolve(strict=True)
             if job_root == self.workspace or self.workspace in job_root.parents:
@@ -213,6 +295,7 @@ class Broker:
                 attempt_id=state['attempt']['attempt_id'], local_subject_digest=state['attempt']['local_subject_digest'],
                 expected_revision=expected_revision, token=token, generation=generation,
                 operation_ids=ids, command_digest=jobs.digest(command), environment_digest=jobs.digest(environment),
+                executable=[command[0], *exec_identity],
                 cwd=[str(directory), info.st_dev, info.st_ino], stdin_digest=storage._sha(payload))
             if len(jobs._bytes(plan)) > 8192 or sum(len(x) for x in command) > 65536:
                 raise Hold('input_bound')
@@ -241,7 +324,7 @@ class Broker:
                 read_fd, write_fd = os.pipe2(os.O_CLOEXEC)
                 barrier_cmd = [
                     sys.executable, '-I', '-c', _BARRIER,
-                    str(read_fd), str(environment_fd),
+                    str(read_fd), str(environment_fd), str(exec_fd),
                     'PG' if admission is not None else 'G', *command,
                 ]
                 if pipe_capture:
@@ -252,7 +335,7 @@ class Broker:
                         barrier_cmd,
                         env=dict(PATH='/usr/bin:/bin', LC_ALL='C'), cwd=directory,
                         stdin=input_fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                        pass_fds=(read_fd, environment_fd), start_new_session=True,
+                        pass_fds=(read_fd, environment_fd, exec_fd), start_new_session=True,
                     )
                 else:
                     with (root/'stdout').open('xb') as out, (root/'stderr').open('xb') as err:
@@ -262,10 +345,12 @@ class Broker:
                             barrier_cmd,
                             env=dict(PATH='/usr/bin:/bin', LC_ALL='C'), cwd=directory,
                             stdin=input_fd, stdout=out, stderr=err,
-                            pass_fds=(read_fd, environment_fd), start_new_session=True,
+                            pass_fds=(read_fd, environment_fd, exec_fd), start_new_session=True,
                         )
                 os.close(read_fd)
                 read_fd = None
+                os.close(exec_fd)
+                exec_fd = None
                 pidfd = os.pidfd_open(process.pid)
                 fields = (Path('/proc')/str(process.pid)/'stat').read_text().rsplit(')', 1)[1].split()
                 started = dict(schema=1, invocation_digest=digest, broker_pid=process.pid,
@@ -362,12 +447,14 @@ class Broker:
                     self._checkpoint('after_start')
                     return Receipt(process, digest, current, str(root))
         except Exception as error:
-            code = error.code if isinstance(error, Hold) else 'invocation_unresolved'
-            raise Hold(code, process, released) from None
+            code = (error.code if isinstance(error, Hold) and type(error.code) is str
+                    and error.code in _LAUNCH_HOLD_CODES else 'invocation_unresolved')
+            hold = Hold(code, _register_pending_child(process), released)
+            raise hold from None
         finally:
             with _mask_signals():
                 active_error = sys.exc_info()[1]
-                for fd in (read_fd, write_fd, input_fd, environment_fd):
+                for fd in (read_fd, write_fd, input_fd, environment_fd, exec_fd):
                     if fd is not None:
                         try:
                             os.close(fd)
@@ -391,6 +478,10 @@ class Broker:
                                 stream.close()
                             except OSError:
                                 pass
+                elif process is not None and active_error is not None and not isinstance(active_error, Hold):
+                    # BaseException (for example a deferred SIGINT) bypasses the
+                    # Hold handoff, but the released child still needs an owner.
+                    _register_pending_child(process)
                 if pidfd is not None:
                     try:
                         os.close(pidfd)

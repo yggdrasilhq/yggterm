@@ -43,6 +43,41 @@ import uuid
 from .review_completion import Admission, _parse
 
 
+# Absence versus error (closed-set rule; see composer_review "Absence versus error"):
+# a lookup proves absence ONLY for ENOENT/ENOTDIR on the exact path. Any other
+# OSError propagates and is never read as "not there".
+def _strict_stat(path, *, follow=True):
+    import errno as _errno
+    import os as _os
+    try:
+        return _os.stat(path) if follow else _os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (_errno.ENOENT, _errno.ENOTDIR):
+            return None
+        raise
+
+
+def _strict_is_dir(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISDIR(info.st_mode)
+
+
+def _strict_is_file(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISREG(info.st_mode)
+
+
+def _strict_lexists(path):
+    return _strict_stat(path, follow=False) is not None
+
+
+def _strict_exists(path):
+    return _strict_stat(path, follow=True) is not None
+
+
+
 class Hold(Exception):
     """Fail closed; messages contain codes, never submitted private payloads.
 
@@ -393,7 +428,7 @@ class Store:
         self._snapshot_parent_identity = None
         self._held = None  # DB handle of a settlement's single fence acquisition (see _hold_fence)
         self._in_tx = False
-        if os.path.lexists(self.root):
+        if _strict_lexists(self.root):
             try:
                 info = self._private(self.root, True)
             except Hold:
@@ -402,7 +437,7 @@ class Store:
                 raise Hold('unsafe_storage') from None
             self._root_identity = (info.st_dev, info.st_ino)
             snap_parent = self.root / 'snapshots'
-            if os.path.lexists(snap_parent):
+            if _strict_lexists(snap_parent):
                 try:
                     sinfo = self._private(snap_parent, True)
                 except Hold:
@@ -479,12 +514,12 @@ class Store:
                 if p.stat().st_size > _MAX_BYTES:
                     raise Hold('storage_bound')
             path = self.root / 'store.sqlite'
-            if (self.root / 'store.sqlite-journal').exists():
+            if _strict_exists(self.root / 'store.sqlite-journal'):
                 raise Hold('unfinished_storage_transaction')
             if fresh:
                 dfd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
                 os.close(dfd)
-            elif not path.exists():
+            elif not _strict_exists(path):
                 raise Hold('missing_schema')
             db = sqlite3.connect(path, timeout=0, isolation_level=None)
             db.execute('PRAGMA synchronous=FULL')
@@ -596,9 +631,9 @@ class Store:
                     raise Hold('storage_bound')
             path = self.root / 'store.sqlite'
             journal = self.root / 'store.sqlite-journal'
-            if not path.exists():
+            if not _strict_exists(path):
                 raise Hold('missing_schema')
-            if not journal.exists():
+            if not _strict_exists(journal):
                 return
             if _journal_state(journal) == 'corrupt':
                 raise Hold('store_corrupt')
@@ -628,7 +663,7 @@ class Store:
                 if db:
                     db.close()
                     db = None
-            if journal.exists():
+            if _strict_exists(journal):
                 if _journal_state(journal) != 'not_hot':
                     raise Hold('store_corrupt')
                 dfd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)

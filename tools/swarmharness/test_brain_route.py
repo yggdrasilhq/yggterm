@@ -182,8 +182,9 @@ class EnforcementHolds(unittest.TestCase):
         cfg["catalog"]["bindings"]["opus-reviewer"]["account"] = SOL_ACCT
         exc = self.assertHold("shared_account_conflict", lambda: br.resolve_brain_route(
             cfg, "reviewer", [obs(SOL, OK_HOST, SOL_ACCT), obs(OPUS, OK_HOST, SOL_ACCT)], now_epoch=NOW))
-        self.assertIn(SOL, exc.detail)
-        self.assertIn(OPUS, exc.detail)
+        self.assertEqual("brain_route:detail_redacted", exc.detail)
+        self.assertNotIn(SOL, repr(exc.args))
+        self.assertNotIn(OPUS, repr(exc.args))
 
     def test_no_capacity_holds_with_typed_reasons_and_reset(self):
         cfg = load_candidate()

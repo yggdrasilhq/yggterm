@@ -87,12 +87,124 @@ class InvocationTests(unittest.TestCase):
         self.broker = invocation.Broker(self.root, worker_workspace=self.workspace, qualified_local=True)
 
     def tearDown(self):
+        invocation.reap_unclaimed_children()
         self.tmp.cleanup()
 
     def launch(self, **changes):
         values=dict(self.options,authorize=lambda plan,state: True)
         values.update(changes)
         return self.broker.launch(self.store, **values)
+
+    def test_held_child_token_hides_brief_and_claims_same_process(self):
+        canary = 'PRIVATE_REVIEW_BRIEF_CANARY_9472'
+        spawned = []
+        spawn = subprocess.Popen
+
+        def track(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            spawned.append(child)
+            return child
+
+        def checkpoint(phase):
+            if phase == 'after_release':
+                raise RuntimeError('fixture')
+
+        self.broker._checkpoint = checkpoint
+        with patch.object(invocation.subprocess, 'Popen', track):
+            with self.assertRaises(invocation.Hold) as caught:
+                self.launch(command=[sys.executable, '-c', 'import time; time.sleep(30)', canary])
+        held = caught.exception
+        for value in (str(held), repr(held), repr(held.args), repr(vars(held))):
+            self.assertNotIn(canary, value)
+        self.assertEqual(len(held.child_token), 32)
+        child = invocation.claim_pending_child(held.child_token)
+        self.assertIs(child, spawned[0])
+        try:
+            with self.assertRaises(invocation.Hold) as missing:
+                invocation.claim_pending_child(held.child_token)
+            self.assertEqual(str(missing.exception), 'pending_child_missing')
+        finally:
+            child.kill()
+            child.wait(timeout=3)
+
+    def test_unclaimed_child_is_killed_and_reaped(self):
+        spawned = []
+        spawn = subprocess.Popen
+
+        def track(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            spawned.append(child)
+            return child
+
+        def checkpoint(phase):
+            if phase == 'after_release':
+                raise RuntimeError('fixture')
+
+        self.broker._checkpoint = checkpoint
+        with patch.object(invocation.subprocess, 'Popen', track):
+            with self.assertRaises(invocation.Hold) as caught:
+                self.launch(command=[sys.executable, '-c', 'import time; time.sleep(30)'])
+        invocation.reap_unclaimed_children()
+        self.assertIsNotNone(spawned[0].returncode)
+        with self.assertRaises(invocation.Hold):
+            invocation.claim_pending_child(caught.exception.child_token)
+
+    def test_interrupt_after_release_registers_child_for_cleanup(self):
+        spawned = []
+        spawn = subprocess.Popen
+
+        def track(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            spawned.append(child)
+            return child
+
+        def checkpoint(phase):
+            if phase == 'after_release':
+                raise KeyboardInterrupt
+
+        self.broker._checkpoint = checkpoint
+        with patch.object(invocation.subprocess, 'Popen', track):
+            with self.assertRaises(KeyboardInterrupt):
+                self.launch(command=[sys.executable, '-c', 'import time; time.sleep(30)'])
+        invocation.reap_unclaimed_children()
+        self.assertIsNotNone(spawned[0].returncode)
+
+    def test_callback_hold_code_cannot_leak_brief(self):
+        canary = 'PRIVATE_REVIEW_BRIEF_CANARY_9472'
+
+        def authorize(_plan, _state):
+            raise invocation.Hold(canary)
+
+        with self.assertRaises(invocation.Hold) as caught:
+            self.launch(authorize=authorize)
+        self.assertEqual(caught.exception.code, 'invocation_unresolved')
+        self.assertNotIn(canary, repr(vars(caught.exception)))
+
+    def test_dispatch_cleanup_does_not_reap_another_threads_pending_child(self):
+        registered = threading.Event()
+        finish = threading.Event()
+        children = []
+
+        def other_dispatch():
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+            token = invocation._register_pending_child(child)
+            children.append((child, token))
+            registered.set()
+            finish.wait(5)
+
+        thread = threading.Thread(target=other_dispatch)
+        thread.start()
+        try:
+            self.assertTrue(registered.wait(5))
+            invocation.reap_unclaimed_children(current_thread_only=True)
+            child, token = children[0]
+            self.assertIsNone(child.poll())
+            self.assertIs(invocation.claim_pending_child(token), child)
+            child.kill()
+            child.wait(timeout=3)
+        finally:
+            finish.set()
+            thread.join(5)
 
     def stop(self):
         state=self.store.get().state
@@ -243,7 +355,7 @@ class InvocationTests(unittest.TestCase):
                     )
         self.assertEqual(caught.exception.code, "managed_release_held")
         self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
-        self.assertEqual(caught.exception.process.returncode, 125)
+        self.assertEqual(invocation.claim_pending_child(caught.exception.child_token).returncode, 125)
         self.assertFalse(self.marker.exists())
         self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
 
@@ -273,7 +385,7 @@ class InvocationTests(unittest.TestCase):
         self.assertTrue(stop_committed)
         self.assertEqual(caught.exception.code, "managed_release_held")
         self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
-        self.assertEqual(caught.exception.process.returncode, 125)
+        self.assertEqual(invocation.claim_pending_child(caught.exception.child_token).returncode, 125)
         self.assertFalse(self.marker.exists())
         self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
 
@@ -289,7 +401,7 @@ class InvocationTests(unittest.TestCase):
                 activation_evidence=self._managed_activation,
             )
         self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
-        self.assertEqual(caught.exception.process.returncode, 125)
+        self.assertEqual(invocation.claim_pending_child(caught.exception.child_token).returncode, 125)
         self.assertFalse(self.marker.exists())
         self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
 
@@ -337,7 +449,7 @@ class InvocationTests(unittest.TestCase):
                 )
         self.assertEqual(caught.exception.code, "managed_release_held")
         self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
-        self.assertEqual(caught.exception.process.returncode, 125)
+        self.assertEqual(invocation.claim_pending_child(caught.exception.child_token).returncode, 125)
         self.assertFalse(self.marker.exists())
         self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
 
@@ -446,7 +558,7 @@ class InvocationTests(unittest.TestCase):
                     activation_evidence=self._managed_activation,
                 )
         self.assertEqual(caught.exception.native_effect, "UNKNOWN")
-        self.assertEqual(caught.exception.process.wait(timeout=3), 0)
+        self.assertEqual(invocation.claim_pending_child(caught.exception.child_token).wait(timeout=3), 0)
         self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
         with self.assertRaises(invocation.Hold):
             self.launch(
@@ -502,7 +614,7 @@ class InvocationTests(unittest.TestCase):
         with self.assertRaises(invocation.Hold) as held:
             self.launch(authorize=verifier)
         self.assertEqual(held.exception.native_effect,'NOT_RELEASED')
-        self.assertEqual(held.exception.process.returncode,125)
+        self.assertEqual(invocation.claim_pending_child(held.exception.child_token).returncode,125)
         self.assertFalse(self.marker.exists())
         self.assertEqual(calls,['staged','invocation-intent'])
 
@@ -512,7 +624,7 @@ class InvocationTests(unittest.TestCase):
         self.broker._checkpoint=checkpoint
         with self.assertRaises(invocation.Hold) as held: self.launch()
         self.assertEqual(held.exception.native_effect,'NOT_RELEASED')
-        self.assertEqual(held.exception.process.returncode,125)
+        self.assertEqual(invocation.claim_pending_child(held.exception.child_token).returncode,125)
         self.assertFalse(self.marker.exists())
         self.assertTrue(self.store.get().state['stopped'])
 
@@ -522,7 +634,7 @@ class InvocationTests(unittest.TestCase):
         self.broker._checkpoint=checkpoint
         with self.assertRaises(invocation.Hold) as held: self.launch()
         self.assertEqual(held.exception.native_effect,'UNKNOWN')
-        held.exception.process.wait(timeout=3)
+        invocation.claim_pending_child(held.exception.child_token).wait(timeout=3)
         self.assertEqual(self.marker.read_bytes(),b'one\n')
         with self.assertRaises(invocation.Hold): self.launch()
         self.assertEqual(self.marker.read_bytes(),b'one\n')
@@ -570,7 +682,7 @@ class InvocationTests(unittest.TestCase):
                 result=broker.launch(self.store,**self.options,authorize=verifier(name))
                 outcomes[name]=('receipt',result.process.wait(timeout=3))
             except invocation.Hold as held:
-                outcomes[name]=('held',held.code,held.process is None)
+                outcomes[name]=('held',held.code,held.child_token is None)
             finally:
                 if name=='second':second_done.set()
         workers=[threading.Thread(target=run,args=('first',self.broker)),
@@ -592,7 +704,7 @@ class InvocationTests(unittest.TestCase):
         with patch.object(self.store,'change',side_effect=reconcile):
             with self.assertRaises(invocation.Hold) as held:self.launch()
         self.assertEqual(held.exception.code,'submission_authorization_requires_reconciliation')
-        self.assertEqual(held.exception.process.returncode,125)
+        self.assertEqual(invocation.claim_pending_child(held.exception.child_token).returncode,125)
         self.assertFalse(self.marker.exists())
 
     def test_loader_environment_has_no_effect_before_authorization(self):
@@ -664,7 +776,7 @@ class InvocationTests(unittest.TestCase):
         with patch.object(invocation.storage,'_write',side_effect=fail):
             with self.assertRaises(invocation.Hold) as held:self.launch()
         self.assertEqual(held.exception.native_effect,'NOT_RELEASED')
-        self.assertEqual(held.exception.process.returncode,125)
+        self.assertEqual(invocation.claim_pending_child(held.exception.child_token).returncode,125)
         self.assertTrue(held.exception.no_retry_authorized)
         self.assertFalse(self.marker.exists())
 
@@ -677,7 +789,7 @@ class InvocationTests(unittest.TestCase):
             with self.assertRaises(invocation.Hold) as held:self.launch()
         self.assertEqual(held.exception.native_effect,'UNKNOWN')
         self.assertTrue(held.exception.no_retry_authorized)
-        held.exception.process.wait(timeout=3)
+        invocation.claim_pending_child(held.exception.child_token).wait(timeout=3)
         with self.assertRaises(invocation.Hold):self.launch()
         self.assertEqual(self.marker.read_bytes(),b'one\n')
 
@@ -746,7 +858,7 @@ class InvocationTests(unittest.TestCase):
         self.assertTrue(eof_before_stop)
         self.assertEqual(caught.exception.native_effect, "UNKNOWN")
         self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
-        caught.exception.process.wait(timeout=3)
+        invocation.claim_pending_child(caught.exception.child_token).wait(timeout=3)
 
     def test_non_wall_authority_clock_holds_before_spawn(self):
         injected_now = int(time.time()) + 100
@@ -771,7 +883,7 @@ class InvocationTests(unittest.TestCase):
             )
         self.assertEqual(caught.exception.code, "incompatible_authority_clock")
         self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
-        self.assertIsNone(caught.exception.process)
+        self.assertIsNone(caught.exception.child_token)
         self.assertFalse(self.marker.exists())
 
     def test_real_sigint_deferred_around_managed_grant_until_settlement(self):
@@ -810,6 +922,49 @@ class InvocationTests(unittest.TestCase):
         self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
         broker_meta = json.loads((self.base / 'invocation' / 'broker.json').read_text())
         _, _ = os.waitpid(broker_meta['broker_pid'], 0)
+
+    def test_replaced_executable_between_verification_and_launch_runs_original_inode(self):
+        lease, controller, packet, attempt = self.managed_admission()
+        prog = self.base / 'prog.sh'
+        prog.write_text('#!/bin/sh\nprintf "ORIGINAL\\n" >> "$1"\n')
+        prog.chmod(0o700)
+        orig_stat = prog.stat()
+
+        def checkpoint(phase):
+            if phase == 'before_release':
+                replacement = self.base / 'prog.sh.new'
+                replacement.write_text('#!/bin/sh\nprintf "REPLACED\\n" >> "$1"\n')
+                replacement.chmod(0o700)
+                os.replace(replacement, prog)
+
+        self.broker._checkpoint = checkpoint
+        result = self.launch(
+            command=[str(prog), str(self.marker)],
+            admission=controller, admission_packet=packet,
+            activation_evidence=self._managed_activation,
+        )
+        self.assertEqual(result.process.wait(timeout=3), 0)
+        self.assertEqual(self.marker.read_bytes(), b'ORIGINAL\n')
+        intent = json.loads((self.root / 'intent.json').read_text())
+        self.assertEqual(
+            intent['executable'],
+            [str(prog), orig_stat.st_dev, orig_stat.st_ino, orig_stat.st_size, orig_stat.st_mtime_ns],
+        )
+
+    def test_missing_or_non_executable_command_holds_before_spawn(self):
+        missing = self.base / 'no-such-prog'
+        with self.assertRaises(invocation.Hold) as caught:
+            self.launch(command=[str(missing)])
+        self.assertEqual(caught.exception.code, 'invalid_executable')
+        self.assertIsNone(caught.exception.child_token)
+
+        non_exec = self.base / 'not-exec.sh'
+        non_exec.write_text('#!/bin/sh\nexit 0\n')
+        non_exec.chmod(0o600)
+        with self.assertRaises(invocation.Hold) as caught2:
+            self.launch(command=[str(non_exec)])
+        self.assertEqual(caught2.exception.code, 'invalid_executable')
+        self.assertIsNone(caught2.exception.child_token)
 
 
 if __name__=='__main__':unittest.main()

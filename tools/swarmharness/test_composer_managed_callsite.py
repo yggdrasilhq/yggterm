@@ -796,8 +796,11 @@ class _ManagedRunBase(_CallsiteBase):
     @staticmethod
     def _managed_main(runner):
         pinned = dispatch_tests._PinnedFixtureRunner(runner)
-        return cr.main(managed_review=pinned,
-                       receipt_authority=dispatch_tests._FixtureAuthority(pinned))
+        # fixture-digest receipts: only the PUBLICATION barrier call is stubbed, see
+        # dispatch_tests.fixture_publication_barrier
+        with dispatch_tests.fixture_publication_barrier():
+            return cr.main(managed_review=pinned,
+                           receipt_authority=dispatch_tests._FixtureAuthority(pinned))
 
     def _stub_runner(self, reason: str = "more independent observations required"):
         ident = cr.proposal_identity(self.proposal)
@@ -1713,8 +1716,6 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         exited = j.last("child_exited")
         outcome_row = j.last("outcome")
         att_sha = hashlib.sha256(b"att").hexdigest()
-        j.append("native_attested", session="sess-1", account_id="acct-1",
-                 host_id="example-host", attestation_sha256=att_sha)
         ev_payload = {
             "job_id": job_id, "attempt_id": att_id, "operation_id": op_id,
             "start_receipt_sha256": start_digest, "invocation_sha256": inv_digest,
@@ -1730,6 +1731,11 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         }
         term_digest = hashlib.sha256(json.dumps(
             ev_payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+        run_job = self.base / "run-3" / "job"
+        run_job.mkdir(parents=True, mode=0o700)
+        j.append("native_attested", session="sess-1", account_id="acct-1",
+                 host_id="example-host", attestation_sha256=att_sha,
+                 terminal_digest=term_digest, store_root=str(run_job))
         (op_dir / cr._TERMINAL_EVIDENCE).write_text(
             json.dumps(ev_payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
         res3 = self.lease_store.reserve(
@@ -1744,8 +1750,6 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         self.assertTrue(b3.ok, b3.hold)
         (self.batch_dir / cr._MANAGED_INTENT).write_text(
             json.dumps({"schema": 1, "request_sha256": digest, "intent_id": "i1", "binding": True}) + "\n")
-        run_job = self.base / "run-3" / "job"
-        run_job.mkdir(parents=True, mode=0o700)
         cr.write_managed_binding(self.dispatch_root, self.batch, {
             "schema": 1, "batch": self.batch, "intent_sha256": digest, "intent_id": "i1",
             "operation_id": op_id, "job_id": job_id, "attempt_id": att_id,
@@ -1817,7 +1821,27 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         marker()
         with mock.patch.object(cr, "_marker_durable", return_value=False):
             held()
-        # ... and a matching, durable one is what finally clears the intent
+        # a matching, durable marker WITHOUT the attempt's artifacts is not an acceptance
+        # either: THE evidence barrier verifies them at every accept point
+        marker()
+        held()
+        # ... and a matching, durable one whose attempt artifacts verify is what finally
+        # clears the intent
+        art_dir = self.batch_dir / "private-evidence" / "attempts" / binding["attempt_id"]
+        art_dir.mkdir(parents=True, mode=0o700)
+        digests = {}
+        for name, key in (("verdict.md", "verdict_md_sha256"),
+                          ("verdict.json", "verdict_json_sha256")):
+            data = f"invented {name} of the accepted attempt\n".encode()
+            (art_dir / name).write_bytes(data)
+            digests[key] = hashlib.sha256(data).hexdigest()
+        (self.state / "dispatch.json").write_text(json.dumps({
+            "protocol": cr.REVIEW_PROTOCOL, "batch": self.batch, "status": "advisory-ok",
+            "attempt_id": binding["attempt_id"], "review_dir": str(self.batch_dir),
+            "artifacts": {"attempt_id": binding["attempt_id"], **digests},
+            "acceptance": {"lease_binding_id": binding["lease_binding_id"],
+                           "attempt_id": binding["attempt_id"],
+                           "request_sha256": binding["intent_sha256"]}}) + "\n")
         with mock.patch.object(cr, "verify_job_exit_and_captures", return_value=verified_stub):
             rc_acc, emitted_acc = self._run_managed(runner)
         self.assertEqual(self._recovered(emitted_acc)["outcome"], "released")
@@ -2341,7 +2365,8 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         })
         att_real = hashlib.sha256(b"att-real").hexdigest()
         j.append("native_attested", session="sess-real", account_id="acct-1",
-                 host_id="example-host", attestation_sha256=att_real)
+                 host_id="example-host", attestation_sha256=att_real,
+                 terminal_digest=hashlib.sha256(b"term-real").hexdigest())
         j.read()
         exited = j.last("child_exited")
         outcome_row = j.last("outcome")

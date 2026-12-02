@@ -47,6 +47,7 @@ Truth laws (owner ygg4 repair unit, 2026-10-29):
 
 All paths $HOME-relative: runs on any host with a composer install.
 """
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
 import errno
 import fcntl
@@ -130,9 +131,7 @@ def _nfc(v):
         for k, x in v.items():
             nk = _nfc(k)
             if nk in out:
-                raise ValueError(
-                    f"key-normalization collision: two keys normalize to "
-                    f"{nk!r} — the row has no unambiguous field set")
+                raise ValueError("outbox:key_normalization_collision")
             out[nk] = _nfc(x)
         return out
     return v
@@ -185,7 +184,7 @@ def _no_duplicate_keys(pairs):
     seen = set()
     for k, _ in pairs:
         if k in seen:
-            raise ValueError(f"duplicate JSON key {k!r} in one object")
+            raise ValueError("duplicate JSON key")
         seen.add(k)
     return dict(pairs)
 
@@ -358,7 +357,7 @@ def attempts_ledger_usable():
     except (OSError, UnicodeError, ValueError) as e:
         return f"retry ledger invalid or unreadable: {str(e)[:120]}"
     try:
-        if ATTEMPTS.exists():
+        if _present(ATTEMPTS):
             with ATTEMPTS.open("a", encoding="utf-8"):
                 pass
         else:
@@ -377,10 +376,9 @@ def attempts_ledger_usable():
 
 def record_success():
     try:
-        if ATTEMPTS.exists():
-            ATTEMPTS.unlink()
+        ATTEMPTS.unlink()
     except OSError:
-        pass
+        pass  # absent, or not removable: the retry history is kept (fail closed)
 
 
 def cooldown_active():
@@ -399,17 +397,37 @@ def cooldown_active():
 
 
 def read_marker():
+    """The marker as a dict; {} when absent, unreadable or corrupt. Display/test use
+    only: a DECISION reads ``_read_marker_strict`` (an error is never "no marker")."""
     try:
-        return json.loads(MARKER.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        return _read_marker_strict()
+    except OSError:
         return {}
 
 
+def _read_marker_strict():
+    """The marker as a dict; {} for CONFIRMED absence or corrupt content. Any lookup
+    or read error raises OSError."""
+    try:
+        raw = _read_exact(MARKER, _MANAGED_SERIALIZED_CAP)
+    except _RecordOversize:
+        return {}
+    if raw is None:
+        return {}
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def snapshot_digest(batch_dir):
-    p = batch_dir / SNAPSHOT_NAME
-    if not p.exists():
+    """Digest of the staged snapshot; None ONLY when it is confirmed absent (a lookup
+    or read error raises, and the caller holds)."""
+    raw = _read_exact(batch_dir / SNAPSHOT_NAME, 1 << 30)
+    if raw is None:
         return None
-    return hashlib.sha256(p.read_bytes()).hexdigest()
+    return hashlib.sha256(raw).hexdigest()
 
 
 def _sync_dir_path(path):
@@ -478,53 +496,76 @@ def _write_private_attempt_artifact(batch_dir, attempt_id: str, filename: str, t
     return target, hashlib.sha256(data).hexdigest()
 
 
+def _marker_durable_at(marker_path: Path) -> bool:
+    """fsync the marker file (O_NOFOLLOW) and its parent directory NOW: a marker
+    published by another run is believed only once its bytes and directory entry
+    are confirmed durable."""
+    try:
+        fd = os.open(marker_path, os.O_RDONLY | os.O_NOFOLLOW | _O_CLOEXEC)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _sync_dir_path(marker_path.parent)
+    except OSError:
+        return False
+    return True
+
+
+# Verifier reasons that are storage conditions (OSError for the artifact reader);
+# every other refusal is a content refusal (ValueError). Both are fixed codes.
+_ARTIFACT_OSERROR_REASONS = frozenset({
+    "marker_not_durable", "marker_unreadable", "artifact_missing_or_oversize",
+})
+
+
 def read_managed_artifact(filename: str, *, marker: dict | None = None,
                           state_root: Path | str | None = None) -> str:
-    """Resolve and verify an artifact against the state's dispatch marker.
+    """Resolve and verify an artifact against the state's dispatch marker under
+    the review lock, confirming marker durability before returning bytes.
 
-    An explicitly supplied marker must match the state-local marker, so callers
-    cannot combine a previously read marker with a different dispatch.
+    The ONE evidence barrier (``_verify_attempt_evidence_detail``) does all of it:
+    the exact marker is fsynced (file and directory) and read through the same
+    descriptor, an explicitly supplied marker must equal it, and the artifact is
+    read durably and digest-checked against it. There is no fallback: a marker
+    that cannot be confirmed durable, or that differs from the one supplied,
+    raises; the artifact returned is the very bytes the barrier verified.
     """
     if filename not in _ARTIFACT_KEY_BY_NAME:
         raise ValueError("unknown_artifact_name")
     root = Path(STATE if state_root is None else state_root).resolve()
-    if state_root is None:
-        m = read_marker() if marker is None else marker
-    else:
-        marker_path = (root / "dispatch.json").resolve()
-        if not marker_path.is_relative_to(root):
-            raise ValueError("marker_outside_state")
-        m = json.loads(marker_path.read_text(encoding="utf-8"))
-        if marker is not None and marker != m:
-            raise ValueError("marker_changed")
-    if (not isinstance(m, dict)
-            or m.get("protocol") != REVIEW_PROTOCOL
-            or m.get("status") != "advisory-ok"):
-        raise ValueError("marker_not_advisory_ok")
-    artifacts = m.get("artifacts")
-    if not isinstance(artifacts, dict):
-        raise ValueError("marker_missing_artifacts")
-    attempt_id = artifacts.get("attempt_id") or m.get("attempt_id")
-    if type(attempt_id) is not str or _ATTEMPT_ID_RE.fullmatch(attempt_id) is None:
-        raise ValueError("marker_invalid_attempt_id")
-    expected_sha = artifacts.get(_ARTIFACT_KEY_BY_NAME[filename])
-    if not _is_sha256_hex(expected_sha):
-        raise ValueError("marker_missing_artifact_digest")
-    review_dir = m.get("review_dir")
-    if type(review_dir) is not str or not review_dir:
-        raise ValueError("marker_missing_review_dir")
-    directory = Path(review_dir)
-    if not directory.is_absolute():
-        directory = root / directory
-    path = (directory / "private-evidence" / "attempts" / attempt_id / filename).resolve()
-    if not path.is_relative_to(root) or not directory.resolve().is_relative_to(root):
-        raise ValueError("marker_review_dir_outside_state")
-    raw = _read_capped(path, _MANAGED_OUTPUT_CAP * 4)
-    if raw is None:
-        raise FileNotFoundError(str(path))
-    if hashlib.sha256(raw).hexdigest() != expected_sha:
-        raise ValueError("artifact_digest_mismatch")
-    return raw.decode("utf-8")
+    lock_path = root / "review.lock"
+    lockf = open(lock_path, "a+")
+    try:
+        fcntl.flock(lockf, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        try:
+            if state_root is None:
+                marker_path, in_state = MARKER, False
+            else:
+                marker_path, in_state = root / "dispatch.json", True
+            ok, reason, info = _verify_attempt_evidence_detail(
+                root,
+                {
+                    "marker_path": marker_path,
+                    "expected_marker": marker,
+                    "artifact_filename": filename,
+                    "check_marker_in_state": in_state,
+                },
+                require=("marker", "artifact"),
+            )
+            if not ok or info is None or not isinstance(info.get("artifact_bytes"), bytes):
+                reason = reason or "artifact_unverified"
+                if reason in _ARTIFACT_OSERROR_REASONS:
+                    raise OSError(reason)
+                raise ValueError(reason)
+            return info["artifact_bytes"].decode("utf-8")
+        finally:
+            try:
+                fcntl.flock(lockf, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        lockf.close()
 
 
 def stage_snapshot(batch_dir, entries):
@@ -718,7 +759,7 @@ def select_route(host, now_epoch):
     denials = loaded.get("denials")
     if not isinstance(denials, dict) or denials:
         keys = sorted(denials) if isinstance(denials, dict) else ["<not-a-dict>"]
-        raise br.BrainHold("owner_deny_or_unknown", f"denials={keys}")
+        raise br.BrainHold("owner_deny_or_unknown", 'composer_review:detail_redacted')
     # Raw-latch parity with review_policy._controls (repair R3-5): the parsed
     # denials view drops EXPIRED latches, but an expired owner stop must not
     # reopen coordination any more than it reopens editorial observation —
@@ -730,14 +771,13 @@ def select_route(host, now_epoch):
         raw = {"latches": {}}  # no store yet: nothing to hold on
     except (OSError, ValueError, UnicodeError) as e:
         raise br.BrainHold("owner_deny_or_unknown",
-                           f"deny store unreadable: {e!r}"[:200]) from None
+                           'composer_review:detail_redacted') from None
     latches = raw.get("latches") if isinstance(raw, dict) else None
     if not isinstance(latches, dict):
         raise br.BrainHold("owner_deny_or_unknown", "deny store malformed")
     if latches:
         raise br.BrainHold("owner_deny_or_unknown",
-                           f"raw latches={sorted(latches)} "
-                           f"(expired included: parity with review_policy)")
+                           'composer_review:detail_redacted')
     mode = loaded.get("mode")
     faults = loaded.get("faults") or []
     source = loaded.get("source")
@@ -748,17 +788,17 @@ def select_route(host, now_epoch):
         # Parity with review_policy's admitted-config gate: an active route
         # runs only on a fault-free load from a verified release/checkpoint.
         if faults:
-            raise br.BrainHold("config_not_admitted", f"faults={codes}")
+            raise br.BrainHold("config_not_admitted", 'composer_review:detail_redacted')
         if source not in ("release", "checkpoint"):
-            raise br.BrainHold("config_not_admitted", f"source={source!r}")
+            raise br.BrainHold("config_not_admitted", 'composer_review:detail_redacted')
     elif mode == "last_good":
         # A recovered config chain exists but fails the admission invariants
         # (faults present, source not a verified release/checkpoint):
         # review R1 BR-1. Containment-only keeps its established code below.
         raise br.BrainHold("config_not_admitted",
-                           f"mode={mode} faults={codes} source={source!r}")
+                           'composer_review:detail_redacted')
     else:
-        raise br.BrainHold("config_not_active", f"mode={mode} faults={codes}")
+        raise br.BrainHold("config_not_active", 'composer_review:detail_redacted')
     cfg = loaded["config"]
     observations = observation_source(cfg, now_epoch, host)
     if _QUOTA_SOURCE_FACTORY is not None:
@@ -793,7 +833,7 @@ def transport_argv(selection, transport, prompt, session_id):
                 "--session-id", session_id,
                 "--tools", "Read"]
     raise br.BrainHold("harness-route-unsupported",
-                       f"no dispatch route for adapter {adapter!r}")
+                       'composer_review:detail_redacted')
 
 
 def resolve_transport(adapter_ref=None):
@@ -801,13 +841,20 @@ def resolve_transport(adapter_ref=None):
     downgrades: a missing transport is a typed unavailability, not a cheaper
     model. COMPOSER_REVIEW_BIN locates the binary only; it selects no brain."""
     env_bin = os.environ.get("COMPOSER_REVIEW_BIN")
-    if env_bin:
-        p = Path(env_bin)
-        return str(p) if p.is_file() else None
-    name = "claude" if adapter_ref == "consult-claude-v1" else "codex"
-    ynpm = Path.home() / f".yggterm/ynpm/bin/{name}"
-    if ynpm.is_file():
-        return str(ynpm)
+    def regular(path):
+        info = _lookup(path, follow=True)
+        return info is not None and stat.S_ISREG(info.st_mode)
+
+    try:
+        if env_bin:
+            p = Path(env_bin)
+            return str(p) if regular(p) else None
+        name = "claude" if adapter_ref == "consult-claude-v1" else "codex"
+        ynpm = Path.home() / f".yggterm/ynpm/bin/{name}"
+        if regular(ynpm):
+            return str(ynpm)
+    except OSError:
+        return None   # an unreadable transport is unavailable (the review holds)
     return name  # PATH fallback
 
 
@@ -916,7 +963,7 @@ def post_board(body, host):
         return "silent(test)"
     try:
         p = Path.home() / "data/msggraph/boards/infra/meta/board.jsonl"
-        if not p.exists():
+        if _lookup(p, follow=True) is None:
             return "board-absent"
         post = {"ts": _now(), "board": BOARD,
                 "from": {"row_uuid": f"composer-review-{host}",
@@ -1024,9 +1071,22 @@ def durable_write_text(path, text, *, private=False):
         os.close(dir_fd)
 
 
-def _retract_marker(batch):
+def _retract_marker(batch, *, attempted=None):
     """A marker rename that may not be durable must not read as success: replace
-    it with an explicitly uncommitted marker (fsync errors ignored), else remove it."""
+    it with an explicitly uncommitted marker (fsync errors ignored), else remove it.
+
+    With ``attempted`` (the exact bytes of the marker whose rename happened), the
+    marker on disk is retracted ONLY when it still is exactly those bytes: a marker
+    that is not the attempted one (the previous durable marker, or a later writer's)
+    is never retracted. Unreadable or absent: nothing is retracted (an error is never
+    taken for a match)."""
+    if attempted is not None:
+        try:
+            on_disk = _read_exact(MARKER, _MANAGED_SERIALIZED_CAP)
+        except OSError:
+            return
+        if on_disk != attempted:
+            return
     payload = json.dumps({"protocol": REVIEW_PROTOCOL, "batch": batch,
                           "status": "storage-uncommitted"}, indent=1) + "\n"
     try:
@@ -1056,57 +1116,104 @@ def _retract_marker(batch):
         pass
 
 
+class _MarkerWriteFailed(OSError):
+    """``write_marker`` failed; ``renamed`` says whether the new marker's rename
+    happened (only then can the visible marker be the attempted one)."""
+
+    def __init__(self, renamed):
+        super().__init__(errno.EIO, "marker write failed")
+        self.renamed = renamed
+
+
+def _replace_marker(data: bytes) -> None:
+    """Temp file (exclusive, 0600, fsynced) -> rename over the marker -> directory
+    fsync. Raises ``_MarkerWriteFailed(renamed=...)``: a failure BEFORE the rename
+    leaves the previous marker exactly as it was (the temp is removed)."""
+    dir_fd = _private_dir_fd(MARKER.parent, require_private=False)
+    renamed = False
+    created = False          # only a temp THIS call created is ever removed
+    try:
+        tmp_name = f".{MARKER.name}.{secrets.token_hex(8)}.tmp"
+        try:
+            fd = os.open(tmp_name,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | _O_CLOEXEC,
+                         0o600, dir_fd=dir_fd)
+            created = True
+            try:
+                view = memoryview(data)
+                while view:
+                    view = view[os.write(fd, view):]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.rename(tmp_name, MARKER.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            renamed = True
+            os.fsync(dir_fd)
+        except BaseException as exc:
+            if created and not renamed:
+                try:
+                    os.unlink(tmp_name, dir_fd=dir_fd)
+                except OSError:
+                    pass
+            if isinstance(exc, Exception):
+                raise _MarkerWriteFailed(renamed) from exc
+            exc.marker_renamed = renamed
+            raise
+    finally:
+        os.close(dir_fd)
+
+
 def write_marker(payload):
     """Atomic marker write; a corrupt previous marker is preserved as
     evidence instead of being silently destroyed. If the new marker was
     published but cannot be proven durable, it is retracted before the error
-    propagates, so an uncommitted ``advisory-ok`` is never left to be trusted."""
-    prev_raw = None
+    propagates, so an uncommitted ``advisory-ok`` is never left to be trusted.
+
+    The retraction is bound to the EXACT attempted marker: only a failure AFTER the
+    rename, with the on-disk bytes identical to the attempted bytes, retracts. A
+    failure before the rename never touches the previous durable marker (a same-batch
+    replacement included). Reading the previous marker fails closed: any error other
+    than confirmed absence aborts the write and preserves it."""
     try:
-        prev_raw = MARKER.read_text(encoding="utf-8")
-    except OSError:
-        prev_raw = None
-    except UnicodeError:
-        prev_raw = ""  # undecodable bytes == corrupt
-    if prev_raw is not None:
+        prev = _read_exact(MARKER, _MANAGED_SERIALIZED_CAP)
+    except _RecordOversize:
+        prev = b""                     # an oversize marker is corrupt evidence: preserved
+    if prev is not None:
         try:
-            json.loads(prev_raw)
-        except ValueError:
+            json.loads(prev.decode("utf-8"))
+        except (ValueError, UnicodeError):
             try:
                 MARKER.rename(MARKER.with_name(
                     f"dispatch.corrupt-{int(time.time())}.json"))
             except OSError:
                 pass
+    data = (json.dumps(payload, indent=1) + "\n").encode("utf-8")
     try:
-        durable_write_text(MARKER, json.dumps(payload, indent=1) + "\n")
-    except BaseException:
-        if payload.get("status") == "advisory-ok" and _marker_published(payload):
-            _retract_marker(payload.get("batch"))
+        _replace_marker(data)
+    except _MarkerWriteFailed as failed:
+        if failed.renamed and payload.get("status") == "advisory-ok":
+            _retract_marker(payload.get("batch"), attempted=data)
+        raise
+    except BaseException as exc:
+        if getattr(exc, "marker_renamed", False) and payload.get("status") == "advisory-ok":
+            _retract_marker(payload.get("batch"), attempted=data)
         raise
 
 
 def _marker_durable():
     """fsync the marker file and its directory NOW: a marker another run published
     is believed only once its bytes and its directory entry are confirmed durable."""
-    try:
-        fd = os.open(MARKER, os.O_RDONLY | os.O_NOFOLLOW | _O_CLOEXEC)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        _sync_dir_path(MARKER.parent)
-    except OSError:
-        return False
-    return True
+    return _marker_durable_at(MARKER)
 
 
 def _marker_published(payload):
-    """True when the marker on disk is the one just written (rename happened)."""
+    """True when the marker on disk is EXACTLY the one just written (byte for byte):
+    batch and status alone cannot tell a same-batch replacement from its predecessor."""
     try:
-        on_disk = json.loads(MARKER.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError):
+        on_disk = _read_exact(MARKER, _MANAGED_SERIALIZED_CAP)
+    except OSError:
         return False
-    return on_disk.get("status") == payload.get("status") and on_disk.get("batch") == payload.get("batch")
+    return on_disk == (json.dumps(payload, indent=1) + "\n").encode("utf-8")
 
 
 def _emit(payload):
@@ -1155,6 +1262,7 @@ _MANAGED_INTENT = "managed-review-intent.json"
 _RECOVERY_DIR = "recovery"
 _RECOVERY_LEDGER_NAME = "ledger.jsonl"
 _MANAGED_OUTPUT_CAP = 1024 * 1024
+_MANAGED_SERIALIZED_CAP = _MANAGED_OUTPUT_CAP * 4
 _DIRECT_REVIEW = object()
 
 
@@ -1292,7 +1400,11 @@ class ManagedHoldRunner:
         self.receipt_authority = receipt_authority
 
     def __call__(self, request):
-        raise ManagedHold(self.hold_code, reason=self.reason, **self.detail)
+        code = (self.hold_code if type(self.hold_code) is str and self.hold_code in _TYPED_RUNNER_HOLDS
+                else "composer_review:managed_hold")
+        reason = (self.reason if type(self.reason) is str and self.reason in _FIXED_HOLD_REASONS
+                  else "composer_review:detail_redacted")
+        raise ManagedHold(code, reason=reason)
 
 
 _JOURNAL_ZERO = "0" * 64
@@ -1301,26 +1413,87 @@ _JOURNAL_ZERO = "0" * 64
 _TERMINAL_EVIDENCE = "terminal-evidence.json"
 
 
-def _read_capped(path, cap):
-    """Bytes of a regular file no larger than `cap`, or None."""
+# --- Absence versus error ---------------------------------------------------------
+# A lookup proves ABSENCE only when the exact path answers ENOENT or ENOTDIR. Any other
+# OSError (EIO, EACCES, ELOOP, ESTALE, EMFILE, ...) is an ERROR: it is never read as
+# "not there", every record is preserved and the caller holds. ``os.path.exists``,
+# ``lexists``, ``isdir``, ``isfile`` and pathlib's ``exists``/``is_dir``/``is_file``
+# swallow EVERY OSError (Python 3.14), so the closed module set never uses them for a
+# decision; ``test_absence_vs_error`` enforces that structurally.
+_ABSENT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR})
+
+
+class _RecordOversize(OSError):
+    """A record larger than its cap: an error, never absence."""
+
+
+def _lookup(path, *, follow=False):
+    """``lstat`` (or ``stat`` when ``follow``) of the EXACT path: the stat result, or
+    None ONLY for ENOENT/ENOTDIR. Every other OSError propagates."""
     try:
-        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
-    except OSError:
-        return None
+        return os.stat(path) if follow else os.lstat(path)
+    except OSError as exc:
+        if exc.errno in _ABSENT_ERRNOS:
+            return None
+        raise
+
+
+def _present(path) -> bool:
+    """True/False for present/absent; raises on any lookup ERROR (never False)."""
+    return _lookup(path) is not None
+
+
+def _is_dir_strict(path, *, follow=True) -> bool:
+    """True for a directory, False for confirmed absence or another file type; raises
+    on any lookup error."""
+    info = _lookup(path, follow=follow)
+    return info is not None and stat.S_ISDIR(info.st_mode)
+
+
+def _read_exact(path, cap, *, durable=False):
+    """Bytes of the regular file at the exact path (no symlink), at most ``cap``.
+
+    Returns None ONLY when the path is absent (ENOENT/ENOTDIR). Any other open or read
+    error raises OSError, a non-regular file raises OSError, and a file over ``cap``
+    raises ``_RecordOversize``. ``durable=True`` fsyncs the SAME descriptor the bytes
+    are read from and then the parent directory, so what is returned is durable: a
+    record another process wrote but never synced is made durable before it is
+    believed (one open, so the synced bytes are the bytes returned)."""
     try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | _O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno in _ABSENT_ERRNOS:
+            return None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        if durable:
+            os.fsync(fd)
         chunks, total = [], 0
         while True:
             chunk = os.read(fd, 65536)
             if not chunk:
-                return b"".join(chunks)
+                break
             total += len(chunk)
             if total > cap:
-                return None
+                raise _RecordOversize(errno.EFBIG, "record over cap")
             chunks.append(chunk)
-    except OSError:
-        return None
     finally:
         os.close(fd)
+    if durable:
+        _sync_dir_path(Path(path).parent)
+    return b"".join(chunks)
+
+
+def _read_capped(path, cap, *, durable=False):
+    """Bytes of a regular file no larger than `cap`, or None on absence AND on any
+    error. Only for VERIFIERS, where None refuses (holds); never for an absence
+    decision (use ``_read_exact``)."""
+    try:
+        return _read_exact(path, cap, durable=durable)
+    except OSError:
+        return None
 
 
 def _journal_canonical(value):
@@ -1328,26 +1501,34 @@ def _journal_canonical(value):
                       ensure_ascii=True, allow_nan=False).encode()
 
 
-def _journal_rows(path):
-    """Rows of a hash-chained dispatch journal, or None on any malformed history."""
+_JOURNAL_CAP = 64 * 1024 * 1024
+
+
+def _journal_load(path, *, durable=False):
+    """``(status, rows)`` of a hash-chained dispatch journal: ``("absent", None)`` only
+    for ENOENT/ENOTDIR, ``("malformed", None)`` for any broken history (a torn tail
+    included), ``("ok", rows)`` otherwise. Any other lookup or read error RAISES."""
+    raw = _read_exact(path, _JOURNAL_CAP, durable=durable)
+    if raw is None:
+        return "absent", None
+    rows = _journal_parse(raw)
+    return ("malformed", None) if rows is None else ("ok", rows)
+
+
+def _journal_rows(path, *, durable=False):
+    """Rows of a hash-chained dispatch journal, or None on any malformed, absent or
+    unreadable history. Only for verifiers (None refuses)."""
     try:
-        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+        status, rows = _journal_load(path, durable=durable)
     except OSError:
         return None
-    try:
-        chunks = []
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
+    return rows if status == "ok" else None
+
+
+def _journal_parse(raw):
     rows, previous = [], _JOURNAL_ZERO
     try:
-        for index, line in enumerate(b"".join(chunks).splitlines()):
+        for index, line in enumerate(raw.splitlines()):
             record = json.loads(line)
             if (record["seq"] != index or record["prev"] != previous
                     or record["record_hash"] != hashlib.sha256(_journal_canonical(record["row"])).hexdigest()):
@@ -1357,6 +1538,363 @@ def _journal_rows(path):
     except (ValueError, KeyError, TypeError):
         return None
     return rows
+
+
+_DEFAULT_EVIDENCE_REQUIRE = frozenset({
+    "exit",
+    "captures",
+    "outcome",
+    "native_attested",
+    "terminal_digest",
+    "terminal_file",
+})
+
+
+def _verify_attempt_evidence_detail(
+    state_root: Path | str | None,
+    binding: Mapping[str, Any] | None,
+    *,
+    require: Iterable[str] = _DEFAULT_EVIDENCE_REQUIRE,
+) -> tuple[bool, str, dict[str, Any] | None]:
+    """Re-read and verify all durable evidence for a managed attempt from disk/stores.
+
+    Returns ``(ok, reason, info)``. Never trusts a digest recomputed from the
+    visible terminal file without matching the journalled ``terminal_digest``.
+    """
+    from . import review_jobs as jobs
+
+    if not isinstance(binding, Mapping):
+        return False, "invalid_binding", None
+    req_set = frozenset(require)
+    info: dict[str, Any] = {}
+
+    journal_reqs = {
+        "exit", "captures", "outcome", "native_attested",
+        "terminal_digest", "terminal_file", "lease_unreleased", "lease_released",
+    }
+    if req_set & journal_reqs:
+        operation_id = binding.get("operation_id")
+        job_id = binding.get("job_id")
+        attempt_id = binding.get("attempt_id")
+        request_digest = binding.get("intent_sha256") or binding.get("request_digest")
+        lease_binding_id = binding.get("lease_binding_id") or binding.get("binding_id")
+        if (type(operation_id) is not str or not operation_id
+                or any(sep in operation_id for sep in ("/", "\\", "\0"))
+                or operation_id in (".", "..")):
+            return False, "invalid_operation_id", None
+        if type(job_id) is not str or not job_id or type(attempt_id) is not str or not attempt_id:
+            return False, "invalid_job_or_attempt_id", None
+        if not _is_sha256_hex(request_digest):
+            return False, "invalid_request_digest", None
+
+        ops_root_raw = binding.get("ops_root")
+        if ops_root_raw is not None:
+            ops_root = Path(ops_root_raw)
+        else:
+            disp_raw = binding.get("dispatch_root") or state_root
+            if disp_raw is None:
+                return False, "missing_dispatch_root", None
+            ops_root = Path(disp_raw) / "ops"
+        op_dir = ops_root / operation_id
+        # Every record this barrier believes is read through ONE descriptor that is
+        # fsynced (file and directory) before it is parsed: visible-but-unsynced state
+        # left by a crashed writer is made durable first, or refused.
+        rows = _journal_rows(op_dir / "journal.jsonl", durable=True)
+        if rows is None:
+            return False, "missing_or_unreadable_journal", None
+
+        def _last(ev: str):
+            for row in reversed(rows):
+                if isinstance(row, dict) and row.get("event") == ev:
+                    return row
+            return None
+
+        started = _last("child_started")
+        exited = _last("child_exited")
+        outcome = _last("outcome")
+        native_attested = _last("native_attested")
+        if not all(isinstance(r, dict) for r in (started, exited, outcome, native_attested)):
+            return False, "missing_journal_records", None
+
+        returncode = binding.get("returncode", 0)
+        if type(returncode) is not int or returncode != 0:
+            return False, "invalid_returncode", None
+
+        if "outcome" in req_set:
+            outcome_body = outcome.get("outcome") if isinstance(outcome.get("outcome"), dict) else outcome
+            if outcome_body.get("result_status") != "ok" or outcome_body.get("exit") != returncode:
+                return False, "non_ok_outcome", None
+            expected_jdigest = binding.get("journal_digest")
+            if expected_jdigest is not None:
+                if hashlib.sha256(_journal_canonical(outcome)).hexdigest() != expected_jdigest:
+                    return False, "journal_digest_mismatch", None
+
+        if "native_attested" in req_set or "terminal_digest" in req_set:
+            if (not native_session_valid(native_attested.get("session"))
+                    or type(native_attested.get("account_id")) is not str
+                    or not native_attested.get("account_id")
+                    or type(native_attested.get("host_id")) is not str
+                    or not native_attested.get("host_id")
+                    or not _is_sha256_hex(native_attested.get("attestation_sha256"))):
+                return False, "invalid_native_attested", None
+            for k in ("session", "account_id", "host_id", "attestation_sha256"):
+                expected_val = binding.get(k)
+                if expected_val is not None and native_attested.get(k) != expected_val:
+                    return False, f"native_{k}_mismatch", None
+            native_obj = binding.get("native")
+            if native_obj is not None:
+                if (type(native_obj) is not ManagedNativeReceipt
+                        or type(native_obj.attestation) is not br.Attestation
+                        or not native_session_valid(native_obj.session)
+                        or native_attested.get("session") != native_obj.session
+                        or native_attested.get("account_id") != native_obj.account_id
+                        or native_attested.get("host_id") != native_obj.host_id
+                        or native_attested.get("attestation_sha256") != hashlib.sha256(json.dumps(
+                            asdict(native_obj.attestation), sort_keys=True,
+                            separators=(",", ":")).encode()).hexdigest()):
+                    return False, "native_receipt_mismatch", None
+
+        journalled_term_digest = native_attested.get("terminal_digest")
+        if "terminal_digest" in req_set:
+            if not _is_sha256_hex(journalled_term_digest):
+                return False, "missing_journalled_terminal_digest", None
+            expected_tdigest = binding.get("terminal_digest")
+            if expected_tdigest is not None and journalled_term_digest != expected_tdigest:
+                return False, "terminal_digest_mismatch", None
+            info["terminal_digest"] = journalled_term_digest
+
+        verified_info = None
+        if "exit" in req_set or "captures" in req_set:
+            store_root_raw = binding.get("store_root") or native_attested.get("store_root")
+            if not isinstance(store_root_raw, (str, os.PathLike)) or not str(store_root_raw):
+                return False, "missing_store_root", None
+            journalled_store = native_attested.get("store_root")
+            if (journalled_store is not None and binding.get("store_root") is not None
+                    and str(journalled_store) != str(binding.get("store_root"))):
+                # the job store is bound to THIS attempt by its own journal row
+                return False, "store_root_mismatch", None
+            store_path = Path(store_root_raw)
+            try:
+                store_is_dir = _is_dir_strict(store_path)
+            except OSError:
+                return False, "job_store_lookup_error", None
+            if not store_is_dir:
+                return False, "missing_job_store", None
+            job_store = jobs.Store(store_path)
+            ok_v, _v_hold, v_reason, verified_info = verify_job_exit_and_captures(
+                job_store,
+                operation_id=operation_id,
+                job_id=job_id,
+                attempt_id=attempt_id,
+                request_digest=request_digest,
+                snapshot_sha256=binding.get("snapshot_sha256"),
+                expected_revision=binding.get("expected_revision"),
+                expected_exit=returncode,
+                outcome_status="ok",
+                outcome_journal_digest=binding.get("journal_digest"),
+                journal_dir=op_dir,
+                evidence_dir=binding.get("evidence_dir"),
+                max_output_bytes=_MANAGED_SERIALIZED_CAP,
+                require_capture_seals=("captures" in req_set),
+            )
+            if not ok_v or verified_info is None:
+                return False, v_reason or "job_exit_or_captures_unverified", None
+            stdout_bytes = binding.get("stdout")
+            if stdout_bytes is not None:
+                if type(stdout_bytes) is not bytes or not verified_info["raw_stdout"].endswith(stdout_bytes):
+                    return False, "stdout_mismatch", None
+            for k in ("child_exit_sha256", "invocation_sha256", "start_receipt_sha256"):
+                expected_v = binding.get(k)
+                if expected_v is not None and verified_info.get(k) != expected_v:
+                    return False, f"{k}_mismatch", None
+            info["verified_info"] = verified_info
+
+        payload = None
+        if "terminal_file" in req_set:
+            raw_term = _read_capped(op_dir / _TERMINAL_EVIDENCE, 1 << 20, durable=True)
+            if raw_term is None:
+                return False, "missing_terminal_evidence", None
+            try:
+                payload = json.loads(raw_term)
+            except (ValueError, UnicodeError):
+                return False, "corrupt_terminal_evidence", None
+            if not isinstance(payload, dict):
+                return False, "corrupt_terminal_evidence", None
+            try:
+                file_digest = hashlib.sha256(json.dumps(
+                    payload, sort_keys=True, separators=(",", ":"),
+                    allow_nan=False).encode("utf-8")).hexdigest()
+            except (TypeError, ValueError):
+                return False, "corrupt_terminal_evidence", None
+            if _is_sha256_hex(journalled_term_digest) and file_digest != journalled_term_digest:
+                return False, "terminal_file_digest_mismatch", None
+            if (payload.get("request_sha256") != request_digest
+                    or payload.get("exit_code") != returncode
+                    or payload.get("operation_id") != operation_id
+                    or payload.get("attempt_id") != attempt_id
+                    or payload.get("job_id") != job_id
+                    or payload.get("session") != native_attested.get("session")
+                    or payload.get("account_id") != native_attested.get("account_id")
+                    or payload.get("host_id") != native_attested.get("host_id")
+                    or payload.get("attestation_sha256") != native_attested.get("attestation_sha256")):
+                return False, "terminal_payload_mismatch", None
+            if lease_binding_id is not None and payload.get("binding_id") != lease_binding_id:
+                return False, "terminal_binding_id_mismatch", None
+            if verified_info is not None:
+                stdout_sha = hashlib.sha256(verified_info["raw_stdout"]).hexdigest()
+                if (payload.get("stdout_sha256") != stdout_sha
+                        or payload.get("start_receipt_sha256") != verified_info["start_receipt_sha256"]
+                        or payload.get("invocation_sha256") != verified_info["invocation_sha256"]
+                        or payload.get("child_exit_sha256") != verified_info["child_exit_sha256"]
+                        or payload.get("journal_digest") != verified_info["journal_digest"]):
+                    return False, "terminal_journal_join_mismatch", None
+            stdout_bytes = binding.get("stdout")
+            if stdout_bytes is not None:
+                if payload.get("native_stdout_sha256") != hashlib.sha256(stdout_bytes).hexdigest():
+                    return False, "terminal_native_stdout_mismatch", None
+            info["payload"] = payload
+            info["native_attested"] = native_attested
+
+        if "lease_unreleased" in req_set or "lease_released" in req_set:
+            lease_store = binding.get("lease_store")
+            if lease_store is None:
+                return False, "missing_lease_store", None
+            try:
+                row = lease_store.get_lease(attempt_id)
+            except Exception:
+                return False, "lease_read_failed", None
+            expected_bid = lease_binding_id or (payload.get("binding_id") if isinstance(payload, dict) else None)
+            if (row is None or row.attempt_id != attempt_id or row.job_id != job_id
+                    or (expected_bid is not None and getattr(row, "binding_id", None) != expected_bid)
+                    or getattr(row, "host_id", None) != native_attested.get("host_id")):
+                return False, "lease_row_mismatch", None
+            l_state = getattr(getattr(row, "state", None), "value", None)
+            if "lease_released" in req_set:
+                if l_state != "released" or row.terminal_ref != journalled_term_digest:
+                    return False, "lease_not_released", None
+            if "lease_unreleased" in req_set:
+                if l_state == "released" or getattr(row, "terminal_ref", None):
+                    return False, "lease_already_released", None
+
+    marker_reqs = {"marker", "acceptance", "artifact", "artifacts"}
+    if req_set & marker_reqs:
+        if state_root is None:
+            return False, "missing_state_root", None
+        root = Path(state_root).resolve()
+        marker_path = Path(binding.get("marker_path") or (root / "dispatch.json"))
+        if binding.get("check_marker_in_state", True):
+            try:
+                resolved_marker = marker_path.resolve()
+            except OSError:
+                return False, "marker_outside_state", None
+            if not resolved_marker.is_relative_to(root):
+                return False, "marker_outside_state", None
+        if not _marker_durable_at(marker_path):
+            return False, "marker_not_durable", None
+        # The bytes parsed are the bytes fsynced (one descriptor, then the directory).
+        raw_marker = _read_capped(marker_path, _MANAGED_SERIALIZED_CAP, durable=True)
+        if raw_marker is None:
+            return False, "marker_unreadable", None
+        try:
+            m = json.loads(raw_marker.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            return False, "marker_corrupt", None
+        if binding.get("expected_marker") is not None and m != binding["expected_marker"]:
+            return False, "marker_changed", None
+        if (not isinstance(m, dict)
+                or m.get("protocol") != REVIEW_PROTOCOL
+                or m.get("status") != "advisory-ok"):
+            return False, "marker_not_advisory_ok", None
+        if binding.get("batch") is not None and m.get("batch") != binding["batch"]:
+            return False, "marker_batch_mismatch", None
+        if binding.get("outbox_sha256") is not None and m.get("outbox_sha256") != binding["outbox_sha256"]:
+            return False, "marker_outbox_mismatch", None
+        info["marker"] = m
+
+        if "acceptance" in req_set:
+            acceptance = m.get("acceptance")
+            if (not isinstance(acceptance, dict)
+                    or set(acceptance) != _ACCEPTANCE_KEYS
+                    or not all(type(v) is str and bool(v) for v in acceptance.values())):
+                return False, "marker_missing_acceptance", None
+            if binding.get("lease_binding_id") and acceptance["lease_binding_id"] != binding["lease_binding_id"]:
+                return False, "acceptance_binding_mismatch", None
+            if binding.get("attempt_id") and acceptance["attempt_id"] != binding["attempt_id"]:
+                return False, "acceptance_attempt_mismatch", None
+            req_d = binding.get("intent_sha256") or binding.get("request_digest")
+            if req_d and acceptance["request_sha256"] != req_d:
+                return False, "acceptance_request_mismatch", None
+
+        if "artifact" in req_set or "artifacts" in req_set:
+            artifacts = m.get("artifacts")
+            if not isinstance(artifacts, dict):
+                return False, "marker_missing_artifacts", None
+            art_attempt_id = artifacts.get("attempt_id") or m.get("attempt_id")
+            if type(art_attempt_id) is not str or _ATTEMPT_ID_RE.fullmatch(art_attempt_id) is None:
+                return False, "marker_invalid_attempt_id", None
+            review_dir = m.get("review_dir")
+            if type(review_dir) is not str or not review_dir:
+                return False, "marker_missing_review_dir", None
+            directory = Path(review_dir)
+            if not directory.is_absolute():
+                directory = root / directory
+            try:
+                resolved_dir = directory.resolve()
+            except OSError:
+                return False, "marker_review_dir_outside_state", None
+            if not resolved_dir.is_relative_to(root):
+                return False, "marker_review_dir_outside_state", None
+            if "artifact" in req_set:
+                fname = binding.get("artifact_filename")
+                if fname not in _ARTIFACT_KEY_BY_NAME:
+                    return False, "unknown_artifact_name", None
+                expected_sha = artifacts.get(_ARTIFACT_KEY_BY_NAME[fname])
+                if not _is_sha256_hex(expected_sha):
+                    return False, "marker_missing_artifact_digest", None
+                apath = (directory / "private-evidence" / "attempts" / art_attempt_id / fname).resolve()
+                if not apath.is_relative_to(root):
+                    return False, "marker_review_dir_outside_state", None
+                raw_art = _read_capped(apath, _MANAGED_SERIALIZED_CAP, durable=True)
+                if raw_art is None:
+                    return False, "artifact_missing_or_oversize", None
+                if hashlib.sha256(raw_art).hexdigest() != expected_sha:
+                    return False, "artifact_digest_mismatch", None
+                info["artifact_bytes"] = raw_art
+            if "artifacts" in req_set:
+                if (not _is_sha256_hex(artifacts.get("verdict_md_sha256"))
+                        or not _is_sha256_hex(artifacts.get("verdict_json_sha256"))):
+                    return False, "marker_missing_artifact_digest", None
+                for fname, key in _ARTIFACT_KEY_BY_NAME.items():
+                    expected_sha = artifacts.get(key)
+                    if expected_sha is None and fname == "native-session.json":
+                        continue
+                    if not _is_sha256_hex(expected_sha):
+                        return False, "marker_missing_artifact_digest", None
+                    apath = (directory / "private-evidence" / "attempts" / art_attempt_id / fname).resolve()
+                    if not apath.is_relative_to(root):
+                        return False, "marker_review_dir_outside_state", None
+                    raw_art = _read_capped(apath, _MANAGED_SERIALIZED_CAP, durable=True)
+                    if raw_art is None:
+                        return False, "artifact_missing_or_oversize", None
+                    if hashlib.sha256(raw_art).hexdigest() != expected_sha:
+                        return False, "artifact_digest_mismatch", None
+
+    return True, "", info
+
+
+def verify_attempt_evidence(
+    state_root: Path | str | None,
+    binding: Mapping[str, Any] | None,
+    *,
+    require: Iterable[str] = _DEFAULT_EVIDENCE_REQUIRE,
+) -> bool:
+    """Re-read and verify durable attempt evidence at any barrier."""
+    try:
+        ok, _reason, _info = _verify_attempt_evidence_detail(
+            state_root, binding, require=require)
+        return ok
+    except Exception:
+        return False
 
 
 @dataclass(frozen=True)
@@ -1403,88 +1941,38 @@ class ManagedReceiptAuthority:
                 or any(sep in term.operation_id for sep in ("/", "\\", "\0"))
                 or term.operation_id in (".", "..")):
             return None
-        op_dir = self.ops_root / term.operation_id
-        rows = _journal_rows(op_dir / "journal.jsonl")
-        if rows is None:
+        binding = {
+            "operation_id": term.operation_id,
+            "job_id": term.job_id,
+            "attempt_id": term.attempt_id,
+            "request_digest": request_digest,
+            "returncode": returncode,
+            "stdout": stdout,
+            "native": native,
+            "terminal_digest": term.terminal_digest,
+            "journal_digest": term.journal_digest,
+            "child_exit_sha256": term.child_exit_sha256,
+            "invocation_sha256": term.invocation_sha256,
+            "start_receipt_sha256": term.start_receipt_sha256,
+            "dispatch_root": str(self.dispatch_root),
+            "ops_root": str(self.ops_root),
+        }
+        if not verify_attempt_evidence(
+            self.dispatch_root,
+            binding,
+            require=("exit", "captures", "outcome", "native_attested",
+                     "terminal_digest", "terminal_file"),
+        ):
             return None
-
-        def last(event):
-            for row in reversed(rows):
-                if isinstance(row, dict) and row.get("event") == event:
-                    return row
+        ok, _reason, info = _verify_attempt_evidence_detail(
+            self.dispatch_root,
+            binding,
+            require=("exit", "captures", "outcome", "native_attested",
+                     "terminal_digest", "terminal_file"),
+        )
+        if not ok or info is None:
             return None
-
-        started, exited, outcome = last("child_started"), last("child_exited"), last("outcome")
-        native_attested = last("native_attested")
-        if not all(isinstance(row, dict) for row in (started, exited, outcome, native_attested)):
-            return None
-        if (hashlib.sha256(_journal_canonical(exited)).hexdigest() != term.child_exit_sha256
-                or hashlib.sha256(_journal_canonical(outcome)).hexdigest() != term.journal_digest
-                or started.get("invocation_digest") != term.invocation_sha256
-                or (exited.get("child") or {}).get("operation_id") != term.operation_id):
-            return None
-        # The claimed exit status is the one the journal recorded for the child.
-        if (returncode != 0 or exited.get("exit") != returncode
-                or exited.get("timed_out") is True):
-            return None
-        seal = (exited.get("capture_seal") or {}).get("stdout")
-        if (not isinstance(seal, dict) or not _is_sha256_hex(seal.get("sha256"))
-                or type(seal.get("bytes")) is not int):
-            return None
-        # The sealed capture on disk is the one the journal sealed, and the returned
-        # output is that capture or the body it carries.
-        evidence_dir = started.get("broker_evidence")
-        if type(evidence_dir) is not str or not evidence_dir:
-            return None
-        sealed = _read_capped(Path(evidence_dir) / "stdout", _MANAGED_OUTPUT_CAP * 4)
-        if (sealed is None or len(sealed) != seal["bytes"]
-                or hashlib.sha256(sealed).hexdigest() != seal["sha256"]
-                or not sealed.endswith(stdout)):
-            return None
-        # The evidence record is bound to the lease terminal reference by its digest.
-        raw = _read_capped(op_dir / _TERMINAL_EVIDENCE, 1 << 20)
-        if raw is None:
-            return None
-        payload = json.loads(raw)
-        if (not isinstance(payload, dict)
-                or hashlib.sha256(json.dumps(
-                    payload, sort_keys=True, separators=(",", ":"),
-                    allow_nan=False).encode()).hexdigest() != term.terminal_digest):
-            return None
-        if (payload.get("request_sha256") != request_digest
-                or payload.get("stdout_sha256") != seal["sha256"]
-                or payload.get("native_stdout_sha256") != hashlib.sha256(stdout).hexdigest()
-                or payload.get("exit_code") != returncode
-                or payload.get("operation_id") != term.operation_id
-                or payload.get("attempt_id") != term.attempt_id
-                or payload.get("job_id") != term.job_id
-                or payload.get("child_exit_sha256") != term.child_exit_sha256
-                or payload.get("invocation_sha256") != term.invocation_sha256
-                or payload.get("start_receipt_sha256") != term.start_receipt_sha256
-                or payload.get("journal_digest") != term.journal_digest):
-            return None
-        if (not native_session_valid(native_attested.get("session"))
-                or not _is_sha256_hex(native_attested.get("attestation_sha256"))
-                or payload.get("session") != native_attested.get("session")
-                or payload.get("account_id") != native_attested.get("account_id")
-                or payload.get("host_id") != native_attested.get("host_id")
-                or payload.get("attestation_sha256") != native_attested.get("attestation_sha256")):
-            return None
-        if native is not None:
-            # The returned native session and attestation must be the ones the
-            # terminal record was written for: a different valid-looking session
-            # on a genuine receipt is refused here.
-            if (type(native) is not ManagedNativeReceipt
-                    or type(native.attestation) is not br.Attestation
-                    or not native_session_valid(native.session)
-                    or payload.get("session") != native.session
-                    or payload.get("account_id") != native.account_id
-                    or payload.get("host_id") != native.host_id
-                    or payload.get("attestation_sha256") != hashlib.sha256(json.dumps(
-                        asdict(native.attestation), sort_keys=True,
-                        separators=(",", ":")).encode()).hexdigest()):
-                return None
-        return payload
+        return info.get("payload")
 
     def _row(self, term, payload):
         row = self.lease_store.get_lease(term.attempt_id)
@@ -1574,8 +2062,11 @@ def _recovery_dir(evidence_root) -> Path:
     directory, created on first use. Anything else raises OSError."""
     root = Path(evidence_root)
     path = root / _RECOVERY_DIR
-    if not os.path.lexists(path):
-        os.mkdir(path, 0o700)
+    if _lookup(path) is None:          # confirmed absence only; an error raises
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            pass
     # The parent is synced on EVERY call, not only when the directory was created: a
     # retry after a failed sync must not find the directory and skip it, or a binding
     # (and the launch behind it) could rest on a directory entry that is not durable.
@@ -1649,8 +2140,10 @@ def _persist_kept(evidence_root, kind: str, batch: str, intent_sha256) -> None:
 
 
 def _kept_marker(evidence_root, batch: str) -> str | None:
+    """The preserved decision for ``batch`` (``refused``/``unresolved``) or None when
+    BOTH are confirmed absent. A lookup error raises: it is never "no decision"."""
     for kind in _KEPT_KINDS:
-        if os.path.lexists(_batch_file(evidence_root, kind, batch)):
+        if _present(_batch_file(evidence_root, kind, batch)):
             return kind
     return None
 
@@ -1664,14 +2157,18 @@ def _clear_managed_intent(batch_dir: Path, evidence_root=None) -> None:
 
     The batch directory is synced even when the intent is already gone, so its absence
     is durable BEFORE any record it protected is removed: a crash or power loss can
-    leave (intent + binding) or (no intent), never an intent whose binding is gone."""
+    leave (intent + binding) or (no intent), never an intent whose binding is gone.
+
+    Every existence check is strict: a lookup error (anything but ENOENT/ENOTDIR on the
+    exact path) raises BEFORE the next record is touched, so an unreadable intent is
+    never taken for an absent one and the binding behind it is never removed."""
     intent = batch_dir / _MANAGED_INTENT
-    if os.path.lexists(intent):
+    if _present(intent):
         try:
             intent.unlink()
         except FileNotFoundError:
             pass
-    if batch_dir.is_dir():
+    if _is_dir_strict(batch_dir):
         _sync_dir_path(batch_dir)
     if evidence_root is None:
         return
@@ -1681,13 +2178,13 @@ def _clear_managed_intent(batch_dir: Path, evidence_root=None) -> None:
             target = _batch_file(evidence_root, kind, batch)
         except OSError:
             continue
-        if os.path.lexists(target):
+        if _present(target):
             try:
                 target.unlink()
             except FileNotFoundError:
                 pass
     recovery = Path(evidence_root) / _RECOVERY_DIR
-    if recovery.is_dir():
+    if _is_dir_strict(recovery):
         _sync_dir_path(recovery)
 
 
@@ -1695,17 +2192,18 @@ def _sweep_orphan_records(evidence_root) -> None:
     """A binding or preserved-decision marker whose batch has no intent is a cleanup
     that was interrupted after the intent went: finish it with the SAME cleanup (which
     first syncs the batch directory, so the intent's absence is durable before the
-    binding is removed)."""
+    binding is removed). Only CONFIRMED absence of the intent makes a record an orphan:
+    a lookup error raises and nothing is removed."""
     directory = Path(evidence_root) / _RECOVERY_DIR
-    if not directory.is_dir():
+    if not _is_dir_strict(directory):
         return
     orphans = set()
-    for entry in sorted(directory.iterdir(), key=lambda p: p.name):
-        kind, _, rest = entry.name.partition("-")
+    for name in sorted(os.listdir(directory)):
+        kind, _, rest = name.partition("-")
         if kind not in ("binding",) + _KEPT_KINDS or not rest.endswith(".json"):
             continue
         batch = rest[:-len(".json")]
-        if not os.path.lexists(REVIEWS / f"batch-{batch}" / _MANAGED_INTENT):
+        if not _present(REVIEWS / f"batch-{batch}" / _MANAGED_INTENT):
             orphans.add(batch)
     for batch in sorted(orphans):
         _clear_managed_intent(REVIEWS / f"batch-{batch}", evidence_root)
@@ -1713,7 +2211,7 @@ def _sweep_orphan_records(evidence_root) -> None:
 
 def _record_recovery_decision(evidence_root, batch: str, intent_sha256: str | None,
                               binding: dict | None, outcome: str,
-                              detail: str | None = None) -> None:
+                              detail: str | None = None, state: str | None = None) -> None:
     """Append one durable recovery-ledger entry (inside the evidence root) for gate
     readback. Without an evidence root there is nowhere private to write: nothing."""
     if evidence_root is None:
@@ -1737,6 +2235,8 @@ def _record_recovery_decision(evidence_root, batch: str, intent_sha256: str | No
     }
     if detail is not None:
         entry["detail"] = detail
+    if state is not None:
+        entry["state"] = state
     line = json.dumps(entry, sort_keys=True, separators=(",", ":"),
                       allow_nan=False).encode("utf-8") + b"\n"
     fd = os.open(directory / _RECOVERY_LEDGER_NAME,
@@ -1783,6 +2283,7 @@ def verify_job_exit_and_captures(
     evidence_dir: Path | str | None = None,
     max_output_bytes: int = _MANAGED_OUTPUT_CAP,
     allow_unattested: bool = False,
+    require_capture_seals: bool = True,
 ) -> tuple[bool, str, str, dict | None]:
     """Shared verification of the durable job-store exit receipt, hash-chained
     journal, intent.json, and BOTH capture seals (stdout and stderr). Used by both
@@ -1817,7 +2318,7 @@ def verify_job_exit_and_captures(
         return False, "waiter_receipt_unverified", "missing_reaped_exit", None
     if journal_dir is None:
         return False, "waiter_receipt_unverified", "missing_or_unreadable_journal", None
-    rows = _journal_rows(Path(journal_dir) / "journal.jsonl")
+    rows = _journal_rows(Path(journal_dir) / "journal.jsonl", durable=True)
     if rows is None:
         return False, "waiter_receipt_unverified", "missing_or_unreadable_journal", None
 
@@ -1873,7 +2374,7 @@ def verify_job_exit_and_captures(
     if not isinstance(ev_path_raw, (str, os.PathLike)) or not str(ev_path_raw):
         return False, "waiter_receipt_unverified", "missing_evidence_dir", None
     ev_path = Path(ev_path_raw)
-    intent_raw = _read_capped(ev_path / "intent.json", 65536)
+    intent_raw = _read_capped(ev_path / "intent.json", 65536, durable=True)
     if intent_raw is None:
         return False, "waiter_receipt_unverified", "missing_or_unreadable_intent", None
     try:
@@ -1890,12 +2391,13 @@ def verify_job_exit_and_captures(
     cap_seals = exited_row.get("capture_seal")
     for name in ("stdout", "stderr"):
         try:
-            with (ev_path / name).open("rb") as source:
-                raw_stream = source.read(max_output_bytes + 1)
+            raw_stream = _read_exact(ev_path / name, max_output_bytes, durable=True)
+        except _RecordOversize:
+            return False, "unknown_native_identity", f"{name}_output_cap", None
         except OSError:
             return False, "unknown_native_identity", f"missing_evidence_{name}", None
-        if len(raw_stream) > max_output_bytes:
-            return False, "unknown_native_identity", f"{name}_output_cap", None
+        if raw_stream is None:
+            return False, "unknown_native_identity", f"missing_evidence_{name}", None
         size = reaped_exit.get(f"{name}_bytes")
         digest = reaped_exit.get(f"{name}_sha256")
         if type(size) is not int or not _is_sha256_hex(digest):
@@ -1903,6 +2405,8 @@ def verify_job_exit_and_captures(
         stream_sha = hashlib.sha256(raw_stream).hexdigest()
         if size != len(raw_stream) or digest != stream_sha:
             return False, "waiter_receipt_mismatch", "capture_mismatch", None
+        if require_capture_seals and not isinstance(cap_seals, dict):
+            return False, "waiter_receipt_mismatch", "capture_seal_missing", None
         if isinstance(cap_seals, dict):
             seal = cap_seals.get(name)
             if (not isinstance(seal, dict)
@@ -1977,37 +2481,40 @@ def _acceptance_record(runner, receipt_authority, batch, request_sha256,
 
 def _accepted_durably(batch: str, binding) -> bool:
     """True ONLY for a durable acceptance marker that matches the CURRENT binding in
-    all three fields (lease binding id, attempt id, request digest). Any other marker
-    (an older attempt, another request, missing fields) is ignored for acceptance, and
-    the marker is believed only once its bytes and directory entry are re-synced NOW."""
+    all three fields (lease binding id, attempt id, request digest) AND whose
+    attempt-specific artifacts verify against it. Decided by THE evidence barrier
+    (``_verify_attempt_evidence_detail``): the marker is fsynced (file and directory)
+    and read through the same descriptor; any other marker (an older attempt, another
+    request, missing fields, a corrupt or missing artifact) is not an acceptance."""
     if not isinstance(binding, dict):
         return False
-    marker = read_marker()
-    acceptance = marker.get("acceptance")
-    if (marker.get("protocol") != REVIEW_PROTOCOL or marker.get("batch") != batch
-            or marker.get("status") != "advisory-ok"
-            or not isinstance(acceptance, dict) or set(acceptance) != _ACCEPTANCE_KEYS):
-        return False
-    if (acceptance["lease_binding_id"] != binding.get("lease_binding_id")
-            or acceptance["attempt_id"] != binding.get("attempt_id")
-            or acceptance["request_sha256"] != binding.get("intent_sha256")
-            or not all(type(v) is str and v for v in acceptance.values())):
-        return False
-    return _marker_durable()
+    return verify_attempt_evidence(
+        STATE,
+        {
+            "marker_path": MARKER,
+            "batch": batch,
+            "lease_binding_id": binding.get("lease_binding_id"),
+            "attempt_id": binding.get("attempt_id"),
+            "intent_sha256": binding.get("intent_sha256"),
+        },
+        require=("marker", "acceptance", "artifacts"),
+    )
 
 
-def _finish_terminal(batch_dir, root, batch, intent_sha256, binding, operation_id, outcome):
+def _finish_terminal(batch_dir, root, batch, intent_sha256, binding, operation_id, outcome,
+                     state=None):
     """A verified terminal record whose lease is released. Only a result the controller
     ACCEPTED durably (its marker) clears the intent. A completed result that was never
     accepted (a refusal not yet recorded, a crash between the release and the marker)
     is preserved: recovery cannot tell which, so it never re-dispatches silently."""
     if _accepted_durably(batch, binding):
-        _record_recovery_decision(root, batch, intent_sha256, binding, outcome)
+        _record_recovery_decision(root, batch, intent_sha256, binding, outcome, state=state)
         _clear_managed_intent(batch_dir, root)
         _emit({"review": "recovered", "outcome": "released",
                "batch": batch, "operation_id": operation_id})
         return None
-    _record_recovery_decision(root, batch, intent_sha256, binding, outcome + "_unaccepted_kept")
+    _record_recovery_decision(root, batch, intent_sha256, binding, outcome + "_unaccepted_kept",
+                              state=state)
     _emit({"review": "recovered", "outcome": "released_unaccepted",
            "batch": batch, "operation_id": operation_id})
     return _RecoveryHold("hold:managed-reconciliation",
@@ -2029,292 +2536,509 @@ class _RecoveryHold(tuple):
         return self[0] == "hold:managed-recovery-pending"
 
 
-def _recover_one_managed_intent(batch_dir: Path, receipt_authority: ManagedReceiptAuthority) -> int | None:
-    """Settle ONE stale intent from its durable binding. ``None``: it is settled and
-    cleared, the tick goes on to its own work. An int: a hold the tick ends with."""
-    from . import broker_worker_adapter as bwa
-    from . import review_jobs as jobs
-    from .auth_lease_authority import LeaseAuthorityUnavailable
+# ======================================================================================
+# THE MANAGED ATTEMPT STATE MACHINE (docs/spec-composer-managed-review.md, "Managed
+# attempt lifecycle"). Recovery is a FUNCTION of durable records:
+#
+#   _derive_attempt_state(batch_dir, authority) -> (state, facts)   READS ONLY
+#   _RECOVERY_ACTIONS[state](facts)            -> None | _RecoveryHold | _REDERIVE
+#
+# Derivation never writes and never creates a directory. Every lookup is strict: an
+# error that is not ENOENT/ENOTDIR on the exact path is the LOOKUP_ERROR state (every
+# record preserved, the tick holds), never absence. Each state has exactly ONE action.
+# An action that ADVANCES the durable records (settling the journal, releasing the
+# lease) returns _REDERIVE and the state is derived again, at most
+# _MAX_RECOVERY_STEPS times; every other action ends recovery for the batch.
+# ======================================================================================
 
+ST_LOOKUP_ERROR = "LOOKUP_ERROR"                   # a lookup failed with a real error
+ST_NO_EVIDENCE_ROOT = "NO_EVIDENCE_ROOT"           # no enrolled evidence root
+ST_SETTLED_ABSENT = "INTENT_ABSENT"                # the intent is (now) confirmed absent
+ST_KEPT = "KEPT"                                   # a refused/unresolved decision is kept
+ST_INTENT_UNREADABLE = "INTENT_UNREADABLE"         # intent unparseable, no binding
+ST_INTENT_NO_PROMISE = "INTENT_NO_BINDING_PROMISE" # runner never promised a binding
+ST_INTENT_UNBOUND = "INTENT_UNBOUND"               # intent, binding confirmed absent
+ST_BINDING_INVALID = "BINDING_INVALID"             # binding unreadable or mismatched
+ST_AUTHORITY_UNREACHABLE = "AUTHORITY_UNREACHABLE" # lease read failed
+ST_UNOPENED_CANCELLABLE = "UNOPENED_CANCELLABLE"   # no journal; lease absent/RESERVED
+ST_UNOPENED_SETTLED = "UNOPENED_SETTLED"           # no journal; lease cancelled/EXPIRED
+ST_UNOPENED_CONFLICT = "UNOPENED_CONFLICT"         # no journal; STARTING/terminal/mismatch
+ST_JOURNAL_MALFORMED = "JOURNAL_MALFORMED"         # broken history (a torn tail included)
+ST_OPENED_PRE_GRANT = "OPENED_PRE_GRANT"           # opened, no start; lease never granted
+ST_OPENED_GRANTED = "OPENED_GRANTED"               # opened, no start; lease STARTING/EXPIRED
+ST_OPENED_CONFLICT = "OPENED_CONFLICT"             # opened, no start; terminal/mismatch
+ST_STARTED = "STARTED"                             # child started/exited, no outcome
+ST_SETTLED_NOT_OK = "SETTLED_NOT_OK"               # outcome other than ok/exit 0
+ST_SETTLED_OK_NO_TERMINAL = "SETTLED_OK_NO_TERMINAL"  # ok outcome, no terminal evidence
+ST_TERMINAL_UNRELEASED = "TERMINAL_UNRELEASED"     # ok + terminal evidence; lease STARTING
+ST_TERMINAL_RELEASED = "TERMINAL_RELEASED"         # ok + terminal evidence; lease RELEASED(ref)
+ST_TERMINAL_CONFLICT = "TERMINAL_CONFLICT"         # ok + terminal evidence; any other lease
+
+ATTEMPT_STATES = (
+    ST_LOOKUP_ERROR, ST_NO_EVIDENCE_ROOT, ST_SETTLED_ABSENT, ST_KEPT, ST_INTENT_UNREADABLE,
+    ST_INTENT_NO_PROMISE, ST_INTENT_UNBOUND, ST_BINDING_INVALID, ST_AUTHORITY_UNREACHABLE,
+    ST_UNOPENED_CANCELLABLE, ST_UNOPENED_SETTLED, ST_UNOPENED_CONFLICT, ST_JOURNAL_MALFORMED,
+    ST_OPENED_PRE_GRANT, ST_OPENED_GRANTED, ST_OPENED_CONFLICT, ST_STARTED, ST_SETTLED_NOT_OK,
+    ST_SETTLED_OK_NO_TERMINAL, ST_TERMINAL_UNRELEASED, ST_TERMINAL_RELEASED,
+    ST_TERMINAL_CONFLICT,
+)
+
+_REDERIVE = object()
+_MAX_RECOVERY_STEPS = 4
+_BINDING_REQUIRED_STRS = ("batch", "intent_sha256", "intent_id", "operation_id", "job_id",
+                          "attempt_id", "lease_binding_id", "store_root", "dispatch_root")
+
+
+def _lease_class(row, binding) -> str:
+    """The authority's state for THIS attempt, by exact tuple: ``absent``, ``mismatch``
+    (attempt, job or binding id differs), ``reserved``, ``starting``, ``expired``,
+    ``cancelled`` (RELEASED without a terminal reference) or ``terminal`` (RELEASED
+    with one)."""
+    if row is None:
+        return "absent"
+    if (getattr(row, "attempt_id", None) != binding["attempt_id"]
+            or getattr(row, "job_id", None) != binding["job_id"]
+            or getattr(row, "binding_id", None) != binding["lease_binding_id"]):
+        return "mismatch"
+    value = getattr(getattr(row, "state", None), "value", None)
+    if value == "released":
+        return "terminal" if getattr(row, "terminal_ref", None) else "cancelled"
+    if value in ("reserved", "starting", "expired"):
+        return value
+    return "mismatch"
+
+
+def _derive_attempt_state(batch_dir: Path, receipt_authority):
+    """Classify ONE batch's managed attempt from its durable records. Reads only."""
     batch = batch_dir.name[len("batch-"):]
+    facts: dict = {"batch": batch, "batch_dir": batch_dir, "authority": receipt_authority,
+                   "root": None, "intent_sha256": None, "binding": None}
     root = _evidence_root_of(receipt_authority)
     if root is None:
-        # no enrolled evidence root to read a binding from: nothing can be proven
-        return _RecoveryHold("hold:managed-reconciliation",
-                          "existing managed intent requires reconciliation", batch)
-    intent = _parse_json_file(batch_dir / _MANAGED_INTENT, 16384)
-    intent_sha256 = (
-        intent.get("request_sha256")
-        if isinstance(intent, dict) and _is_sha256_hex(intent.get("request_sha256"))
-        else None
-    )
-    intent_id = (
-        intent.get("intent_id")
-        if isinstance(intent, dict) and type(intent.get("intent_id")) is str and bool(intent.get("intent_id"))
-        else None
-    )
-    # A decision recovery must preserve: a result the controller REFUSED, or an attempt
-    # that crashed or ended without success. Neither is ever cleared as "recovered";
-    # it stays a named hold for THIS batch until an operator reconciles it.
-    kept = _kept_marker(root, batch)
-    if kept is not None:
-        _record_recovery_decision(root, batch, intent_sha256, None, f"{kept}_kept")
-        return _RecoveryHold("hold:managed-reconciliation",
-                             f"a {kept} managed result requires reconciliation", batch)
-    binding_path = _batch_file(root, "binding", batch)
-    if not os.path.lexists(binding_path):
-        if intent_id is None:
-            _record_recovery_decision(root, batch, intent_sha256, None, "binding_invalid")
-            return _RecoveryHold("hold:binding_invalid", "managed recovery binding invalid", batch)
-        if not (isinstance(intent, dict) and intent.get("binding") is True):
-            # The runner that wrote this intent never promised a binding before its
-            # effect, so "no binding" proves nothing: it cannot be cleared as no-effect.
-            _record_recovery_decision(root, batch, intent_sha256, None, "reconciliation_required",
-                                      detail="runner_writes_no_binding")
-            return _RecoveryHold("hold:managed-reconciliation",
-                              "existing managed intent requires reconciliation", batch)
-        # Crash before the binding write (before launch): provably no effect ran.
-        _record_recovery_decision(root, batch, intent_sha256, None, "intent_without_binding_cleared")
-        _clear_managed_intent(batch_dir, root)
-        _emit({"review": "recovered", "outcome": "intent_without_binding_cleared", "batch": batch})
+        return ST_NO_EVIDENCE_ROOT, facts
+    facts["root"] = root
+    try:
+        binding_path = _batch_file(root, "binding", batch)
+    except OSError:
+        return ST_BINDING_INVALID, facts            # not a batch name: nothing can bind
+    try:
+        try:
+            intent_raw = _read_exact(batch_dir / _MANAGED_INTENT, 16384)
+        except _RecordOversize:
+            intent_raw = b""                        # content, not an error: unparseable
+        if intent_raw is None:
+            return ST_SETTLED_ABSENT, facts
+        intent = None
+        try:
+            intent = json.loads(intent_raw.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            pass
+        if isinstance(intent, dict):
+            if _is_sha256_hex(intent.get("request_sha256")):
+                facts["intent_sha256"] = intent["request_sha256"]
+            if type(intent.get("intent_id")) is str and intent["intent_id"]:
+                facts["intent_id"] = intent["intent_id"]
+            facts["promises_binding"] = intent.get("binding") is True
+        kept = _kept_marker(root, batch)
+        if kept is not None:
+            facts["kept"] = kept
+            return ST_KEPT, facts
+        try:
+            binding_raw = _read_exact(binding_path, 65536)
+        except _RecordOversize:
+            binding_raw = b""
+        if binding_raw is None:
+            if facts.get("intent_id") is None:
+                return ST_INTENT_UNREADABLE, facts
+            if not facts.get("promises_binding"):
+                return ST_INTENT_NO_PROMISE, facts
+            return ST_INTENT_UNBOUND, facts
+        binding = None
+        try:
+            binding = json.loads(binding_raw.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            pass
+        facts["binding"] = binding if isinstance(binding, dict) else None
+        if not (isinstance(binding, dict)
+                and binding.get("schema") == 1
+                and binding.get("batch") == batch
+                and all(type(binding.get(k)) is str and bool(binding.get(k))
+                        for k in _BINDING_REQUIRED_STRS)
+                and _is_sha256_hex(binding.get("intent_sha256"))
+                and facts["intent_sha256"] is not None
+                and binding["intent_sha256"] == facts["intent_sha256"]
+                and facts.get("intent_id") is not None
+                and binding["intent_id"] == facts["intent_id"]):
+            return ST_BINDING_INVALID, facts
+        bound_root = _lookup(binding["dispatch_root"])
+        pinned_root = _lookup(receipt_authority.dispatch_root)
+        if bound_root is None or pinned_root is None or not os.path.samestat(bound_root, pinned_root):
+            return ST_BINDING_INVALID, facts
+        op_dir = receipt_authority.ops_root / binding["operation_id"]
+        facts["op_dir"] = op_dir
+        journal_status, rows = _journal_load(op_dir / "journal.jsonl")
+        unresolved_marker = _present(op_dir / "journal.unresolved.json")
+        terminal_present = _present(op_dir / _TERMINAL_EVIDENCE)
+    except OSError:
+        return ST_LOOKUP_ERROR, facts
+    try:
+        row = receipt_authority.lease_store.get_lease(binding["attempt_id"])
+    except Exception:  # noqa: BLE001 - an outage is never "no such lease"
+        return ST_AUTHORITY_UNREACHABLE, facts
+    lease = _lease_class(row, binding)
+    facts["lease"], facts["lease_row"] = lease, row
+    if journal_status == "malformed":
+        return ST_JOURNAL_MALFORMED, facts
+    rows = rows if journal_status == "ok" else []
+    events = [r.get("event") for r in rows if isinstance(r, dict)]
+    if "opened" not in events:
+        # The dispatcher journals ``opened`` (fsynced) BEFORE any broker launch: no
+        # opened row proves nothing was launched for this operation.
+        if lease in ("absent", "reserved"):
+            return ST_UNOPENED_CANCELLABLE, facts
+        if lease in ("cancelled", "expired"):
+            return ST_UNOPENED_SETTLED, facts
+        return ST_UNOPENED_CONFLICT, facts
+    outcome_row = next((r for r in reversed(rows)
+                        if isinstance(r, dict) and r.get("event") == "outcome"), None)
+    if outcome_row is None:
+        if "child_started" in events or "child_exited" in events or unresolved_marker:
+            return ST_STARTED, facts
+        if lease in ("absent", "reserved", "cancelled"):
+            return ST_OPENED_PRE_GRANT, facts
+        if lease in ("starting", "expired"):
+            return ST_OPENED_GRANTED, facts
+        return ST_OPENED_CONFLICT, facts
+    body = outcome_row.get("outcome") if isinstance(outcome_row.get("outcome"), dict) else {}
+    facts["outcome_row"], facts["outcome_body"] = outcome_row, body
+    if body.get("result_status") != "ok" or body.get("exit") != 0:
+        return ST_SETTLED_NOT_OK, facts
+    if not terminal_present:
+        return ST_SETTLED_OK_NO_TERMINAL, facts
+    if lease == "starting":
+        return ST_TERMINAL_UNRELEASED, facts
+    if lease == "terminal":
+        return ST_TERMINAL_RELEASED, facts
+    return ST_TERMINAL_CONFLICT, facts
+
+
+# ---- the actions (one per state) ------------------------------------------------------
+
+def _decide(f, outcome, status, detail, state, *, binding=True, record_detail=None):
+    _record_recovery_decision(f["root"], f["batch"], f["intent_sha256"],
+                              f["binding"] if binding else None, outcome,
+                              detail=record_detail, state=state)
+    return _RecoveryHold(status, detail, f["batch"])
+
+
+def _act_hold_pending(state, outcome, detail):
+    def act(f):
+        if f["root"] is not None:
+            try:
+                return _decide(f, outcome, "hold:managed-recovery-pending", detail, state)
+            except OSError:
+                pass
+        return _RecoveryHold("hold:managed-recovery-pending", detail, f["batch"])
+    return act
+
+
+def _act_hold_reconcile(state, outcome, detail, *, status="hold:managed-reconciliation",
+                        binding=True, record_detail=None):
+    def act(f):
+        if f["root"] is None:
+            return _RecoveryHold(status, detail, f["batch"])
+        return _decide(f, outcome, status, detail, state, binding=binding,
+                       record_detail=record_detail)
+    return act
+
+
+def _act_none(f):
+    return None
+
+
+def _act_kept(f):
+    return _decide(f, f"{f['kept']}_kept", "hold:managed-reconciliation",
+                   f"a {f['kept']} managed result requires reconciliation", ST_KEPT,
+                   binding=False)
+
+
+def _act_clear(state, outcome):
+    """No effect ran (or none can still run): clear intent, binding and markers."""
+    def act(f):
+        _record_recovery_decision(f["root"], f["batch"], f["intent_sha256"],
+                                  f["binding"], outcome, state=state)
+        _clear_managed_intent(f["batch_dir"], f["root"])
+        emitted = {"review": "recovered", "outcome": outcome, "batch": f["batch"]}
+        if isinstance(f["binding"], dict):
+            emitted["operation_id"] = f["binding"]["operation_id"]
+        _emit(emitted)
         return None
+    return act
 
-    binding = _parse_json_file(binding_path, 65536)
-    req_strs = ("batch", "intent_sha256", "intent_id", "operation_id", "job_id", "attempt_id",
-                "lease_binding_id", "store_root", "dispatch_root")
-    valid_binding = (
-        isinstance(binding, dict)
-        and binding.get("schema") == 1
-        and binding.get("batch") == batch
-        and all(type(binding.get(k)) is str and bool(binding.get(k)) for k in req_strs)
-        and _is_sha256_hex(binding.get("intent_sha256"))
-        and intent_sha256 is not None
-        and binding["intent_sha256"] == intent_sha256
-        and intent_id is not None
-        and binding["intent_id"] == intent_id
-    )
-    if valid_binding:
+
+def _act_cancel_and_clear(state):
+    """A confirmed pre-effect cut whose reservation may still exist (or still ARRIVE):
+    cancel it at the authority, and clear ONLY when the cancellation is confirmed
+    durable: the readback shows this exact tuple RELEASED without a terminal reference
+    (the row itself refuses any later reserve), or the lease is absent and the authority
+    ACKNOWLEDGED a committed cancellation tombstone (``ReleaseReceipt.cancelled``), or
+    the store commits reservations in-process (no reserve can still be in flight once
+    the reserving controller is gone). Anything else keeps every record and holds."""
+    def act(f):
+        binding, store = f["binding"], f["authority"].lease_store
         try:
-            valid_binding = os.path.samestat(
-                os.lstat(binding["dispatch_root"]),
-                os.lstat(receipt_authority.dispatch_root),
-            )
+            receipt = store.release(binding["attempt_id"])
+            after = store.get_lease(binding["attempt_id"])
+        except Exception:  # noqa: BLE001 - an outage never confirms a cancellation
+            return _decide(f, "authority_unreachable", "hold:managed-recovery-pending",
+                           "lease authority unreachable during recovery", state)
+        if after is None:
+            confirmed = (getattr(receipt, "cancelled", False) is True
+                         or getattr(store, "reservations_in_process", False) is True)
+        else:
+            confirmed = _lease_class(after, binding) == "cancelled"
+        if not confirmed:
+            return _decide(f, "release_failed", "hold:managed-recovery-pending",
+                           "lease release pending during recovery", state)
+        return _act_clear(state, "no_effect_cleared")(f)
+    return act
+
+
+def _recovery_dispatcher(f):
+    from . import broker_worker_adapter as bwa
+    return bwa.Dispatcher.for_recovery(f["authority"].dispatch_root,
+                                       broker_root=f["binding"].get("broker_root") or None)
+
+
+def _act_settle(state):
+    """Converge the operation's journal to an outcome through the dispatcher (never
+    spawning, never signalling), passing the authority's state for this attempt so a
+    cut between the grant and ``child_started`` is classified (live child, ambiguous
+    launch, or a confirmed pre-grant cut). Then derive again."""
+    def act(f):
+        from . import broker_worker_adapter as bwa
+        from . import review_jobs as jobs
+        binding = f["binding"]
+        try:
+            store_path = Path(binding["store_root"])
+            job_store = jobs.Store(store_path) if _is_dir_strict(store_path) else None
         except OSError:
-            valid_binding = False
-    if not valid_binding:
-        _record_recovery_decision(
-            root, batch, intent_sha256, binding if isinstance(binding, dict) else None, "binding_invalid")
-        return _RecoveryHold("hold:managed-reconciliation", "managed recovery binding invalid", batch)
-
-    assert binding is not None
-    operation_id = binding["operation_id"]
-    job_id = binding["job_id"]
-    attempt_id = binding["attempt_id"]
-    lease_binding_id = binding["lease_binding_id"]
-    request_digest = binding["intent_sha256"]
-    lease_store = receipt_authority.lease_store
-
-    try:
-        lease_row = lease_store.get_lease(attempt_id)
-    except (LeaseAuthorityUnavailable, OSError):
-        _record_recovery_decision(root, batch, intent_sha256, binding, "authority_unreachable")
-        return _RecoveryHold("hold:managed-recovery-pending",
-                          "lease authority unreachable during recovery", batch)
-
-    store_path = Path(binding["store_root"])
-    job_store = jobs.Store(store_path) if store_path.is_dir() else None
-    try:
-        dispatcher = bwa.Dispatcher.for_recovery(
-            receipt_authority.dispatch_root,
-            broker_root=binding.get("broker_root") or None,
-        )
-    except (bwa.Hold, OSError):
-        _record_recovery_decision(root, batch, intent_sha256, binding, "dispatcher_unavailable")
-        return _RecoveryHold("hold:managed-reconciliation",
-                          "recovery dispatcher unavailable", batch)
-
-    op_dir = receipt_authority.ops_root / operation_id
-    evidence_path = op_dir / _TERMINAL_EVIDENCE
-    if os.path.lexists(evidence_path):
-        payload = _parse_json_file(evidence_path, 1 << 20)
-        if not isinstance(payload, dict):
-            _record_recovery_decision(root, batch, intent_sha256, binding, "terminal_evidence_invalid")
-            return _RecoveryHold("hold:managed-reconciliation",
-                              "terminal evidence unreadable during recovery", batch)
-        terminal_digest = hashlib.sha256(
-            json.dumps(payload, sort_keys=True, separators=(",", ":"),
-                       allow_nan=False).encode("utf-8")
-        ).hexdigest()
+            return _decide(f, "lookup_error", "hold:managed-recovery-pending",
+                           "managed recovery lookup failed", state, record_detail="job_store")
         try:
-            outcome = dispatcher.recover(operation_id, wait_timeout=1, store=job_store)
+            dispatcher = _recovery_dispatcher(f)
+        except (bwa.Hold, OSError):
+            return _decide(f, "dispatcher_unavailable", "hold:managed-reconciliation",
+                           "recovery dispatcher unavailable", state)
+        authority_state = {"absent": "absent", "reserved": "reserved",
+                           "cancelled": "cancelled", "starting": "starting",
+                           "expired": "expired"}.get(f.get("lease"))
+        try:
+            dispatcher.recover(binding["operation_id"], wait_timeout=1, store=job_store,
+                               authority_state=authority_state)
         except bwa.Hold as held:
-            _record_recovery_decision(root, batch, intent_sha256, binding, "settlement_pending",
-                                      detail=held.code)
-            return _RecoveryHold("hold:managed-recovery-pending",
-                              "managed recovery settlement pending", batch)
-        ok_verified, _v_hold, v_reason, verified_info = verify_job_exit_and_captures(
-            job_store,
-            operation_id=operation_id,
-            job_id=job_id,
-            attempt_id=attempt_id,
-            request_digest=request_digest,
-            expected_exit=outcome.exit,
-            outcome_status=outcome.result_status,
-            outcome_journal_digest=outcome.journal_digest,
-            journal_dir=op_dir,
-            evidence_dir=outcome.evidence_directory,
-            max_output_bytes=_MANAGED_OUTPUT_CAP * 4,
-        )
-        if not ok_verified or verified_info is None:
-            _record_recovery_decision(root, batch, intent_sha256, binding, "reconciliation_required",
-                                      detail=v_reason)
-            return _RecoveryHold("hold:managed-reconciliation",
-                              "managed terminal verification failed during recovery", batch)
-        sealed_stdout = verified_info["raw_stdout"]
-        j_rows = _journal_rows(op_dir / "journal.jsonl") or []
-        native_attested = next(
-            (r for r in reversed(j_rows) if isinstance(r, dict) and r.get("event") == "native_attested"),
-            None,
-        )
-        if (not isinstance(native_attested, dict)
-                or payload.get("session") != native_attested.get("session")
-                or payload.get("account_id") != native_attested.get("account_id")
-                or payload.get("host_id") != native_attested.get("host_id")
-                or payload.get("attestation_sha256") != native_attested.get("attestation_sha256")
-                or payload.get("operation_id") != operation_id
-                or payload.get("job_id") != job_id
-                or payload.get("attempt_id") != attempt_id
-                or payload.get("binding_id") != lease_binding_id
-                or payload.get("request_sha256") != request_digest
-                or payload.get("start_receipt_sha256") != verified_info["start_receipt_sha256"]
-                or payload.get("invocation_sha256") != verified_info["invocation_sha256"]
-                or payload.get("child_exit_sha256") != verified_info["child_exit_sha256"]
-                or payload.get("journal_digest") != verified_info["journal_digest"]):
-            _record_recovery_decision(root, batch, intent_sha256, binding, "terminal_evidence_mismatch")
-            return _RecoveryHold("hold:managed-reconciliation",
-                              "terminal evidence mismatch during recovery", batch)
-        term = ManagedTerminalReceipt(
-            terminal_digest=terminal_digest,
-            journal_digest=payload.get("journal_digest", ""),
-            invocation_sha256=payload.get("invocation_sha256", ""),
-            child_exit_sha256=payload.get("child_exit_sha256", ""),
-            start_receipt_sha256=payload.get("start_receipt_sha256", ""),
-            job_id=job_id,
-            attempt_id=attempt_id,
-            operation_id=operation_id,
-            lease_state="pending",
-            lease_terminal_ref=terminal_digest,
-        )
-        verified = receipt_authority.verify_for_recovery(
-            term,
-            request_digest=request_digest,
-            stdout=sealed_stdout,
-            returncode=payload.get("exit_code"),
-            session=native_attested.get("session"),
-            account_id=native_attested.get("account_id"),
-            host_id=native_attested.get("host_id"),
-            attestation_sha256=native_attested.get("attestation_sha256"),
-            allow_released=True,
-        )
-        if not verified:
-            _record_recovery_decision(root, batch, intent_sha256, binding, "terminal_unverified")
-            return _RecoveryHold("hold:managed-terminal-unverified",
-                              "terminal evidence failed recovery verification", batch)
-        lease_state = getattr(getattr(lease_row, "state", None), "value", None)
-        if lease_state == "released":
-            return _finish_terminal(batch_dir, root, batch, intent_sha256, binding,
-                                    operation_id, "terminal_already_released")
-        try:
-            dispatcher.confirm_durable(operation_id)
-            extra = (
-                {"terminal_evidence": {
-                    "attempt_id": attempt_id, "job_id": job_id,
-                    "binding_id": lease_binding_id,
-                    "terminal_digest": terminal_digest}}
-                if getattr(lease_store, "accepts_terminal_evidence", False) else {}
-            )
-            rel = lease_store.release(attempt_id, terminal_ref=terminal_digest, **extra)
-            durable = lease_store.get_lease(attempt_id)
-        except (LeaseAuthorityUnavailable, OSError, bwa.Hold):
-            _record_recovery_decision(root, batch, intent_sha256, binding, "authority_unreachable")
-            return _RecoveryHold("hold:managed-recovery-pending",
-                              "lease authority unreachable during release", batch)
-        d_state = getattr(getattr(durable, "state", None), "value", None)
-        if not getattr(rel, "ok", False) or d_state != "released" or durable.terminal_ref != terminal_digest:
-            _record_recovery_decision(root, batch, intent_sha256, binding, "release_failed")
-            return _RecoveryHold("hold:managed-lease-unreleased",
-                              "recovery lease release failed", batch)
-        return _finish_terminal(batch_dir, root, batch, intent_sha256, binding,
-                                operation_id, "terminal_released")
+            if held.code == "pre_grant_cut":
+                return _act_cancel_and_clear(state)(f)
+            if held.code in ("launch_effect_unresolved", "unknown_operation"):
+                return _decide(f, "reconciliation_required", "hold:managed-reconciliation",
+                               "managed launch requires reconciliation", state,
+                               record_detail=held.code)
+            return _decide(f, "settlement_pending", "hold:managed-recovery-pending",
+                           "managed recovery settlement pending", state,
+                           record_detail=held.code)
+        return _REDERIVE
+    return act
 
+
+def _act_settled_not_ok(f):
+    """A crashed or non-successful attempt: settled in the journal, its failure counted
+    ONCE for the retry policy, and PRESERVED (decision marker + intent + binding) until
+    an operator reconciles it with its lease. Never cleared as "recovered"."""
+    status = f["outcome_body"].get("result_status")
     try:
-        outcome = dispatcher.recover(operation_id, wait_timeout=1, store=job_store)
-    except bwa.Hold as held:
-        if held.code == "unknown_operation":
-            lease_state = getattr(getattr(lease_row, "state", None), "value", None)
-            if lease_state == "starting":
-                _record_recovery_decision(root, batch, intent_sha256, binding, "reconciliation_required",
-                                          detail="starting_without_journal")
-                return _RecoveryHold("hold:managed-reconciliation",
-                                  "started lease without journal requires reconciliation", batch)
-            if lease_state == "reserved":
-                if (getattr(lease_row, "job_id", None) != job_id
-                        or getattr(lease_row, "binding_id", None) != lease_binding_id):
-                    _record_recovery_decision(root, batch, intent_sha256, binding, "lease_tuple_mismatch")
-                    return _RecoveryHold("hold:managed-reconciliation",
-                                      "lease tuple mismatch during recovery", batch)
-            if lease_state == "reserved" or lease_row is None:
-                try:
-                    rel = lease_store.release(attempt_id)
-                    rel_ok = bool(getattr(rel, "ok", False))
-                    rel_lease_state = getattr(getattr(getattr(rel, "lease", None), "state", None), "value", None)
-                    released = rel_ok and (
-                        bool(getattr(rel, "released", False)) or rel_lease_state == "released"
-                    )
-                    if not released:
-                        durable = lease_store.get_lease(attempt_id)
-                        d_state = getattr(getattr(durable, "state", None), "value", None)
-                        released = durable is None or d_state == "released"
-                except (LeaseAuthorityUnavailable, OSError):
-                    _record_recovery_decision(root, batch, intent_sha256, binding, "authority_unreachable")
-                    return _RecoveryHold("hold:managed-recovery-pending",
-                                      "lease authority unreachable during recovery", batch)
-                if not released:
-                    _record_recovery_decision(root, batch, intent_sha256, binding, "release_failed")
-                    return _RecoveryHold("hold:managed-recovery-pending",
-                                      "lease release pending during recovery", batch)
-            _record_recovery_decision(root, batch, intent_sha256, binding, "no_effect_cleared")
-            _clear_managed_intent(batch_dir, root)
-            _emit({"review": "recovered", "outcome": "no_effect_cleared",
-                   "batch": batch, "operation_id": operation_id})
-            return None
-        _record_recovery_decision(root, batch, intent_sha256, binding, "settlement_pending",
-                                  detail=held.code)
-        return _RecoveryHold("hold:managed-recovery-pending",
-                          "managed recovery settlement pending", batch)
-
-    if outcome.result_status != "ok" or outcome.exit != 0:
-        # A crashed or non-successful attempt: settled in the journal, failure recorded
-        # ONCE for the retry policy, and PRESERVED (marker + intent + binding) until an
-        # operator reconciles it with its lease. Never cleared as "recovered".
-        try:
-            _persist_kept(root, "unresolved", batch, intent_sha256)
-        except OSError:
-            _record_recovery_decision(root, batch, intent_sha256, binding, "unresolved_unpersisted")
-            return _RecoveryHold("hold:managed-reconciliation",
-                                 "managed attempt unresolved; decision not persisted", batch)
-        record_failure("managed-crash-unresolved", batch)
-        _record_recovery_decision(root, batch, intent_sha256, binding,
-                                  f"settled_{outcome.result_status}_kept")
-        _emit({"review": "recovered", "outcome": f"settled_{outcome.result_status}",
-               "batch": batch, "operation_id": operation_id})
-        return _RecoveryHold("hold:managed-reconciliation",
-                             "an unresolved managed attempt requires reconciliation", batch)
-
-    _record_recovery_decision(root, batch, intent_sha256, binding, "reconciliation_required",
-                              detail="missing_terminal_evidence")
+        _persist_kept(f["root"], "unresolved", f["batch"], f["intent_sha256"])
+    except OSError:
+        return _decide(f, "unresolved_unpersisted", "hold:managed-reconciliation",
+                       "managed attempt unresolved; decision not persisted", ST_SETTLED_NOT_OK)
+    record_failure("managed-crash-unresolved", f["batch"])
+    _record_recovery_decision(f["root"], f["batch"], f["intent_sha256"], f["binding"],
+                              f"settled_{status}_kept", state=ST_SETTLED_NOT_OK)
+    _emit({"review": "recovered", "outcome": f"settled_{status}",
+           "batch": f["batch"], "operation_id": f["binding"]["operation_id"]})
     return _RecoveryHold("hold:managed-reconciliation",
-                      "missing terminal evidence requires reconciliation", batch)
+                         "an unresolved managed attempt requires reconciliation", f["batch"])
+
+
+def _verified_terminal(f, state):
+    """Re-derive the terminal record from durable evidence through THE evidence barrier
+    and the pinned receipt authority. ``(term, None)`` or ``(None, hold)``."""
+    from . import review_jobs as jobs
+    binding, authority = f["binding"], f["authority"]
+    body, outcome_row = f["outcome_body"], f["outcome_row"]
+    recovery_binding = {
+        **binding,
+        "returncode": body.get("exit"),
+        "evidence_dir": body.get("evidence_directory"),
+        "journal_digest": jobs.digest(outcome_row),
+        "ops_root": str(authority.ops_root),
+        "dispatch_root": str(authority.dispatch_root),
+    }
+    ok_det, _reason, det = _verify_attempt_evidence_detail(
+        STATE, recovery_binding,
+        require=("exit", "captures", "outcome", "native_attested",
+                 "terminal_digest", "terminal_file"))
+    if not ok_det or det is None:
+        return None, _decide(f, "terminal_evidence_mismatch", "hold:managed-reconciliation",
+                             "managed terminal verification failed during recovery", state)
+    payload, native_attested = det["payload"], det["native_attested"]
+    terminal_digest = det["terminal_digest"]
+    term = ManagedTerminalReceipt(
+        terminal_digest=terminal_digest,
+        journal_digest=payload.get("journal_digest", ""),
+        invocation_sha256=payload.get("invocation_sha256", ""),
+        child_exit_sha256=payload.get("child_exit_sha256", ""),
+        start_receipt_sha256=payload.get("start_receipt_sha256", ""),
+        job_id=binding["job_id"], attempt_id=binding["attempt_id"],
+        operation_id=binding["operation_id"],
+        lease_state="pending", lease_terminal_ref=terminal_digest,
+    )
+    verified = authority.verify_for_recovery(
+        term, request_digest=binding["intent_sha256"],
+        stdout=det["verified_info"]["raw_stdout"], returncode=payload.get("exit_code"),
+        session=native_attested.get("session"), account_id=native_attested.get("account_id"),
+        host_id=native_attested.get("host_id"),
+        attestation_sha256=native_attested.get("attestation_sha256"),
+        allow_released=True)
+    if not verified:
+        return None, _decide(f, "terminal_unverified", "hold:managed-terminal-unverified",
+                             "terminal evidence failed recovery verification", state)
+    return term, None
+
+
+def _act_release_terminal(f):
+    """TERMINAL_UNRELEASED: verify, then release the lease with the journalled terminal
+    reference and read the authority row back; derive again (-> TERMINAL_RELEASED)."""
+    from . import broker_worker_adapter as bwa
+    from .auth_lease_authority import LeaseAuthorityUnavailable
+    term, held = _verified_terminal(f, ST_TERMINAL_UNRELEASED)
+    if held is not None:
+        return held
+    binding, store = f["binding"], f["authority"].lease_store
+    try:
+        _recovery_dispatcher(f).confirm_durable(binding["operation_id"])
+        extra = ({"terminal_evidence": {
+            "attempt_id": binding["attempt_id"], "job_id": binding["job_id"],
+            "binding_id": binding["lease_binding_id"],
+            "terminal_digest": term.terminal_digest}}
+            if getattr(store, "accepts_terminal_evidence", False) else {})
+        rel = store.release(binding["attempt_id"], terminal_ref=term.terminal_digest, **extra)
+        durable = store.get_lease(binding["attempt_id"])
+    except (LeaseAuthorityUnavailable, OSError, bwa.Hold):
+        return _decide(f, "authority_unreachable", "hold:managed-recovery-pending",
+                       "lease authority unreachable during release", ST_TERMINAL_UNRELEASED)
+    if (not getattr(rel, "ok", False) or _lease_class(durable, binding) != "terminal"
+            or durable.terminal_ref != term.terminal_digest):
+        return _decide(f, "release_failed", "hold:managed-lease-unreleased",
+                       "recovery lease release failed", ST_TERMINAL_UNRELEASED)
+    f["released_now"] = True
+    return _REDERIVE
+
+
+def _act_finish_terminal(f):
+    """TERMINAL_RELEASED: verify (the lease's terminal reference must be the journalled
+    digest), then clear only for a durable, verified, binding-exact acceptance."""
+    term, held = _verified_terminal(f, ST_TERMINAL_RELEASED)
+    if held is not None:
+        return held
+    if f["lease_row"].terminal_ref != term.terminal_digest:
+        return _decide(f, "terminal_unverified", "hold:managed-terminal-unverified",
+                       "terminal evidence failed recovery verification", ST_TERMINAL_RELEASED)
+    outcome = "terminal_released" if f.get("released_now") else "terminal_already_released"
+    return _finish_terminal(f["batch_dir"], f["root"], f["batch"], f["intent_sha256"],
+                            f["binding"], f["binding"]["operation_id"], outcome,
+                            state=ST_TERMINAL_RELEASED)
+
+
+_RECOVERY_ACTIONS = {
+    ST_LOOKUP_ERROR: _act_hold_pending(ST_LOOKUP_ERROR, "lookup_error",
+                                       "managed recovery lookup failed"),
+    ST_NO_EVIDENCE_ROOT: _act_hold_reconcile(
+        ST_NO_EVIDENCE_ROOT, "reconciliation_required",
+        "existing managed intent requires reconciliation"),
+    ST_SETTLED_ABSENT: _act_none,
+    ST_KEPT: _act_kept,
+    ST_INTENT_UNREADABLE: _act_hold_reconcile(
+        ST_INTENT_UNREADABLE, "binding_invalid", "managed recovery binding invalid",
+        status="hold:binding_invalid", binding=False),
+    ST_INTENT_NO_PROMISE: _act_hold_reconcile(
+        ST_INTENT_NO_PROMISE, "reconciliation_required",
+        "existing managed intent requires reconciliation", binding=False,
+        record_detail="runner_writes_no_binding"),
+    # The runner writes the binding durably BEFORE any launch: an intent whose
+    # binding is confirmed absent proves that no effect ran.
+    ST_INTENT_UNBOUND: _act_clear(ST_INTENT_UNBOUND, "intent_without_binding_cleared"),
+    ST_BINDING_INVALID: _act_hold_reconcile(
+        ST_BINDING_INVALID, "binding_invalid", "managed recovery binding invalid"),
+    ST_AUTHORITY_UNREACHABLE: _act_hold_pending(
+        ST_AUTHORITY_UNREACHABLE, "authority_unreachable",
+        "lease authority unreachable during recovery"),
+    ST_UNOPENED_CANCELLABLE: _act_cancel_and_clear(ST_UNOPENED_CANCELLABLE),
+    # A RELEASED-without-reference or EXPIRED row is itself a tombstone (no reserve
+    # recreates it), and no journal proves no launch: nothing can still run.
+    ST_UNOPENED_SETTLED: _act_clear(ST_UNOPENED_SETTLED, "no_effect_cleared"),
+    ST_UNOPENED_CONFLICT: lambda f: _decide(
+        f, "lease_tuple_mismatch" if f["lease"] == "mismatch" else "reconciliation_required",
+        "hold:managed-reconciliation",
+        "lease tuple mismatch during recovery" if f["lease"] == "mismatch"
+        else "managed lease state requires reconciliation",
+        ST_UNOPENED_CONFLICT,
+        record_detail=None if f["lease"] == "mismatch" else {
+            "starting": "starting_without_journal",
+            "terminal": "terminal_release_without_journal",
+        }.get(f["lease"], f["lease"])),
+    ST_JOURNAL_MALFORMED: _act_settle(ST_JOURNAL_MALFORMED),
+    # The barrier executes only after the grant byte, which is written only after the
+    # authority committed STARTING; a lease that never left RESERVED proves no grant.
+    ST_OPENED_PRE_GRANT: _act_cancel_and_clear(ST_OPENED_PRE_GRANT),
+    ST_OPENED_GRANTED: _act_settle(ST_OPENED_GRANTED),
+    ST_OPENED_CONFLICT: _act_hold_reconcile(
+        ST_OPENED_CONFLICT, "reconciliation_required",
+        "managed lease state requires reconciliation", record_detail="opened_lease_conflict"),
+    ST_STARTED: _act_settle(ST_STARTED),
+    ST_SETTLED_NOT_OK: _act_settled_not_ok,
+    ST_SETTLED_OK_NO_TERMINAL: _act_hold_reconcile(
+        ST_SETTLED_OK_NO_TERMINAL, "reconciliation_required",
+        "missing terminal evidence requires reconciliation",
+        record_detail="missing_terminal_evidence"),
+    ST_TERMINAL_UNRELEASED: _act_release_terminal,
+    ST_TERMINAL_RELEASED: _act_finish_terminal,
+    ST_TERMINAL_CONFLICT: _act_hold_reconcile(
+        ST_TERMINAL_CONFLICT, "terminal_unverified",
+        "terminal evidence failed recovery verification",
+        status="hold:managed-terminal-unverified", record_detail="terminal_lease_conflict"),
+}
+assert set(_RECOVERY_ACTIONS) == set(ATTEMPT_STATES)
+
+
+def _recover_one_managed_intent(batch_dir: Path, receipt_authority: ManagedReceiptAuthority):
+    """Settle ONE stale intent: derive its state from durable records, run that
+    state's ONE action, and derive again only after an action that advanced the
+    records. ``None``: settled and cleared, the tick goes on; a ``_RecoveryHold``
+    otherwise. A storage error inside an action keeps every record and holds."""
+    carried: dict = {}
+    for _ in range(_MAX_RECOVERY_STEPS):
+        state, facts = _derive_attempt_state(batch_dir, receipt_authority)
+        facts.update(carried)
+        try:
+            result = _RECOVERY_ACTIONS[state](facts)
+        except OSError:
+            return _act_hold_pending(state, "action_storage_error",
+                                     "managed recovery storage failure")(facts)
+        if result is not _REDERIVE:
+            return result
+        carried = {k: facts[k] for k in ("released_now",) if k in facts}
+    return _RecoveryHold("hold:managed-recovery-pending",
+                         "managed recovery did not converge", batch_dir.name[len("batch-"):])
 
 
 def _recover_pending_managed_intents(receipt_authority: ManagedReceiptAuthority):
@@ -2322,25 +3046,33 @@ def _recover_pending_managed_intents(receipt_authority: ManagedReceiptAuthority)
     Returns ``(rc, deferred)``: ``rc`` is an exit code when the tick must end on a
     pending recovery, else None; ``deferred`` maps a batch to the reconciliation hold
     its own next dispatch must report. Recovery never stands in for the review the
-    tick was asked to do: a settled intent is cleared and the tick goes on."""
+    tick was asked to do: a settled intent is cleared and the tick goes on.
+
+    Every lookup is strict: an error while sweeping orphans or listing batches is not
+    "nothing to recover" — every record is preserved and the tick holds."""
     deferred = {}
     root = _evidence_root_of(receipt_authority)
-    if root is not None:
-        try:
+    try:
+        if root is not None:
             _sweep_orphan_records(root)       # finish any cleanup a crash interrupted
-        except OSError:
-            pass
-    if not REVIEWS.is_dir():
-        return None, deferred
-    for entry in sorted(REVIEWS.iterdir(), key=lambda p: p.name):
-        if (entry.is_dir() and entry.name.startswith("batch-")
-                and os.path.lexists(entry / _MANAGED_INTENT)):
-            held = _recover_one_managed_intent(entry, receipt_authority)
-            if held is None:
-                continue
-            if held.pending:
-                return _hold_exit(*held), deferred
-            deferred[held[2]] = held
+        if not _is_dir_strict(REVIEWS):
+            return None, deferred
+        batches = []
+        for name in sorted(os.listdir(REVIEWS)):
+            entry = REVIEWS / name
+            if (name.startswith("batch-") and _is_dir_strict(entry)
+                    and _present(entry / _MANAGED_INTENT)):
+                batches.append(entry)
+    except OSError:
+        return _hold_exit("hold:managed-recovery-pending",
+                          _Fixed("managed recovery lookup failed")), deferred
+    for entry in batches:
+        held = _recover_one_managed_intent(entry, receipt_authority)
+        if held is None:
+            continue
+        if held.pending:
+            return _hold_exit(*held), deferred
+        deferred[held[2]] = held
     return None, deferred
 
 
@@ -2366,6 +3098,75 @@ def _refusal_unpersisted(batch):
     return _hold_exit("hold:managed-refusal-unpersisted",
                       "a refused managed result could not be recorded", batch)
 
+
+def _publish_intent(batch_dir: Path, payload: bytes) -> None:
+    """Publish the batch's managed intent ATOMICALLY and without replacing one.
+
+    The complete bytes are written by an exclusive create of a file that already
+    carries the intent's name, inside a private (0700) staging directory of the batch
+    directory, and fsynced; the staged file is then hard-linked to the intent name
+    (``link`` never replaces: an existing intent raises ``FileExistsError``), the
+    staging entry is removed and the batch directory and its parent are fsynced. A
+    crash or short write at any point leaves either NO intent (only an ignorable
+    staging entry, swept by the next publish) or the complete one, never an empty or
+    torn intent; a failure of the write itself is a failure of the intent write."""
+    dfd = os.open(batch_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC)
+    try:
+        for stale in os.listdir(dfd):                  # staging a crash left behind
+            if stale.startswith(f".{_MANAGED_INTENT}.") and stale.endswith(".tmp"):
+                _remove_intent_staging(dfd, stale)
+        stage = f".{_MANAGED_INTENT}.{secrets.token_hex(8)}.tmp"
+        os.mkdir(stage, 0o700, dir_fd=dfd)
+        try:
+            staged = batch_dir / stage / _MANAGED_INTENT
+            with staged.open("xb", buffering=0) as handle:   # exclusive, never follows
+                fd = handle.fileno()
+                os.fchmod(fd, 0o600)
+                view = memoryview(payload)
+                while view:
+                    written = os.write(fd, view)
+                    if written <= 0:
+                        raise OSError(errno.EIO, "intent write made no progress")
+                    view = view[written:]
+                os.fsync(fd)
+            os.link(f"{stage}/{_MANAGED_INTENT}", _MANAGED_INTENT,
+                    src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+        finally:
+            _remove_intent_staging(dfd, stage)
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+    _sync_dir_path(batch_dir)
+    _sync_dir_path(batch_dir.parent)
+
+
+def _remove_intent_staging(dfd: int, name: str) -> None:
+    """Remove one intent staging entry (a staging directory holding at most the staged
+    intent, or a legacy temp file). Only confirmed absence is ignored."""
+    try:
+        info = os.lstat(name, dir_fd=dfd)
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(info.st_mode):
+        inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC,
+                        dir_fd=dfd)
+        try:
+            for entry in os.listdir(inner):
+                try:
+                    os.unlink(entry, dir_fd=inner)
+                except FileNotFoundError:
+                    pass
+        finally:
+            os.close(inner)
+        try:
+            os.rmdir(name, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
+    else:
+        try:
+            os.unlink(name, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
 
 def _run_managed_review(runner, request, selection, receipt_authority=None):
     """Only a qualified local supervisor can return a native attestation.
@@ -2400,12 +3201,7 @@ def _run_managed_review_core(runner, request, selection, receipt_authority):
                 "intent_id": intent_id,
                 "binding": getattr(runner, "writes_managed_binding", False) is True,
             }).encode() + b"\n"
-            with (request.batch_dir / _MANAGED_INTENT).open("xb") as out:
-                out.write(payload)
-                out.flush()
-                os.fsync(out.fileno())
-            _sync_dir_path(request.batch_dir)
-            _sync_dir_path(request.batch_dir.parent)
+            _publish_intent(request.batch_dir, payload)
         except OSError:
             return None, None, _hold_exit("hold:managed-intent-unavailable",
                                          "managed start not recorded", request.batch)
@@ -2540,7 +3336,11 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
             rec_rc, deferred = _recover_pending_managed_intents(receipt_authority)
             if rec_rc is not None:
                 return rec_rc
-    if not OUTBOX.exists():
+    try:
+        outbox_absent = _lookup(OUTBOX, follow=True) is None
+    except OSError:
+        return _hold_exit("hold:outbox-unreadable", _Fixed("outbox lookup failed"))
+    if outbox_absent:
         _emit({"review": "noop", "why": "outbox-absent"})
         return 0
     # ONE raw read binds parse and basis: rows, faults and outbox_bytes_digest
@@ -2563,13 +3363,18 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
     ids = [e["id"] for e in entries]
 
     batch_dir = REVIEWS / f"batch-{batch}"
-    if os.path.lexists(batch_dir / _MANAGED_INTENT):
+    try:
+        intent_present = _present(batch_dir / _MANAGED_INTENT)
+        marker = _read_marker_strict()
+    except OSError:
+        # an unreadable intent or marker is never "none": hold, preserve everything
+        return _hold_exit("hold:storage-failure", _Fixed("managed state lookup failed"), batch)
+    if intent_present:
         if batch in deferred:
             return _hold_exit(*deferred[batch])      # recovery's own, more specific hold
         return _hold_exit("hold:managed-reconciliation",
                           "existing managed intent requires reconciliation", batch)
 
-    marker = read_marker()
     if (marker.get("protocol") == REVIEW_PROTOCOL
             and marker.get("batch") == batch
             and marker.get("status") == "advisory-ok"):
@@ -2577,15 +3382,37 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
             _emit({"review": "noop", "why": "already-reviewed", "batch": batch})
             return 0
         # A managed replay trusts the marker only when it covers THIS outbox (the
-        # full digest, not just the batch id) and is durable now: a crash between
-        # the marker rename and the directory sync leaves a visible but
-        # unconfirmed marker, which is re-synced here before it is believed.
+        # full digest, not just the batch id), carries a managed acceptance record,
+        # is durable now, and all attempt-specific artifacts verify against it.
+        # A genuine legacy marker without managed acceptance never yields success
+        # on the managed path.
         if marker.get("outbox_sha256") == outbox_bytes_digest:
-            if not _marker_durable():
-                return _hold_exit("hold:storage-failure",
-                                  "review marker durability unconfirmed", batch)
-            _emit({"review": "noop", "why": "already-reviewed", "batch": batch})
-            return 0
+            require_acceptance = (
+                getattr(managed_review, "writes_managed_binding", False) is True
+                or isinstance(marker.get("acceptance"), dict)
+            )
+            has_managed_fields = (
+                isinstance(marker.get("artifacts"), dict)
+                and (not require_acceptance or isinstance(marker.get("acceptance"), dict))
+            )
+            if has_managed_fields:
+                if not _marker_durable():
+                    return _hold_exit("hold:storage-failure",
+                                      "review marker durability unconfirmed", batch)
+                req = ("marker", "acceptance", "artifacts") if require_acceptance else ("marker", "artifacts")
+                if not verify_attempt_evidence(
+                    STATE,
+                    {
+                        "batch": batch,
+                        "outbox_sha256": outbox_bytes_digest,
+                        "marker_path": MARKER,
+                    },
+                    require=req,
+                ):
+                    return _hold_exit("hold:managed-reconciliation",
+                                      "managed marker or artifact verification failed", batch)
+                _emit({"review": "noop", "why": "already-reviewed", "batch": batch})
+                return 0
     if managed_review is not _DIRECT_REVIEW and not callable(managed_review):
         return _hold_exit("hold:managed-runner-unqualified", "invalid managed runner", batch)
     if managed_review is not _DIRECT_REVIEW and type(managed_review) is not ManagedHoldRunner and (
@@ -2822,6 +3649,48 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
         except _BindingInvalid:
             record_failure("binding_invalid", batch)
             return _hold_exit("hold:binding_invalid", _Fixed("reason=binding_invalid"), batch)
+        if managed and type(managed_review) is not ManagedHoldRunner and (
+                verified_term is None
+                or not isinstance(receipt_authority, ManagedReceiptAuthority)):
+            # acceptance is never published without THE evidence barrier below
+            record_failure("managed-terminal-unverified", batch)
+            return _hold_exit("hold:managed-terminal-unverified",
+                              "terminal evidence verification failed before acceptance", batch)
+        pub_binding = None
+        if (managed and verified_term is not None
+                and isinstance(receipt_authority, ManagedReceiptAuthority)):
+            if _evidence_root_of(receipt_authority) is None:
+                # THE barrier needs the pinned evidence root; an authority without one
+                # cannot have the acceptance verified, so it is never published
+                record_failure("managed-terminal-unverified", batch)
+                return _hold_exit("hold:managed-terminal-unverified",
+                                  "terminal evidence verification failed before acceptance",
+                                  batch)
+            pub_binding = {
+                "operation_id": verified_term.operation_id,
+                "job_id": verified_term.job_id,
+                "attempt_id": verified_term.attempt_id,
+                "lease_binding_id": acceptance.get("lease_binding_id") if isinstance(acceptance, dict) else None,
+                "intent_sha256": request.digest,
+                "snapshot_sha256": digest,
+                "dispatch_root": str(receipt_authority.dispatch_root),
+                "ops_root": str(receipt_authority.ops_root),
+                "terminal_digest": verified_term.terminal_digest,
+                "journal_digest": verified_term.journal_digest,
+                "child_exit_sha256": verified_term.child_exit_sha256,
+                "invocation_sha256": verified_term.invocation_sha256,
+                "start_receipt_sha256": verified_term.start_receipt_sha256,
+                "lease_store": receipt_authority.lease_store,
+            }
+            if not verify_attempt_evidence(
+                STATE,
+                pub_binding,
+                require=("exit", "captures", "outcome", "native_attested",
+                         "terminal_digest", "terminal_file", "lease_released"),
+            ):
+                record_failure("managed-terminal-unverified", batch)
+                return _hold_exit("hold:managed-terminal-unverified",
+                                  "terminal evidence verification failed before acceptance", batch)
         verdict_json = json.dumps(
             {"protocol": REVIEW_PROTOCOL, "batch": batch,
              "snapshot_sha256": digest,
@@ -2832,6 +3701,7 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
              "advisory": True, "at": _now()}, indent=1) + "\n"
         attempt_id = None
         artifacts = None
+        native_sess_text = None
         if managed:
             attempt_id = (
                 acceptance["attempt_id"]
@@ -2842,20 +3712,11 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
             )
             artifacts = {"attempt_id": attempt_id}
             if raw_native_session is not None:
-                _, sess_sha = _write_private_attempt_artifact(
-                    batch_dir, attempt_id, "native-session.json",
-                    json.dumps({"session": raw_native_session}) + "\n")
-                artifacts["native_session_sha256"] = sess_sha
-            _, md_sha = _write_private_attempt_artifact(
-                batch_dir, attempt_id, "verdict.md", stdout)
-            _, json_sha = _write_private_attempt_artifact(
-                batch_dir, attempt_id, "verdict.json", verdict_json)
-            artifacts["verdict_md_sha256"] = md_sha
-            artifacts["verdict_json_sha256"] = json_sha
-        else:
-            durable_write_text(batch_dir / "verdict.md", stdout)
-            durable_write_text(batch_dir / "verdict.json", verdict_json)
-        write_marker({
+                native_sess_text = json.dumps({"session": raw_native_session}) + "\n"
+                artifacts["native_session_sha256"] = hashlib.sha256(native_sess_text.encode("utf-8")).hexdigest()
+            artifacts["verdict_md_sha256"] = hashlib.sha256(stdout.encode("utf-8")).hexdigest()
+            artifacts["verdict_json_sha256"] = hashlib.sha256(verdict_json.encode("utf-8")).hexdigest()
+        marker_payload = {
             "protocol": REVIEW_PROTOCOL, "batch": batch,
             "snapshot_sha256": digest, "outbox_sha256": outbox_bytes_digest,
             "proposal_ids": ids, "counts": counts, "route": route_record,
@@ -2866,7 +3727,30 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
                              "worker-completion acceptance, NOT a "
                              "completion receipt, no repairs executed",
             "dispatched_at": _now(), "review_dir": (str(batch_dir.relative_to(STATE))
-                                                        if managed else str(batch_dir))})
+                                                        if managed else str(batch_dir)),
+        }
+        if managed:
+            serialized_items = [
+                stdout.encode("utf-8"),
+                verdict_json.encode("utf-8"),
+                (json.dumps(marker_payload, indent=1) + "\n").encode("utf-8"),
+            ]
+            if native_sess_text is not None:
+                serialized_items.append(native_sess_text.encode("utf-8"))
+            if any(len(item) > _MANAGED_SERIALIZED_CAP for item in serialized_items):
+                record_failure("verdict-size-cap: managed serialized output exceeds limit", batch)
+                return _hold_exit("hold:managed-output-cap", _Fixed("reason=serialized_output_cap"), batch)
+            if native_sess_text is not None:
+                _write_private_attempt_artifact(
+                    batch_dir, attempt_id, "native-session.json", native_sess_text)
+            _write_private_attempt_artifact(
+                batch_dir, attempt_id, "verdict.md", stdout)
+            _write_private_attempt_artifact(
+                batch_dir, attempt_id, "verdict.json", verdict_json)
+        else:
+            durable_write_text(batch_dir / "verdict.md", stdout)
+            durable_write_text(batch_dir / "verdict.json", verdict_json)
+        write_marker(marker_payload)
     except (OSError, UnicodeError) as e:
         # post-invocation storage fault: the paid transport call already
         # happened, so this failure MUST enter the retry accounting — a
@@ -2875,6 +3759,21 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
         record_failure("storage-write: managed storage failure" if managed else f"storage-write: {e}", batch)
         return _hold_exit("hold:storage-failure",
                           "verdict/marker write failed" if managed else f"verdict/marker write failed: {e}", batch)
+    if managed:
+        try:
+            # The forward path's acceptance decision is made durable in the recovery
+            # ledger BEFORE it is accounted (record_success) and BEFORE the intent is
+            # cleared: a kill anywhere after the marker leaves either this row (intent
+            # already cleared) or the intent itself, which the next tick's recovery
+            # settles and records. If the clear then fails, the marker is retracted and
+            # the kept intent's recovery appends the superseding decision, so the
+            # ledger's LAST row for the batch is always the truth.
+            _record_recovery_decision(_evidence_root_of(receipt_authority), batch,
+                                      request.digest, pub_binding, "accepted_marker_cleared")
+        except OSError:
+            _retract_marker(batch)
+            record_failure("storage-write: managed acceptance record failure", batch)
+            return _hold_exit("hold:storage-failure", "managed acceptance not durable", batch)
     record_success()
     if managed:
         try:
@@ -2934,7 +3833,12 @@ def managed_enrolled_marker_path():
 
 
 def managed_enrolled():
-    return os.path.lexists(managed_enrolled_marker_path())
+    """True when the enrollment marker exists. A lookup ERROR reads as enrolled
+    (fail closed: the legacy direct reviewer then refuses), never as absent."""
+    try:
+        return _present(managed_enrolled_marker_path())
+    except OSError:
+        return True
 
 
 def record_managed_enrollment(identity):
@@ -2969,17 +3873,18 @@ def _legacy_lock_held():
 
 
 def _legacy_timer_marked():
-    if os.path.lexists(STATE / LEGACY_TIMER_MARKER_NAME):
-        return True
+    """A lookup ERROR on either marker reads as marked (fail closed), never absent."""
     home = Path(os.environ.get("HOME") or Path.home())
     try:
+        if _present(STATE / LEGACY_TIMER_MARKER_NAME):
+            return True
         default_state = os.path.realpath(home / ".yggterm/swarm/composer")
         if os.path.realpath(STATE) != default_state:
             return False
+        return _present(
+            home / ".config/systemd/user/timers.target.wants" / LEGACY_TIMER_UNIT)
     except OSError:
         return True
-    return os.path.lexists(
-        home / ".config/systemd/user/timers.target.wants" / LEGACY_TIMER_UNIT)
 
 
 def legacy_review_active():

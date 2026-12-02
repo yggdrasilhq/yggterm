@@ -25,7 +25,7 @@ from pathlib import Path
 
 from swarmconfig import (  # kernel primitives
     DEFAULT_STATE, DEFAULT_YAML, GENESIS_HASH, HEX64, _agent_unauthorized,
-    accept, active_head, atomic_write, atomic_write_json, canonical_json,
+    _accept_locked, _acceptance_lock, active_head, atomic_write, atomic_write_json, canonical_json,
     content_hash, parse_yaml_bytes, validate, _paths,
 )
 
@@ -380,6 +380,11 @@ def adjudicate(state=DEFAULT_STATE, area="config"):
 
 
 def _adjudicate_one(state, area, p):
+    with _acceptance_lock(state):
+        return _adjudicate_one_locked(state, area, p)
+
+
+def _adjudicate_one_locked(state, area, p):
     env = p["bundle"]["envelope"]
     cid = env["change_id"]
     cand = p["bundle"]["candidate"]
@@ -479,7 +484,7 @@ def _adjudicate_one(state, area, p):
     # COMMIT ORDER (sol t7#3/t9#1): seal -> journal (fsync = commit point) ->
     # activate. A journal failure leaves an uncommitted seal, never a moved
     # pointer; recovery reads committed releases exclusively.
-    r = accept(final_bytes, proposed_by=principal, authority_class=authority_class,
+    r = _accept_locked(final_bytes, proposed_by=principal, authority_class=authority_class,
                parent_expected=head_hash, state_dir=state, change_id=cid,
                reason=final["identity"]["reason"], commit_point="seal-only",
                principal_verifier=_ledger_verifier,
@@ -491,7 +496,7 @@ def _adjudicate_one(state, area, p):
     rec = _journal_record(state, area, r, env, principal,
                           release_bytes_hash=_release_bytes_sha(state, r.get("content_hash")))
     _journal_append(state, area, rec)  # COMMIT POINT (fsync)
-    r = accept(final_bytes, proposed_by=principal, authority_class=authority_class,
+    r = _accept_locked(final_bytes, proposed_by=principal, authority_class=authority_class,
                parent_expected=head_hash, state_dir=state, change_id=cid,
                reason=final["identity"]["reason"], commit_point="activate-only",
                principal_verifier=_ledger_verifier,
@@ -637,6 +642,12 @@ def _refresh_current_yaml(state):
 
 def install_accepted(state, release_hash, origin_bytes=None, area="config",
                      workspace=DEFAULT_YAML, shipped_journal=None):
+    with _acceptance_lock(state):
+        return _install_accepted_locked(state, release_hash, origin_bytes, area, workspace, shipped_journal)
+
+
+def _install_accepted_locked(state, release_hash, origin_bytes=None, area="config",
+                             workspace=DEFAULT_YAML, shipped_journal=None):
     """Replica-side installation: durable intent -> atomic writes -> manifest
     completion. NEVER touches the workspace; workspace_base does NOT advance
     (a dirty workspace stays dirty; current.yaml exposes accepted truth).
@@ -751,6 +762,11 @@ def install_accepted(state, release_hash, origin_bytes=None, area="config",
 
 
 def recover_install(state, area="config"):
+    with _acceptance_lock(state):
+        return _recover_install_locked(state, area)
+
+
+def _recover_install_locked(state, area="config"):
     """First thing every local pass does: finish or roll back an interrupted
     install so its partial writes can never surface as a proposal."""
     ipath = _sync_dir(state, area) / "install-intent.json"

@@ -41,6 +41,41 @@ FUTURE_SKEW_S = br.FUTURE_SKEW_S
 AUTH_EVIDENCE_MAX_AGE_S = 24 * 3600
 
 
+# Absence versus error (closed-set rule; see composer_review "Absence versus error"):
+# a lookup proves absence ONLY for ENOENT/ENOTDIR on the exact path. Any other
+# OSError propagates and is never read as "not there".
+def _strict_stat(path, *, follow=True):
+    import errno as _errno
+    import os as _os
+    try:
+        return _os.stat(path) if follow else _os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (_errno.ENOENT, _errno.ENOTDIR):
+            return None
+        raise
+
+
+def _strict_is_dir(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISDIR(info.st_mode)
+
+
+def _strict_is_file(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISREG(info.st_mode)
+
+
+def _strict_lexists(path):
+    return _strict_stat(path, follow=False) is not None
+
+
+def _strict_exists(path):
+    return _strict_stat(path, follow=True) is not None
+
+
+
 def _tail_has_request(path, model, effort):
     """True when the transcript tail holds an api-request on (model, effort).
     The first line of a byte-tail is usually partial and is skipped."""
@@ -78,12 +113,12 @@ def claude_evidence(projects_dir, model, effort, now_epoch,
     """Integer epoch of the newest transcript that recorded an api-request on
     (model, effort) inside the freshness window, or None when there is none."""
     root = Path(projects_dir)
-    if not root.is_dir():
+    if not _strict_is_dir(root):
         return None
     files = []
     for d in root.iterdir():
-        if d.is_dir():
-            files.extend(p for p in d.glob("*.jsonl") if p.is_file())
+        if _strict_is_dir(d):
+            files.extend(p for p in d.glob("*.jsonl") if _strict_is_file(p))
     try:
         files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:
@@ -124,7 +159,11 @@ def collect(cfg, *, role, now_epoch, host_id, projects_dir, quota_source=None):
         except br.BrainHold:
             continue  # the resolver reports the admission HOLD by name
         if prof["adapter_ref"] == "consult-claude-v1":
-            seen = claude_evidence(projects_dir, prof["model"], prof["reasoning"], now_epoch)
+            try:
+                seen = claude_evidence(projects_dir, prof["model"], prof["reasoning"], now_epoch)
+            except OSError:
+                # unreadable evidence is auth "unknown" (never "valid"); nothing is cleared
+                seen = None
             auth_state = "valid" if seen is not None else "unknown"
             evidence_at = seen if seen is not None else now_epoch
         else:

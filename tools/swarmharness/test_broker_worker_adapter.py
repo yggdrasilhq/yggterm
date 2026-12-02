@@ -135,6 +135,19 @@ class DispatchTests(unittest.TestCase):
         values.update(changes)
         return self.dispatcher.dispatch(self.store, **values)
 
+    def test_dispatch_finally_reaps_unclaimed_child(self):
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        self.addCleanup(lambda: child.poll() is None and reap(child))
+
+        def interrupted(*args, **kwargs):
+            invocation._register_pending_child(child)
+            raise RuntimeError('fixture')
+
+        with mock.patch.object(self.dispatcher, '_dispatch', side_effect=interrupted):
+            with self.assertRaises(adapter.Hold):
+                self.dispatch()
+        self.assertIsNotNone(child.returncode)
+
     def stop(self):
         state = self.store.get().state
         return self.store.change('stop', operation_id=uid(),

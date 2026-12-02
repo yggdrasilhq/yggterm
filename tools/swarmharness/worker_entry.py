@@ -22,6 +22,41 @@ import time
 import uuid
 
 
+# Absence versus error (closed-set rule; see composer_review "Absence versus error"):
+# a lookup proves absence ONLY for ENOENT/ENOTDIR on the exact path. Any other
+# OSError propagates and is never read as "not there".
+def _strict_stat(path, *, follow=True):
+    import errno as _errno
+    import os as _os
+    try:
+        return _os.stat(path) if follow else _os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (_errno.ENOENT, _errno.ENOTDIR):
+            return None
+        raise
+
+
+def _strict_is_dir(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISDIR(info.st_mode)
+
+
+def _strict_is_file(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISREG(info.st_mode)
+
+
+def _strict_lexists(path):
+    return _strict_stat(path, follow=False) is not None
+
+
+def _strict_exists(path):
+    return _strict_stat(path, follow=True) is not None
+
+
+
 class Held(Exception):
     def __init__(self, code, receipt=None, process=None):
         self.code = code
@@ -265,7 +300,7 @@ def guarded_spawn(gate, command, *, cwd, evidence_root, environment=None,
     No automatic retry; every call creates a separate explicit attempt.
     """
     if (sys.platform != 'linux' or not all(hasattr(os, name) for name in ('O_NOFOLLOW', 'waitid', 'WNOWAIT'))
-            or not Path('/proc/self/fd').is_dir()):
+            or not _strict_is_dir('/proc/self/fd')):
         raise Held('unsupported_gate_platform')
     if (type(command) not in (list, tuple) or not command
             or any(type(part) is not str or not part or '\0' in part for part in command)

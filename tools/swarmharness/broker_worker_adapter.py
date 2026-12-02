@@ -48,6 +48,7 @@ a broker-reaped journaled exit replays without a launch.
 """
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -87,6 +88,45 @@ EXIT_STORE_BACKOFF = (0.02, 0.04, 0.08, 0.16)
 REQUESTED_KEYS = ('model', 'provider', 'effort')
 _IDENTITY_KEYS = ('model', 'provider')
 NONCHILD_HOLD_REASON = 'nonchild_group_lifetime_unprovable'
+
+_INVOCATION_HOLD_CODES = frozenset({
+    'authorization_unverified',
+    'barrier_release_unresolved',
+    'claim_or_stop_mismatch',
+    'environment_bound',
+    'environment_transfer_unresolved',
+    'incompatible_authority_clock',
+    'input_bound',
+    'input_changed',
+    'input_inside_worker_workspace',
+    'input_not_immutable',
+    'invalid_activation_deadline',
+    'invalid_executable',
+    'invalid_launch_input',
+    'invalid_managed_admission',
+    'invalid_working_directory',
+    'invocation_intent_requires_reconciliation',
+    'invocation_requires_reconciliation',
+    'invocation_storage_inside_worker_workspace',
+    'invocation_unresolved',
+    'job_storage_inside_worker_workspace',
+    'managed_admission_binding_mismatch',
+    'managed_admission_held',
+    'managed_prepare_unresolved',
+    'managed_release_held',
+    'operation_identity_reuse',
+    'start_receipt_requires_reconciliation',
+    'submission_authorization_requires_reconciliation',
+    'unsupported_process_identity',
+})
+
+
+def _public_invocation_code(code):
+    return code if type(code) is str and code in _INVOCATION_HOLD_CODES else "broker_worker_adapter:invocation_held"
+
+
+def _public_invocation_effect(effect):
+    return effect if type(effect) is str and effect in {"UNKNOWN", "NOT_RELEASED"} else "broker_worker_adapter:effect_redacted"
 
 
 class Hold(Exception):
@@ -177,18 +217,25 @@ def _boot_id():
 
 
 def _proc_stat(pid):
-    """(state, pgid, starttime) for pid, or None when absent/unreadable."""
+    """(state, pgid, starttime) for pid, or None when the process is CONFIRMED
+    absent (ENOENT/ESRCH) or its stat line is unparseable. Any other read error
+    raises: unknown visibility is never "no such process"."""
     try:
         text = (Path('/proc') / str(pid) / 'stat').read_text()
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return None
+        raise
+    try:
         fields = text.rsplit(')', 1)[1].split()
         return fields[0], int(fields[2]), fields[19]
-    except (OSError, ValueError, IndexError):
+    except (ValueError, IndexError):
         return None
 
 
 def _bounded(value, limit=200):
     if type(value) is not str or not value or len(value) > limit or '\0' in value:
-        raise Hold('invalid_dispatch_input', field=str(value)[:16])
+        raise Hold('invalid_dispatch_input', field='broker_worker_adapter:invalid_value')
 
 
 def _group_running(pgid):
@@ -374,7 +421,7 @@ class Journal:
         finally:
             os.close(descriptor)
         storage._syncdir(self.path.parent)
-        if self.path.parent.parent.exists():
+        if _present_strict(self.path.parent.parent):
             storage._syncdir(self.path.parent.parent)
         return digest
 
@@ -559,7 +606,7 @@ class Dispatcher:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             os.close(descriptor)
-            raise Hold('dispatch_in_progress', operation=operation_id) from None
+            raise Hold('dispatch_in_progress', operation='broker_worker_adapter:redacted_operation') from None
         info = os.fstat(descriptor)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or info.st_mode & 0o077):
@@ -610,7 +657,7 @@ class Dispatcher:
                 state['envelope']['admission'], self.policy_refs['state_dir'],
                 self.policy_refs['live_yaml'], self.policy_refs['host_ref'])
         except policy_module.Hold as held:
-            raise Hold('precondition_policy_held', policy_code=held.code) from None
+            raise Hold('precondition_policy_held', policy_code='broker_worker_adapter:policy_held') from None
 
     @staticmethod
     def _selection_fields(selection):
@@ -666,12 +713,15 @@ class Dispatcher:
         except Hold:
             raise
         except jobs.Hold as held:
-            raise Hold('job_store_held', store_code=held.code) from None
+            raise Hold('job_store_held', store_code='broker_worker_adapter:store_held') from None
         except (OSError, ValueError, TypeError, KeyError, AttributeError,
                 RuntimeError) as error:
-            raise Hold('dispatch_unresolved', error=type(error).__name__) from None
+            raise Hold('dispatch_unresolved', error='broker_worker_adapter:failure') from None
         finally:
-            os.close(lock)
+            try:
+                broker_module.reap_unclaimed_children(current_thread_only=True)
+            finally:
+                os.close(lock)
 
     def _dispatch(self, store, plan, authorize, gate_timeout, gate_output_cap,
                   wait_timeout, admission=None, admission_packet=None,
@@ -682,7 +732,7 @@ class Dispatcher:
         if rows:
             opened = rows[0]
             if opened['event'] != 'opened' or opened['fingerprint'] != plan.fingerprint:
-                raise Hold('conflicting_operation', operation=plan.operation_id)
+                raise Hold('conflicting_operation', operation='broker_worker_adapter:redacted_operation')
             finished = journal.last('outcome')
             if finished is not None:
                 journal.append('replay', outcome_digest=jobs.digest(finished))
@@ -693,7 +743,7 @@ class Dispatcher:
             if recorded is not None:
                 return self._replay_broker_exit(journal, plan, recorded)
             if self._broker_storage_used():
-                raise Hold('launch_effect_unresolved', operation=plan.operation_id)
+                raise Hold('launch_effect_unresolved', operation='broker_worker_adapter:redacted_operation')
             operation_ids = opened['operation_ids']
             journal.append('retry', fingerprint=plan.fingerprint,
                            gate_source_sha256=self.gate.source_sha256)
@@ -722,7 +772,7 @@ class Dispatcher:
             except entry.Held as held:
                 journal.append('held', code='entry_gate_held',
                                gate_code=held.code, phase='authorize')
-                raise Hold('entry_gate_held', gate_code=held.code) from None
+                raise Hold('entry_gate_held', gate_code='broker_worker_adapter:entry_held') from None
             runs.append(dict(harness=receipt.harness, namespace=receipt.namespace,
                              report_sha256=receipt.report_sha256,
                              source_sha256=receipt.source_sha256,
@@ -743,7 +793,9 @@ class Dispatcher:
                 admission=admission, admission_packet=admission_packet,
                 activation_evidence=activation_evidence, pipe_capture=True)
         except broker_module.Hold as held:
-            live = held.process is not None and held.process.returncode is None
+            process = (broker_module.claim_pending_child(held.child_token)
+                       if held.child_token is not None else None)
+            live = process is not None and process.returncode is None
             broker_cause = held.code
             identity = None
             if live:
@@ -752,12 +804,12 @@ class Dispatcher:
                 # /proc. A failure here runs the released-child cleanup before the
                 # journal is read or written.
                 try:
-                    _confirm_wait_ownership(held.process)
-                    identity = self._child_identity(held.process.pid, plan.operation_id)
+                    _confirm_wait_ownership(process)
+                    identity = self._child_identity(process.pid, plan.operation_id)
                 except Exception as failure:
                     code = failure.code if isinstance(failure, Hold) else 'child_identity_unverifiable'
                     return self._retain_released_child(
-                        journal, plan, held.process,
+                        journal, plan, process,
                         str(self.broker.storage.root), code,
                         reasons=('submission_authorization_unresolved:' + broker_cause,),
                         broker_cause=broker_cause,
@@ -769,7 +821,7 @@ class Dispatcher:
                 except Exception:
                     if live:
                         return self._retain_released_child(
-                            journal, plan, held.process,
+                            journal, plan, process,
                             str(self.broker.storage.root),
                             'held_journal_unreadable',
                             reasons=('submission_authorization_unresolved:' + broker_cause,),
@@ -777,8 +829,8 @@ class Dispatcher:
                             native_effect=held.native_effect,
                         )
                     raise Hold('launch_reconciliation_required',
-                               broker_code=held.code,
-                               native_effect=held.native_effect) from None
+                               broker_code=_public_invocation_code(held.code),
+                               native_effect=_public_invocation_effect(held.native_effect)) from None
                 if (isinstance(prior_held, dict)
                         and prior_held.get('phase') == 'authorize'
                         and prior_held.get('code')):
@@ -793,24 +845,24 @@ class Dispatcher:
                 if not live:
                     raise
                 held_failure = 'held_unrecorded'
-            if held.process is None:
+            if process is None:
                 raise Hold('launch_reconciliation_required',
-                           broker_code=held.code,
-                           native_effect=held.native_effect) from None
-            if held.process.returncode is not None:
+                           broker_code=_public_invocation_code(held.code),
+                           native_effect=_public_invocation_effect(held.native_effect)) from None
+            if process.returncode is not None:
                 # The broker already reaped its blocked or unknown child.
-                child = dict(pid=held.process.pid, state='R', pgid=held.process.pid,
+                child = dict(pid=process.pid, state='R', pgid=process.pid,
                              starttime=None, boot_id=None,
                              operation_id=plan.operation_id, reaped_by='broker')
                 broker_reasons = ('submission_authorization_unresolved:'
                                   + broker_cause,)
                 journal.append('child_exited', child=child,
-                               exit=held.process.returncode, timed_out=False,
+                               exit=process.returncode, timed_out=False,
                                reasons=list(broker_reasons),
                                broker_cause=broker_cause,
                                native_effect=held.native_effect)
                 return self._evaluate(journal, plan, child,
-                                      held.process.returncode,
+                                      process.returncode,
                                       str(self.broker.storage.root),
                                       broker_reasons,
                                       broker_cause=broker_cause,
@@ -819,7 +871,7 @@ class Dispatcher:
             if held_failure is not None:
                 held_reasons += (held_failure,)
             # Live here: the identity was pinned before any journal access above.
-            return self._supervise(journal, plan, identity, held.process,
+            return self._supervise(journal, plan, identity, process,
                                    str(self.broker.storage.root),
                                    reasons=held_reasons,
                                    wait_timeout=wait_timeout,
@@ -857,7 +909,7 @@ class Dispatcher:
                     return
                 except jobs.Hold as held:
                     if str(held) != 'store_busy' or delay is None:
-                        raise Hold('exit_receipt_unrecorded', store_code=str(held)) from None
+                        raise Hold('exit_receipt_unrecorded', store_code='broker_worker_adapter:store_held') from None
                     time.sleep(delay)
 
         return self._supervise(journal, plan, identity, receipt.process,
@@ -1225,7 +1277,7 @@ class Dispatcher:
                 reasons=list(final_reasons),
             )
             _write_marker_atomic(unresolved_path, payload)
-            raise Hold('released_child_unresolved', pid=process.pid, cause=failure) from None
+            raise Hold('released_child_unresolved', pid=process.pid, cause='broker_worker_adapter:failure') from None
 
     def _evaluate(self, journal, plan, identity, exit_code, evidence_directory,
                   reasons, *, broker_cause=None, native_effect=None,
@@ -1389,7 +1441,7 @@ class Dispatcher:
                               capture_seal=recorded.get('capture_seal'))
 
     def _converge(self, journal, plan, wait_timeout, *, settle_reuse=False,
-                  store=None):
+                  store=None, managed=False):
         """Controller died after child_started: verify identity, converge
         without spawning and WITHOUT SIGNALLING. An unverifiable or reused
         identity refuses. A journaled child_exited row is the recorded exit:
@@ -1399,9 +1451,19 @@ class Dispatcher:
         structural reserves its pid or group number, and no descriptor can
         stand in for that reservation. The group is therefore only observed:
         it may empty on its own within the bound and converge with the exit
-        unobserved, or the dispatch holds durably with no outcome."""
+        unobserved, or the dispatch holds durably with no outcome.
+
+        ``managed`` (a managed controller's recovery, which passes the lease
+        authority's state): an exit nobody observed is not a rejected result
+        but an UNKNOWN one, so it settles as a durable ``unresolved`` outcome
+        (the lease stays STARTING until reconciliation), never ``not_accepted``.
+        Unmanaged callers keep the ``not_accepted`` disposition."""
         started = journal.last('child_started')
         identity = started['child']
+        if (type(identity) is not dict or type(identity.get('pid')) is not int
+                or identity['pid'] <= 0 or (identity.get('pgid') is not None
+                and (type(identity['pgid']) is not int or identity['pgid'] <= 0))):
+            raise Hold('broker_worker_adapter:invalid_child_identity')
         exited = journal.last('child_exited')
         if exited is not None:
             row_reasons = exited.get('reasons')
@@ -1438,6 +1500,12 @@ class Dispatcher:
                     )
                 raise Hold('recorded_child_boot_mismatch_pid_present',
                            pid=identity['pid'])
+            if managed:
+                return self._record_unresolved_outcome(
+                    journal, plan, child=dict(identity, state='gone'), exit_code=None,
+                    evidence_directory=str(started['broker_evidence']),
+                    reasons=('child_exited_unresolved',) + reasons + ('boot_changed',),
+                    broker_cause='child_exited_unresolved')
             return self._evaluate(journal, plan, dict(identity, state='gone'),
                                   None, started['broker_evidence'],
                                   reasons + ('boot_changed',))
@@ -1467,6 +1535,12 @@ class Dispatcher:
             if running is None:
                 raise Hold('child_identity_unverifiable', cause='group_unreadable')
             if running is False:
+                if managed:
+                    return self._record_unresolved_outcome(
+                        journal, plan, child=dict(identity, state='gone'), exit_code=None,
+                        evidence_directory=str(started['broker_evidence']),
+                        reasons=('child_exited_unresolved',) + reasons,
+                        broker_cause='child_exited_unresolved')
                 return self._evaluate(journal, plan, dict(identity, state='gone'),
                                       None, started['broker_evidence'], reasons)
             if time.monotonic() >= deadline:
@@ -1506,14 +1580,34 @@ class Dispatcher:
             **{k: v for k, v in outcome.items() if k not in ('reasons', 'warnings')},
         )
 
-    def recover(self, operation_id, *, wait_timeout=900, store=None):
+    def recover(self, operation_id, *, wait_timeout=900, store=None,
+                authority_state=None):
         """Re-entry after controller loss for a started dispatch; never spawns.
 
         A finished operation replays its recorded outcome. An ambiguous
         launch (opened, no child_started, broker storage in use) settles to a
         durable unresolved disposition when broker.json exists, or holds if
         pre-intent. Recovery never signals: a live group that does not empty
-        within the bound holds with a durable record."""
+        within the bound holds with a durable record.
+
+        ``authority_state`` is the lease authority's state for this attempt as
+        a managed caller read it (``absent``, ``reserved``, ``cancelled``,
+        ``starting`` or ``expired``); None keeps the unmanaged behaviour. With
+        it, a cut between the grant and ``child_started`` is classified:
+
+        - a CONFIRMED PRE-GRANT CUT raises ``Hold('pre_grant_cut')`` and writes
+          nothing: the barrier executes only after the grant byte, which the
+          controller writes only after the authority committed STARTING, so a
+          lease that never left RESERVED (absent, reserved, cancelled) proves
+          no grant. Nothing else does: a missing ``broker.json`` beside a
+          STARTING or EXPIRED lease is ambiguous (another broker root), not a
+          pre-grant proof;
+        - a LIVE CHILD (the broker identity in ``broker.json`` still names a
+          running process with the same start token) raises
+          ``Hold('launch_child_live')``: nothing terminal is recorded while the
+          original process may still be running;
+        - otherwise the launch is AMBIGUOUS and settles to a durable unresolved
+          outcome. An unreadable ``broker.json`` is an error, never absence."""
         self._check_uuid(operation_id)
         lock = self._op_lock(operation_id)
         try:
@@ -1521,7 +1615,7 @@ class Dispatcher:
             journal.repair_trailing_partial()
             rows = journal.read()
             if not rows or rows[0]['event'] != 'opened':
-                raise Hold('unknown_operation', operation=operation_id)
+                raise Hold('unknown_operation', operation='broker_worker_adapter:redacted_operation')
             finished = journal.last('outcome')
             if finished is not None:
                 journal.append('replay', outcome_digest=jobs.digest(finished))
@@ -1529,11 +1623,11 @@ class Dispatcher:
             plan = _Plan(operation_id, 0, '', 0, (), {}, '', '',
                          dict(rows[0]['requested']), rows[0]['fingerprint'])
             unresolved_path = journal.path.with_suffix('.unresolved.json')
-            if unresolved_path.exists():
+            if _present_strict(unresolved_path):
                 try:
                     unresolved = json.loads(unresolved_path.read_bytes())
-                except (OSError, ValueError):
-                    unresolved = None
+                except ValueError:
+                    unresolved = None      # torn or corrupt content (a read ERROR raises)
                 if not isinstance(unresolved, dict):
                     # Present but partial or corrupt: a completed effect is settled
                     # as unresolved (lease STARTING retained), never a parse failure.
@@ -1583,18 +1677,27 @@ class Dispatcher:
                 recorded = journal.last('child_exited')
                 if recorded is not None:
                     return self._replay_broker_exit(journal, plan, recorded)
+                if authority_state in ('absent', 'reserved', 'cancelled'):
+                    raise Hold('pre_grant_cut', operation='broker_worker_adapter:redacted_operation')
                 broker_json = self.broker.storage.root / 'broker.json'
-                if broker_json.is_file():
+                # NOT a pre-grant proof: with the lease past RESERVED, a missing
+                # broker record may only mean another broker root; the grant byte
+                # may have been written. It falls through to the ambiguous holds.
+                broker_info = _lookup_strict(broker_json)
+                if broker_info is not None and stat.S_ISREG(broker_info.st_mode):
                     child = dict(operation_id=operation_id)
+                    meta = None
                     try:
                         meta = json.loads(broker_json.read_bytes())
-                        if isinstance(meta, dict):
-                            if 'broker_pid' in meta:
-                                child['pid'] = meta['broker_pid']
-                            if 'process_start_token' in meta:
-                                child['starttime'] = meta['process_start_token']
-                    except Exception:
-                        pass
+                    except ValueError:
+                        meta = None          # torn or corrupt content: identity unknown
+                    if isinstance(meta, dict):
+                        if 'broker_pid' in meta:
+                            child['pid'] = meta['broker_pid']
+                        if 'process_start_token' in meta:
+                            child['starttime'] = meta['process_start_token']
+                    if authority_state is not None and _broker_identity_live(child):
+                        raise Hold('launch_child_live', operation='broker_worker_adapter:redacted_operation')
                     return self._record_unresolved_outcome(
                         journal, plan,
                         child=child,
@@ -1604,15 +1707,45 @@ class Dispatcher:
                         broker_cause='launch_effect_unresolved',
                     )
                 if self._broker_storage_used():
-                    raise Hold('launch_effect_unresolved', operation=operation_id)
-                raise Hold('unknown_operation', operation=operation_id,
+                    raise Hold('launch_effect_unresolved', operation='broker_worker_adapter:redacted_operation')
+                raise Hold('unknown_operation', operation='broker_worker_adapter:redacted_operation',
                            cause='no_child_started')
             return self._converge(journal, plan, wait_timeout, settle_reuse=True,
+                                  managed=authority_state is not None,
                                   store=store)
         except Hold:
             raise
         except (OSError, ValueError, TypeError, KeyError, AttributeError,
                 RuntimeError) as error:
-            raise Hold('recover_unresolved', error=type(error).__name__) from None
+            raise Hold('recover_unresolved', error='broker_worker_adapter:failure') from None
         finally:
             os.close(lock)
+
+
+def _lookup_strict(path):
+    """lstat of the exact path; None ONLY for ENOENT/ENOTDIR, any other error raises."""
+    try:
+        return os.lstat(str(path))
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None
+        raise
+
+
+def _present_strict(path):
+    return _lookup_strict(path) is not None
+
+
+def _broker_identity_live(child):
+    """True when the broker record's pid still names the SAME process (equal start
+    token): the barrier or the command it executed may still be running."""
+    pid, token = child.get('pid'), child.get('starttime')
+    if type(pid) is not int or pid <= 0 or token is None:
+        return False
+    try:
+        text = (Path('/proc') / str(pid) / 'stat').read_text()
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ESRCH):
+            return False                     # confirmed gone
+        raise                                # unknown visibility is not "gone"
+    return str(text.rsplit(')', 1)[1].split()[19]) == str(token)

@@ -19,8 +19,11 @@ Public API (contract for every later phase):
     status(...)
 """
 import sys
+import fcntl
+from contextlib import contextmanager
 import hashlib
 import json
+import errno
 import os
 import re
 import shutil
@@ -71,6 +74,41 @@ OWNER_ONLY_PREFIXES = (
     "supply.pressure.control",      # delegation boundary itself: owner (D5)
     "roles.*.routing",              # chains/lanes: owner doctrine (D4)
 )
+
+
+# Absence versus error (closed-set rule; see composer_review "Absence versus error"):
+# a lookup proves absence ONLY for ENOENT/ENOTDIR on the exact path. Any other
+# OSError propagates and is never read as "not there".
+def _strict_stat(path, *, follow=True):
+    import errno as _errno
+    import os as _os
+    try:
+        return _os.stat(path) if follow else _os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (_errno.ENOENT, _errno.ENOTDIR):
+            return None
+        raise
+
+
+def _strict_is_dir(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISDIR(info.st_mode)
+
+
+def _strict_is_file(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISREG(info.st_mode)
+
+
+def _strict_lexists(path):
+    return _strict_stat(path, follow=False) is not None
+
+
+def _strict_exists(path):
+    return _strict_stat(path, follow=True) is not None
+
 
 
 def _policy_view(cfg):
@@ -257,7 +295,7 @@ if yaml is not None:  # module must import (and recover) without pyyaml
         for kn, _vn in node.value:
             k = loader.construct_object(kn, deep=deep)
             if k in seen:
-                raise yaml.YAMLError(f"duplicate key: {k}")
+                raise yaml.YAMLError("duplicate key")
             seen[k] = True
         return yaml.SafeLoader.construct_mapping(loader, node, deep)
 
@@ -1707,22 +1745,60 @@ def _paths(state_dir):
     }
 
 
-def active_head(state_dir=DEFAULT_STATE):
-    """-> {'content_hash','epoch','revision','change_id','activated_at'} or None."""
+def _active_head_strict(state_dir=DEFAULT_STATE):
+    """active_head, except that a LOOKUP ERROR (any OSError other than
+    ENOENT/ENOTDIR on the pointer) raises instead of reading as "no head".
+    Absent or malformed content is still None. Decisions that would act on
+    "there is no head" (accept's parent/authority check, load's fallback)
+    must use this form: an unreadable pointer is not a genesis state."""
     try:
-        data = json.loads(_read_storage_text(_paths(state_dir)["active"]))
-    except Exception:
+        text = _read_storage_text(_paths(state_dir)["active"])
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None
+        raise
+    except ValueError:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
         return None
     if not isinstance(data, dict) or not HEX64.fullmatch(str(data.get("content_hash") or "")):
         return None
     return data
 
 
-def _read_release(P, h):
+def active_head(state_dir=DEFAULT_STATE):
+    """-> {'content_hash','epoch','revision','change_id','activated_at'} or None.
+    Display/report form: an unreadable pointer reads as None here. Anything
+    that DECIDES on the head uses _active_head_strict."""
+    try:
+        return _active_head_strict(state_dir)
+    except OSError:
+        return None
+
+
+def _lookup_error(exc):
+    """True when exc is a LOOKUP ERROR: an OSError other than ENOENT/ENOTDIR.
+    Such an error never means "absent"."""
+    return isinstance(exc, OSError) and exc.errno not in (errno.ENOENT, errno.ENOTDIR)
+
+
+def _read_release_strict(P, h):
+    """_read_release, except a lookup error raises (never reads as absent)."""
+    try:
+        return _read_release(P, h, _strict=True)
+    except OSError:
+        raise
+
+
+def _read_release(P, h, _strict=False):
     rj = P["releases"] / h / "release.json"
     try:
         obj = json.loads(_read_storage_text(rj))
-    except Exception:
+    except Exception as exc:
+        if _strict and _lookup_error(exc):
+            raise
         return None
     if not isinstance(obj, dict):
         return None
@@ -1753,20 +1829,45 @@ def load(state_dir=DEFAULT_STATE, live_yaml=DEFAULT_YAML):
     result = {"mode": "containment_only", "config": None, "revision": None,
               "source": "none", "faults": faults, "denials": {}, "loaded_at": _now()}
 
-    head = active_head(state_dir)
-    if head is None:
+    try:
+        head = _active_head_strict(state_dir)
+    except OSError:
+        # a lookup error is not "no checkpoint": falling back to last_good
+        # would act on an older revision while the real head is unknown —
+        # hold in containment instead (deny latches still intersect below)
+        head = None
+        head_unreadable = True
+        faults.append({"code": "checkpoint_unreadable",
+                       "detail": "active.json lookup failed (not absent)"})
+    else:
+        head_unreadable = False
+    if head_unreadable:
+        pass
+    elif head is None:
         faults.append({"code": "checkpoint_corrupt",
                        "detail": "active.json missing or corrupt"})
     else:
-        cfg = _read_release(P, head["content_hash"])
-        if cfg is None:
+        try:
+            cfg = _read_release_strict(P, head["content_hash"])
+        except OSError:
+            cfg = None
+            head_unreadable = True
+            faults.append({"code": "checkpoint_unreadable",
+                           "detail": "active release lookup failed (not absent)"})
+        if head_unreadable:
+            pass
+        elif cfg is None:
             # fallback: checkpoint.json (independent copy, PyYAML-free)
             try:
                 cfg = json.loads(_read_storage_text(P["checkpoint"]))
                 if content_hash(cfg) != head["content_hash"]:
                     cfg = None
-            except Exception:
+            except Exception as exc:
                 cfg = None
+                if _lookup_error(exc):
+                    head_unreadable = True
+                    faults.append({"code": "checkpoint_unreadable",
+                                   "detail": "checkpoint lookup failed (not absent)"})
             if cfg is not None:
                 result["source"] = "checkpoint"
             else:
@@ -1787,14 +1888,23 @@ def load(state_dir=DEFAULT_STATE, live_yaml=DEFAULT_YAML):
                                       "content_hash": head["content_hash"],
                                       "change_id": head.get("change_id")}
 
-    if result["mode"] != "active":
+    if result["mode"] != "active" and not head_unreadable:
         # last_good: newest COMMITTED release — a journal record must vouch
         # for the hash; sealed-but-uncommitted seals are not recoverable state
         committed = _committed_hashes(state_dir)
         best = None
-        if P["releases"].is_dir():
+        try:
+            releases_present = _strict_is_dir(P["releases"])
+        except OSError:
+            # a lookup error is never "no releases": it is a recorded fault, and
+            # with no verified release the load stays containment-only
+            faults.append({"code": "releases_unreadable",
+                           "detail": "release store lookup failed"})
+            releases_present = False
+            committed = set()
+        if releases_present:
             for d in sorted(P["releases"].iterdir()):
-                if not d.is_dir() or not HEX64.fullmatch(d.name):
+                if not _strict_is_dir(d) or not HEX64.fullmatch(d.name):
                     continue
                 if committed is not None and d.name not in committed:
                     continue
@@ -1825,7 +1935,33 @@ def load(state_dir=DEFAULT_STATE, live_yaml=DEFAULT_YAML):
     return result
 
 
+@contextmanager
+def _acceptance_lock(state_dir):
+    """Serialize all cooperating active-pointer transactions in this state."""
+    directory = Path(state_dir).expanduser() / "config"
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / "accept.lock").open("a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def accept(cfg_or_bytes, *, proposed_by, authority_class="owner",
+           parent_expected=None, state_dir=DEFAULT_STATE,
+           change_id=None, reason="", commit_point="all",
+           issuer_role_ref=None, principal_verifier=None,
+           verified_principal=None):
+    with _acceptance_lock(state_dir):
+        return _accept_locked(cfg_or_bytes, proposed_by=proposed_by,
+            authority_class=authority_class, parent_expected=parent_expected,
+            state_dir=state_dir, change_id=change_id, reason=reason,
+            commit_point=commit_point, issuer_role_ref=issuer_role_ref,
+            principal_verifier=principal_verifier, verified_principal=verified_principal)
+
+
+def _accept_locked(cfg_or_bytes, *, proposed_by, authority_class="owner",
            parent_expected=None, state_dir=DEFAULT_STATE,
            change_id=None, reason="", commit_point="all",
            issuer_role_ref=None, principal_verifier=None,
@@ -1879,7 +2015,14 @@ def accept(cfg_or_bytes, *, proposed_by, authority_class="owner",
 
     h = content_hash(cfg)
     receipt["content_hash"] = h
-    head = active_head(state_dir)
+    try:
+        head = _active_head_strict(state_dir)
+    except OSError:
+        # an unreadable head is not genesis: treating it as absent would skip
+        # the parent and authority checks below
+        receipt["faults"].append({"code": "active_unreadable",
+                                  "detail": "chain head lookup failed"})
+        return finish("rejected_stale", {"detail": "chain head unreadable; retry"})
     head_hash = head["content_hash"] if head else None
 
     if head_hash == h:
@@ -1887,13 +2030,20 @@ def accept(cfg_or_bytes, *, proposed_by, authority_class="owner",
 
     parent = (cfg.get("identity") or {}).get("parent_hash") or GENESIS_HASH
     expected = parent_expected if parent_expected is not None else (head_hash or GENESIS_HASH)
-    if parent != expected:
+    if parent != expected or expected != (head_hash or GENESIS_HASH):
         return finish("rejected_stale", {"detail": f"parent {parent[:12]} != chain head {expected[:12]}"})
 
     # authority: owner-only semantic paths; agent-class proposals carry a
     # verified principal whose resolved role IS the authorization role
     if authority_class != "owner" and head is not None:
-        old = _read_release(P, head_hash)
+        try:
+            old = _read_release_strict(P, head_hash)
+        except OSError:
+            # cannot judge the semantic delta against an unreadable release:
+            # an absent-looking "old" would skip the authority check
+            receipt["faults"].append({"code": "active_unreadable",
+                                      "detail": "active release lookup failed"})
+            return finish("rejected_unauthorized")
         if old is not None:
             if principal_verifier is None or verified_principal is None:
                 receipt["faults"].append({
@@ -1943,6 +2093,15 @@ def accept(cfg_or_bytes, *, proposed_by, authority_class="owner",
     cur = None
     try:
         cur = json.loads(_read_storage_text(P["active"]))
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ENOTDIR):
+            # the CAS cannot be decided on an unreadable pointer
+            try:
+                tmp.unlink()
+            except FileNotFoundError:
+                pass
+            return finish("rejected_stale", {"detail": "chain head unreadable during accept; retry"})
+        cur = None
     except Exception:
         cur = None
     if cur is not None and cur.get("content_hash") != head_hash:
@@ -1979,7 +2138,7 @@ def acks(state_dir=DEFAULT_STATE):
     """-> {consumer: content_hash or None} for every ack file present."""
     d = Path(state_dir).expanduser() / "config" / "acks"
     out = {}
-    if d.is_dir():
+    if _strict_is_dir(d):
         for p_ in sorted(d.glob("*.json")):
             try:
                 rec = json.loads(_read_storage_text(p_))
@@ -1993,7 +2152,7 @@ def status(state_dir=DEFAULT_STATE):
     r = load(state_dir)
     head = active_head(state_dir)
     rel = sorted([d.name for d in (_paths(state_dir)["releases"]).iterdir()]
-                 ) if (_paths(state_dir)["releases"]).is_dir() else []
+                 ) if _strict_is_dir(_paths(state_dir)["releases"]) else []
     return {"mode": r["mode"], "revision": r["revision"], "head": head,
             "releases": rel, "denials": list(r["denials"]),
             "faults": r["faults"], "acks": acks(state_dir)}

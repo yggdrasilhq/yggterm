@@ -209,7 +209,7 @@ class OwnerDenyGates(Seam):
         self.assertHeld(r, "hold:config_not_admitted")
         self.assertIsNone(self.attempts(), "a route hold is not a failure")
         out = self.last_line(r)
-        self.assertIn("checkpoint_corrupt", out.get("detail", ""), out)
+        self.assertEqual("composer_review:detail_redacted", out.get("detail"), out)
 
 
 class HostLocality(Seam):

@@ -78,6 +78,41 @@ _RFC3339_UTC_RE = re.compile(
 ACQUISITION_UNRECORDED = "acquisition_unrecorded"
 
 
+# Absence versus error (closed-set rule; see composer_review "Absence versus error"):
+# a lookup proves absence ONLY for ENOENT/ENOTDIR on the exact path. Any other
+# OSError propagates and is never read as "not there".
+def _strict_stat(path, *, follow=True):
+    import errno as _errno
+    import os as _os
+    try:
+        return _os.stat(path) if follow else _os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (_errno.ENOENT, _errno.ENOTDIR):
+            return None
+        raise
+
+
+def _strict_is_dir(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISDIR(info.st_mode)
+
+
+def _strict_is_file(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISREG(info.st_mode)
+
+
+def _strict_lexists(path):
+    return _strict_stat(path, follow=False) is not None
+
+
+def _strict_exists(path):
+    return _strict_stat(path, follow=True) is not None
+
+
+
 @dataclass(frozen=True, slots=True)
 class ProducerContract:
     producer_code: str
@@ -204,7 +239,7 @@ def _validate_private_dir(directory: Path) -> None:
 def _ensure_private_dir(directory: Path) -> None:
     missing: list[Path] = []
     cur = directory
-    while not os.path.lexists(cur) and cur != cur.parent:
+    while not _strict_lexists(cur) and cur != cur.parent:
         missing.append(cur)
         cur = cur.parent
     for target in reversed(missing):
@@ -267,7 +302,7 @@ class TrustedAcquisitionLog:
         self._records: dict[str, dict[str, Any]] = {}
         self.truncations: list[dict[str, Any]] = []
         self.last_truncation: dict[str, Any] | None = None
-        if self._path is not None and os.path.lexists(self._path):
+        if self._path is not None and _strict_lexists(self._path):
             self._load_and_repair()
 
     def _lock(self):
@@ -455,7 +490,7 @@ class TrustedAcquisitionLog:
             lock_fd = self._lock()
             try:
                 _ensure_private_dir(self._path.parent)
-                existed = os.path.lexists(self._path)
+                existed = _strict_lexists(self._path)
                 fd = os.open(
                     str(self._path),
                     os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
@@ -500,7 +535,7 @@ class TrustedAcquisitionLog:
         when there is none or when more than one record claims it."""
         if not _is_nonempty_str(nonce):
             return None
-        if self._path is not None and os.path.lexists(self._path):
+        if self._path is not None and _strict_lexists(self._path):
             records = []
             for line in _read_private_log_lines(self._path):
                 if not line.strip():
@@ -515,7 +550,7 @@ class TrustedAcquisitionLog:
     def lookup(self, acquisition_id: str) -> dict[str, Any] | None:
         if not _is_nonempty_str(acquisition_id):
             return None
-        if self._path is not None and os.path.lexists(self._path):
+        if self._path is not None and _strict_lexists(self._path):
             for line in _read_private_log_lines(self._path):
                 if not line.strip():
                     continue
@@ -662,7 +697,7 @@ def _canonical_json_clone(value: object) -> Any:
                 raise TypeError("mapping keys must be str")
             out[k] = _canonical_json_clone(v)
         return out
-    raise TypeError(f"non-JSON type rejected: {type(value).__name__}")
+    raise TypeError('native_auth_observation:non_json_type')
 
 
 def _canonical_json_bytes(value: object) -> bytes:
@@ -865,7 +900,7 @@ def _validate_trusted_producers(trusted_producers: object) -> dict[str, Any]:
     for code, fn in trusted_producers.items():
         _nonempty_str(code, "trusted_producers key")
         if not callable(fn) and not (hasattr(fn, "acquire") and callable(fn.acquire)):
-            raise ValueError(f"trusted_producers[{code!r}] must be callable or provide acquire()")
+            raise ValueError('native_auth_observation:invalid_trusted_producer')
         out[code] = fn
     return out
 
