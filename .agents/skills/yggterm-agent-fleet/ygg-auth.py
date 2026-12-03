@@ -67,7 +67,7 @@ VERBS:
                                    THE ACCOUNT API: every account this host (--fleet:
                                    every host, merged) holds, one versioned JSON
                                    document, never a token
-  gateway [--scope read|control]   forced-command door for another machine's key: runs ONE allowlisted
+  gateway [--scope read|reader|control]   forced-command door for another machine's key: runs ONE allowlisted
                                    ygg-auth sentence from $SSH_ORIGINAL_COMMAND, nothing else
   forget  <slug> [--harness H] [--local]
                                    remove an account fleet-wide (files moved aside)
@@ -335,7 +335,13 @@ def identity_of(record, harness="codex"):
     auth_claim = (id_claims.get("https://api.openai.com/auth")
                   or access_claims.get("https://api.openai.com/auth") or {})
     profile_claim = access_claims.get("https://api.openai.com/profile") or {}
+    if not isinstance(auth_claim, dict):
+        auth_claim = {}
+    if not isinstance(profile_claim, dict):
+        profile_claim = {}
     email = id_claims.get("email") or profile_claim.get("email")
+    if not isinstance(email, str):
+        email = None      # a claim that is not text names no one (and slug_for needs text)
     account_id = tokens.get("account_id") or auth_claim.get("chatgpt_account_id")
     expires_at = record.get("expires_at") or access_claims.get("exp") or 0
     try:
@@ -343,6 +349,8 @@ def identity_of(record, harness="codex"):
     except (TypeError, ValueError):
         expired = False
     plan = auth_claim.get("chatgpt_plan_type")
+    if not isinstance(plan, str):
+        plan = None
     if not plan and not access_token and record.get("OPENAI_API_KEY"):
         plan = "api-key"
     return {
@@ -501,13 +509,57 @@ def load_provenance(harness):
                            "to treat corruption as 'no writer'",
                         {"reason": "invalid_metadata"})
     for entry in doc.values():
-        writer = entry.get("writer")
-        if (not isinstance(writer, str) or not writer.strip()
-                or writer != writer.strip() or writer.lower() == "unknown"
-                or any(ord(c) < 32 for c in writer)):
+        if not _plain_writer(entry.get("writer")):
             raise AuthError(5, "lineage metadata has invalid writer evidence",
                             {"reason": "invalid_metadata"})
-    return doc
+        pend = entry.get("pending")
+        if pend is not None and not (
+                isinstance(pend, dict) and _plain_writer(pend.get("writer"))
+                and isinstance(pend.get("content_hash"), str) and re.fullmatch(r"[0-9a-f]{16}", pend["content_hash"])
+                and isinstance(pend.get("fresh", False), bool)
+                and _bounded_number(pend.get("writer_updated_at", 0)) is not None):
+            raise AuthError(5, "lineage metadata has an invalid pending install",
+                            {"reason": "invalid_metadata"})
+    return _resolve_pending(harness, doc)
+
+
+def _plain_writer(writer):
+    return (isinstance(writer, str) and bool(writer.strip()) and writer == writer.strip()
+            and writer.lower() != "unknown" and not any(ord(c) < 32 for c in writer))
+
+
+# ── An install that was interrupted between its two files ────────────────────────────────────
+# Installing a reader copy writes TWO files: the credential and the sidecar that says whose it is. A
+# crash between them used to leave a credential that names one writer beside a sidecar that names
+# another. So the sidecar is written FIRST, with the incoming writer under `pending` (and the hash of
+# the credential about to be installed); the credential follows; the marker is cleared last. Whoever
+# reads the sidecar next settles it from what is on disk: the credential carries the pending hash ->
+# the install happened and the pending writer is the writer; anything else -> it did not, and the
+# previous entry stands (an account that had none is simply absent). Readers see only the settled
+# view; a locked step that rewrites the sidecar writes it back.
+def _resolve_pending(harness, doc):
+    if not any("pending" in entry for entry in doc.values()):
+        return doc
+    out = {}
+    for slug, entry in doc.items():
+        pend = entry.get("pending")
+        if pend is None:
+            out[slug] = entry
+            continue
+        installed = False
+        if os.sep not in slug and not slug.startswith("."):
+            try:
+                installed = record_hash(read_json(_store_path(harness, slug))) == pend["content_hash"]
+            except (OSError, ValueError, TypeError):
+                installed = False
+        settled = {k: v for k, v in entry.items() if k != "pending"}
+        if installed:
+            settled.update(writer=pend["writer"], role="reader", source="sync",
+                           writer_updated_at=pend.get("writer_updated_at"), content_hash=pend["content_hash"])
+        elif pend.get("fresh"):
+            continue        # the account had no entry before this install, and the install did not happen
+        out[slug] = settled
+    return out
 
 
 def save_provenance(harness, prov):
@@ -579,14 +631,61 @@ def save_fleet_hosts(hosts):
         f.write(",".join(hosts))
 
 
+# The remote side runs this script from stdin, where there is no `__file__`. The bootstrap reads
+# the script, keeps its bytes in `_YGG_SELF_BYTES` (so a nested sentence that must forward the
+# script to ANOTHER host, like `sync`, still has them) and executes it as `__main__`.
+_STDIN_BOOTSTRAP = ("import sys;d=sys.stdin.buffer.read();"
+                    "exec(compile(d,'ygg-auth.py','exec'),{'__name__':'__main__','_YGG_SELF_BYTES':d})")
+
+
 def ssh_script(host_dest, argv, script_bytes, timeout=40):
     """Run this script on a remote host via stdin (no remote install needed)."""
+    import shlex
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host_dest,
-           "python3", "-", *argv]
+           "python3", "-c", shlex.quote(_STDIN_BOOTSTRAP), *argv]
     try:
         return subprocess.run(cmd, input=script_bytes, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return None
+
+
+def ssh_gateway(host_dest, sentence, key_path, timeout=40):
+    """Ask a peer's gateway one ygg-auth sentence with a restricted key. The sentence is the whole
+    remote command (the key's forced command receives it); no script is sent.
+
+    The invocation is a dedicated minimal one, so nothing about the caller's own ssh setup can widen
+    what this key does: no user config file (`-F /dev/null`), only the named identity
+    (`IdentitiesOnly`, and `IdentityAgent=none` so no agent offers anything else), no shared or
+    multiplexed connection (`ControlMaster=no`, `ControlPath=none`), no forwarding. A destination that
+    is only a name the user's own ssh config resolves is therefore not reachable this way: the caller
+    must hand over a real `user@host` destination (the learned one), or the call fails closed."""
+    cmd = ["ssh", "-F", "/dev/null", "-i", key_path,
+           "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+           "-o", "ControlMaster=no", "-o", "ControlPath=none",
+           "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no",
+           "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+           host_dest, sentence]
+    try:
+        # no stdin: the command is the whole request, and whatever the caller's own stdin holds must
+        # never be forwarded to the peer
+        return subprocess.run(cmd, capture_output=True, timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def peer_call(host_dest, argv, script_bytes, timeout=40):
+    """Ask a peer one ygg-auth sentence. Without a restricted key the script is piped to the peer
+    (`ssh_script`). With $YGG_AUTH_GATEWAY_KEY the key's forced command is the peer's gateway, so
+    the sentence itself is the whole remote command and NOTHING else is ever sent: every request a
+    reader-key host makes (evidence, slugs, access) goes through this one function, so
+    no request can slip out on the unrestricted transport."""
+    key = os.environ.get("YGG_AUTH_GATEWAY_KEY")
+    if key:
+        import shlex
+        # the gateway adds --json itself; a reader-scope sentence does not accept it from a caller
+        sentence = [a for a in argv if a != "--json"]
+        return ssh_gateway(host_dest, " ".join(shlex.quote(a) for a in sentence), key, timeout=timeout)
+    return ssh_script(host_dest, argv, script_bytes, timeout=timeout)
 
 
 def read_json(path):
@@ -621,20 +720,42 @@ def atomic_write_json(path, record, mode=0o600):
 
 
 class fleet_lock:
-    """Exclusive fleet-wide lock over every mutating verb; readers need none."""
+    """Exclusive fleet-wide lock over every mutating verb; readers need none.
+
+    Re-entrant within one process: a section that already runs under the lock (a reader install
+    that merges a peer's usage reading) may call a helper that takes it again without waiting on
+    itself. Only the outermost holder opens and releases the file lock."""
+
+    _depth = 0
+    _fd = None
 
     def __init__(self):
         self.fd = None
 
     def __enter__(self):
-        os.makedirs(STORE_ROOT, exist_ok=True)
-        self.fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
+        cls = type(self)
+        if cls._depth == 0:
+            os.makedirs(STORE_ROOT, exist_ok=True)
+            fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except BaseException:
+                os.close(fd)
+                raise
+            cls._fd = fd
+        cls._depth += 1
+        self.fd = cls._fd
         return self
 
     def __exit__(self, *exc):
-        fcntl.flock(self.fd, fcntl.LOCK_UN)
-        os.close(self.fd)
+        cls = type(self)
+        cls._depth -= 1
+        if cls._depth == 0:
+            fd, cls._fd = cls._fd, None
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
         return False
 
 
@@ -2032,17 +2153,38 @@ def cmd_import(args):
     return import_foreign(args.file, require_harness(args.harness), name=args.name)
 
 
+def _roster_entry(name):
+    """This host's own roster entry (as configured, `host` or `user@host`) for the host `name` refers to,
+    or None. Only a string that, without any `user@`, equals a roster host's bare name resolves; the
+    return value is always the locally configured text, never `name` itself."""
+    if not isinstance(name, str) or len(name) > 255:
+        return None
+    bare = name.rsplit("@", 1)[-1]
+    for entry in load_fleet_hosts():
+        if entry.rsplit("@", 1)[-1] == bare:
+            return entry
+    return None
+
+
 def fetch_remote(host, harness, slug, activate=False):
     """Install a READER copy of an account whose refresh grant lives on `host`
     (or on the writer `host` reports). No refresh token crosses: the writer serves
     an access bundle, and this host stores it with the reader sentinel."""
-    require_harness(harness)
+    require_token_harness(require_harness(harness), "fetch", allow=READER_HARNESSES)   # refused here, before any request
     slug = slug_for(slug)
     script_bytes = _self_bytes()
     writer = host
     ev = _remote_evidence(host, harness, slug, script_bytes)
-    if ev.get("kind") == "reader" and ev.get("writer") and ev["writer"] != host:
-        writer = ev["writer"]
+    named = ev.get("writer")
+    if ev.get("kind") == "reader" and named not in (None, "", host):
+        # The peer's answer is DATA: it can say which roster host to ask next, never where to connect.
+        # The destination is this host's own roster entry for that name; a name the roster does not
+        # hold (the peer's own gateway reports it as the fixed code UNLISTED_WRITER) is refused with a
+        # fixed message that does not repeat what the peer sent, and nobody is asked instead.
+        writer = _roster_entry(named) if named != UNLISTED_WRITER else None
+        if writer is None:
+            raise AuthError(5, f"{slug}: the peer named a writer that is not on this host's roster",
+                            {"reason": UNLISTED_WRITER})
     bundle = pull_access(harness, slug, writer, script_bytes)
     with fleet_lock():
         apply_reader_bundle(harness, slug, bundle, writer, lock_held=True)
@@ -2073,6 +2215,9 @@ def fetch_remote(host, harness, slug, activate=False):
 #   SIGN-IN refused while any fleet host refreshed the account within 30 days,
 #           or while a host that may hold it cannot be read.
 READER_RT_PREFIX = "ygg-reader:"
+READER_HARNESSES = ("codex", "claude")    # the only harnesses a reader copy exists for
+READER_WIRE_KIND = {"claude": "claude"}   # a harness absent here (codex) has no discriminator on the wire
+STORED_ACCESS_MARGIN_S = 600         # a reader key is served a stored token only with this much life left
 ACCESS_REFRESH_AHEAD_S = 3 * 86400   # writer refreshes when the access token has < 3 days left
 ACCESS_PULL_AHEAD_S = 2 * 86400      # reader pulls when the access token has < 2 days left
 SIGN_IN_IDLE_FLOOR_S = 30 * 86400    # sign-in only after 30 days with no refresh anywhere
@@ -2080,6 +2225,9 @@ SIGN_IN_IDLE_FLOOR_S = 30 * 86400    # sign-in only after 30 days with no refres
 
 def _self_bytes():
     """This script's own bytes. Sent over ssh so a peer runs exactly this revision."""
+    held = globals().get("_YGG_SELF_BYTES")
+    if held:   # we were started from stdin by a peer: there is no file, but we kept the bytes
+        return held
     with open(os.path.abspath(__file__), "rb") as f:
         return f.read()
 
@@ -2100,8 +2248,9 @@ def access_expiry(record):
     if "claudeAiOauth" in record:
         exp = _num(_claude_oauth(record).get("expiresAt"))
         return exp / 1000 if exp is not None else None
-    exp = decode_jwt_claims(_tokens_of(record).get("access_token") or "").get("exp")
-    return float(exp) if type(exp) in (int, float) else None
+    claims = decode_jwt_claims(_tokens_of(record).get("access_token") or "")
+    exp = _bounded_number(claims.get("exp")) if isinstance(claims, dict) else None   # never raises on a huge int
+    return float(exp) if exp is not None else None
 
 
 def claude_access_bundle(record, slug):
@@ -2138,6 +2287,164 @@ def access_bundle(record, harness="codex", slug=None):
     return {"access_token": t.get("access_token"), "id_token": t.get("id_token"),
             "account_id": t.get("account_id"), "last_refresh": record.get("last_refresh"),
             "access_expires_at": access_expiry(record)}
+
+
+# ── The codex access bundle, against the native field types ──────────────────────────────────
+# One validator, used by BOTH ends of the wire: the reader-scope `access` runs it on what it is about to
+# print and the reader runs it on what it received, so a bundle never served is not one a reader accepts.
+# It returns a CANONICAL bundle rebuilt from the five native fields (anything else a peer added is
+# dropped, never copied) or None. Nothing about a rejected value is ever put in a message.
+# every pattern is anchored with \Z and matched against the whole string: `$` also matches before a
+# trailing newline, which would let "token\n" or "...00Z\n" pass as the bare value
+_JWT_RE = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*\Z")
+_ACCOUNT_ID_RE = re.compile(r"[A-Za-z0-9._:-]{1,128}\Z")
+_RFC3339_RE = re.compile(r"(\d{4})-(\d\d)-(\d\d)[Tt](\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?([Zz]|[+-]\d\d:\d\d)\Z", re.ASCII)
+_PLAN_CLAIM_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}\Z")
+BUNDLE_TOKEN_MAX = 16384
+BUNDLE_FUTURE_SKEW_S = 300
+BUNDLE_EXPIRY_AGREE_S = 60
+BUNDLE_EXPIRY_MAX_S = 3650 * 86400
+
+
+def _canonical_rfc3339(value, now=None):
+    """`value` as a UTC RFC 3339 time, or None when it is not a zoned RFC 3339 time or lies more than a
+    small skew in the future. A time zone is required. A value already in UTC is kept exactly as written
+    (rewriting it would change the record's hash and make an unchanged pull look like a change); any
+    other offset is converted to UTC and written in codex's own form (`Z`, nine fractional digits)."""
+    if not isinstance(value, str) or len(value) > 64:
+        return None
+    hit = _RFC3339_RE.fullmatch(value)
+    if not hit:
+        return None
+    try:
+        year, mon, day, hh, mm, ss = (int(hit.group(i)) for i in range(1, 7))
+        nanos = int((hit.group(7) or "0").ljust(9, "0"))
+        zone = hit.group(8)
+        offset = 0
+        if zone not in ("Z", "z"):
+            off_h, off_m = int(zone[1:3]), int(zone[4:6])
+            if off_h > 23 or off_m > 59:
+                return None
+            offset = (1 if zone[0] == "+" else -1) * (off_h * 3600 + off_m * 60)
+        base = datetime(year, mon, day, hh, mm, ss, tzinfo=timezone.utc)
+        epoch = base.timestamp() - offset
+        moment = datetime.fromtimestamp(epoch, timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        return None
+    if epoch > (now if now is not None else time.time()) + BUNDLE_FUTURE_SKEW_S:
+        return None
+    if "T" in value and zone in ("Z", "+00:00"):
+        return value       # already UTC, as the writer's codex wrote it (its fraction width varies by version)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S") + ".%09dZ" % nanos
+
+
+def _strict_jwt_claims(token):
+    """The claims object of a three-part token, or None. Unlike decode_jwt_claims (which answers `{}`
+    for anything it cannot read, so garbage looks like a token with no claims) this refuses: the
+    payload must be unpadded base64url text decoding to UTF-8 JSON that is an object."""
+    try:
+        payload = token.split(".")[1]
+        if not re.fullmatch(r"[A-Za-z0-9_-]*", payload):
+            return None
+        doc = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)).decode("utf-8"))
+    except Exception:
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
+def _check_codex_bundle(bundle, now=None):
+    """(canonical bundle, None) or (None, reason). `reason` is `identity_mismatch` when the tokens name
+    another account than the stored `account_id` (or each other), else `bad_bundle`. Both are fixed
+    codes: nothing about a rejected value is ever put in a message."""
+    now = now if now is not None else time.time()
+    if not isinstance(bundle, dict):
+        return None, "bad_bundle"
+    out = {}
+    for key in ("access_token", "id_token"):
+        tok = bundle.get(key)
+        if not isinstance(tok, str) or len(tok) > BUNDLE_TOKEN_MAX or not _JWT_RE.fullmatch(tok):
+            return None, "bad_bundle"
+        out[key] = tok
+    acct = bundle.get("account_id")
+    if not isinstance(acct, str) or not _ACCOUNT_ID_RE.fullmatch(acct):
+        return None, "bad_bundle"
+    # strict decoding: a payload that is not base64url text holding one JSON object is not a token
+    # (the lenient decoder turns every failure into an empty claim set, which would pass as "no claim")
+    claims = {key: _strict_jwt_claims(out[key]) for key in ("id_token", "access_token")}
+    if any(c is None for c in claims.values()):
+        return None, "bad_bundle"
+    # An expiry a token carries is bounded in BOTH tokens, whether or not the bundle restates it.
+    expiry = {}
+    for key in ("id_token", "access_token"):
+        if "exp" in claims[key]:
+            exp = _bounded_number(claims[key]["exp"])    # cannot raise on a huge integer
+            if exp is None or not 0 < exp < now + BUNDLE_EXPIRY_MAX_S:
+                return None, "bad_bundle"
+            expiry[key] = exp
+    # The account claim may sit in either token. Each token that carries one must name THIS account:
+    # a conflict between the two tokens, or a claim for another account in either, is a mismatch. A
+    # token pair that omits the claim altogether is accepted on the stored `account_id` alone (the
+    # shape identity_of already supports).
+    mismatch = False
+    for key in ("id_token", "access_token"):
+        auth = claims[key].get("https://api.openai.com/auth")
+        if auth is None:
+            continue
+        if not isinstance(auth, dict):
+            return None, "bad_bundle"
+        claim = auth.get("chatgpt_account_id")
+        if claim is not None and claim != acct:
+            mismatch = True
+        # the plan is shown in the account document: a claim that is not a short plain word is no bundle
+        plan = auth.get("chatgpt_plan_type")
+        if plan is not None and not (isinstance(plan, str) and _PLAN_CLAIM_RE.fullmatch(plan)):
+            return None, "bad_bundle"
+    # The same holds for the LOGIN: every email either token carries (the id token's, the access token's
+    # profile and its own top-level claim) must be text, and they must all name one address. The slug a
+    # reader files the pair under comes from the first of them, so a pair whose tokens disagree could be
+    # accepted under the requested name while one token names someone else.
+    emails = set()
+    for holder in (claims["id_token"], claims["access_token"],
+                   claims["access_token"].get("https://api.openai.com/profile")):
+        if holder is None:
+            continue
+        if not isinstance(holder, dict):
+            return None, "bad_bundle"
+        if "email" in holder:
+            addr = holder["email"]
+            if not isinstance(addr, str) or not 0 < len(addr) <= 254:
+                return None, "bad_bundle"
+            emails.add(addr.strip().lower())
+    if mismatch or len(emails) > 1:
+        return None, "identity_mismatch"
+    out["account_id"] = acct
+    refreshed = _canonical_rfc3339(bundle.get("last_refresh"), now)
+    if refreshed is None:
+        return None, "bad_bundle"
+    out["last_refresh"] = refreshed
+    claimed = expiry.get("access_token")
+    if bundle.get("access_expires_at") is not None:
+        exp = _bounded_number(bundle["access_expires_at"])
+        if exp is None or not 0 < exp < now + BUNDLE_EXPIRY_MAX_S:
+            return None, "bad_bundle"
+        if claimed is not None and abs(float(claimed) - exp) > BUNDLE_EXPIRY_AGREE_S:
+            return None, "bad_bundle"
+        out["access_expires_at"] = float(exp)
+    return out, None
+
+
+def validated_codex_bundle(bundle, now=None):
+    """The canonical codex access bundle in `bundle`, or None. Checks, per field:
+      access_token / id_token  a three-part token of base64url text, bounded, whose payload strictly
+                               decodes to a JSON object (anything else is refused, not read as "empty");
+                               an `exp` either token carries must be a bounded number
+      account_id               a short identifier; every account claim either token carries must equal it
+                               (tokens that carry no claim are accepted on the stored id alone)
+      last_refresh             a zoned RFC 3339 time not in the future, re-emitted in codex's own form
+      access_expires_at        optional; a finite number that is not a bool, in a sane range, and (when
+                               the access token carries an exp) within a minute of it
+    Every field is matched as a WHOLE string (a trailing newline is not part of any of them)."""
+    return _check_codex_bundle(bundle, now)[0]
 
 
 def reader_record(bundle, writer):
@@ -2258,14 +2565,34 @@ def apply_reader_bundle(harness, slug, bundle, writer, lock_held=False, supersed
     Refuses to demote a writer copy that is NEWER than the bundle (that would throw
     away this host's live grant), unless `supersede`, which only recovery passes
     after this host's own grant has just been rejected."""
+    require_token_harness(harness, "installing a reader copy", allow=READER_HARNESSES)   # never a default schema
     if not lock_held:
         with fleet_lock():
             return apply_reader_bundle(harness, slug, bundle, writer, lock_held=True, supersede=supersede)
-    is_claude = bundle.get("kind") == "claude"
-    required = ("access_token",) if is_claude else ("access_token", "id_token", "account_id", "last_refresh")
-    for key in required:
-        if not isinstance(bundle.get(key), str) or not bundle.get(key):
+    if not isinstance(bundle, dict):
+        raise AuthError(5, f"{writer} returned an incomplete access bundle", {"reason": "bad_bundle"})
+    # The schema is chosen by the harness that was ASKED for, never by what the response says it is:
+    # a response whose own discriminator is not that harness's wire kind is refused before anything is
+    # written. claude's bundle says `kind: claude`; codex's carries no discriminator at all, so ANY
+    # `kind` on a codex response (an unrecognized one included) is a mismatch.
+    is_claude = harness == "claude"
+    wire_kind = READER_WIRE_KIND.get(harness)
+    if ("kind" in bundle) if wire_kind is None else (bundle.get("kind") != wire_kind):
+        raise AuthError(5, f"{writer} returned an access bundle of another kind; not stored",
+                        {"reason": "bad_bundle"})
+    if is_claude:
+        if not isinstance(bundle.get("access_token"), str) or not bundle.get("access_token"):
             raise AuthError(5, f"{writer} returned an incomplete access bundle", {"reason": "bad_bundle"})
+    else:
+        usage = bundle.get("usage")
+        bundle, why = _check_codex_bundle(bundle)
+        if bundle is None:
+            # an account conflict keeps its public name; every other defect is a bad bundle
+            raise AuthError(5, f"{writer} returned an incomplete access bundle" if why == "bad_bundle"
+                            else f"{writer} returned an access bundle for a different account; not stored",
+                            {"reason": why})
+        if usage is not None:
+            bundle["usage"] = usage     # optional, and rebuilt from typed fields by the merge below
     if is_claude and (not isinstance(bundle.get("account"), dict) or not bundle["account"].get("email")
                       or not isinstance(bundle.get("expires_at_ms"), (int, float))):
         raise AuthError(5, f"{writer} returned an incomplete access bundle", {"reason": "bad_bundle"})
@@ -2293,9 +2620,7 @@ def apply_reader_bundle(harness, slug, bundle, writer, lock_held=False, supersed
         if live_here and not is_reader_record(live) and (_native_epoch(live) or 0) >= new_epoch:
             raise AuthError(5, f"the live {slug} login here is a writer at least as new as {writer}'s; "
                                "not demoting it", {"reason": "live_writer_newer"})
-    atomic_write_json(_store_path(harness, slug), rec)
-    stamp_provenance(harness, slug, record=rec, writer=writer, role="reader",
-                     source="sync", writer_updated_at=time.time())
+    _install_reader_copy(harness, slug, rec, writer)
     # Rewrite the live file and restart the daemons that cache it ONLY when the record
     # actually changed. A reader pulls every run; restarting on an unchanged record would
     # interrupt running codex work every few hours for nothing.
@@ -2308,28 +2633,126 @@ def apply_reader_bundle(harness, slug, bundle, writer, lock_held=False, supersed
     return {"slug": slug, "writer": writer, "access_expires_at": bundle.get("access_expires_at")}
 
 
+def _install_reader_copy(harness, slug, rec, writer):
+    """Store `rec` as this host's reader copy and record whose it is, as ONE unit made of three writes:
+    the sidecar with the incoming writer marked `pending`, then the credential, then the sidecar with
+    the marker cleared. A crash between any two is settled by the next reader of the sidecar (see
+    `_resolve_pending`), never left as a credential that names one writer beside a sidecar that names
+    another. The sidecar is read first (a corrupt one refuses before anything changes). A failure that
+    is not a crash puts the previous credential back byte for byte (or removes it when there was none)
+    and a fixed error says nothing changed."""
+    path = _store_path(harness, slug)
+    prov = load_provenance(harness)
+    try:
+        with open(path, "rb") as f:
+            previous = f.read()
+    except OSError:
+        previous = None
+    prior = prov.get(slug)
+    marked = dict(prior) if prior else {"writer": writer}
+    marked["pending"] = {"writer": writer, "content_hash": record_hash(rec), "writer_updated_at": time.time(),
+                         **({} if prior else {"fresh": True})}
+    try:
+        save_provenance(harness, {**prov, slug: marked})
+    except Exception:
+        raise AuthError(5, "could not record the reader copy's provenance; the previous state was kept",
+                        {"reason": "sidecar_failed"}) from None
+    try:
+        atomic_write_json(path, rec)
+    except BaseException:
+        # the credential did not change (the write is atomic): the marker settles as "did not happen"
+        try:
+            settle_provenance(harness)
+        except Exception:
+            pass
+        raise
+    try:
+        stamp_provenance(harness, slug, record=rec, writer=writer, role="reader",
+                         source="sync", writer_updated_at=time.time())
+    except Exception:
+        kept = True
+        try:
+            if previous is None:
+                os.unlink(path)
+            else:
+                fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-auth-")
+                with os.fdopen(fd, "wb") as f:
+                    f.write(previous)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, path)
+        except OSError:
+            kept = False
+        try:
+            settle_provenance(harness)      # the marker now settles by what the credential is
+        except Exception:
+            pass
+        raise AuthError(5, "could not record the reader copy's provenance; "
+                        + ("the previous state was kept" if kept else "run sync again to repair it"),
+                        {"reason": "sidecar_failed"}) from None
+
+
+def settle_provenance(harness):
+    """Write the settled view of the sidecar back when an interrupted install left a marker in it.
+    Callers hold the fleet lock; with no marker it writes nothing."""
+    path = provenance_path(harness)
+    if not os.path.exists(path):
+        return
+    raw = read_json(path)
+    if isinstance(raw, dict) and any(isinstance(e, dict) and "pending" in e for e in raw.values()):
+        save_provenance(harness, load_provenance(harness))
+
+
+def _renewal_refusal(stderr):
+    """True when a peer's stderr is exactly the reader scope's fixed renewal refusal. Only the fixed
+    code at the start of the line is recognised; nothing else the peer printed is read or kept."""
+    try:
+        return any(line.lstrip("\u26d4 ").startswith("renew_on_writer:")
+                   for line in (stderr or b"").decode("utf-8", "replace").splitlines()[:5])
+    except Exception:
+        return False
+
+
 def pull_access(harness, slug, writer, script_bytes):
     """Ask the writer for its current access bundle over ssh. The writer runs THIS
     revision from stdin, so no remote install is needed. The bundle is parsed here
     and never printed; the refresh grant is never requested."""
     last = "no destination tried"
     for dest in ssh_dest_candidates(writer):
-        proc = ssh_script(dest, ["access", "--harness", harness, "--slug", slug, "--for-reader"],
-                          script_bytes, timeout=60)
+        proc = peer_call(dest, ["access", "--harness", harness, "--slug", slug, "--for-reader"],
+                         script_bytes, timeout=60)
         if proc is None:
-            last = f"ssh {dest} timed out"
+            last = "ssh timed out"
             continue
         if proc.returncode != 0:
-            last = f"ssh {dest}: {proc.stderr.decode('utf-8', 'replace').strip()[-200:] or proc.returncode}"
+            if proc.returncode == 5 and _renewal_refusal(proc.stderr):
+                # the one typed refusal a reader must be able to tell from a dead connection: the
+                # writer is reachable and answered that its token needs renewing on ITS host
+                raise AuthError(5, f"{slug}: the writer's stored access token needs renewing on its own host",
+                                {"reason": "renew_on_writer"})
+            last = f"ssh failed (exit {proc.returncode})"   # never what the peer printed
             continue
         try:
             bundle = json.loads(proc.stdout.decode("utf-8"))
         except ValueError:
-            last = f"{dest}: unparseable access bundle"
+            bundle = None
+        if not isinstance(bundle, dict):
+            last = "unparseable access bundle"
             continue
         remember_ssh_dest(dest)
         return bundle
     raise AuthError(5, f"could not pull {slug} access from {writer}: {last}", {"reason": "pull_failed"})
+
+
+def _foreign_writer(harness, slug):
+    """The host this lineage's provenance names as its writer when that is not this host, else None.
+    A copy like that is an ORPHAN here: it is not this host's grant to refresh, to serve as a writer,
+    or to capture under its own name. (claude lineages are not tied to one host; see local_evidence.)"""
+    if harness == "claude":
+        return None
+    named = get_writer(harness, slug)
+    return named if named not in (None, HOSTNAME) else None
 
 
 def local_evidence(harness, slug):
@@ -2341,7 +2764,7 @@ def local_evidence(harness, slug):
         return {"kind": "reader", "writer": get_writer(harness, slug),
                 "access_expires_at": access_expiry(rec)}
     of_record = get_writer(harness, slug)
-    return {"kind": "writer" if (of_record in (None, HOSTNAME) or harness == "claude") else "orphan",
+    return {"kind": "orphan" if _foreign_writer(harness, slug) else "writer",
             "of_record": of_record, "last_refresh_epoch": _native_epoch(rec),
             "access_expires_at": access_expiry(rec)}
 
@@ -2349,21 +2772,21 @@ def local_evidence(harness, slug):
 def _remote_evidence(host, harness, slug, script_bytes):
     last = "no destination tried"
     for dest in ssh_dest_candidates(host):
-        proc = ssh_script(dest, ["evidence", "--harness", harness, "--slug", slug, "--json"],
-                          script_bytes, timeout=30)
+        proc = peer_call(dest, ["evidence", "--harness", harness, "--slug", slug, "--json"],
+                         script_bytes, timeout=30)
         if proc is None:
-            last = f"ssh {dest} timed out"
+            last = "ssh timed out"
             continue
         if proc.returncode == 0:
             try:
                 ev = json.loads(proc.stdout.decode("utf-8"))
             except ValueError:
-                last = f"{dest}: unparseable evidence"
+                last = "unparseable evidence"
                 continue
             if isinstance(ev, dict) and "kind" in ev:
                 remember_ssh_dest(dest)
                 return ev
-        last = f"ssh {dest}: {proc.stderr.decode('utf-8', 'replace').strip()[-160:] or proc.returncode}"
+        last = f"ssh failed (exit {proc.returncode})"   # never what the peer printed
     raise AuthError(5, f"could not read {slug} evidence from {host}: {last}", {"reason": "unreachable"})
 
 
@@ -2546,9 +2969,16 @@ def forget_local(harness, slug, ts=None, lock_held=False):
         return work()
 
 
+# ── A slug a peer or a restricted key may name ─────────────────────────────────────────────
+def roster_slug_ok(slug):
+    """A slug that is safe to turn into a store file name. Peers are untrusted for this."""
+    return (isinstance(slug, str) and 0 < len(slug) <= 200 and slug == slug_for(slug)
+            and not slug.startswith(".") and ".." not in slug)
+
+
 def _remote_roster(host, harness, script_bytes):
     for dest in ssh_dest_candidates(host):
-        proc = ssh_script(dest, ["slugs", "--harness", harness, "--json"], script_bytes, timeout=40)
+        proc = peer_call(dest, ["slugs", "--harness", harness, "--json"], script_bytes, timeout=40)
         if proc is None or proc.returncode != 0:
             continue
         try:
@@ -2730,6 +3160,8 @@ def cmd_sync(args):
     dropped. Safe to run any time; a fresh copy costs nothing and makes no request."""
     harness = require_harness(args.harness)
     require_token_harness(harness, "sync", allow=("codex", "claude"))
+    with fleet_lock():
+        settle_provenance(harness)      # an install a crash cut short is completed or undone first
     script_bytes = _self_bytes()
     force = bool(getattr(args, "now", False))
     named = slug_for(args.slug) if getattr(args, "slug", None) else None
@@ -2790,12 +3222,23 @@ def _account_usage(harness, slug, rec, live_slug, measure):
     if measure:
         if harness == "claude":
             return usage_view(claude_measure(slug, live_slug, allow_refresh=False, use_cache=True))
-        if time.time() - hit.get("at", 0) > CODEX_MEASURE_EVERY_S and not is_expired_access(rec):
+        if time.time() - (_held_reading_at(hit) or 0) > CODEX_MEASURE_EVERY_S and not is_expired_access(rec):
+            observed = time.time()      # when this reading was taken: the stamp it is compared by, inside the lock
             snap = usage_snapshot(rec)
+            if snap.get("ok") and not _quota_evidence(snap):
+                # a success status with no quota reading in it is not a reading: it must not replace
+                # the last good one (and it is not "measured, zero" either)
+                snap = {"ok": False, "error": "no quota evidence"}
             if snap.get("ok"):
-                cache[slug] = {"at": time.time(), "snap": snap}
-                atomic_write_json(cache_path, cache)
-                hit = cache[slug]
+                def put(cache_, snap=snap, observed=observed):
+                    # a peer's reading that landed while this one was in flight may be newer than it:
+                    # decided here, under the lock, against what the file holds NOW
+                    held_at = _held_reading_at(cache_.get(slug))
+                    if held_at is not None and held_at > observed:
+                        return False
+                    cache_[slug] = {"at": observed, "snap": snap}
+                    return True
+                hit = _usage_cache_commit(harness, put)[slug]
             elif hit.get("snap"):
                 hit = {"at": hit.get("at", 0), "snap": {**snap, "last_known": hit["snap"]}}
             else:
@@ -2972,6 +3415,23 @@ def observe_zcode(measure=False):
 OBSERVERS = {"agy": observe_agy, "zcode": observe_zcode}
 
 
+# ── The account document is rebuilt from typed values ─────────────────────────────────────────
+# `email` and `plan` come out of claims a peer's token pair carries (and out of peers' own documents),
+# so neither is ever copied through: the plan is a member of a fixed vocabulary or it is omitted, and
+# the email is an address-shaped string within a bound or it is omitted.
+ACCOUNT_PLAN_VOCAB = frozenset({"free", "go", "plus", "pro", "prolite", "max", "team", "business", "enterprise", "edu",
+                                "api-key", "zai-coding-plan", "autoclaw-credits", "antigravity"})
+_ACCOUNT_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+'-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\Z")
+
+
+def _public_account_fields(source):
+    """{"email", "plan"} for the account document, each None unless it is a typed, bounded value."""
+    email = source.get("email") if isinstance(source, dict) else None
+    plan = source.get("plan") if isinstance(source, dict) else None
+    return {"email": email if isinstance(email, str) and len(email) <= 254 and _ACCOUNT_EMAIL_RE.fullmatch(email) else None,
+            "plan": plan if isinstance(plan, str) and plan in ACCOUNT_PLAN_VOCAB else None}
+
+
 def local_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
     rows = []
     for harness in harnesses:
@@ -2999,7 +3459,7 @@ def local_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
                 rms = _num(_claude_oauth(rec).get("refreshTokenExpiresAt"))
                 rexp = rms / 1000 if rms and rms > 1e11 else None
             rows.append({
-                "harness": harness, "slug": slug, "email": ident.get("email"), "plan": ident.get("plan"),
+                "harness": harness, "slug": slug, **_public_account_fields(ident),
                 "live": slug == live_slug, "role": role,
                 "writer": prov_writer or HOSTNAME,
                 "access_expires_at": access_expiry(rec), "refresh_expires_at": rexp,
@@ -3040,10 +3500,11 @@ def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
     for host, doc in docs.items():
         for a in doc.get("accounts", []):
             m = merged.setdefault((a["harness"], a["slug"]), {
-                "harness": a["harness"], "slug": a["slug"], "email": a.get("email"), "plan": a.get("plan"),
+                "harness": a["harness"], "slug": a["slug"], **_public_account_fields(a),
                 "writer": None, "live_on": [], "held_by": {}, "usage": {"measured": False}, "cooling_until": None})
-            m["email"] = m["email"] or a.get("email")
-            m["plan"] = m["plan"] or a.get("plan")
+            typed = _public_account_fields(a)
+            m["email"] = m["email"] or typed["email"]
+            m["plan"] = m["plan"] or typed["plan"]
             m["held_by"][host] = {"role": a["role"], "live": a["live"], "access_expires_at": a.get("access_expires_at"),
                                   "refresh_expires_at": a.get("refresh_expires_at"), "auth_health": a.get("auth_health")}
             if a["live"]:
@@ -3103,37 +3564,239 @@ def _usage_cache_file(harness):
 
 def _peer_usage(harness, slug):
     """This host's latest SUCCESSFUL reading of an account, offered to readers with the access
-    bundle so a host that has never measured it (or is throttled) still has a recent number."""
+    bundle so a host that has never measured it (or is throttled) still has a recent number. The
+    block is optional: whatever is wrong with the cache, the access bundle itself is still served."""
     try:
         hit = (read_json(_usage_cache_file(harness)) or {}).get(slug) or {}
-    except (OSError, ValueError):
+        snap = _typed_usage_snap(hit.get("snap"), harness)
+        at = _held_reading_at(hit)
+    except Exception:   # a cache that is not the shape this code wrote is no usage block, not a failed pull
         return None
-    snap = hit.get("snap")
-    if isinstance(snap, dict) and snap.get("ok") and isinstance(hit.get("at"), (int, float)):
-        return {"at": hit["at"], "snap": snap}
+    if snap and at is not None:
+        return {"at": at, "snap": snap}
     return None
 
 
+# ── The usage block a reader is handed: typed quota fields only ──────────────────────────────
+# The cache is a file this host (or a peer) wrote; what is in it is DATA, and the access bundle is
+# the one output a restricted key may read. So the block is REBUILT here from an allowlist of known
+# quota fields, each checked for its type: a number is a bounded finite number, a flag is a bool, and
+# a name is one of a small fixed vocabulary. Anything else (a nested object, a field this code does
+# not know, free text where a name belongs, an identity such as an email) is dropped, never copied
+# and never echoed. A reading that keeps no usable quota value after that is not a reading at all.
+_USAGE_WINDOW_KEYS = ("used_percent", "window_minutes", "reset_at", "reset_in_minutes")
+USAGE_PLAN_VOCAB = frozenset({"free", "go", "plus", "pro", "max", "team", "business", "enterprise", "edu"})
+USAGE_EVIDENCE_VOCAB = frozenset({"quota", "none"})
+USAGE_NUMBER_BOUND = 1e15
+# claude's snapshot has windows and fields codex's does not; they are claude's, validated as claude's
+_USAGE_EXTRA_WINDOWS = {"claude": ("seven_day_opus", "seven_day_sonnet")}
+
+
+def _bounded_number(value):
+    """`value` when it is an int or float (never a bool), finite, and within +-1e15; else None.
+    Cannot raise: an integer too large for a float is simply out of bounds."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        if not math.isfinite(float(value)) or abs(value) > USAGE_NUMBER_BOUND:
+            return None
+    except (OverflowError, ValueError, TypeError):
+        return None
+    return value
+
+
+def _in_range(value, low, high):
+    """`value` when it is a bounded number inside [low, high]; else None."""
+    number = _bounded_number(value)
+    return number if number is not None and low <= number <= high else None
+
+
+# per-field ranges: a percentage is 0..100 (the range a quota reading is judged by everywhere else);
+# durations and epochs are never negative
+_USAGE_WINDOW_RANGE = {"used_percent": (0, 100), "window_minutes": (0, USAGE_NUMBER_BOUND),
+                       "reset_at": (0, USAGE_NUMBER_BOUND), "reset_in_minutes": (0, USAGE_NUMBER_BOUND)}
+USAGE_FUTURE_SKEW_S = 60     # a reading may not claim to be from later than this ahead of our clock
+
+
+def _typed_window(win):
+    """A window that carries a used_percent, rebuilt from its four numeric fields; else None. A field
+    outside its range is dropped, and a window whose used_percent is out of range is not a window."""
+    if not isinstance(win, dict):
+        return None
+    out = {k: v for k in _USAGE_WINDOW_KEYS for v in (_in_range(win.get(k), *_USAGE_WINDOW_RANGE[k]),) if v is not None}
+    return out if "used_percent" in out else None
+
+
+def _typed_usage_snap(snap, harness="codex"):
+    """The quota reading in `snap`, rebuilt from the allowlisted typed fields. None when it is not a
+    good reading or no usable quota window survives validation (the weekly remainder is derived from the
+    secondary window and is never a quota value of its own)."""
+    try:
+        if not isinstance(snap, dict) or snap.get("ok") is not True:
+            return None
+        out = {"ok": True}
+        if snap.get("plan_type") in USAGE_PLAN_VOCAB:
+            out["plan_type"] = snap["plan_type"]
+        for key in ("limit_reached", "allowed", "banked") + (("extra_usage_enabled",) if harness == "claude" else ()):
+            if isinstance(snap.get(key), bool):
+                out[key] = snap[key]
+        usable = False
+        for key in ("primary", "secondary") + _USAGE_EXTRA_WINDOWS.get(harness, ()):
+            win = _typed_window(snap.get(key))
+            if win:
+                out[key] = win
+                usable = True
+        # The weekly remainder is DERIVED from the secondary window that survived validation; a stated
+        # remainder with no such window behind it (the window was out of range, or absent) is not
+        # evidence of anything and is dropped, not kept as a lone "usable" value.
+        weekly = (out.get("secondary") or {}).get("used_percent")
+        if weekly is not None:
+            out["banked_weekly_left"] = round(max(0, 100 - weekly))
+        observed = _bounded_number(snap.get("observed_at"))
+        if observed is not None:
+            if observed > time.time() + USAGE_FUTURE_SKEW_S:
+                return None    # the same future-time rule as the cache stamp: a reading from later is not a reading
+            if harness == "claude":
+                out["observed_at"] = observed
+        credits = snap.get("reset_credits")
+        count = credits.get("available_count") if isinstance(credits, dict) else None
+        if isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= 1000:
+            out["reset_credits"] = {"available_count": count}   # a count; never the provider's own object
+        if snap.get("evidence") in USAGE_EVIDENCE_VOCAB:
+            out["evidence"] = snap["evidence"]
+        return out if usable else None
+    except Exception:   # defensive: whatever the file held, a bad block is no block
+        return None
+
+
+def _usage_cache_commit(harness, decide):
+    """The ONLY way a usage cache entry is changed. Under the fleet lock the cache is re-read from
+    disk, `decide(cache)` compares against what is held NOW and edits the dict in place (returning
+    true when it did), and only then is the file written. A reading is taken outside the lock, because
+    it is a network call; deciding whether to keep it must be inside, or two writers (a peer merge and
+    a local measurement) each overwrite the other's entry with a copy read before the other landed.
+    Returns the cache as it stands after the section."""
+    with fleet_lock():
+        path = _usage_cache_file(harness)
+        try:
+            cache = read_json(path)
+        except (OSError, ValueError):
+            cache = {}
+        if not isinstance(cache, dict):
+            cache = {}
+        if decide(cache):
+            os.makedirs(store_dir(harness), mode=0o700, exist_ok=True)
+            atomic_write_json(path, cache)
+        return cache
+
+
+def _held_reading_at(held):
+    """When the entry held for an account claims to be from, or None when it is no usable reading
+    (not an object, no stamp, a stamp that is not a bounded number, or one from the future: a future
+    stamp would otherwise shut out every real reading until the clock caught up)."""
+    at = _bounded_number(held.get("at")) if isinstance(held, dict) else None
+    return at if at is not None and at <= time.time() + USAGE_FUTURE_SKEW_S else None
+
+
 def _merge_peer_usage(harness, slug, usage, writer):
-    """Keep a peer's reading only when it is newer than ours; it is evidence, never a replacement
-    for measuring (a fresh local reading simply overwrites it)."""
-    if not isinstance(usage, dict) or not isinstance(usage.get("snap"), dict) or not usage["snap"].get("ok"):
-        return
-    at = usage.get("at")
-    if not isinstance(at, (int, float)) or at > time.time() + 60:
-        return
-    path = _usage_cache_file(harness)
+    """Keep a peer's reading only when it is newer than ours AND carries a usable quota value; it is
+    evidence, never a replacement for measuring (a fresh local reading simply overwrites it). A bad
+    block, or a newer one that is no good, is ignored: it never replaces a good one and never fails
+    the install it arrived with."""
     try:
-        cache = read_json(path) or {}
-    except (OSError, ValueError):
-        cache = {}
-    if (cache.get(slug) or {}).get("at", 0) >= at:
-        return
-    cache[slug] = {"at": at, "snap": {**usage["snap"], "from_peer": writer}}
-    try:
-        atomic_write_json(path, cache)
-    except OSError:
+        # a peer's block is data too: it is rebuilt from the typed quota fields before it is kept
+        snap = _typed_usage_snap(usage.get("snap"), harness) if isinstance(usage, dict) else None
+        at = _bounded_number(usage.get("at")) if isinstance(usage, dict) else None
+        if snap is None or at is None or at > time.time() + USAGE_FUTURE_SKEW_S:
+            return
+
+        def keep(cache):
+            held_at = _held_reading_at(cache.get(slug))
+            if held_at is not None and held_at >= at:
+                return False
+            cache[slug] = {"at": at, "snap": {**snap, "from_peer": writer}}
+            return True
+        _usage_cache_commit(harness, keep)
+    except Exception:
         pass
+
+
+UNLISTED_WRITER = "unlisted_writer"
+LINEAGE_METADATA_INVALID = "this host's lineage metadata is invalid"
+
+
+def public_host_name(value):
+    """A provenance host field as a reader sentence may print it: None when there is none, the roster
+    name it resolves to when it names this host or a host of the roster, else the fixed code
+    UNLISTED_WRITER. Free text from a sidecar is never printed: what comes back is always a member of
+    the roster (or a constant), never the field itself."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return UNLISTED_WRITER
+    bare = value.rsplit("@", 1)[-1]
+    for known in [HOSTNAME] + [h.rsplit("@", 1)[-1] for h in load_fleet_hosts()]:
+        if known == bare:
+            return known
+    return UNLISTED_WRITER
+
+
+def _metadata_guard(call):
+    """Run `call`; a lineage-metadata failure becomes one fixed message (the library's own text names a
+    local path, which a reader sentence must not print)."""
+    try:
+        return call()
+    except AuthError as exc:
+        if exc.details.get("reason") == "invalid_metadata":
+            raise AuthError(5, LINEAGE_METADATA_INVALID, {"reason": "invalid_metadata"}) from None
+        raise
+
+
+def _stored_access(harness, slug):
+    """The reader-key door: serve the access token this host ALREADY holds, and nothing else. It
+    reads the newest local copy and prints it when the token is still valid with a safety margin;
+    otherwise it exits 5 ("renew_on_writer"). It never refreshes, rotates, captures or writes, takes
+    no lock and never calls a provider; it looks at the refresh grant only locally (to tell a reader
+    copy from a writer copy by its sentinel, and to refuse a bundle in which the grant would appear)
+    and never presents, rotates or emits it: renewal is the writer host's own sync timer's job. A copy that is a reader copy here, or whose provenance names another writer
+    (an orphan), is not this host's to serve and is refused the same way as a plain pull."""
+    if harness != "codex":
+        raise AuthError(6, "a stored-only access bundle is codex only", {"reason": "not_reader_material"})
+    _src, rec = local_lineage(harness, slug)
+    if rec is None:
+        raise AuthError(6, f"no {slug} lineage on this host", {"reason": "no_lineage"})
+    if is_reader_record(rec):
+        writer = public_host_name(_metadata_guard(lambda: get_writer(harness, slug)))
+        raise AuthError(6, f"{slug} is a reader copy here; its writer is {writer}",
+                        {"reason": "not_writer", "writer": writer})
+    owner = public_host_name(_metadata_guard(lambda: _foreign_writer(harness, slug)))
+    if owner:
+        raise AuthError(6, f"{slug} belongs to writer {owner}; this host does not serve it",
+                        {"reason": "not_writer", "writer": owner})
+    served = access_bundle(rec, harness, slug)
+    grant = _tokens_of(rec).get("refresh_token")
+    if isinstance(grant, str) and len(grant) >= 8 and grant in json.dumps(served):
+        served = None      # the grant turned up inside a field that is served: serve nothing
+    # Validate BEFORE deciding it is merely near expiry: a record whose access token cannot be decoded
+    # is a bad record, and "renew it" would send the writer's sync after a defect renewal cannot fix.
+    bundle, why = _check_codex_bundle(served)
+    if bundle is None and why == "identity_mismatch":
+        raise AuthError(5, "this host's stored record is not the requested account; not served",
+                        {"reason": "identity_mismatch"})
+    if bundle is None:
+        raise AuthError(5, f"{slug}: this host's record cannot be served as a valid access bundle",
+                        {"reason": "bad_bundle"})
+    # The store file is looked up by NAME; what it holds is only as good as that name. The tokens' own
+    # identity must be the requested account before anything is served (a misnamed file may hold a
+    # different, perfectly consistent login). A fixed message: it never says whose account it was.
+    if identity_of(rec, harness).get("slug") != slug:
+        raise AuthError(5, "this host's stored record is not the requested account; not served",
+                        {"reason": "identity_mismatch"})
+    exp = access_expiry(rec)
+    if exp is None or exp - time.time() <= STORED_ACCESS_MARGIN_S:
+        raise AuthError(5, "renew_on_writer: the stored access token needs renewing on its writer host",
+                        {"reason": "renew_on_writer"})
+    return bundle
 
 
 def cmd_access(args):
@@ -3146,8 +3809,12 @@ def cmd_access(args):
     harness = require_harness(args.harness)
     if not args.slug:
         raise AuthError(6, "access needs --slug")
-    bundle, _refreshed = _writer_access(harness, slug_for(args.slug))
-    peer = _peer_usage(harness, slug_for(args.slug))
+    slug = slug_for(args.slug)
+    if args.stored_only:
+        bundle = _stored_access(harness, slug)
+    else:
+        bundle, _refreshed = _writer_access(harness, slug)
+    peer = _peer_usage(harness, slug)
     if peer:
         bundle = {**bundle, "usage": peer}
     sys.stdout.write(json.dumps(bundle))
@@ -3159,7 +3826,9 @@ def cmd_evidence(args):
     harness = require_harness(args.harness)
     if not args.slug:
         raise AuthError(6, "evidence needs --slug")
-    return local_evidence(harness, slug_for(args.slug))
+    ev = _metadata_guard(lambda: local_evidence(harness, slug_for(args.slug)))
+    # `evidence` is a reader-scope sentence: provenance fields are printed only as roster names
+    return {k: (public_host_name(v) if k in ("writer", "of_record") else v) for k, v in ev.items()}
 
 
 def _sign_in_gate(harness, name):
@@ -3235,8 +3904,9 @@ def usage_snapshot(record):
             "primary": pw,
             "secondary": sw,
             "banked": banked,
+            # derived only from a used_percent that is a percentage; an out-of-range window gives no remainder
             "banked_weekly_left": (round(max(0, 100 - sw["used_percent"]))
-                                   if sw and type(sw.get("used_percent")) in (int, float) else None),
+                                   if sw and _in_range(sw.get("used_percent"), 0, 100) is not None else None),
             "reset_credits": payload.get("rate_limit_reset_credits")}
     quota["evidence"] = "quota" if _quota_evidence(quota) else "none"
     return quota
@@ -4225,11 +4895,13 @@ def claude_measure(slug, live_slug, allow_refresh=True, use_cache=True):
     here (the CLI owns that grant). A stored profile with a stale access token
     is refreshed first when allowed. A failed measurement keeps `last_known`."""
     cache = _claude_usage_cache()
-    hit = cache.get(slug) or {}
-    snap_hit = hit.get("snap")
-    if use_cache and snap_hit and snap_hit.get("ok") and time.time() - hit.get("at", 0) < CLAUDE_USAGE_TTL_S:
+    hit = cache.get(slug) if isinstance(cache.get(slug), dict) else {}
+    snap_hit = hit.get("snap") if isinstance(hit.get("snap"), dict) else None
+    held_at = _held_reading_at(hit)     # None for a stamp that is not a bounded number or is from the future
+    if use_cache and snap_hit and snap_hit.get("ok") and held_at is not None and time.time() - held_at < CLAUDE_USAGE_TTL_S:
         return {**snap_hit, "cached": True}
     is_live = slug == live_slug
+    observed = time.time()      # when this reading is TAKEN: the stamp it is compared by, inside the lock
     try:
         record = live_record("claude") if is_live else read_json(os.path.join(store_dir("claude"), f"{slug}.json"))
         if record is None:
@@ -4246,12 +4918,27 @@ def claude_measure(slug, live_slug, allow_refresh=True, use_cache=True):
     except (OSError, ValueError):
         snap = {"ok": False, "error": "unreadable record"}
     if snap.get("ok"):
-        cache[slug] = {"at": time.time(), "snap": snap}
+        retained = []
+
+        def put(cache_):
+            held = cache_.get(slug)
+            held_snap = held.get("snap") if isinstance(held, dict) else None
+            held_at = _held_reading_at(held)
+            if held_at is not None and held_at > observed and isinstance(held_snap, dict) and held_snap.get("ok"):
+                # a peer's reading that landed while this one was in flight is NEWER than it: decided
+                # here, under the lock, against what the file holds NOW; that reading is the answer
+                retained.append(held_snap)
+                return False
+            if snap.get("evidence") == "none" and isinstance(held_snap, dict) and held_snap.get("ok") \
+                    and held_snap.get("evidence") != "none":
+                return False     # a reading with no quota in it does not replace one that has
+            cache_[slug] = {"at": observed, "snap": snap}
+            return True
         try:
-            atomic_write_json(os.path.join(store_dir("claude"), ".usage-cache.json"), cache)
+            _usage_cache_commit("claude", put)
         except OSError:
             pass
-        return snap
+        return {**retained[0], "cached": True} if retained else snap
     if snap_hit and snap_hit.get("ok"):
         snap["last_known"] = {"observed_at": snap_hit.get("observed_at"), "primary": snap_hit.get("primary"),
                               "secondary": snap_hit.get("secondary")}
@@ -4568,29 +5255,107 @@ def cmd_login_claude(args):
 # ── Gateway: another machine runs ygg-auth sentences, and only those ──────────────────
 # No server, no open port. A machine that needs to see or steer accounts (a dashboard host, a
 # future usage page) gets an ssh key whose authorized_keys entry forces
-#     command="<ygg-auth.py> gateway --scope read|control"
+#     command="<ygg-auth.py> gateway --scope read|reader|control"
 # and `ssh host <sentence>` then runs exactly one allowlisted ygg-auth sentence. The client's
 # words are DATA: tokenised, never passed to a shell; the verb must be on the scope's allowlist;
-# paths and shell punctuation are refused; --json is forced. Grant-bearing verbs (access, give,
-# exec, import, adopt, fetch, refresh) are on no list.
+# paths and shell punctuation are refused; --json is forced. Grant-bearing verbs (give, exec, import,
+# adopt, fetch, refresh) are on no list; `access` is on exactly one, `reader`, below.
 GATEWAY_READ = frozenset({"accounts", "usage", "status", "list", "slugs", "harnesses", "evidence", "fleet",
                           "policy", "doctor", "provenance"})
 GATEWAY_CONTROL = GATEWAY_READ | frozenset({"switch", "rotate", "autoswitch", "sync", "forget", "redeem", "assign",
                                            "capture", "reconcile", "fallback", "publish", "login"})
+# `reader` is the third scope and it is NOT derived from `read`: it is an explicit, tiny table of
+# three exact sentences, for a roster member that has no login shell for the fleet user (a service
+# container whose routers need live account material) and must still PULL over a restricted key:
+#   access --harness codex --slug <slug> --for-reader   the writer side of a reader pull
+#   slugs --harness codex                               which accounts this host holds (names)
+#   evidence --harness codex --slug <slug>              what it holds for one (kinds and times)
+# Each handler was read for what it does on that exact sentence:
+#   slugs / evidence (codex)  read the store, the live file and sidecars; they write nothing
+#   access (codex)           serves the access token this host ALREADY holds, and only while it has
+#                             more than STORED_ACCESS_MARGIN_S of life; otherwise exit 5, reason
+#                             "renew_on_writer". It never refreshes, rotates, captures or writes, takes
+#                             no lock and calls no provider. It looks at the lineage's refresh grant
+#                             only locally (to tell a reader copy from a writer copy by its sentinel,
+#                             and to refuse a bundle the grant would appear in) and never presents,
+#                             rotates or emits it: the gateway appends `--stored-only` after validating the sentence, and a caller cannot
+#                             (nor `--json`). A reader copy, or a copy whose provenance names another
+#                             writer, is refused with a typed error. Its usage block is rebuilt from an
+#                             allowlist (bounded numbers, flags, names from a fixed vocabulary; no
+#                             identity field) or left out. The bundle itself is rebuilt from the five
+#                             native fields by the validator the reader applies, and is refused if the
+#                             lineage's own refresh grant appears anywhere in it.
+# Left out on purpose (every one of them reaches state or the network): accounts (--measure writes
+# the usage cache), usage (refreshes stored credentials), status/list (claude learns profiles and
+# writes the identity sidecar), fleet (--save rewrites the roster file), doctor (ssh to peers).
+# claude is not reader material at all: its read handlers write the identity sidecar and its
+# rotation machinery is not something a restricted key should be able to reach.
+# It is the ONE scope that emits a credential: a short-lived access token (plus the id token for
+# codex), never the refresh grant. Authorize it per key, deliberately. Plan harnesses (zcode,
+# autoclaw) are not rostered and have no sentence here.
+GATEWAY_READER_SENTENCES = {
+    # verb: (flags -> takes a value, required flags, the one harness it may name, plain slug required)
+    "access": ({"--harness": True, "--slug": True, "--for-reader": False},
+               ("--harness", "--slug", "--for-reader"), "codex", True),
+    "slugs": ({"--harness": True}, ("--harness",), "codex", False),
+    "evidence": ({"--harness": True, "--slug": True}, ("--harness", "--slug"), "codex", True),
+}
+GATEWAY_READER = frozenset(GATEWAY_READER_SENTENCES)
+GATEWAY_SCOPES = ("read", "reader", "control")
 GATEWAY_NAMES = ("ygg-auth", "ygg-auth.py", "ygg", "auth")
+# `fleet` can rewrite the roster host list; in a scope that promises no state change that is refused
+GATEWAY_NO_ROSTER_WRITE = ("--save", "--hosts")
+
+
+def _gateway_flags(toks, verb_index, allowed_flags):
+    """Validate the flags of a reader sentence: each of `allowed_flags` (name -> takes a value)
+    at most once, before or after the verb, and nothing else. Returns {flag: value or True}."""
+    rest = toks[:verb_index] + toks[verb_index + 1:]
+    seen, i = {}, 0
+    while i < len(rest):
+        flag = rest[i]
+        if flag not in allowed_flags:
+            raise AuthError(6, f"gateway: {toks[verb_index]} in scope reader does not take {flag}")
+        if flag in seen:
+            raise AuthError(6, f"gateway: {flag} given twice")
+        if allowed_flags[flag]:
+            if i + 1 >= len(rest) or rest[i + 1].startswith("-"):
+                raise AuthError(6, f"gateway: {flag} needs a value")
+            seen[flag] = rest[i + 1]
+            i += 2
+        else:
+            seen[flag] = True
+            i += 1
+    return seen
+
+
+def _gateway_reader_sentence(toks, verb_index):
+    """Reader scope, argument level: exactly one of the three sentences in GATEWAY_READER_SENTENCES."""
+    verb = toks[verb_index]
+    flags, required, harness, plain_slug = GATEWAY_READER_SENTENCES[verb]
+    seen = _gateway_flags(toks, verb_index, flags)
+    for flag in required:
+        if flag not in seen:
+            raise AuthError(6, f"gateway: {verb} in scope reader needs {flag}")
+    if seen["--harness"] != harness:
+        raise AuthError(6, f"gateway: {verb} in scope reader is for {harness} only")
+    if plain_slug and (not roster_slug_ok(seen["--slug"]) or seen["--slug"] != seen["--slug"].lower()):
+        raise AuthError(6, "gateway: a plain account slug is needed")
 
 
 def gateway_argv(scope, original):
     """Turn what a remote client asked for into a validated argv, or raise AuthError."""
     import shlex
-    allowed = GATEWAY_CONTROL if scope == "control" else GATEWAY_READ
+    allowed = {"control": GATEWAY_CONTROL, "reader": GATEWAY_READER}.get(scope, GATEWAY_READ)
     if any(c in (original or "") for c in "\n\r\x00"):
         raise AuthError(6, "gateway: one sentence on one line")
     try:
         toks = shlex.split(original or "")
     except ValueError as exc:
         raise AuthError(6, f"gateway: unparseable sentence ({exc})")
-    while toks and os.path.basename(toks[0]) in GATEWAY_NAMES and not toks[0].startswith("-"):
+    # a leading tool name is dropped only when it is a BARE name: a path-qualified one is left in
+    # place, where the path check below refuses it
+    while toks and toks[0] in GATEWAY_NAMES:
         toks = toks[1:]
     if not toks:
         raise AuthError(6, "gateway: empty sentence; allowed verbs: " + ", ".join(sorted(allowed)))
@@ -4603,6 +5368,15 @@ def gateway_argv(scope, original):
     verb = toks[i] if i < len(toks) else ""
     if verb not in allowed:
         raise AuthError(6, f"gateway: {verb or '?'} is not allowed in scope {scope}; allowed: " + ", ".join(sorted(allowed)))
+    if scope in ("read", "reader") and verb == "fleet" and any(
+            t in GATEWAY_NO_ROSTER_WRITE or t.startswith(tuple(f + "=" for f in GATEWAY_NO_ROSTER_WRITE)) for t in toks):
+        raise AuthError(6, f"gateway: fleet {'/'.join(GATEWAY_NO_ROSTER_WRITE)} rewrites the roster; not allowed in scope {scope}")
+    if scope == "reader":
+        _gateway_reader_sentence(toks, i)
+        if verb == "access":
+            # it prints its payload itself (no --json), and in this scope it only ever serves the
+            # stored token: the gateway adds the flag, a caller cannot (it is not in the table)
+            return toks + ["--stored-only"]
     if "--json" not in toks:
         toks.append("--json")
     return toks
@@ -4612,18 +5386,21 @@ def gateway_main(rest):
     scope = "read"
     if "--scope" in rest:
         scope = rest[rest.index("--scope") + 1] if rest.index("--scope") + 1 < len(rest) else ""
-    if scope not in ("read", "control"):
-        print(json.dumps({"outcome": "error", "error": {"code": 6, "message": "gateway: scope must be read or control"}}))
+    if scope not in GATEWAY_SCOPES:
+        print(json.dumps({"outcome": "error", "error": {"code": 6, "message": "gateway: scope must be read, reader or control"}}))
         return 6
     try:
         argv = gateway_argv(scope, os.environ.get("SSH_ORIGINAL_COMMAND", ""))
     except AuthError as exc:
         print(json.dumps({"outcome": "error", "error": {"code": exc.code, "message": str(exc)}}))
         return exc.code
-    return main(argv)
+    return main(argv, exact_options=True)
 
 
-def main(argv=None):
+def main(argv=None, exact_options=False):
+    """`exact_options` is set for everything that arrives through the gateway: the allowlist judges
+    option NAMES (`--save`, `--hosts`, `--measure`), so the parser behind it must not accept a
+    shorter spelling of one (argparse would otherwise take `--sav` for `--save`)."""
     raw = sys.argv[1:] if argv is None else list(argv)
     if raw[:1] == ["gateway"]:
         return gateway_main(raw[1:])
@@ -4631,7 +5408,9 @@ def main(argv=None):
         prog="ygg-auth.py",
         description="Fleet auth-rotation plane: fast multi-account switching for harness CLIs.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="Refresh grants never leave their writer host; readers hold access tokens only. Output never prints tokens.")
+        epilog="Refresh grants never leave their writer host; readers hold access tokens only. Output never prints a token, "
+               "except the machine verb `access --for-reader`, which emits the short-lived access token (and, for codex, the id token) to its caller and refuses a terminal.",
+        allow_abbrev=not exact_options)
     parser.add_argument("--harness", default="codex", help="target harness (default codex)")
     # Subparsers re-declare --harness with a SUPPRESS default so it may sit on
     # either side of the verb (`--harness claude capture` AND `capture --harness
@@ -4639,6 +5418,9 @@ def main(argv=None):
     sub_parent = argparse.ArgumentParser(add_help=False)
     sub_parent.add_argument("--harness", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     sub = parser.add_subparsers(dest="verb", required=True)
+    if exact_options:   # every subparser, not only the root, must refuse an abbreviated option
+        _add_parser = sub.add_parser
+        sub.add_parser = lambda name, **kw: _add_parser(name, allow_abbrev=False, **kw)
 
     p = sub.add_parser("sync", parents=[sub_parent],
                        help="keep this host's lineages alive: readers pull access, writers refresh when due")
@@ -4672,6 +5454,8 @@ def main(argv=None):
                        help="writer side of a reader pull (machine verb; emits access tokens on stdout only)")
     p.add_argument("--slug", required=True)
     p.add_argument("--for-reader", action="store_true")
+    # set only by the gateway for the reader scope; the reader allowlist refuses it from a caller
+    p.add_argument("--stored-only", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(func=cmd_access)
 
     p = sub.add_parser("evidence", parents=[sub_parent],
