@@ -1392,6 +1392,17 @@ Every verb takes `--json`; `--harness claude` targets another harness (see
 so `CODEX_HOME=~/.codex-litellm ygg-auth.py rotate` rotates a parallel codex
 root independently.
 
+### One home: `~/.ygg` (`ygg-home-migrate.py`)
+
+`~/.ygg` is the real fleet home. `~/.yggterm` survives only as a compatibility
+symlink to it, because the product binaries still open that path. `ygg-home-migrate.py
+plan` reports a home's state (`legacy`, `alias`, `split`, `done`); `apply` makes `~/.ygg`
+real with one atomic directory exchange (open files keep their inodes, no instant has
+either name missing), merges a split home without overwriting anything (a differing
+file stops it and lists the conflict), and leaves the compat symlink. Run it per user
+home (the root user of an LXC has its own). The compat symlink is removed with
+`apply --remove-compat` only after the product stops opening the old name.
+
 ### Claude accounts (`--harness claude`)
 
 The same verbs (`status`, `capture`, `switch`, `rotate`, `usage`, `list`) work on
