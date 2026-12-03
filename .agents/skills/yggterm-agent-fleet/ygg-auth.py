@@ -67,8 +67,8 @@ VERBS:
                                    THE ACCOUNT API: every account this host (--fleet:
                                    every host, merged) holds, one versioned JSON
                                    document, never a token
-  serve   [--bind A] [--port N] [--init-key]
-                                   read-only HTTP face of the account API (bearer key)
+  gateway [--scope read|control]   forced-command door for another machine's key: runs ONE allowlisted
+                                   ygg-auth sentence from $SSH_ORIGINAL_COMMAND, nothing else
   forget  <slug> [--harness H] [--local]
                                    remove an account fleet-wide (files moved aside)
   sync    [--harness H] [--slug S] [--now] [--discover-only]
@@ -2748,7 +2748,7 @@ def cmd_sync(args):
 # consumer. One versioned document, never a token:
 #   YGG-AUTH-ACCOUNTS/1  {schema, host, generated_at, accounts:[row...]}            (this host)
 #   YGG-AUTH-FLEET/1     {schema, generated_at, hosts:{h:{reachable,age_s}}, accounts:[merged...]}
-# Verbs: `accounts [--fleet] [--measure]`; HTTP: `serve` (read-only, bearer key).
+# Verb: `accounts [--fleet] [--measure]`. Another machine (a dashboard host) asks through `gateway`.
 ACCOUNTS_SCHEMA = "YGG-AUTH-ACCOUNTS/1"
 FLEET_SCHEMA = "YGG-AUTH-FLEET/1"
 CODEX_MEASURE_EVERY_S = 600
@@ -2897,97 +2897,6 @@ def cmd_accounts(args):
     if args.fleet:
         return fleet_accounts(tuple(names), measure=args.measure)
     return local_accounts(tuple(names), measure=args.measure)
-
-
-def _serve_key():
-    key = os.environ.get("YGG_AUTH_SERVE_KEY")
-    if key:
-        return key.strip()
-    try:
-        with open(os.path.join(STORE_ROOT, "serve.key")) as f:
-            return f.read().strip()
-    except OSError:
-        return None
-
-
-def cmd_serve(args):
-    """Read-only HTTP face of the account API, for any dashboard to poll. Never serves a token.
-        GET /v1/health          GET /v1/schema
-        GET /v1/accounts        [?harness=claude,codex]   this host
-        GET /v1/fleet           [?harness=...]            every host, merged (cached 20s)
-        GET /v1/accounts/<harness>/<slug>
-    Bearer key from $YGG_AUTH_SERVE_KEY or <store root>/serve.key (0600); `--init-key` creates
-    one and prints only its path. Without a key the server refuses to bind off-loopback."""
-    import http.server, secrets, threading, urllib.parse
-    keyfile = os.path.join(STORE_ROOT, "serve.key")
-    if args.init_key:
-        if not os.path.exists(keyfile):
-            os.makedirs(STORE_ROOT, mode=0o700, exist_ok=True)
-            fd = os.open(keyfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w") as f:
-                f.write(secrets.token_urlsafe(32) + "\n")
-        return {"key_file": keyfile, "created_or_present": True}
-    key = _serve_key()
-    loopback = args.bind in ("127.0.0.1", "::1", "localhost")
-    if not key and not loopback:
-        raise AuthError(6, f"refusing to serve on {args.bind} without a key; run `serve --init-key`")
-    lock, cache = threading.Lock(), {}
-
-    def build(path, query):
-        names = tuple(h for h in (query.get("harness", [",".join(ACCOUNT_HARNESSES)])[0]).split(",") if h in ACCOUNT_HARNESSES)
-        if path == "/v1/health":
-            return {"ok": True, "host": HOSTNAME, "schema": [ACCOUNTS_SCHEMA, FLEET_SCHEMA]}
-        if path == "/v1/schema":
-            return {"schemas": {ACCOUNTS_SCHEMA: "per-host accounts (see local_accounts)",
-                                FLEET_SCHEMA: "merged across hosts (see fleet_accounts)"},
-                    "account_fields": ["harness", "slug", "email", "plan", "live", "role", "writer", "access_expires_at",
-                                       "refresh_expires_at", "auth_health", "cooling_until", "usage"],
-                    "usage_fields": ["measured", "observed_at", "five_hour", "seven_day", "seven_day_opus",
-                                     "seven_day_sonnet", "error", "stale"], "tokens": "never served"}
-        if path == "/v1/accounts":
-            return local_accounts(names, measure=False)
-        if path == "/v1/fleet":
-            k = ("fleet", names)
-            with lock:
-                if k not in cache or time.time() - cache[k][0] > args.cache_s:
-                    cache[k] = (time.time(), fleet_accounts(names, measure=False))
-                return cache[k][1]
-        parts = path.strip("/").split("/")
-        if len(parts) == 4 and parts[:2] == ["v1", "accounts"] and parts[2] in ACCOUNT_HARNESSES:
-            doc = local_accounts((parts[2],), measure=False)
-            row = next((a for a in doc["accounts"] if a["slug"] == parts[3]), None)
-            return row
-        return None
-
-    class Handler(http.server.BaseHTTPRequestHandler):
-        server_version = "ygg-auth"
-
-        def log_message(self, *a):
-            pass
-
-        def _send(self, code, doc):
-            body = json.dumps(doc).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def do_GET(self):
-            if key and not secrets.compare_digest(self.headers.get("Authorization", ""), f"Bearer {key}"):
-                return self._send(401, {"error": "unauthorized"})
-            u = urllib.parse.urlparse(self.path)
-            try:
-                doc = build(u.path, urllib.parse.parse_qs(u.query))
-            except Exception as exc:   # a read API never takes the host down
-                return self._send(500, {"error": type(exc).__name__})
-            self._send(200 if doc is not None else 404, doc if doc is not None else {"error": "not found"})
-
-    srv = http.server.ThreadingHTTPServer((args.bind, args.port), Handler)
-    print(f"ygg-auth serving on http://{args.bind}:{args.port} (key: {'yes' if key else 'none, loopback only'})", file=sys.stderr, flush=True)
-    srv.serve_forever()
-    return {"stopped": True}
 
 
 def cmd_slugs(args):
@@ -4482,7 +4391,68 @@ def cmd_login_claude(args):
     return claude_login_start()
 
 
+# ── Gateway: another machine runs ygg-auth sentences, and only those ──────────────────
+# No server, no open port. A machine that needs to see or steer accounts (a dashboard host, a
+# future usage page) gets an ssh key whose authorized_keys entry forces
+#     command="<ygg-auth.py> gateway --scope read|control"
+# and `ssh host <sentence>` then runs exactly one allowlisted ygg-auth sentence. The client's
+# words are DATA: tokenised, never passed to a shell; the verb must be on the scope's allowlist;
+# paths and shell punctuation are refused; --json is forced. Grant-bearing verbs (access, give,
+# exec, import, adopt, fetch, refresh) are on no list.
+GATEWAY_READ = frozenset({"accounts", "usage", "status", "list", "slugs", "harnesses", "evidence", "fleet",
+                          "policy", "doctor", "provenance"})
+GATEWAY_CONTROL = GATEWAY_READ | frozenset({"switch", "rotate", "autoswitch", "sync", "forget", "redeem", "assign",
+                                           "capture", "reconcile", "fallback", "publish", "login"})
+GATEWAY_NAMES = ("ygg-auth", "ygg-auth.py", "ygg", "auth")
+
+
+def gateway_argv(scope, original):
+    """Turn what a remote client asked for into a validated argv, or raise AuthError."""
+    import shlex
+    allowed = GATEWAY_CONTROL if scope == "control" else GATEWAY_READ
+    if any(c in (original or "") for c in "\n\r\x00"):
+        raise AuthError(6, "gateway: one sentence on one line")
+    try:
+        toks = shlex.split(original or "")
+    except ValueError as exc:
+        raise AuthError(6, f"gateway: unparseable sentence ({exc})")
+    while toks and os.path.basename(toks[0]) in GATEWAY_NAMES and not toks[0].startswith("-"):
+        toks = toks[1:]
+    if not toks:
+        raise AuthError(6, "gateway: empty sentence; allowed verbs: " + ", ".join(sorted(allowed)))
+    for t in toks:
+        if t.startswith(("/", "~")) or ".." in t or any(c in t for c in ";|&$`<>\n\r\\"):
+            raise AuthError(6, "gateway: paths and shell punctuation are not accepted")
+    i = 0
+    while i < len(toks) and toks[i].startswith("-"):
+        i += 2 if toks[i] == "--harness" else 1
+    verb = toks[i] if i < len(toks) else ""
+    if verb not in allowed:
+        raise AuthError(6, f"gateway: {verb or '?'} is not allowed in scope {scope}; allowed: " + ", ".join(sorted(allowed)))
+    if "--json" not in toks:
+        toks.append("--json")
+    return toks
+
+
+def gateway_main(rest):
+    scope = "read"
+    if "--scope" in rest:
+        scope = rest[rest.index("--scope") + 1] if rest.index("--scope") + 1 < len(rest) else ""
+    if scope not in ("read", "control"):
+        print(json.dumps({"outcome": "error", "error": {"code": 6, "message": "gateway: scope must be read or control"}}))
+        return 6
+    try:
+        argv = gateway_argv(scope, os.environ.get("SSH_ORIGINAL_COMMAND", ""))
+    except AuthError as exc:
+        print(json.dumps({"outcome": "error", "error": {"code": exc.code, "message": str(exc)}}))
+        return exc.code
+    return main(argv)
+
+
 def main(argv=None):
+    raw = sys.argv[1:] if argv is None else list(argv)
+    if raw[:1] == ["gateway"]:
+        return gateway_main(raw[1:])
     parser = argparse.ArgumentParser(
         prog="ygg-auth.py",
         description="Fleet auth-rotation plane: fast multi-account switching for harness CLIs.",
@@ -4519,14 +4489,6 @@ def main(argv=None):
     p.add_argument("--measure", action="store_true", help="take fresh usage readings (network) instead of serving the cache")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_accounts)
-
-    p = sub.add_parser("serve", parents=[sub_parent], help="read-only HTTP face of the account API for dashboards")
-    p.add_argument("--bind", default="127.0.0.1")
-    p.add_argument("--port", type=int, default=8787)
-    p.add_argument("--cache-s", type=int, default=20, help="how long a merged fleet view is reused")
-    p.add_argument("--init-key", action="store_true", help="create <store root>/serve.key (0600) and exit")
-    p.add_argument("--json", action="store_true")
-    p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("slugs", parents=[sub_parent], help="machine verb: the account names this host holds")
     p.add_argument("--json", action="store_true")
