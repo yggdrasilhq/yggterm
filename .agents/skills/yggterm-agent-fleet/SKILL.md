@@ -1387,10 +1387,46 @@ python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py refresh                 #
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py harnesses --json        # what each harness supports
 ```
 
-Every verb takes `--json`; `--harness claude` targets another harness (claude:
-swap supported, login not yet). `CODEX_HOME`/`CLAUDE_CONFIG_DIR` are honored,
+Every verb takes `--json`; `--harness claude` targets another harness (see
+"Claude accounts" below for what differs). `CODEX_HOME`/`CLAUDE_CONFIG_DIR` are honored,
 so `CODEX_HOME=~/.codex-litellm ygg-auth.py rotate` rotates a parallel codex
 root independently.
+
+### Claude accounts (`--harness claude`)
+
+The same verbs (`status`, `capture`, `switch`, `rotate`, `usage`, `list`) work on
+`~/.claude/.credentials.json`, with these differences:
+
+- **Identity is learned, not read.** The credential carries no email. The account
+  is learned once, from the CLI's own `~/.claude.json` `oauthAccount` block or one
+  `/api/oauth/profile` call, then resolved offline by account id and refresh
+  family, so it survives the CLI rotating tokens in place. A `switch` also
+  repoints `oauthAccount`, so `claude auth status` agrees with the credential.
+- **Profiles are host-local.** Refresh tokens rotate, so a stored Claude profile is
+  never copied between hosts: `fetch`/`give` refuse. Each host that should be able
+  to use an account signs that account in itself:
+  `ygg auth login --harness claude` prints an authorize URL; open it in a browser
+  signed in as the target account, approve, then
+  `ygg auth login --harness claude --code '<code shown>'` (add `--activate` to
+  make it the live account). Anti-bot challenges on the sign-in page are for the
+  human to answer.
+- **`usage` is measured** from the OAuth usage endpoint (5h and 7d windows, plus
+  per-model 7d where present). The endpoint throttles; readings back off and
+  retry, and a window already measured as exhausted is carried forward until its
+  reset instead of being forgotten. A stored profile whose access token has lapsed
+  is refreshed on this host to measure it; the live account is never refreshed by
+  this tool. A profile whose refresh is rejected is marked
+  `reauthorization_required` and excluded from rotation.
+- **`autoswitch` is the reflex**, run every few minutes by
+  `systemd/yggterm-claude-autoswitch.timer` (user units; enable with
+  `systemctl --user enable --now yggterm-claude-autoswitch.timer`, and make sure
+  linger is on). It switches only when the live account is exhausted and another
+  stored account has headroom, holds against flip-flopping, and `--dry-run` shows
+  the decision. `--publish` additionally pushes this host's readings to the
+  dashboard feed configured in `<store root>/llmproxy.json`
+  (`{"url": ..., "key": ...}`, mode 0600) or `LLMPROXY_URL`/`LLMPROXY_API_KEY`.
+- A running `claude` session keeps the credential it loaded; a switch applies to
+  new sessions at once and to a running one when it next re-reads its token.
 
 Mechanics an agent must know before relying on it:
 
