@@ -1380,6 +1380,7 @@ python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py capture                 #
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py switch <email>          # move to a stored account
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py rotate                  # next fresh account (the rate-limit verb)
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py usage                   # MEASURED limits per profile (5h + 7d windows)
+python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py router-policy [set --mode M --pin S --disable S]   # the codex routing policy (see account API)
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py login                   # device-code OAuth for a NEW account (owner's browser)
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py login --start --name <email> --json   # the same flow, non-blocking: returns the code + URL + login_id
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py login --status <login_id> --json      # one poll: pending | ok | expired | error
@@ -1436,12 +1437,27 @@ relay (loopback only; `$YGG_AUTOCLAW_RELAY`, default `http://127.0.0.1:8731`) an
 account whose plan this host runs; a relay that is down or mid-rotation leaves the last good balance
 `stale: true` with the error beside it, and a host with no relay reports `measured: false`.
 
+**The codex routing policy is owned here.** A service that fronts the codex accounts reads
+`{mode: "rotate"|"pinned", pinned: <slug|null>, disabled: [<slug>...], updated_at, updated_by}` from
+`<store>/codex/.router-policy.json`, and ygg auth is its only writer: `router-policy --harness codex`
+prints it (the default when nothing was ever set; a damaged file reads as the default with
+`invalid: true`), and `router-policy --harness codex set [--mode rotate|pinned] [--pin SLUG | --unpin]
+[--disable SLUG]... [--enable SLUG]... [--no-propagate]` validates, then writes it atomically (0600) and
+stamps host and time. A pin or disable must name an account this host stores, a pinned account cannot
+be disabled, mode `pinned` needs a pin, and a refused `set` changes nothing (an entry a forgotten
+account left behind can still be enabled away). The policy converges like the roster: `set` tells the
+other hosts at once, every `sync` asks the peers, the newest stamp wins (a tie goes to the larger
+`updated_by`; a stamp far in the future or a body of the wrong shape is ignored), and a pulled policy
+keeps the writer's stamp. The account document carries it as `harnesses.codex.router_policy` (the
+fleet document adds `from_host`, the host whose copy is newest).
+
 **Another machine asks through the gateway.** Give its ssh key an `authorized_keys` entry of
 `restrict,command="<home>/.ygg/bin/ygg/ygg-auth.py gateway --scope read" <key>` (`--scope control`
 adds switch/rotate/redeem/assign/sync/forget/login). Then `ssh <host> accounts --fleet` runs that
 one allowlisted sentence: the client's words are data (tokenised, never shell-evaluated), paths
 and shell punctuation are refused, `--json` is forced, and grant-bearing verbs (`access`, `give`,
-`exec`, `import`, `adopt`, `fetch`, `refresh`) are on no list.
+`exec`, `import`, `adopt`, `fetch`, `refresh`) are on no list. `router-policy` has a read form (any
+key) and a `set` form (control key only, exact option spellings, one value each for `--mode`/`--pin`).
 
 ### One home: `~/.ygg` (`ygg-home-migrate.py`)
 

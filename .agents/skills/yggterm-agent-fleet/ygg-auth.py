@@ -2929,6 +2929,7 @@ def cmd_sync(args):
     force = bool(getattr(args, "now", False))
     named = slug_for(args.slug) if getattr(args, "slug", None) else None
     discovered = discover_accounts(harness, script_bytes, force or (named is not None and named not in stored_slugs(harness)))
+    policy_pull = sync_router_policy(script_bytes, force) if harness == "codex" else None
     rows = []
     if getattr(args, "discover_only", False):
         scope = []
@@ -2943,7 +2944,190 @@ def cmd_sync(args):
     out = {"harness": harness, "lineages": rows}
     if discovered:
         out["discovered"] = discovered
+    if policy_pull:
+        out["router_policy"] = policy_pull
     return out
+
+
+# ── Router policy: the file a codex routing service obeys, owned here ───────────────────────
+# A service that fronts the codex accounts decides which one to use from a small policy:
+#     {"mode": "rotate"|"pinned", "pinned": <slug|null>, "disabled": [<slug>...],
+#      "updated_at": <epoch>, "updated_by": <host>}
+# ygg auth is its only writer. `router-policy` prints it; `router-policy set ...` validates against
+# the accounts this host stores and writes `<store>/codex/.router-policy.json` atomically (0600).
+# It converges like roster state: every `sync` asks the peers and the newest stamp wins (a tie goes
+# to the larger `updated_by`, so every host picks the same winner); a pulled policy keeps the
+# writer's stamp. A stamp from the far future, or a body of the wrong shape, is ignored.
+ROUTER_POLICY_MODES = ("rotate", "pinned")
+ROUTER_POLICY_FILE = ".router-policy.json"
+ROUTER_POLICY_FUTURE_S = 300
+ROUTER_POLICY_EVERY_S = 300
+ROUTER_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_.\-]{0,127}")
+ROUTER_ARG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@+\-]{0,127}")   # what the gateway lets through as a slug or email
+
+
+def router_policy_path():
+    return os.path.join(store_dir("codex"), ROUTER_POLICY_FILE)
+
+
+def _router_policy_default():
+    return {"mode": "rotate", "pinned": None, "disabled": [], "updated_at": None, "updated_by": None}
+
+
+def _router_policy_parse(doc):
+    """The five policy fields in canonical form, or None when `doc` is not a policy."""
+    if not isinstance(doc, dict):
+        return None
+    mode, pinned, disabled = doc.get("mode"), doc.get("pinned"), doc.get("disabled")
+    at, by = doc.get("updated_at"), doc.get("updated_by")
+    if mode not in ROUTER_POLICY_MODES:
+        return None
+    if pinned is not None and not (isinstance(pinned, str) and ROUTER_SLUG_RE.fullmatch(pinned)):
+        return None
+    if not isinstance(disabled, list) or not all(isinstance(x, str) and ROUTER_SLUG_RE.fullmatch(x) for x in disabled):
+        return None
+    if at is not None and (isinstance(at, bool) or not isinstance(at, (int, float))):
+        return None
+    if by is not None and not isinstance(by, str):
+        return None
+    return {"mode": mode, "pinned": pinned, "disabled": sorted(set(disabled)), "updated_at": at, "updated_by": by}
+
+
+def load_router_policy():
+    """(policy, invalid): the stored policy, or the default when there is none. A file that is
+    unreadable or of the wrong shape reads as the default with invalid=True; `set` repairs it."""
+    try:
+        doc = read_json(router_policy_path())
+    except FileNotFoundError:
+        return _router_policy_default(), False
+    except (OSError, ValueError):
+        return _router_policy_default(), True
+    parsed = _router_policy_parse(doc)
+    return (parsed, False) if parsed is not None else (_router_policy_default(), True)
+
+
+def _router_policy_key(policy):
+    return (policy.get("updated_at") or 0, policy.get("updated_by") or "")
+
+
+def router_policy_view(policy=None, invalid=False):
+    """The policy as a client reads it, plus what this host can say about it."""
+    if policy is None:
+        policy, invalid = load_router_policy()
+    view = dict(policy)
+    if invalid:
+        view["invalid"] = True
+    stored = set(stored_slugs("codex"))
+    names = set(policy["disabled"]) | ({policy["pinned"]} if policy["pinned"] else set())
+    missing = sorted(names - stored)
+    if missing:
+        view["not_stored_here"] = missing
+    return view
+
+
+def _router_slug(value, what):
+    slug = slug_for(value) if isinstance(value, str) else ""
+    if not ROUTER_SLUG_RE.fullmatch(slug):
+        raise AuthError(6, f"router-policy: {what} is not an account name", {"reason": "bad_slug"})
+    return slug
+
+
+def set_router_policy(mode=None, pin=None, unpin=False, disable=(), enable=()):
+    """Validate against the accounts this host stores, then write atomically. Nothing is written
+    unless the whole request is valid."""
+    if mode is not None and mode not in ROUTER_POLICY_MODES:
+        raise AuthError(6, f"router-policy: mode must be one of {', '.join(ROUTER_POLICY_MODES)}", {"reason": "bad_mode"})
+    if pin and unpin:
+        raise AuthError(6, "router-policy: --pin and --unpin are opposites; pass one", {"reason": "conflict"})
+    if mode is None and not pin and not unpin and not disable and not enable:
+        raise AuthError(6, "router-policy set: nothing to set (--mode, --pin/--unpin, --disable, --enable)", {"reason": "empty"})
+    with fleet_lock():
+        cur, _invalid = load_router_policy()
+        stored = set(stored_slugs("codex"))
+        off = {_router_slug(x, "--disable value") for x in disable}
+        on = {_router_slug(x, "--enable value") for x in enable}
+        if off & on:
+            raise AuthError(6, "router-policy: the same account is both disabled and enabled", {"reason": "conflict"})
+        unknown = sorted(off - stored)
+        if unknown:
+            raise AuthError(6, f"router-policy: cannot disable an account this host does not store: {', '.join(unknown)}",
+                            {"reason": "unknown_account"})
+        stale = sorted(x for x in on if x not in stored and x not in cur["disabled"])
+        if stale:   # an entry left behind by a forgotten account may be enabled away; nothing else
+            raise AuthError(6, f"router-policy: cannot enable an account that is neither stored nor disabled: {', '.join(stale)}",
+                            {"reason": "unknown_account"})
+        disabled = (set(cur["disabled"]) | off) - on
+        pinned = cur["pinned"]
+        if unpin:
+            pinned = None
+        if pin:
+            pinned = _router_slug(pin, "--pin value")
+            if pinned not in stored:
+                raise AuthError(6, f"router-policy: cannot pin an account this host does not store: {pinned}",
+                                {"reason": "unknown_account"})
+        if pinned in disabled:
+            raise AuthError(6, f"router-policy: {pinned} cannot be both pinned and disabled", {"reason": "conflict"})
+        new_mode = mode or cur["mode"]
+        if new_mode == "pinned" and pinned is None:
+            raise AuthError(6, "router-policy: mode pinned needs an account to pin (--pin)", {"reason": "conflict"})
+        policy = {"mode": new_mode, "pinned": pinned, "disabled": sorted(disabled),
+                  "updated_at": time.time(), "updated_by": HOSTNAME}
+        atomic_write_json(router_policy_path(), policy)
+    return policy
+
+
+def sync_router_policy(script_bytes, force=False):
+    """Ask the peers for their policy and keep the newest stamp. A peer that cannot be reached, or
+    answers with something that is not a policy, is skipped."""
+    if not _due("router-policy:codex", 0 if force else ROUTER_POLICY_EVERY_S):
+        return None
+    best, source = load_router_policy()[0], None
+    for host in load_fleet_hosts():
+        if host == HOSTNAME:
+            continue
+        for dest in ssh_dest_candidates(host):
+            proc = ssh_script(dest, ["router-policy", "--harness", "codex", "--json"], script_bytes, timeout=40)
+            if proc is None or proc.returncode != 0:
+                continue
+            try:
+                doc = json.loads(proc.stdout.decode("utf-8"))
+            except ValueError:
+                continue
+            doc = doc.get("data", doc) if isinstance(doc, dict) else None
+            theirs = _router_policy_parse(doc) if isinstance(doc, dict) and not doc.get("invalid") else None
+            remember_ssh_dest(dest)
+            if theirs and theirs["updated_at"] is not None and theirs["updated_at"] <= time.time() + ROUTER_POLICY_FUTURE_S \
+                    and _router_policy_key(theirs) > _router_policy_key(best):
+                best, source = theirs, host
+            break
+    if source is None:
+        return None
+    with fleet_lock():
+        if _router_policy_key(load_router_policy()[0]) >= _router_policy_key(best):
+            return None
+        atomic_write_json(router_policy_path(), best)
+    return {"state": "updated", "from": source, "updated_at": best["updated_at"]}
+
+
+def cmd_router_policy(args):
+    harness = require_harness(args.harness)
+    if harness != "codex":
+        raise AuthError(6, f"router-policy is the codex routing policy; {harness} has none", {"reason": "unsupported_operation"})
+    wants_set = bool(args.mode or args.pin or args.unpin or args.disable or args.enable)
+    if args.action != "set":
+        if wants_set:
+            raise AuthError(6, "router-policy: pass `set` to change the policy", {"reason": "empty"})
+        return {"harness": harness, **router_policy_view()}
+    policy = set_router_policy(args.mode, args.pin, args.unpin, args.disable, args.enable)
+    out = {"harness": harness, **router_policy_view(policy)}
+    if not args.no_propagate:
+        out["propagated"] = fleet_propagate(harness, None, extra=("--discover-only",))
+    return out
+
+
+def _router_policy_section(harnesses):
+    """`{"codex": {"router_policy": ...}}` for the account document, or {} when codex is not asked for."""
+    return {"codex": {"router_policy": router_policy_view()}} if "codex" in harnesses else {}
 
 
 # ── The account API ──────────────────────────────────────────────────────────
@@ -3334,7 +3518,11 @@ def local_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
                 "usage": _account_usage(harness, slug, rec, live_slug, measure)})
             if rows[-1]["auth_health"] == "unknown" and rows[-1]["usage"].get("measured"):
                 rows[-1]["auth_health"] = "ok"
-    return {"schema": ACCOUNTS_SCHEMA, "host": HOSTNAME, "generated_at": time.time(), "accounts": rows}
+    doc = {"schema": ACCOUNTS_SCHEMA, "host": HOSTNAME, "generated_at": time.time(), "accounts": rows}
+    sections = _router_policy_section(harnesses)
+    if sections:
+        doc["harnesses"] = sections
+    return doc
 
 
 def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
@@ -3387,7 +3575,14 @@ def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
         states = [h["auth_health"] for h in m["held_by"].values()]
         m["auth_health"] = ("ok" if "ok" in states else "reauthorization_required"
                             if states and all(x == "reauthorization_required" for x in states) else "unknown")
-    return {"schema": FLEET_SCHEMA, "generated_at": time.time(), "hosts": hosts, "accounts": accounts}
+    out = {"schema": FLEET_SCHEMA, "generated_at": time.time(), "hosts": hosts, "accounts": accounts}
+    if "codex" in harnesses:   # the newest policy any reachable host holds, and which host that was
+        seen = [(host, ((doc.get("harnesses") or {}).get("codex") or {}).get("router_policy")) for host, doc in docs.items()]
+        seen = [(h, p) for h, p in seen if isinstance(p, dict) and _router_policy_parse(p) is not None]
+        if seen:
+            host, pol = max(seen, key=lambda hp: (_router_policy_key(hp[1]), hp[0] == HOSTNAME))
+            out["harnesses"] = {"codex": {"router_policy": {**pol, "from_host": host}}}
+    return out
 
 
 def cmd_accounts(args):
@@ -4906,7 +5101,7 @@ def cmd_login_claude(args):
 # paths and shell punctuation are refused; --json is forced. Grant-bearing verbs (access, give,
 # exec, import, adopt, fetch, refresh) are on no list.
 GATEWAY_READ = frozenset({"accounts", "usage", "status", "list", "slugs", "harnesses", "evidence", "fleet",
-                          "policy", "doctor", "provenance"})
+                          "policy", "doctor", "provenance", "router-policy"})
 GATEWAY_CONTROL = GATEWAY_READ | frozenset({"switch", "rotate", "autoswitch", "sync", "forget", "redeem", "assign",
                                            "capture", "reconcile", "fallback", "publish", "login"})
 GATEWAY_NAMES = ("ygg-auth", "ygg-auth.py", "ygg", "auth")
@@ -4935,9 +5130,55 @@ def gateway_argv(scope, original):
     verb = toks[i] if i < len(toks) else ""
     if verb not in allowed:
         raise AuthError(6, f"gateway: {verb or '?'} is not allowed in scope {scope}; allowed: " + ", ".join(sorted(allowed)))
+    if verb == "router-policy":
+        _gateway_router_policy(scope, toks, i)
     if "--json" not in toks:
         toks.append("--json")
     return toks
+
+
+# `router-policy` is the one allowlisted verb whose READ form and WRITE form share a name, so the
+# gateway reads its words itself: the read form is two options at most; `set` is control-only and
+# every option it takes is spelled exactly (no `--opt=value`, no abbreviations), with a value that
+# looks like an account name or a mode, each given at most once.
+_ROUTER_VALUE_OPTS = {"--mode": None, "--pin": ROUTER_ARG_RE, "--disable": ROUTER_ARG_RE, "--enable": ROUTER_ARG_RE}
+_ROUTER_FLAG_OPTS = ("--unpin", "--no-propagate")
+
+
+def _gateway_router_policy(scope, toks, verb_at):
+    words = toks[:verb_at] + toks[verb_at + 1:]
+    seen_set, seen = False, {}
+    k = 0
+    while k < len(words):
+        w = words[k]
+        if w == "set":
+            if seen_set:
+                raise AuthError(6, "gateway: router-policy takes `set` once")
+            if scope != "control":
+                raise AuthError(6, "gateway: router-policy set needs a control key")
+            seen_set = True
+        elif w == "--json":
+            pass
+        elif w == "--harness" or w in _ROUTER_VALUE_OPTS:
+            if w != "--harness" and not seen_set:
+                raise AuthError(6, f"gateway: router-policy {w} belongs after `set`")
+            value = words[k + 1] if k + 1 < len(words) else None
+            ok = (isinstance(value, str) and ROUTER_ARG_RE.fullmatch(value) is not None) if w == "--harness" or _ROUTER_VALUE_OPTS[w] else value in ROUTER_POLICY_MODES
+            if not ok:
+                raise AuthError(6, f"gateway: router-policy {w} needs a plain value")
+            if w in seen and w in ("--harness", "--mode", "--pin"):
+                raise AuthError(6, f"gateway: router-policy {w} is given once")
+            seen[w] = seen.get(w, 0) + 1
+            k += 1
+        elif w in _ROUTER_FLAG_OPTS:
+            if not seen_set:
+                raise AuthError(6, f"gateway: router-policy {w} belongs after `set`")
+            seen[w] = seen.get(w, 0) + 1
+        else:
+            raise AuthError(6, "gateway: router-policy takes `set` and its documented options only")
+        k += 1
+    if "--pin" in seen and "--unpin" in seen:
+        raise AuthError(6, "gateway: router-policy --pin and --unpin are opposites")
 
 
 def gateway_main(rest):
@@ -5044,6 +5285,18 @@ def main(argv=None):
                    help=f"put the vacated account on cooldown (default {DEFAULT_COOLDOWN_MINUTES}; 0 disables)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_rotate)
+
+    p = sub.add_parser("router-policy", parents=[sub_parent],
+                       help="the codex routing policy this fleet owns: print it, or `set` mode/pin/disabled")
+    p.add_argument("action", nargs="?", choices=["set"])
+    p.add_argument("--mode", choices=ROUTER_POLICY_MODES)
+    p.add_argument("--pin", metavar="SLUG", help="route everything to this account (mode pinned)")
+    p.add_argument("--unpin", action="store_true")
+    p.add_argument("--disable", action="append", default=[], metavar="SLUG", help="never route to this account (repeatable)")
+    p.add_argument("--enable", action="append", default=[], metavar="SLUG", help="allow a disabled account again (repeatable)")
+    p.add_argument("--no-propagate", action="store_true", help="do not tell the other hosts now; their next sync finds it")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_router_policy)
 
     p = sub.add_parser("policy", parents=[sub_parent], help="inspect validated local rotation policy")
     p.add_argument("action", choices=["status"])
