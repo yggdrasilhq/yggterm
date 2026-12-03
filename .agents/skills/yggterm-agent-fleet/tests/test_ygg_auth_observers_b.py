@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """ygg-auth observers, second batch: vercel (credit meter), opencode (reachability only), jev (usage ledger)."""
-import importlib.util, io, json, os, sys, tempfile, time, contextlib
+import importlib.util, io, json, os, shutil, sys, tempfile, time, contextlib
 from datetime import datetime, timezone
 
 PASS, FAIL = [], []
@@ -34,6 +34,8 @@ with tempfile.TemporaryDirectory() as d:
         if url.endswith("/models") and "opencode.ai" in url:
             if mode["opencode"] == "unreachable":
                 return None, None
+            if mode["opencode"] == "http503":
+                return 503, None
             if auth == "Bearer OC-test-bad":
                 return 401, {"error": "nope"}
             return 200, {"object": "list", "data": [{"id": "model-a"}, {"id": "model-b"}, {"id": "model-c"}]}
@@ -113,22 +115,46 @@ with tempfile.TemporaryDirectory() as d:
     # (d) no secret anywhere in the document
     blob = json.dumps(doc) + json.dumps(a2) + json.dumps(a3) + open(cache).read()
     check("vercel (d): no key in the document, the errors or the cache file", "VK-test" not in blob)
-    # (e) bounds
-    for i in range(12):
+    # (e) bounds — counted in record OPENS, not requests (an unopened record cannot leak or stall)
+    opened = []
+    real_read_json = m.read_json
+    def counting_read_json(path, *a, **k):
+        opened.append(path); return real_read_json(path, *a, **k)
+    m.read_json = counting_read_json
+    for i in range(9):
         put("vercel", f"extra-{i:02d}", {"key": f"VK-test-x{i}"})
-    calls.clear()
+    put("vercel", "zz-nokey", {"note": "an out-of-bound record with no key"})
+    calls.clear(); opened.clear()
     doc = m.local_accounts(("vercel",), measure=True)
     rows = doc["accounts"]
     fetched = [c for c in calls if "credits" in c[1]]
-    check("vercel (e): at most 8 keys are read per call", len(fetched) <= 8, str(len(fetched)))
+    recs = [p for p in opened if os.path.basename(p) != ".usage-cache.json" and os.sep + "vercel" + os.sep in p]
+    check("vercel (e): at most 8 records are OPENED per call", len(recs) <= 8, f"{len(recs)} opened: {sorted(map(os.path.basename, recs))}")
+    check("vercel (e): at most 8 keys are probed per call", len(fetched) <= 8, str(len(fetched)))
     over = [r for r in rows if r["usage"].get("error") == "not fetched: over the per-call bound"]
-    check("vercel (e): labels past the bound are named, unmeasured, with the reason",
-          len(over) == len(rows) - 8 and all(not r["usage"]["measured"] for r in over) and len(rows) == 14, f"{len(rows)} rows, {len(over)} over")
+    check("vercel (e): labels past the bound are named, unmeasured, with the reason — whatever their content",
+          len(over) == len(rows) - 8 and all(not r["usage"]["measured"] for r in over) and len(rows) == 12
+          and "zz-nokey" in {r["slug"] for r in over}, f"{len(rows)} rows, {[r['slug'] for r in over]}")
     check("vercel (e): no key leaked for the over-bound ones", "VK-test" not in json.dumps(doc))
+    m.read_json = real_read_json
+    for f in os.listdir(os.path.join(d, "auth", "vercel")):
+        if f.startswith("extra-") or f == "zz-nokey.json": os.remove(os.path.join(d, "auth", "vercel", f))
+    for i in range(12):
+        put("vercel", f"extra-{i:02d}", {"key": f"VK-test-x{i}"})
+    rows = m.local_accounts(("vercel",), measure=True)["accounts"]
     put("vercel", "huge", {"key": "VK-test-" + "x" * 40000})
     check("vercel (e): an oversize record is not read into the document", "VK-test" not in json.dumps(m.local_accounts(("vercel",), measure=False)))
     for f in os.listdir(os.path.join(d, "auth", "vercel")):
         if f.startswith("extra-") or f == "huge.json": os.remove(os.path.join(d, "auth", "vercel", f))
+    # binding: a replaced key under the same label must not inherit the old key's reading
+    put("vercel", "team-a", {"key": "VK-test-a2"})
+    r_old = {r["slug"]: r for r in m.local_accounts(("vercel",), measure=False)["accounts"]}["team-a"]
+    check("vercel (binding): replacing a key under the same label drops the old reading", not r_old["usage"]["measured"], str(r_old["usage"])[:120])
+    calls.clear()
+    r_new = {r["slug"]: r for r in m.local_accounts(("vercel",), measure=True)["accounts"]}["team-a"]
+    check("vercel (binding): --measure then asks the gateway with the NEW key",
+          ("GET", "https://ai-gateway.vercel.sh/v1/credits", "Bearer VK-test-a2") in calls and r_new["usage"]["measured"] and r_new["auth_health"] == "ok")
+    check("vercel (binding): the cache file holds neither key", "VK-test" not in open(cache).read())
     put("vercel", "nokey", {"note": "nothing here"})
     nk = {r["slug"]: r for r in m.local_accounts(("vercel",), measure=True)["accounts"]}["nokey"]
     check("vercel: a record without a key needs the owner", nk["auth_health"] == "reauthorization_required" and not nk["usage"]["measured"])
@@ -160,9 +186,10 @@ with tempfile.TemporaryDirectory() as d:
           and "auth_failed" in rows["go-main"]["usage"]["error"])
     check("opencode: an empty key is refused without a request", rows["go-empty"]["auth_health"] == "reauthorization_required"
           and not any(c[2] == "Bearer " for c in calls) and len([c for c in calls if "go/v1" in c[1]]) == 1)
-    n = len(calls)
+    good_oc = lambda: len([c for c in calls if c[2] == "Bearer OC-test-free"])
+    n = good_oc()
     m.local_accounts(("opencode",), measure=True)
-    check("opencode: a second measure inside the TTL is served from the cache", len(calls) == n)
+    check("opencode: a second measure inside the TTL is served from the cache (a rejected key is asked again)", good_oc() == n)
     cache = os.path.join(d, "auth", "opencode", ".usage-cache.json"); c = json.load(open(cache))
     for k in c: c[k]["at"] = 0
     json.dump(c, open(cache, "w"))
@@ -170,9 +197,51 @@ with tempfile.TemporaryDirectory() as d:
     f2 = {r["slug"]: r for r in m.local_accounts(("opencode",), measure=True)["accounts"]}["free-main"]
     check("opencode (c): unreachable keeps the last probe, stale, with the failure beside it",
           f2["usage"]["stale"] and f2["usage"]["probe"]["http"] == 200 and f2["usage"]["error"] == "unreachable", str(f2["usage"]))
+    # (c) an HTTP failure (not just an unreachable network) must not replace the last good probe
     mode["opencode"] = "ok"
-    blob = json.dumps(doc) + json.dumps(f2) + open(cache).read()
+    for k in c: c[k]["at"] = 0
+    json.dump(c, open(cache, "w"))
+    m.local_accounts(("opencode",), measure=True)              # a fresh good probe is cached
+    c = json.load(open(cache))
+    for k in c: c[k]["at"] = 0
+    json.dump(c, open(cache, "w"))
+    mode["opencode"] = "http503"
+    f3 = {r["slug"]: r for r in m.local_accounts(("opencode",), measure=True)["accounts"]}["free-main"]
+    check("opencode (c): an HTTP 503 keeps the cached 200 probe, stale, with the failure beside it",
+          f3["usage"]["stale"] is True and f3["usage"]["probe"]["http"] == 200 and "503" in f3["usage"]["error"], str(f3["usage"]))
+    check("opencode (c): the persisted reading is still the good one", json.load(open(cache))["free-main"]["usage"]["probe"]["http"] == 200)
+    # a first-ever failure is shown as itself (nothing good to keep) and is not persisted as good
+    os.remove(cache)
+    f4 = {r["slug"]: r for r in m.local_accounts(("opencode",), measure=True)["accounts"]}["free-main"]
+    check("opencode (c): with nothing good cached, the 503 is reported as itself and not persisted",
+          f4["usage"]["probe"]["http"] == 503 and f4["usage"]["stale"] is False and not os.path.exists(cache), str(f4["usage"]))
+    mode["opencode"] = "ok"
+    blob = json.dumps(doc) + json.dumps(f2) + open(cache).read() if os.path.exists(cache) else json.dumps(doc) + json.dumps(f2)
     check("opencode (d): no key anywhere in the document or the cache file", "OC-test" not in blob)
+    put("opencode", "free-list", {"tier": ["free"], "key": "OC-test-l"})
+    put("opencode", "free-dict", {"tier": {"free": 1}, "key": "OC-test-d"})
+    put("opencode", "go-mismatch", {"tier": "free", "key": "OC-test-m"})
+    put("opencode", "plain", {"tier": "free", "key": "OC-test-p"})
+    calls.clear()
+    try:
+        rows = {r["slug"]: r for r in m.local_accounts(("opencode",), measure=True)["accounts"]}
+        raised = None
+    except Exception as exc:
+        raised, rows = repr(exc), {}
+    check("opencode (tier): a list/dict tier does not suppress the document", raised is None, str(raised))
+    for lab in ("free-list", "free-dict", "go-mismatch", "plain"):
+        r = rows.get(lab)
+        check(f"opencode (tier): {lab} is a named unmeasured row and is never probed",
+              r is not None and not r["usage"]["measured"] and "tier" in (r["usage"].get("error") or "")
+              and r["auth_health"] == "reauthorization_required", str(r and r["usage"]))
+    check("opencode (tier): none of them reached the network", not any("OC-test-l" in str(c) or "OC-test-d" in str(c) or "OC-test-m" in str(c) or "OC-test-p" in str(c) for c in calls))
+    for lab in ("free-list", "free-dict", "go-mismatch", "plain"): os.remove(os.path.join(d, "auth", "opencode", lab + ".json"))
+    shutil.rmtree(os.path.join(d, "auth", "opencode"), ignore_errors=True)
+    put("opencode", "free-fresh", {"tier": "free", "key": "OC-test-fresh"})
+    cold = m.local_accounts(("opencode",), measure=False)["accounts"][0]
+    check("opencode: an uncached passive row still states why there is no quota", not cold["usage"]["measured"] and cold["usage"].get("error") == m.OPENCODE_NO_QUOTA, str(cold["usage"]))
+    os.remove(os.path.join(d, "auth", "opencode", "free-fresh.json"))
+    put("opencode", "free-main", {"tier": "free", "key": "OC-test-free"})
     for i in range(10): put("opencode", f"free-x{i:02d}", {"tier": "free", "key": f"OC-test-x{i}"})
     calls.clear()
     rows = m.local_accounts(("opencode",), measure=True)["accounts"]
@@ -239,6 +308,41 @@ with tempfile.TemporaryDirectory() as d:
     refused("a malformed amount", "feed_money_invalid", lambda x: x["totals"].update(estimated_cost_usd="lots"))
     refused("a latency out of range", "feed_latency_invalid", lambda x: x["totals"]["latency_ms"].update(p95=10 ** 12))
     refused("a missing time", "feed_time_invalid", lambda x: x.pop("generated_at_utc"))
+    # strictness: present-but-falsy or mistyped fields are validated BEFORE any default is applied
+    refused("an empty ARRAY where the status classes object belongs", "feed_classes_invalid", lambda x: x["totals"].update(http_status_classes=[]))
+    refused("a populated array for the status classes", "feed_classes_invalid", lambda x: x["totals"].update(http_status_classes=[1]))
+    refused("a string for the status classes", "feed_classes_invalid", lambda x: x["totals"].update(http_status_classes="2xx"))
+    refused("an impossible calendar date in the window", "feed_text_invalid", lambda x: x["window_utc"].update(since="2026-02-30"))
+    refused("an impossible month in the window", "feed_text_invalid", lambda x: x["window_utc"].update(until="2026-13"))
+    refused("an impossible calendar instant for generated_at", "feed_time_invalid", lambda x: x.update(generated_at_utc="2026-02-30T00:00:00Z"))
+    refused("a null element in partial_reasons", "feed_text_invalid", lambda x: x["coverage"].update(partial_reasons=[None]))
+    refused("a number element in partial_reasons", "feed_text_invalid", lambda x: x["coverage"].update(partial_reasons=["local_observations_only", 7]))
+    refused("a non-list partial_reasons that is falsy", "feed_coverage_invalid", lambda x: x["coverage"].update(partial_reasons={}))
+    refused("a falsy non-object latency", "feed_totals_invalid", lambda x: x["totals"].update(latency_ms=[]))
+    refused("a falsy non-object rate", "feed_totals_invalid", lambda x: x["totals"].update(rate=""))
+    refused("a falsy non-object window", "feed_shape_invalid", lambda x: x.update(window_utc=[]))
+    refused("a falsy non-object coverage", "feed_shape_invalid", lambda x: x.update(coverage=0))
+    refused("a falsy non-object balance", "feed_shape_invalid", lambda x: x.update(balance=[]))
+    refused("a non-object totals", "feed_totals_invalid", lambda x: x.update(totals=[]))
+    refused("an underscore amount", "feed_money_invalid", lambda x: x["totals"].update(estimated_cost_usd="1_0"))
+    refused("a padded amount", "feed_money_invalid", lambda x: x["totals"].update(estimated_cost_usd=" 5 "))
+    refused("a signed amount", "feed_money_invalid", lambda x: x["totals"].update(estimated_cost_usd="-1"))
+    refused("a non-string rate instant", "feed_text_invalid", lambda x: x["totals"]["rate"].update(as_of_utc=123))
+    refused("an unknown window scope", "feed_text_invalid", lambda x: x["window_utc"].update(scope="whatever"))
+    refused("a non-string schema", "feed_unknown_schema", lambda x: x.update(schema=["JEV-USAGE-VIEW/1"]))
+    # a document shaped like the producer's own output: nulls for what it cannot know, extra keys it may add
+    prod = feed(totals={"calls": 3, "successes": 3, "failures": 0, "http_status_classes": {}, "input_tokens": None, "output_tokens": None,
+                        "latency_ms": {"count": None, "p95": None, "scope": None}, "estimated_cost_usd": None,
+                        "rate": {"usd_per_1m_input_tokens": None, "as_of_utc": None}, "future_field": {"x": 1}},
+                window_utc={"since": "2026-12", "until": "2026-12-03T10:00:00Z", "scope": "recorded_period_monthly_aggregate"},
+                coverage={"complete": False, "partial_reasons": [], "notes": "local observations only; calls made elsewhere are not observed"},
+                balance={"state": "unknown", "reason": "no_authoritative_source", "value": None, "source": None, "observed_at_utc": None})
+    pr = m.local_accounts(("jev",), measure=True)["accounts"][0]
+    pc = pr["usage"].get("counters") or {}
+    check("jev (b): a producer-shaped document with nulls and spare keys is accepted",
+          pr["usage"]["measured"] and pc.get("values", {}).get("calls") == 3 and pc["values"]["input_tokens"] is None
+          and pc["period"]["since"] == "2026-12" and pc["partial_reasons"] == [] and pr["auth_health"] == "ok", str(pr["usage"])[:200])
+    feed()
     # (e) bounds: size, file type, symlink
     open(FEED, "w").write(" " * (64 * 1024 + 1))
     r = m.local_accounts(("jev",), measure=True)["accounts"]
@@ -248,7 +352,11 @@ with tempfile.TemporaryDirectory() as d:
     check("jev (e): a symlinked feed is refused, not followed", r[0]["usage"]["error"] in ("feed_not_regular_file", "feed_unreadable") and "counters" not in r[0]["usage"],
           str(r[0]["usage"]))
     os.remove(FEED); os.rename(real_feed, FEED)
-    check("jev: a refusal does not leak the producer's secret-shaped text anywhere", "sk-live-secret" not in json.dumps(m.local_accounts(("jev",), measure=True)))
+    dd = feed(); dd["coverage"]["partial_reasons"] = ["sk-live-secret"]; json.dump(dd, open(FEED, "w"))
+    refusal = m.local_accounts(("jev",), measure=True)
+    check("jev: the refusal document itself is a refusal, and carries none of the producer's secret-shaped text",
+          refusal["accounts"][0]["usage"]["error"] == "feed_text_invalid" and "sk-live-secret" not in json.dumps(refusal), json.dumps(refusal)[:200])
+    feed()
 
     # ── the whole document, and the verbs that iterate every harness ─────────
     feed()
@@ -266,7 +374,10 @@ with tempfile.TemporaryDirectory() as d:
     hv = m.cmd_harnesses(None)
     check("harnesses lists them with their capabilities", all(h in hv["harnesses"] and not hv["harnesses"][h]["capabilities"]["switch"] for h in ("vercel", "opencode", "jev")))
     fl = m.fleet_accounts(("jev", "vercel"), measure=False)
-    check("a fleet document carries credits and counters through the merge",
-          any(a["harness"] == "vercel" for a in fl["accounts"]))
+    fa = {a["harness"] + "/" + a["slug"]: a for a in fl["accounts"]}
+    vcred = [a["usage"].get("credits") for a in fl["accounts"] if a["harness"] == "vercel" and a["usage"].get("credits")]
+    jcnt = fa.get("jev/jev", {}).get("usage", {}).get("counters")
+    check("a fleet document carries credits through the merge (decimal text intact)", bool(vcred) and all(set(c) == {"kind", "balance_text", "used_text"} for c in vcred), str(vcred))
+    check("a fleet document carries counters through the merge", bool(jcnt) and jcnt["values"]["calls"] == 10 and jcnt["kind"] == "counts", str(jcnt))
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed"); sys.exit(1 if FAIL else 0)
