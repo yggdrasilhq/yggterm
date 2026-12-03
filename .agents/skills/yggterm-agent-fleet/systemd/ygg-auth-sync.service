@@ -1,0 +1,14 @@
+# ygg-auth sync: readers pull access from their writer; a writer refreshes only when due and
+# proven newest. Never a sign-in.
+[Unit]
+Description=ygg auth: keep this host's codex lineages alive (no sign-in)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I %h/.ygg/bin/ygg/ygg-auth.py sync --harness codex --json
+StandardOutput=file:%h/.ygg/auth/sync-last.json
+TimeoutStartSec=900
+Nice=10
+NoNewPrivileges=yes
