@@ -1,5 +1,5 @@
 [Unit]
-Description=yggterm claude account reflex timer (every 3 minutes)
+Description=yggterm claude accounts timer (every 3 minutes)
 
 [Timer]
 OnBootSec=2min
