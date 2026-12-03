@@ -1,14 +1,19 @@
 [Unit]
-Description=yggterm claude accounts: sync the fleet's logins, switch off an exhausted account, publish usage
+Description=ygg auth accounts: converge the fleet's roster, keep claude fresh, switch off an exhausted account, publish usage
 After=network-online.target
 
 [Service]
 Type=oneshot
-# 1. keep every account fresh on this host: the writer refreshes, readers pull an access-only copy,
-#    missing accounts are installed. A failure here must not stop the reflex below.
+# Every line is best-effort except the reflex: a failure in one must not stop the next.
+# 1. claude: the writer refreshes, readers pull access-only copies, missing accounts are installed.
 ExecStart=-%h/.ygg/bin/ygg/ygg-auth.py --harness claude sync
-# 2. the rate-limit reflex, then report the measurements to the dashboard
+# 2. codex: install accounts any host holds, drop accounts any host forgot (lineage upkeep stays
+#    on ygg-auth-sync.timer). Throttled inside the tool; a no-op between discovery intervals.
+ExecStart=-%h/.ygg/bin/ygg/ygg-auth.py --harness codex sync --discover-only
+# 3. keep the usage cache the account API serves warm (codex readings are throttled per account)
+ExecStart=-%h/.ygg/bin/ygg/ygg-auth.py accounts --only codex --measure --json
+# 4. the rate-limit reflex, then report the measurements to the dashboard push feed
 ExecStart=%h/.ygg/bin/ygg/ygg-auth.py --harness claude autoswitch --publish
-# a pass is a few HTTPS calls plus, only when something is due, a few ssh pulls
-TimeoutStartSec=240
+StandardOutput=null
+TimeoutStartSec=300
 # no auto-restart: the timer is the scheduler

@@ -63,7 +63,15 @@ VERBS:
                                    new WRITER and pushes it to every other host at
                                    once; the live account is not touched unless
                                    --activate
-  sync    [--harness H] [--slug S] [--now]
+  accounts [--only H,H] [--fleet] [--measure] [--json]
+                                   THE ACCOUNT API: every account this host (--fleet:
+                                   every host, merged) holds, one versioned JSON
+                                   document, never a token
+  serve   [--bind A] [--port N] [--init-key]
+                                   read-only HTTP face of the account API (bearer key)
+  forget  <slug> [--harness H] [--local]
+                                   remove an account fleet-wide (files moved aside)
+  sync    [--harness H] [--slug S] [--now] [--discover-only]
                                    keep every account fresh on this host: the
                                    writer refreshes, readers pull an access-only
                                    copy, and (claude) accounts held elsewhere are
@@ -1960,8 +1968,13 @@ def cmd_login(args):
     if args.harness == "claude":
         return cmd_login_claude(args)
 
-    return device_login(require_harness(args.harness), name=args.name,
-                        notify=not args.no_notify, force=getattr(args, "force", False))
+    out = device_login(require_harness(args.harness), name=args.name,
+                       notify=not args.no_notify, force=getattr(args, "force", False))
+    if isinstance(out, dict) and out.get("logged_in"):
+        _set_forgotten(args.harness, out["logged_in"], clear=True)
+        if not getattr(args, "no_propagate", False):
+            out["propagated"] = fleet_propagate(args.harness, out["logged_in"])
+    return out
 
 
 def import_foreign(path, harness, name=None, writer=None):
@@ -2436,7 +2449,95 @@ def _claude_sync_reader(slug, rec, of_record, script_bytes, force):
         return {"slug": slug, "state": "pull_failed", "writer": writer, "note": str(exc)[:200]}
 
 
-def _remote_slugs(host, harness, script_bytes):
+# ── Fleet roster: which accounts exist, everywhere ───────────────────────────
+# Every host holds every account (as a reader copy unless it is the writer), so no host
+# ever signs in twice. Three rules keep that true without a coordinator:
+#   • ADD: any account a peer holds is installed here (`discover_accounts`).
+#   • REMOVE: `forget` writes a tombstone {slug: time}; peers adopt it and drop their copy
+#     unless that copy is newer than the tombstone (a re-login after a forget wins).
+#   • TELL: a login pushes `sync --now` to every peer at once, so the roster does not
+#     wait for the next timer tick.
+FORGET_KEEP_S = 90 * 86400
+
+
+def _forgotten_path(harness):
+    return os.path.join(store_dir(harness), ".forgotten.json")
+
+
+def load_forgotten(harness):
+    try:
+        doc = read_json(_forgotten_path(harness))
+    except (OSError, ValueError):
+        return {}
+    return {k: float(v) for k, v in doc.items() if isinstance(doc, dict) and isinstance(v, (int, float))} if isinstance(doc, dict) else {}
+
+
+def _set_forgotten(harness, slug, ts=None, clear=False):
+    doc = load_forgotten(harness)
+    if clear:
+        if slug not in doc:
+            return
+        doc.pop(slug)
+    else:
+        doc[slug] = ts or time.time()
+    cutoff = time.time() - FORGET_KEEP_S
+    doc = {k: v for k, v in doc.items() if v > cutoff}
+    atomic_write_json(_forgotten_path(harness), doc)
+
+
+def _slug_mtime(harness, slug):
+    """When this host last wrote the account: its stored file, else the live file it is."""
+    for path in (os.path.join(store_dir(harness), f"{slug}.json"), HARNESSES[harness]["auth_file"](harness)):
+        try:
+            if os.path.exists(path):
+                return os.path.getmtime(path)
+        except OSError:
+            continue
+    return 0.0
+
+
+def _drop_sidecar_entry(path, slug):
+    try:
+        doc = read_json(path)
+    except (OSError, ValueError):
+        return
+    if not isinstance(doc, dict):
+        return
+    changed = doc.pop(slug, None) is not None
+    inner = doc.get("accounts")
+    if isinstance(inner, dict) and inner.pop(slug, None) is not None:
+        changed = True
+    if changed:
+        atomic_write_json(path, doc)
+
+
+def forget_local(harness, slug, ts=None, lock_held=False):
+    """Remove an account from THIS host: the stored file is moved to `.forgotten/` (kept, 0600,
+    reversible by hand), every sidecar entry is dropped, and a tombstone is recorded so
+    discovery does not bring it back. Refuses the live account."""
+    slug = slug_for(slug)
+    live = live_record(harness)
+    if live is not None and identity_of(live, harness)["slug"] == slug:
+        raise AuthError(6, f"{slug} is the live account on this host; switch to another account first")
+    def work():
+        src = os.path.join(store_dir(harness), f"{slug}.json")
+        moved = False
+        if os.path.exists(src):
+            keep = os.path.join(store_dir(harness), ".forgotten")
+            os.makedirs(keep, mode=0o700, exist_ok=True)
+            os.replace(src, os.path.join(keep, f"{slug}.{int(time.time())}.json"))
+            moved = True
+        for name in (".provenance.json", ".accounts.json", ".cooldown.json", ".health.json", ".usage-cache.json"):
+            _drop_sidecar_entry(os.path.join(store_dir(harness), name), slug)
+        _set_forgotten(harness, slug, ts)
+        return moved
+    if lock_held:
+        return work()
+    with fleet_lock():
+        return work()
+
+
+def _remote_roster(host, harness, script_bytes):
     for dest in ssh_dest_candidates(host):
         proc = ssh_script(dest, ["slugs", "--harness", harness, "--json"], script_bytes, timeout=40)
         if proc is None or proc.returncode != 0:
@@ -2448,33 +2549,60 @@ def _remote_slugs(host, harness, script_bytes):
         doc = doc.get("data", doc) if isinstance(doc, dict) else {}
         if isinstance(doc.get("slugs"), list):
             remember_ssh_dest(dest)
-            return [x for x in doc["slugs"] if isinstance(x, str)]
+            return {"slugs": [x for x in doc["slugs"] if isinstance(x, str)],
+                    "forgotten": doc.get("forgotten") if isinstance(doc.get("forgotten"), dict) else {},
+                    "modified": doc.get("modified") if isinstance(doc.get("modified"), dict) else {}}
     return None
 
 
-def claude_discover(script_bytes, force=False):
-    """Every account any fleet host holds is installed here as a reader copy, so no host
-    ever needs its own sign-in. Cheap enough to run on every timer tick but throttled."""
-    if not _due("discover", 0 if force else CLAUDE_DISCOVERY_EVERY_S):
+def discover_accounts(harness, script_bytes, force=False):
+    """Converge this host's roster with the fleet's: install what a peer holds, drop what a peer
+    forgot. Throttled (every CLAUDE_DISCOVERY_EVERY_S) unless forced; a peer that cannot be
+    reached is skipped, never fatal."""
+    if not _due("discover:" + harness, 0 if force else CLAUDE_DISCOVERY_EVERY_S):
         return []
-    have, out = set(stored_slugs("claude")), []
+    have, out = set(stored_slugs(harness)), []
+    live_rec = live_record(harness)
+    live_slug = identity_of(live_rec, harness)["slug"] if live_rec is not None else None
     for host in load_fleet_hosts():
         if host == HOSTNAME:
             continue
-        slugs = _remote_slugs(host, "claude", script_bytes)
-        for slug in sorted(set(slugs or []) - have):
+        roster = _remote_roster(host, harness, script_bytes)
+        if roster is None:
+            continue
+        tomb = load_forgotten(harness)
+        for slug, ts in roster["forgotten"].items():
+            if not isinstance(ts, (int, float)) or tomb.get(slug, 0) >= ts:
+                continue
+            if slug in have:
+                if slug == live_slug or _slug_mtime(harness, slug) >= ts:
+                    continue   # live here, or re-created after the forget: the account stays
+                try:
+                    forget_local(harness, slug, ts)
+                    have.discard(slug)
+                    out.append({"slug": slug, "state": "forgotten", "seen_on": host})
+                except AuthError as exc:
+                    out.append({"slug": slug, "state": "forget_failed", "seen_on": host, "note": str(exc)[:160]})
+            else:
+                _set_forgotten(harness, slug, ts)
+        tomb = load_forgotten(harness)
+        for slug in sorted(set(roster["slugs"]) - have):
+            t = tomb.get(slug)
+            if t and (roster["modified"].get(slug) or 0) <= t:
+                continue   # forgotten, and the peer's copy is not newer than the forget
             try:
-                res = fetch_remote(host, "claude", slug)
+                res = fetch_remote(host, harness, slug)
                 have.add(slug)
+                _set_forgotten(harness, slug, clear=True)
                 out.append({"slug": slug, "state": "installed", "writer": res.get("writer"), "seen_on": host})
             except AuthError as exc:
                 out.append({"slug": slug, "state": "install_failed", "seen_on": host, "note": str(exc)[:160]})
     return out
 
 
-def claude_propagate(slug, script_bytes=None):
-    """After a re-login (or a native `claude` login) every other host re-syncs this account NOW
-    instead of waiting for its access token to run down."""
+def fleet_propagate(harness, slug=None, script_bytes=None, extra=()):
+    """Tell every other host NOW (after a login, or a forget) instead of waiting for its
+    timer. `sync --now` also installs an account the host has never held."""
     script_bytes = script_bytes or _self_bytes()
     out = []
     for host in load_fleet_hosts():
@@ -2482,8 +2610,10 @@ def claude_propagate(slug, script_bytes=None):
             continue
         state = "unreachable"
         for dest in ssh_dest_candidates(host):
-            proc = ssh_script(dest, ["sync", "--harness", "claude", "--slug", slug, "--now", "--json"],
-                              script_bytes, timeout=120)
+            argv = ["sync", "--harness", harness, "--now", "--json", *extra]
+            if slug:
+                argv += ["--slug", slug]
+            proc = ssh_script(dest, argv, script_bytes, timeout=120)
             if proc is None:
                 continue
             if proc.returncode != 0:
@@ -2493,13 +2623,18 @@ def claude_propagate(slug, script_bytes=None):
             try:
                 doc = json.loads(proc.stdout.decode("utf-8"))
                 doc = doc.get("data", doc)
-                row = next((r for r in doc.get("lineages", []) if r.get("slug") == slug), {})
-                state = row.get("state", "synced")
+                row = next((r for r in doc.get("lineages", []) if r.get("slug") == slug), None)
+                disc = next((r for r in doc.get("discovered", []) if r.get("slug") == slug), None)
+                state = (disc or {}).get("state") or (row or {}).get("state") or "synced"
             except ValueError:
                 state = "synced"
             break
         out.append({"host": host, "state": state})
     return out
+
+
+claude_discover = lambda script_bytes, force=False: discover_accounts("claude", script_bytes, force)
+claude_propagate = lambda slug, script_bytes=None: fleet_propagate("claude", slug, script_bytes)
 
 
 def sync_lineage(harness, slug, script_bytes, force=False):
@@ -2553,9 +2688,10 @@ def sync_lineage(harness, slug, script_bytes, force=False):
             prev = (load_provenance(harness).get(slug) or {}).get("family")
             if fam and fam != prev:
                 stamp_provenance(harness, slug, family=fam)
-                if prev:   # a new login family: this host now holds the newest grant. Tell everyone.
-                    row["propagated"] = claude_propagate(slug, script_bytes)
-                    row["state"] = "writer_relogged"
+                # a new login family (a re-login, or a native login this host has not announced):
+                # this host now holds the newest grant. Tell everyone.
+                row["propagated"] = claude_propagate(slug, script_bytes)
+                row["state"] = "writer_relogged" if prev else "writer_announced"
         return row
     except AuthError as exc:
         if exc.details.get("reason") == "held_unproven":
@@ -2579,15 +2715,20 @@ def stored_slugs(harness):
 
 
 def cmd_sync(args):
-    """Timer verb: keep every lineage on this host alive. Readers pull, writers refresh
-    when due. Safe to run any time; a fresh copy costs nothing and makes no request."""
+    """Timer verb: keep every lineage on this host alive and the roster complete. Readers pull,
+    writers refresh when due, accounts a peer holds are installed, accounts a peer forgot are
+    dropped. Safe to run any time; a fresh copy costs nothing and makes no request."""
     harness = require_harness(args.harness)
     require_token_harness(harness, "sync", allow=("codex", "claude"))
     script_bytes = _self_bytes()
     force = bool(getattr(args, "now", False))
-    discovered = claude_discover(script_bytes, force) if harness == "claude" else []
+    named = slug_for(args.slug) if getattr(args, "slug", None) else None
+    discovered = discover_accounts(harness, script_bytes, force or (named is not None and named not in stored_slugs(harness)))
     rows = []
-    scope = [slug_for(args.slug)] if getattr(args, "slug", None) else stored_slugs(harness)
+    if getattr(args, "discover_only", False):
+        scope = []
+    else:
+        scope = [named] if named else stored_slugs(harness)
     for slug in scope:
         try:
             rows.append(sync_lineage(harness, slug, script_bytes, force))
@@ -2600,9 +2741,275 @@ def cmd_sync(args):
     return out
 
 
+# ── The account API ──────────────────────────────────────────────────────────
+# ygg auth is the source of truth for every account the fleet holds; a dashboard is only a
+# consumer. One versioned document, never a token:
+#   YGG-AUTH-ACCOUNTS/1  {schema, host, generated_at, accounts:[row...]}            (this host)
+#   YGG-AUTH-FLEET/1     {schema, generated_at, hosts:{h:{reachable,age_s}}, accounts:[merged...]}
+# Verbs: `accounts [--fleet] [--measure]`; HTTP: `serve` (read-only, bearer key).
+ACCOUNTS_SCHEMA = "YGG-AUTH-ACCOUNTS/1"
+FLEET_SCHEMA = "YGG-AUTH-FLEET/1"
+CODEX_MEASURE_EVERY_S = 600
+ACCOUNT_HARNESSES = ("claude", "codex")
+
+
+def _window_view(w):
+    if not isinstance(w, dict) or not isinstance(w.get("used_percent"), (int, float)):
+        return None
+    return {"used_percent": float(w["used_percent"]), "resets_at": w.get("reset_at") or w.get("resets_at"),
+            "window_minutes": w.get("window_minutes")}
+
+
+def usage_view(snap, cached_at=None):
+    """A measurement (fresh or cached) in the one shape every consumer reads."""
+    if not isinstance(snap, dict):
+        return {"measured": False}
+    ok = bool(snap.get("ok"))
+    src = snap if ok else (snap.get("last_known") or {})
+    return {"measured": ok, "observed_at": src.get("observed_at") or cached_at,
+            "five_hour": _window_view(src.get("primary")), "seven_day": _window_view(src.get("secondary")),
+            "seven_day_opus": _window_view(src.get("seven_day_opus")),
+            "seven_day_sonnet": _window_view(src.get("seven_day_sonnet")),
+            "error": None if ok else snap.get("error"), "stale": bool(snap.get("stale"))}
+
+
+def _account_usage(harness, slug, rec, live_slug, measure):
+    cache_path = os.path.join(store_dir(harness), ".usage-cache.json")
+    cache = _claude_usage_cache() if harness == "claude" else (read_json(cache_path) if os.path.exists(cache_path) else {})
+    hit = cache.get(slug) or {}
+    if measure:
+        if harness == "claude":
+            return usage_view(claude_measure(slug, live_slug, allow_refresh=False, use_cache=True))
+        if time.time() - hit.get("at", 0) > CODEX_MEASURE_EVERY_S and not is_expired_access(rec):
+            snap = usage_snapshot(rec)
+            if snap.get("ok"):
+                cache[slug] = {"at": time.time(), "snap": snap}
+                atomic_write_json(cache_path, cache)
+                hit = cache[slug]
+            elif hit.get("snap"):
+                hit = {"at": hit.get("at", 0), "snap": {**snap, "last_known": hit["snap"]}}
+            else:
+                return usage_view(snap)
+    snap = hit.get("snap")
+    return usage_view(snap, hit.get("at")) if snap else {"measured": False}
+
+
+def is_expired_access(rec):
+    exp = access_expiry(rec)
+    return exp is not None and exp < time.time()
+
+
+def local_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
+    rows = []
+    for harness in harnesses:
+        live_rec = live_record(harness)
+        live_slug = identity_of(live_rec, harness)["slug"] if live_rec is not None else None
+        claude_meta = claude_accounts() if harness == "claude" else {}
+        try:
+            health = read_json(health_path(harness))
+        except (OSError, ValueError):
+            health = {}
+        for slug in stored_slugs(harness):
+            _src, rec = local_lineage(harness, slug)
+            if rec is None:
+                continue
+            ident = claude_meta.get(slug) or {} if harness == "claude" else identity_of(rec, harness)
+            prov_writer = get_writer(harness, slug)
+            role = ("reader" if is_reader_record(rec)
+                    else "writer" if prov_writer in (None, HOSTNAME) else "unreconciled")
+            h = health.get(slug) if isinstance(health, dict) else None
+            rexp = None
+            if harness == "claude":
+                rms = _num(_claude_oauth(rec).get("refreshTokenExpiresAt"))
+                rexp = rms / 1000 if rms and rms > 1e11 else None
+            rows.append({
+                "harness": harness, "slug": slug, "email": ident.get("email"), "plan": ident.get("plan"),
+                "live": slug == live_slug, "role": role,
+                "writer": prov_writer or HOSTNAME,
+                "access_expires_at": access_expiry(rec), "refresh_expires_at": rexp,
+                "auth_health": (h.get("state") if isinstance(h, dict) else None) or "unknown",
+                "cooling_until": cooling_until(harness, slug),
+                "usage": _account_usage(harness, slug, rec, live_slug, measure)})
+            if rows[-1]["auth_health"] == "unknown" and rows[-1]["usage"].get("measured"):
+                rows[-1]["auth_health"] = "ok"
+    return {"schema": ACCOUNTS_SCHEMA, "host": HOSTNAME, "generated_at": time.time(), "accounts": rows}
+
+
+def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
+    """Every host's view merged: one row per account with who holds it, who writes it, who has
+    it live, and the freshest reading. A host that cannot be reached is listed, not hidden."""
+    script_bytes = _self_bytes()
+    docs = {HOSTNAME: local_accounts(harnesses, measure)}
+    hosts = {HOSTNAME: {"reachable": True, "age_s": 0}}
+    for host in load_fleet_hosts():
+        if host == HOSTNAME:
+            continue
+        hosts[host] = {"reachable": False, "age_s": None}
+        for dest in ssh_dest_candidates(host):
+            argv = ["accounts", "--json", "--only", ",".join(harnesses)]
+            proc = ssh_script(dest, argv, script_bytes, timeout=60)
+            if proc is None or proc.returncode != 0:
+                continue
+            try:
+                doc = json.loads(proc.stdout.decode("utf-8"))
+                doc = doc.get("data", doc)
+            except ValueError:
+                continue
+            if isinstance(doc, dict) and doc.get("schema") == ACCOUNTS_SCHEMA:
+                remember_ssh_dest(dest)
+                docs[host] = doc
+                hosts[host] = {"reachable": True, "age_s": max(0, int(time.time() - doc.get("generated_at", time.time())))}
+                break
+    merged = {}
+    for host, doc in docs.items():
+        for a in doc.get("accounts", []):
+            m = merged.setdefault((a["harness"], a["slug"]), {
+                "harness": a["harness"], "slug": a["slug"], "email": a.get("email"), "plan": a.get("plan"),
+                "writer": None, "live_on": [], "held_by": {}, "usage": {"measured": False}, "cooling_until": None})
+            m["email"] = m["email"] or a.get("email")
+            m["plan"] = m["plan"] or a.get("plan")
+            m["held_by"][host] = {"role": a["role"], "live": a["live"], "access_expires_at": a.get("access_expires_at"),
+                                  "refresh_expires_at": a.get("refresh_expires_at"), "auth_health": a.get("auth_health")}
+            if a["live"]:
+                m["live_on"].append(host)
+            if a["role"] == "writer" and m["writer"] is None:
+                m["writer"] = host
+            if a.get("cooling_until") and a["cooling_until"] > (m["cooling_until"] or 0):
+                m["cooling_until"] = a["cooling_until"]
+            u = a.get("usage") or {}
+            cur = m["usage"]
+            if (u.get("observed_at") or 0) > (cur.get("observed_at") or 0) or (u.get("measured") and not cur.get("measured")):
+                m["usage"] = {**u, "from_host": host}
+    accounts = sorted(merged.values(), key=lambda m: (m["harness"], m["slug"]))
+    for m in accounts:
+        states = [h["auth_health"] for h in m["held_by"].values()]
+        m["auth_health"] = ("ok" if "ok" in states else "reauthorization_required"
+                            if states and all(x == "reauthorization_required" for x in states) else "unknown")
+    return {"schema": FLEET_SCHEMA, "generated_at": time.time(), "hosts": hosts, "accounts": accounts}
+
+
+def cmd_accounts(args):
+    names = [h for h in (args.only or ",".join(ACCOUNT_HARNESSES)).split(",") if h]
+    for h in names:
+        require_token_harness(require_harness(h), "accounts", allow=ACCOUNT_HARNESSES)
+    if args.fleet:
+        return fleet_accounts(tuple(names), measure=args.measure)
+    return local_accounts(tuple(names), measure=args.measure)
+
+
+def _serve_key():
+    key = os.environ.get("YGG_AUTH_SERVE_KEY")
+    if key:
+        return key.strip()
+    try:
+        with open(os.path.join(STORE_ROOT, "serve.key")) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def cmd_serve(args):
+    """Read-only HTTP face of the account API, for any dashboard to poll. Never serves a token.
+        GET /v1/health          GET /v1/schema
+        GET /v1/accounts        [?harness=claude,codex]   this host
+        GET /v1/fleet           [?harness=...]            every host, merged (cached 20s)
+        GET /v1/accounts/<harness>/<slug>
+    Bearer key from $YGG_AUTH_SERVE_KEY or <store root>/serve.key (0600); `--init-key` creates
+    one and prints only its path. Without a key the server refuses to bind off-loopback."""
+    import http.server, secrets, threading, urllib.parse
+    keyfile = os.path.join(STORE_ROOT, "serve.key")
+    if args.init_key:
+        if not os.path.exists(keyfile):
+            os.makedirs(STORE_ROOT, mode=0o700, exist_ok=True)
+            fd = os.open(keyfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(secrets.token_urlsafe(32) + "\n")
+        return {"key_file": keyfile, "created_or_present": True}
+    key = _serve_key()
+    loopback = args.bind in ("127.0.0.1", "::1", "localhost")
+    if not key and not loopback:
+        raise AuthError(6, f"refusing to serve on {args.bind} without a key; run `serve --init-key`")
+    lock, cache = threading.Lock(), {}
+
+    def build(path, query):
+        names = tuple(h for h in (query.get("harness", [",".join(ACCOUNT_HARNESSES)])[0]).split(",") if h in ACCOUNT_HARNESSES)
+        if path == "/v1/health":
+            return {"ok": True, "host": HOSTNAME, "schema": [ACCOUNTS_SCHEMA, FLEET_SCHEMA]}
+        if path == "/v1/schema":
+            return {"schemas": {ACCOUNTS_SCHEMA: "per-host accounts (see local_accounts)",
+                                FLEET_SCHEMA: "merged across hosts (see fleet_accounts)"},
+                    "account_fields": ["harness", "slug", "email", "plan", "live", "role", "writer", "access_expires_at",
+                                       "refresh_expires_at", "auth_health", "cooling_until", "usage"],
+                    "usage_fields": ["measured", "observed_at", "five_hour", "seven_day", "seven_day_opus",
+                                     "seven_day_sonnet", "error", "stale"], "tokens": "never served"}
+        if path == "/v1/accounts":
+            return local_accounts(names, measure=False)
+        if path == "/v1/fleet":
+            k = ("fleet", names)
+            with lock:
+                if k not in cache or time.time() - cache[k][0] > args.cache_s:
+                    cache[k] = (time.time(), fleet_accounts(names, measure=False))
+                return cache[k][1]
+        parts = path.strip("/").split("/")
+        if len(parts) == 4 and parts[:2] == ["v1", "accounts"] and parts[2] in ACCOUNT_HARNESSES:
+            doc = local_accounts((parts[2],), measure=False)
+            row = next((a for a in doc["accounts"] if a["slug"] == parts[3]), None)
+            return row
+        return None
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        server_version = "ygg-auth"
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, doc):
+            body = json.dumps(doc).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if key and not secrets.compare_digest(self.headers.get("Authorization", ""), f"Bearer {key}"):
+                return self._send(401, {"error": "unauthorized"})
+            u = urllib.parse.urlparse(self.path)
+            try:
+                doc = build(u.path, urllib.parse.parse_qs(u.query))
+            except Exception as exc:   # a read API never takes the host down
+                return self._send(500, {"error": type(exc).__name__})
+            self._send(200 if doc is not None else 404, doc if doc is not None else {"error": "not found"})
+
+    srv = http.server.ThreadingHTTPServer((args.bind, args.port), Handler)
+    print(f"ygg-auth serving on http://{args.bind}:{args.port} (key: {'yes' if key else 'none, loopback only'})", file=sys.stderr, flush=True)
+    srv.serve_forever()
+    return {"stopped": True}
+
+
 def cmd_slugs(args):
-    """Machine verb for peers: which accounts this host holds (names only)."""
-    return {"harness": require_harness(args.harness), "slugs": stored_slugs(require_harness(args.harness))}
+    """Machine verb for peers: which accounts this host holds (names only), what it has
+    forgotten, and when each account last changed here."""
+    harness = require_harness(args.harness)
+    slugs = stored_slugs(harness)
+    return {"harness": harness, "slugs": slugs, "forgotten": load_forgotten(harness),
+            "modified": {sl: _slug_mtime(harness, sl) for sl in slugs}}
+
+
+def cmd_forget(args):
+    """Remove an account from the whole fleet (default) or this host only (--local). The stored
+    file is moved to `.forgotten/`, never deleted; the live account is refused."""
+    harness = require_harness(args.harness)
+    require_token_harness(harness, "forget", allow=("codex", "claude"))
+    if not args.slug:
+        raise AuthError(6, "forget needs <slug>")
+    slug = slug_for(args.slug)
+    moved = forget_local(harness, slug)
+    out = {"harness": harness, "slug": slug, "forgotten_here": True, "stored_file_moved": moved}
+    if not args.local:
+        out["propagated"] = fleet_propagate(harness, None, extra=("--discover-only",))
+    return out
 
 
 def cmd_access(args):
@@ -4048,9 +4455,34 @@ def main(argv=None):
     p = sub.add_parser("sync", parents=[sub_parent],
                        help="keep this host's lineages alive: readers pull access, writers refresh when due")
     p.add_argument("--slug", help="limit to one account (default: every account on this host)")
-    p.add_argument("--now", action="store_true", help="pull/compare now instead of waiting until the access token runs down (claude)")
+    p.add_argument("--now", action="store_true", help="pull/compare now instead of waiting until the access token runs down")
+    p.add_argument("--discover-only", action="store_true",
+                   help="only converge the roster (install what peers hold, drop what they forgot); refresh nothing")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_sync)
+
+    p = sub.add_parser("forget", parents=[sub_parent],
+                       help="remove an account from the whole fleet (--local: this host only); files are moved aside, not deleted")
+    p.add_argument("slug", nargs="?")
+    p.add_argument("--local", action="store_true", help="only this host")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_forget)
+
+    p = sub.add_parser("accounts", parents=[sub_parent],
+                       help="the account API: every account this host (or, with --fleet, every host) holds, as one JSON document, no tokens")
+    p.add_argument("--only", help="comma list of harnesses (default: claude,codex)")
+    p.add_argument("--fleet", action="store_true", help="merge every fleet host's view")
+    p.add_argument("--measure", action="store_true", help="take fresh usage readings (network) instead of serving the cache")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_accounts)
+
+    p = sub.add_parser("serve", parents=[sub_parent], help="read-only HTTP face of the account API for dashboards")
+    p.add_argument("--bind", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8787)
+    p.add_argument("--cache-s", type=int, default=20, help="how long a merged fleet view is reused")
+    p.add_argument("--init-key", action="store_true", help="create <store root>/serve.key (0600) and exit")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_serve)
 
     p = sub.add_parser("slugs", parents=[sub_parent], help="machine verb: the account names this host holds")
     p.add_argument("--json", action="store_true")
@@ -4134,7 +4566,7 @@ def main(argv=None):
                        help="sign in a NEW account: codex device-code; claude two-step PKCE (prints a URL, then --code)")
     p.add_argument("--code", help="claude: the code the approval page shows (finishes the login)")
     p.add_argument("--activate", action="store_true", help="claude: also make the new account live")
-    p.add_argument("--no-propagate", action="store_true", help="claude: do not push the new login to the other hosts")
+    p.add_argument("--no-propagate", action="store_true", help="do not push the new login to the other hosts")
     p.add_argument("--force", action="store_true",
                    help="owner override: sign in even when the fleet shows a live lineage")
     p.add_argument("--name", help="override the profile slug")
