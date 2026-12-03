@@ -2296,6 +2296,7 @@ def apply_reader_bundle(harness, slug, bundle, writer, lock_held=False, supersed
         _restart_codex_for(harness)
         if is_claude:
             claude_apply_account(slug)
+    _merge_peer_usage(harness, slug, bundle.get("usage"), writer)
     return {"slug": slug, "writer": writer, "access_expires_at": bundle.get("access_expires_at")}
 
 
@@ -2680,12 +2681,13 @@ def sync_lineage(harness, slug, script_bytes, force=False):
         except AuthError as exc:
             return {"slug": slug, "state": "superseded_unresolved", "writer": best["host"],
                     "note": str(exc)[:160]}
+    # read the family we last announced BEFORE _writer_access, which stamps provenance itself
+    prev = (load_provenance(harness).get(slug) or {}).get("family") if harness == "claude" else None
     try:
         _bundle, refreshed = _writer_access(harness, slug)
         row = {"slug": slug, "state": "writer_refreshed" if refreshed else "writer_fresh"}
         if harness == "claude":
             fam = claude_family(local_lineage(harness, slug)[1] or {})
-            prev = (load_provenance(harness).get(slug) or {}).get("family")
             if fam and fam != prev:
                 stamp_provenance(harness, slug, family=fam)
                 # a new login family (a re-login, or a native login this host has not announced):
@@ -3012,6 +3014,45 @@ def cmd_forget(args):
     return out
 
 
+def _usage_cache_file(harness):
+    return os.path.join(store_dir(harness), ".usage-cache.json")
+
+
+def _peer_usage(harness, slug):
+    """This host's latest SUCCESSFUL reading of an account, offered to readers with the access
+    bundle so a host that has never measured it (or is throttled) still has a recent number."""
+    try:
+        hit = (read_json(_usage_cache_file(harness)) or {}).get(slug) or {}
+    except (OSError, ValueError):
+        return None
+    snap = hit.get("snap")
+    if isinstance(snap, dict) and snap.get("ok") and isinstance(hit.get("at"), (int, float)):
+        return {"at": hit["at"], "snap": snap}
+    return None
+
+
+def _merge_peer_usage(harness, slug, usage, writer):
+    """Keep a peer's reading only when it is newer than ours; it is evidence, never a replacement
+    for measuring (a fresh local reading simply overwrites it)."""
+    if not isinstance(usage, dict) or not isinstance(usage.get("snap"), dict) or not usage["snap"].get("ok"):
+        return
+    at = usage.get("at")
+    if not isinstance(at, (int, float)) or at > time.time() + 60:
+        return
+    path = _usage_cache_file(harness)
+    try:
+        cache = read_json(path) or {}
+    except (OSError, ValueError):
+        cache = {}
+    if (cache.get(slug) or {}).get("at", 0) >= at:
+        return
+    cache[slug] = {"at": at, "snap": {**usage["snap"], "from_peer": writer}}
+    try:
+        atomic_write_json(path, cache)
+    except OSError:
+        pass
+
+
 def cmd_access(args):
     """Writer side of a reader's pull. Emits the access bundle on stdout and never the
     refresh grant. Refuses a terminal, so a token cannot land in scrollback or a log."""
@@ -3023,6 +3064,9 @@ def cmd_access(args):
     if not args.slug:
         raise AuthError(6, "access needs --slug")
     bundle, _refreshed = _writer_access(harness, slug_for(args.slug))
+    peer = _peer_usage(harness, slug_for(args.slug))
+    if peer:
+        bundle = {**bundle, "usage": peer}
     sys.stdout.write(json.dumps(bundle))
     sys.stdout.flush()
     return {"_printed": True}

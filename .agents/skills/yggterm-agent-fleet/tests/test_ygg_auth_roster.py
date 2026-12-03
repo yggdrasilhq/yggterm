@@ -136,6 +136,27 @@ def main():
         blob = json.dumps(doc)
         check("the API document holds no token", not any(t in blob for t in ("rt-x", "rt-y", "at-x", "at-y", "rt-new", "at-new", "ygg-reader:")))
 
+        # ---- a reader that never measured an account still gets a recent reading from its writer
+        os.environ.update(YGG_AUTH_HOME=os.path.join(A.base, "auth"), CLAUDE_CONFIG_DIR=os.path.dirname(A.live), HOME=A.base)
+        A.m.claude_measure("y_example.test", "somebody_else", allow_refresh=False, use_cache=False)   # A (writer) measures
+        os.environ.update(YGG_AUTH_HOME=os.path.join(B.base, "auth"), CLAUDE_CONFIG_DIR=os.path.dirname(B.live), HOME=B.base)
+        cache_b = os.path.join(B.base, "auth", "claude", ".usage-cache.json")
+        if os.path.exists(cache_b):
+            os.unlink(cache_b)
+        call(B, ["--harness", "claude", "sync", "--slug", "y_example.test", "--now", "--json"])
+        got = (json.load(open(cache_b)) if os.path.exists(cache_b) else {}).get("y_example.test", {})
+        check("a reader receives its writer's last reading with the pull",
+              got.get("snap", {}).get("from_peer") == "hosta" and got["snap"]["primary"]["used_percent"] == 11.0, str(got)[:200])
+
+        # ---- a NATIVE login (written by the CLI itself, never captured) is announced by the host's next sync
+        os.environ.update(YGG_AUTH_HOME=os.path.join(C.base, "auth"), CLAUDE_CONFIG_DIR=os.path.dirname(C.live), HOME=C.base)
+        json.dump(cred("at-n", "rt-n"), open(C.live, "w")); os.chmod(C.live, 0o600)
+        json.dump({"oauthAccount": {"accountUuid": "u-n", "emailAddress": "n@example.test", "organizationUuid": "o",
+                                    "displayName": "n"}}, open(C.cj, "w"))
+        rc, out = call(C, ["--harness", "claude", "sync", "--json"])
+        check("a native login is announced to the other hosts by the host's next sync",
+              all(os.path.exists(os.path.join(h.base, "auth", "claude", "n_example.test.json")) for h in (A, B)), out[:300])
+
         # ---- forget: live is refused; elsewhere it converges, the file is kept aside
         rc, out = call(A, ["--harness", "claude", "forget", "y_example.test"])
         check("forget refuses the live account", rc != 0 and "live account" in out, out)
