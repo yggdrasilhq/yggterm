@@ -1395,7 +1395,9 @@ root independently.
 ### One roster for the whole fleet, and an API on top of it
 
 Every account any host signs in is available on every host, with no second sign-in, for
-both **claude** and **codex**:
+both **claude** and **codex**. Plan harnesses (`zcode`, `autoclaw`) and observed ones (`agy`) are
+not rostered yet: `sync`, `forget` and `fetch` refuse them as before, and the `reader` gateway
+scope (below) does not serve them.
 
 - **Add.** `sync` installs any account a peer holds (a reader copy; only the writer ever
   holds the refresh grant). A login (`ygg auth login`, either harness) tells every host at once
@@ -1427,8 +1429,131 @@ a cache the timer keeps warm; `--measure` takes them fresh.
 `restrict,command="<home>/.ygg/bin/ygg/ygg-auth.py gateway --scope read" <key>` (`--scope control`
 adds switch/rotate/redeem/assign/sync/forget/login). Then `ssh <host> accounts --fleet` runs that
 one allowlisted sentence: the client's words are data (tokenised, never shell-evaluated), paths
-and shell punctuation are refused, `--json` is forced, and grant-bearing verbs (`access`, `give`,
-`exec`, `import`, `adopt`, `fetch`, `refresh`) are on no list.
+and shell punctuation are refused (a path-qualified tool name is a path, so only the bare names
+`ygg-auth`, `ygg-auth.py`, `ygg`, `auth` are skipped), `--json` is forced, option names must be
+spelled in full (a shorter spelling of an option is refused by the parser, so `fleet --sav` is not
+`fleet --save`), and grant-bearing verbs (`give`, `exec`, `import`, `adopt`, `fetch`, `refresh`) are
+on no scope; `access` is on exactly one (`reader`, below). `fleet --save` / `--hosts` rewrite the
+roster host list, so they are refused in `read` and allowed only in `control` (`fleet` is not in
+`reader`).
+
+**Scope `reader`** is for a roster member that has no login shell for the fleet user (a service
+container whose routers need live account material) and must still pull over a restricted key.
+It is **not derived from `read`**: it is an explicit table of exactly three sentences, each option
+once, nothing else, and `--harness` is part of the sentence:
+
+- `access --harness codex --slug <slug> --for-reader` (the writer side of a reader pull)
+- `slugs --harness codex` and `evidence --harness codex --slug <slug>` (names; kinds and times)
+
+Everything else is refused there: claude, agy, zcode and autoclaw (not reader material), and every
+verb that measures, refreshes, writes a sidecar or reaches a peer (`accounts`, `usage`, `status`,
+`list`, `fleet`, `doctor`, and the rest of `read`). All three are strictly read-only. `access`
+serves the access token this host already holds, from the newest local copy (the store or the live
+file), and only while that token still has more than ten minutes of life; otherwise it exits 5 with
+the fixed reason `renew_on_writer`. It never refreshes, rotates, captures or writes anything, takes
+no lock and calls no provider; it looks at the refresh grant only locally (to tell a reader copy from a
+writer copy by its sentinel, and to refuse a bundle in which the grant would appear) and never presents,
+rotates or emits it: renewal is the writer host's own sync
+timer. The gateway adds the internal `--stored-only` flag after validating the sentence; a caller
+cannot supply it, and neither `--json` (which the gateway also adds itself). A copy that is a reader
+copy here, or whose provenance names another writer (an orphan), is refused with a typed error.
+`evidence` still reports an orphan, as kinds and times. Neither sentence ever prints a raw provenance
+field: a writer is printed only as the roster host name it resolves to (a `user@host` form resolves to
+the bare name) and anything else as the fixed code `unlisted_writer`; a sidecar that cannot be read, or
+whose writer evidence is invalid, gives one fixed message (`lineage metadata is invalid`, exit 5) that
+names no path.
+
+On the wire the codex bundle is the access token and the id token with no refresh grant at all;
+the reader's installer, not the gateway, stores the `ygg-reader:<writer>` sentinel where the grant
+would be. One validator checks the bundle against the native field types on BOTH ends: the
+reader-scope `access` runs it on what it is about to print and refuses (exit 5, `bad_bundle`) when the
+record would not pass, when the lineage's own refresh grant appears anywhere in it, or when the stored
+record's tokens do not name the account that was asked for (a file stored under one name that holds
+another login is never served; exit 5, `identity_mismatch`, with a fixed message). A record that cannot
+be decoded is `bad_bundle`; only a valid record near expiry is `renew_on_writer`. The reader runs the
+validator on what arrived and stores nothing when it fails. The tokens are three-part base64url text of bounded
+size; `account_id` is a short identifier, and every account claim either token carries must equal it (the
+payload of each token must strictly decode to a JSON object, or the bundle is `bad_bundle`; a token for
+another account fails even when the other token matches; a pair that carries no claim at all is accepted
+on the stored id, the shape `identity_of` already reads; a token expiry that is present must be a finite
+non-bool number in a sane range, and one too large for a float is refused, not raised; that holds for the
+id token's expiry too; every field is matched as a whole string, so a trailing newline is not part of any
+of them);
+`last_refresh` is a zoned RFC 3339 time with a valid offset, not in the future (a value already in UTC is kept as written,
+any other offset is rewritten as UTC with `Z`); `access_expires_at`, when present, is a finite
+non-bool number in a sane range within a minute of the access token's own `exp`. The installer takes its schema from the harness that was ASKED for, never from the response's own
+`kind`: claude's wire kind is `claude`; a codex response carries no discriminator, so a response with any
+`kind` at all (an unrecognized one included) is refused as `bad_bundle` before any file or sidecar is
+written. Tokens that name another account than the stored id keep the public reason `identity_mismatch`,
+and so does a pair whose id token and access token name different logins even when the account ids agree
+(a claim that is present but not text is a `bad_bundle`). The account document never copies a claim
+through: `plan` is a member of a fixed vocabulary or null, and `email` is an address-shaped string within
+a bound or null.
+The credential and its provenance are installed as one unit of three writes: the sidecar is read first
+(a corrupt one refuses before anything changes), then written with the incoming writer under a `pending`
+marker (with the hash of the credential about to be installed), then the credential, then the sidecar
+again with the marker cleared. A failure that is not a crash restores the previous credential and a
+fixed `sidecar_failed` error says nothing changed. A crash between two writes is settled by whoever
+reads the sidecar next, from what the credential on disk is: it carries the pending hash, so the install
+happened and the pending writer is the writer; anything else, so it did not and the previous entry stands
+(an account that had none is absent). Every reader sees only the settled view, and `sync` writes it back.
+A malformed marker is a corrupt sidecar. `fetch` and the installer accept only the harnesses that have
+reader copies (codex, claude): any other is `unsupported_operation`, refused locally before a request is
+made. For a pull through a peer that reports a different writer, the connection comes
+only from this host's own roster entry for that name; a name the roster does not hold (including the
+fixed code `unlisted_writer` that a peer's own gateway prints for one) ends the pull with that typed
+refusal, and what the peer sent is never connected to, printed or stored, and no other peer is asked.
+Restricted-key requests run with stdin closed, so nothing the caller's stdin holds is forwarded.
+The bundle is rebuilt from those five fields, so a key a peer added is dropped, and no message echoes
+a rejected value. The
+bundle may also carry the writer's last usage reading; that block is rebuilt from
+an allowlist of typed quota fields (bounded numbers, flags, a plan name from a fixed vocabulary, the
+reset-credit count) and nothing else (no identity field such as an email), so a value in the
+writer's usage cache that is not a known quota field never leaves the host. The same rebuild is
+applied to a block a peer sends before it is cached, and a reading that keeps no usable quota value
+replaces nothing. Ranges are per field: a percentage (`used_percent`) is 0..100, and the weekly
+remainder (`banked_weekly_left`) is derived from the secondary window that passed validation (no valid
+window, no remainder, and a stated remainder alone is not a reading),
+durations and epochs are not negative, and a reading (its cache stamp, or an `observed_at` inside it)
+that claims to be from more than a minute in the future is not a reading. A newer bad reading never
+replaces a good one when it is a peer's block (rebuilt from the typed fields) or a local response that
+carries no quota evidence (a success status with no quota in it is not a measurement); a local response
+that carries a verdict flag is quota evidence and is kept as the provider sent it, without a range
+check. A local measurement is stamped with the time it was taken and compared with the cache inside
+the lock, so a newer peer reading that landed meanwhile is kept. A held entry stamped in the future
+does not shut out real ones. Every change to a usage cache is read, compared and written inside one section under the fleet
+lock (which a process that already holds it may take again), with the file re-read inside the
+section, so a peer merge and a local measurement racing each other cannot lose either update. An
+invalid block is left out; the bundle is still served. **It is the one scope that
+emits a credential** (a short-lived, non-refreshing access token), so authorize it per key,
+deliberately; `read` and `control` do not carry `access`.
+
+**Client side of a restricted key.** A host that holds only such a key sets
+`YGG_AUTH_GATEWAY_KEY=<path to the private key>`. Every peer request the pull and roster paths make
+(`evidence`, `slugs`, `access`, through `fetch` and `sync`) then goes through one function that
+sends the sentence itself as the ssh command instead of piping the script into `python3 -`, which the
+forced command would refuse; nothing falls back to the unrestricted transport. The ssh invocation is
+a dedicated minimal one: `ssh -F /dev/null -i <key> -o IdentitiesOnly=yes -o IdentityAgent=none -o
+ControlMaster=no -o ControlPath=none -o ClearAllForwardings=yes -o ForwardAgent=no -o BatchMode=yes
+<user@host> "<sentence>"`, so only that identity is offered, no agent or shared connection is
+used, and nothing in the caller's own ssh config applies. Because no config is read, the destination
+must be a real `user@host` (the learned one), not a bare name that only a config file resolves; such
+a name fails closed. Without the variable the stdin transport is used. What a peer
+printed is never copied into a failure message.
+
+**Renewal near expiry, for a key-only reader.** A reader-key pull of an account whose stored access
+token is fresh works, including an account that so far exists only as the writer's live file (it is
+served from there and not copied into the store). The reader `access` sentence is read-only: it serves
+a still-valid access token or exits 5 with `renew_on_writer`, and changes nothing on either host. Public
+`fetch` keeps that typed reason (`renew_on_writer`, never a generic `pull_failed`), and never forwards
+what the peer printed. Renewal itself happens only on the writer host, from its own sync timer, under
+the usual newest-grant proof. That proof is the existing lineage rule: the writer holds its refresh
+when a host on its roster cannot be read for evidence. A key-only reader that is on a writer's roster
+must therefore be reachable by that writer (the writer asks it for `evidence`), or be removed from the
+writer's roster; otherwise the writer holds, and the reader's token runs down. A first `fetch` to an
+explicit `user@host` also records that destination in the client's own learned-destination file after
+the evidence step succeeds, even when the pull is then refused: that is client-side metadata, and
+nothing is written on the writer.
 
 ### One home: `~/.ygg` (`ygg-home-migrate.py`)
 
