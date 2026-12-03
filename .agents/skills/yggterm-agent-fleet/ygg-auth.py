@@ -52,9 +52,24 @@ VERBS:
                                    --fast or the API is down; the vacated account
                                    goes on cooldown (default 30 min)
   login   [--harness H] [--name S] [--no-notify]
-                                   device-code OAuth (codex only; owner completes
-                                   it); the code also lands on a pinned infra/auth
+                                   device-code OAuth (codex; owner completes it);
+                                   the code also lands on a pinned infra/auth
                                    card that auto-closes when the poll ends
+  login   --harness claude [--code CODE [--activate]]
+                                   two-step PKCE: the first call prints an
+                                   authorize URL (open it signed in as the target
+                                   account), the second takes the code the page
+                                   shows and stores the profile on THIS host; the
+                                   live account is not touched unless --activate
+  autoswitch --harness claude [--dry-run] [--force] [--publish]
+                                   the rate-limit reflex: when the live account's
+                                   5h/7d window is at/over 98% and another stored
+                                   account has headroom, switch to it (hold 10 min,
+                                   vacated account cools until its window resets)
+  publish --harness claude [--dry-run]
+                                   POST this host's measured per-account usage to
+                                   the dashboard feed (destination from env or the
+                                   per-host llmproxy.json, never from code)
   import  <file> [--harness H] [--name S]
                                    convert a foreign auth record (the litellm
                                    prototype's flat {access_token, refresh_token,
@@ -214,8 +229,11 @@ HARNESSES = {
     },
     "claude": {
         "auth_file": harness_auth_file,
-        "login": None,
-        "live_note": "swap supported; login flow not implemented (add when the need lands)",
+        "login": "two-step OAuth (PKCE): `login` prints a URL, the owner approves in a browser, "
+                 "`login --code <code>` stores the account WITHOUT touching the live one",
+        "live_note": "profiles are HOST-LOCAL (refresh tokens rotate; never copied between hosts); identity from "
+                     "the profile endpoint; quota from oauth/usage; `autoswitch` is the rate-limit reflex; "
+                     "switching also repoints ~/.claude.json oauthAccount",
     },
     # Plan harnesses (zcode-tui 2.0.0): the official apps are the SSOTs and
     # login is a per-host, owner-performed step inside them; ygg-auth
@@ -278,11 +296,7 @@ def identity_of(record, harness="codex"):
     if harness in ("zcode", "autoclaw"):
         return _plan_identity(record, harness)
     if harness == "claude":
-        oauth = record.get("claudeAiOauth") or {}
-        exp = oauth.get("expiresAt")
-        return {"slug": None, "email": "unknown", "plan": "unknown", "account_id": "none",
-                "expires_at": exp / 1000 if isinstance(exp, (int, float)) else None,
-                "expired": isinstance(exp, (int, float)) and exp < time.time() * 1000}
+        return claude_identity(record)
     tokens = record.get("tokens") if isinstance(record.get("tokens"), dict) else record
     id_token = tokens.get("id_token") or ""
     access_token = tokens.get("access_token") or ""
@@ -1116,8 +1130,11 @@ def switch(harness, slug, lock_held=False, expected_active_hash=None, expected_a
             raise AuthError(5, f"the live auth file kept drifting during daemon teardown ({live_path})")
     if record_hash(live_record(harness, required=True)) != record_hash(target_record):
         raise AuthError(5, "post-switch verification failed: active record differs from target")
-    return {"switched_to": slug, "identity": swapped, "captured_before_leaving": captured,
-            "daemons_stopped": daemons_stopped}
+    result = {"switched_to": slug, "identity": swapped, "captured_before_leaving": captured,
+              "daemons_stopped": daemons_stopped}
+    if harness == "claude":
+        result["claude_json"] = claude_apply_account(slug)
+    return result
 
 
 SCHEMA_VERSION = 1
@@ -1127,8 +1144,8 @@ TYPED_FAILURES = ("auth_invalid", "token_expired", "rate_limited")
 def capabilities(harness):
     require_harness(harness)
     return {"capture": True, "switch": True, "rotate": True, "fallback": True,
-            "oauth_refresh": harness == "codex", "quota_measurement": harness == "codex",
-            "login": harness == "codex", "native_exec": True,
+            "oauth_refresh": harness in ("codex", "claude"), "quota_measurement": harness in ("codex", "claude"),
+            "login": harness in ("codex", "claude"), "native_exec": True,
             "native_health_verification": False,
             "host_keyring_migration": False}
 
@@ -1211,7 +1228,7 @@ def active_slug(harness, record=None):
     return identity_of(record, harness)["slug"]
 
 
-def rotate_score(p, measure=True):
+def rotate_score(p, measure=True, harness="codex"):
     """Ascending key: measured available, unknown, measured exhausted.
 
     Negative headroom puts MORE remaining capacity first; only existing
@@ -1220,7 +1237,10 @@ def rotate_score(p, measure=True):
     if not measure:
         return (2, 0, p["slug"])
     try:
-        snap = usage_snapshot(read_json(p["path"]))
+        if harness == "claude":
+            snap = claude_measure(p["slug"], active_slug("claude"), allow_refresh=True)
+        else:
+            snap = usage_snapshot(read_json(p["path"]))
     except (OSError, ValueError):
         snap = {"ok": False}
     if snap.get("http_status") in (401, 403):
@@ -1276,7 +1296,7 @@ def pick_rotate_target(harness, measure=True):
     if not candidates:
         raise AuthError(2, "no eligible local profile; inspect selection counts and reasons", report)
     measure = measure and capabilities(harness)["quota_measurement"]
-    ranked = [(rotate_score(p, measure), p) for p in candidates]
+    ranked = [(rotate_score(p, measure, harness), p) for p in candidates]
     for score, p in ranked:
         if score[0] == 4:
             record_failure(harness, p["slug"], "auth_invalid")
@@ -1292,8 +1312,8 @@ def pick_rotate_target(harness, measure=True):
     return min(usable, key=lambda item: item[0])[1], True
 
 
-def require_token_harness(harness, verb):
-    if harness != "codex":
+def require_token_harness(harness, verb, allow=("codex",)):
+    if harness not in allow:
         raise AuthError(6, f"{verb} unsupported for {harness}; local capture/switch/rotate remain available",
                         {"reason": "unsupported_operation", "capabilities": capabilities(harness)})
 
@@ -1523,7 +1543,7 @@ def meter_snapshot(harness, record, measure=False):
         return {"measured": False, "state": "unknown"}
     if not capabilities(harness)["quota_measurement"]:
         return {"measured": False, "state": "unsupported"}
-    snap = usage_snapshot(record)
+    snap = claude_usage_snapshot(record) if harness == "claude" else usage_snapshot(record)
     if not snap.get("ok"):
         return {"measured": False, "state": "unknown",
                 "error_class": "http" if snap.get("http_status") else "unavailable"}
@@ -1915,7 +1935,9 @@ def device_login(harness, name=None, notify=True, force=False):
 
 
 def cmd_login(args):
-    require_token_harness(require_harness(args.harness), "login")
+    require_token_harness(require_harness(args.harness), "login", allow=("codex", "claude"))
+    if args.harness == "claude":
+        return cmd_login_claude(args)
 
     return device_login(require_harness(args.harness), name=args.name,
                         notify=not args.no_notify, force=getattr(args, "force", False))
@@ -1973,6 +1995,9 @@ def fetch_remote(host, harness, slug, activate=False):
     (or on the writer `host` reports). No refresh token crosses: the writer serves
     an access bundle, and this host stores it with the reader sentinel."""
     require_harness(harness)
+    if harness == "claude":
+        raise AuthError(6, "claude profiles are host-local (rotating refresh tokens race across hosts); "
+                           f"sign in on this host instead: `ygg auth login --harness claude`")
     slug = slug_for(slug)
     script_bytes = _self_bytes()
     writer = host
@@ -2572,7 +2597,7 @@ def cmd_redeem(args):
 
 
 def cmd_usage(args):
-    require_token_harness(require_harness(args.harness), "usage")
+    require_token_harness(require_harness(args.harness), "usage", allow=("codex", "claude"))
 
     harness = require_harness(args.harness)
     profiles = stored_profiles(harness)
@@ -2586,6 +2611,15 @@ def cmd_usage(args):
         targets = profiles
     out = []
     live_path = HARNESSES[harness]["auth_file"](harness)
+    if harness == "claude":
+        global _CLAUDE_NET_LEARN
+        _CLAUDE_NET_LEARN = True
+        with fleet_lock():
+            rows = claude_rows(allow_refresh=True, use_cache=False)
+        return {"harness": harness, "accounts": [
+            {"slug": r["slug"], "live": r["live"], "access_expired": False, "usage": r["usage"],
+             "auth_health": r["auth_health"], "cooling_until": r["cooling_until"]}
+            for r in rows if not args.slug or r["slug"] == slug_for(args.slug)]}
     live_ident = identity_of(live_record(harness)) if os.path.exists(live_path) else None
     for p in targets:
         record = read_json(p["path"])
@@ -2897,6 +2931,8 @@ def cmd_give(args):
     <host>:~/.yggterm/auth-given/<harness>/<slug>.json (0600) unless --dest;
     provenance records the give. The consumer owns what happens next."""
     harness = require_harness(args.harness)
+    if harness == "claude":
+        raise AuthError(6, "claude profiles are host-local; they are not given to other hosts")
     if not args.host or not args.slug:
         raise AuthError(6, "give needs <host> <slug>")
     slug = slug_for(args.slug)
@@ -2930,10 +2966,23 @@ def refresh_profile(harness, slug, record):
 
 def cmd_refresh(args):
 
-    require_token_harness(require_harness(args.harness), "refresh")
+    require_token_harness(require_harness(args.harness), "refresh", allow=("codex", "claude"))
 
     harness = require_harness(args.harness)
     live_path = HARNESSES[harness]["auth_file"](harness)
+    if harness == "claude":
+        # Host-local families: only a STORED, non-live profile is refreshed from here;
+        # the live grant belongs to the running CLI.
+        if not args.slug:
+            raise AuthError(6, "claude: the live grant is refreshed by the CLI itself; name a stored slug")
+        slug = slug_for(args.slug)
+        with fleet_lock():
+            if slug == active_slug("claude"):
+                raise AuthError(5, f"{slug} is the live account; the CLI refreshes its own grant")
+            if not os.path.exists(os.path.join(store_dir("claude"), slug + ".json")):
+                raise AuthError(6, f"no stored profile {slug!r} for claude")
+            claude_refresh_stored(slug)
+        return {"refreshed": slug, "persisted": "store"}
     with fleet_lock():
         if args.slug:
             slug = slug_for(args.slug)
@@ -3038,6 +3087,694 @@ def render_fields(value, indent=0):
     return lines
 
 
+# ── Claude adapter (owner request 2026-12-03) ───────────────────────────────
+# Claude subscriptions rotate like codex ones, with three differences that
+# shape everything below:
+#   1. The credential record carries NO email. Identity comes from a sidecar
+#      (`.accounts.json`, learned once from Anthropic's profile endpoint, or
+#      from the CLI's own ~/.claude.json oauthAccount block for the live
+#      record), never from the token.
+#   2. Refresh tokens rotate, and each host holds its OWN login family per
+#      account. Claude profiles are therefore HOST-LOCAL: they are never copied
+#      between hosts (`fetch`/`give` refuse), because two copies of one family
+#      race and the loser is logged out. Each host signs in once per account
+#      (`login --harness claude`, two-step, the live account is not touched).
+#   3. Access tokens live hours, not days, so "expired" means the REFRESH
+#      token is dead; a stored profile with a stale access token is normal and
+#      is refreshed (host-local, under the fleet lock) when it must be measured.
+# Switching also swaps the `oauthAccount` block in ~/.claude.json so the CLI's
+# own display and org context follow the credential.
+CLAUDE_CLIENT_ID = os.environ.get("CLAUDE_CODE_OAUTH_CLIENT_ID") or "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
+CLAUDE_TOKEN_URL = "https://platform.claude.com/v1/oauth/token"
+CLAUDE_AUTHORIZE_URL = "https://claude.ai/oauth/authorize"
+CLAUDE_REDIRECT_URI = "https://platform.claude.com/oauth/code/callback"
+CLAUDE_API_BASE = "https://api.anthropic.com"
+CLAUDE_BETA = "oauth-2025-04-20"
+CLAUDE_USER_AGENT = "claude-cli/2.1.335 (external, cli)"
+CLAUDE_LOGIN_SCOPES = ("user:file_upload user:inference user:mcp_servers user:plugins "
+                       "user:privacy_consents:write user:profile user:sessions:claude_code")
+CLAUDE_USAGE_TTL_S = 60
+CLAUDE_AUTOSWITCH_THRESHOLD = 98.0     # a window at/over this % counts as exhausted
+CLAUDE_AUTOSWITCH_MIN_HEADROOM = 5.0   # target must be at least this far below the threshold
+CLAUDE_AUTOSWITCH_HOLD_S = 600         # never flip twice inside this window
+# Where `publish` sends the usage feed. Nothing about the destination lives in this file:
+# it comes from the environment (LLMPROXY_URL / LLMPROXY_API_KEY) or from a per-host
+# 0600 file <store root>/llmproxy.json  {"url": "...", "key": "..."}.
+_CLAUDE_NET_LEARN = False   # verbs that may spend one profile call to learn an unknown identity
+
+
+def claude_json_path():
+    home = os.environ.get("CLAUDE_CONFIG_DIR")
+    return os.path.join(home, ".claude.json") if home else os.path.expanduser("~/.claude.json")
+
+
+def _claude_oauth(record):
+    oauth = record.get("claudeAiOauth") if isinstance(record, dict) else None
+    return oauth if isinstance(oauth, dict) else {}
+
+
+def _num(value):
+    return value if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) else None
+
+
+def claude_access_expired(record, skew_s=60):
+    exp = _num(_claude_oauth(record).get("expiresAt"))
+    return exp is not None and exp < (time.time() + skew_s) * 1000
+
+
+def claude_family(record):
+    value = _num(_claude_oauth(record).get("refreshTokenExpiresAt"))
+    return str(int(value)) if value is not None else None
+
+
+def claude_http(method, url, access=None, body=None, timeout=15):
+    """(status, parsed-json-or-None). Never raises, never echoes bodies."""
+    headers = {"User-Agent": CLAUDE_USER_AGENT, "Accept": "application/json"}
+    if access:
+        headers["Authorization"] = f"Bearer {access}"
+        headers["anthropic-beta"] = CLAUDE_BETA
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return resp.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read() or b"null")
+        except (ValueError, OSError):
+            return exc.code, None
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return None, {"error": type(exc).__name__}
+
+
+# -- identity sidecar ---------------------------------------------------------
+def claude_accounts_path():
+    return os.path.join(store_dir("claude"), ".accounts.json")
+
+
+def claude_accounts():
+    try:
+        doc = read_json(claude_accounts_path())
+    except (OSError, ValueError):
+        return {}
+    accounts = doc.get("accounts") if isinstance(doc, dict) else None
+    return accounts if isinstance(accounts, dict) else {}
+
+
+def claude_save_account(slug, **fields):
+    accounts = claude_accounts()
+    entry = dict(accounts.get(slug) or {})
+    families = list(entry.get("families") or [])
+    for fam in fields.pop("families", None) or []:
+        if fam and fam not in families:
+            families.append(fam)
+    entry.update({k: v for k, v in fields.items() if v is not None})
+    entry["families"] = families[-8:]
+    accounts[slug] = entry
+    atomic_write_json(claude_accounts_path(), {"version": 1, "accounts": accounts})
+    return entry
+
+
+def claude_lookup(record):
+    oauth = _claude_oauth(record)
+    uuid, fam = oauth.get("accountUuid"), claude_family(record)
+    for slug, entry in claude_accounts().items():
+        if uuid and entry.get("account_uuid") == uuid:
+            return slug, entry
+        if fam and fam in (entry.get("families") or []):
+            return slug, entry
+    return None, None
+
+
+def claude_json_oauth_account():
+    try:
+        doc = read_json(claude_json_path())
+    except (OSError, ValueError):
+        return None
+    block = doc.get("oauthAccount") if isinstance(doc, dict) else None
+    return block if isinstance(block, dict) and block.get("emailAddress") else None
+
+
+def _is_live_record(record):
+    live = live_record("claude") if os.path.exists(HARNESSES["claude"]["auth_file"]("claude")) else None
+    if not live:
+        return False
+    a, b = _claude_oauth(live), _claude_oauth(record)
+    return bool(a.get("refreshToken")) and a.get("refreshToken") == b.get("refreshToken") \
+        or bool(a.get("accessToken")) and a.get("accessToken") == b.get("accessToken")
+
+
+def claude_fetch_profile(record):
+    access = _claude_oauth(record).get("accessToken")
+    if not access or claude_access_expired(record):
+        return None
+    status, doc = claude_http("GET", f"{CLAUDE_API_BASE}/api/oauth/profile", access)
+    if status != 200 or not isinstance(doc, dict):
+        return None
+    acct, org = doc.get("account") or {}, doc.get("organization") or {}
+    if not acct.get("email"):
+        return None
+    plan = "max" if acct.get("has_claude_max") else "pro" if acct.get("has_claude_pro") else (
+        str(org.get("organization_type") or "unknown").replace("claude_", ""))
+    return {"email": acct["email"], "account_uuid": acct.get("uuid"), "organization_uuid": org.get("uuid"),
+            "plan": plan, "display_name": acct.get("display_name"), "full_name": acct.get("full_name"),
+            "organization_name": org.get("name"), "organization_type": org.get("organization_type"),
+            "billing_type": org.get("billing_type"), "rate_limit_tier": org.get("rate_limit_tier"),
+            "has_extra_usage": org.get("has_extra_usage_enabled"),
+            "account_created_at": acct.get("created_at"),
+            "subscription_created_at": org.get("subscription_created_at")}
+
+
+def _oauth_account_block(profile):
+    """The ~/.claude.json oauthAccount block for a profile. profileFetchedAt is
+    deliberately omitted so the CLI re-fetches its own copy when it next wants it."""
+    block = {"accountUuid": profile.get("account_uuid"), "emailAddress": profile.get("email"),
+             "organizationUuid": profile.get("organization_uuid"),
+             "hasExtraUsageEnabled": bool(profile.get("has_extra_usage")),
+             "billingType": profile.get("billing_type"),
+             "accountCreatedAt": profile.get("account_created_at"),
+             "subscriptionCreatedAt": profile.get("subscription_created_at"),
+             "displayName": profile.get("display_name"), "fullName": profile.get("full_name"),
+             "organizationName": profile.get("organization_name"),
+             "organizationType": profile.get("organization_type"),
+             "organizationRateLimitTier": profile.get("rate_limit_tier")}
+    return {k: v for k, v in block.items() if v is not None}
+
+
+def claude_learn(record, live=None):
+    """Teach the sidecar who a record belongs to. Returns (slug, entry) or None.
+    Order: the CLI's own oauthAccount block (live record only, no network),
+    then one profile call. Never guesses."""
+    oauth = _claude_oauth(record)
+    live = _is_live_record(record) if live is None else live
+    block = claude_json_oauth_account() if live else None
+    if block and oauth.get("accountUuid") and block.get("accountUuid") != oauth.get("accountUuid"):
+        block = None   # the CLI file describes some other account; do not trust it
+    profile = None
+    if not block:
+        if not _CLAUDE_NET_LEARN:
+            return None
+        profile = claude_fetch_profile(record)
+        if not profile:
+            return None
+        email = profile["email"]
+    else:
+        email = block["emailAddress"]
+    slug = slug_for(email)
+    existing = claude_accounts().get(slug) or {}
+    fields = dict(email=email, plan=(profile or {}).get("plan") or oauth.get("subscriptionType")
+                  or existing.get("plan"),
+                  account_uuid=(profile or {}).get("account_uuid") or block and block.get("accountUuid")
+                  or oauth.get("accountUuid"),
+                  organization_uuid=(profile or {}).get("organization_uuid") or block and block.get("organizationUuid")
+                  or oauth.get("organizationUuid"),
+                  rate_limit_tier=oauth.get("rateLimitTier"),
+                  display_name=(profile or {}).get("display_name") or block and block.get("displayName"),
+                  oauth_account=(_oauth_account_block(profile) if profile else block),
+                  families=[claude_family(record)], learned_at=time.time())
+    return slug, claude_save_account(slug, **fields)
+
+
+def claude_identity(record):
+    oauth = _claude_oauth(record)
+    slug, entry = claude_lookup(record)
+    if slug is None:
+        learned = claude_learn(record)
+        slug, entry = learned if learned else (None, None)
+    exp, rexp = _num(oauth.get("expiresAt")), _num(oauth.get("refreshTokenExpiresAt"))
+    now_ms = time.time() * 1000
+    access_expired = exp is not None and exp < now_ms
+    expired = (rexp is not None and rexp < now_ms) or (access_expired and not oauth.get("refreshToken"))
+    entry = entry or {}
+    return {"slug": slug, "email": entry.get("email") or "unknown",
+            "plan": entry.get("plan") or oauth.get("subscriptionType") or "unknown",
+            "account_id": entry.get("account_uuid") or oauth.get("accountUuid") or "none",
+            "expires_at": exp / 1000 if exp is not None else None, "expired": expired,
+            "access_expired": access_expired,
+            "refresh_expires_at": rexp / 1000 if rexp is not None else None}
+
+
+def claude_apply_account(slug):
+    """Point ~/.claude.json's oauthAccount at the account now holding the
+    credential. Read-modify-write with an mtime guard (the CLI rewrites this
+    file often); mode preserved; NEVER chmods the containing directory."""
+    entry = claude_accounts().get(slug) or {}
+    block = entry.get("oauth_account")
+    path = claude_json_path()
+    if not block or not os.path.exists(path):
+        return {"claude_json": "skipped", "reason": "no account block" if not block else "no file"}
+    for _ in range(4):
+        before = os.stat(path)
+        try:
+            doc = read_json(path)
+        except (OSError, ValueError):
+            return {"claude_json": "skipped", "reason": "unreadable"}
+        if not isinstance(doc, dict):
+            return {"claude_json": "skipped", "reason": "not an object"}
+        doc["oauthAccount"] = block
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".tmp-claude-")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(doc, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.chmod(tmp, stat.S_IMODE(before.st_mode))
+            if os.stat(path).st_mtime_ns != before.st_mtime_ns:
+                continue   # the CLI wrote meanwhile; redo from fresh bytes
+            os.replace(tmp, path)
+            return {"claude_json": "updated", "account": slug}
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+    return {"claude_json": "skipped", "reason": "file kept changing"}
+
+
+# -- usage / measurement ------------------------------------------------------
+def _iso_epoch(text):
+    try:
+        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def claude_usage_snapshot(record, identity=None):
+    """Normalised like the codex snapshot: primary = 5-hour window, secondary = 7-day."""
+    access = _claude_oauth(record).get("accessToken")
+    if not access:
+        return {"ok": False, "error": "no access token in record"}
+    if claude_access_expired(record):
+        return {"ok": False, "access_expired": True,
+                "error": "access token expired; measurable once its holder refreshes"}
+    # The usage endpoint throttles with a bare 429 (Retry-After: 0) when several
+    # callers share an account; a short backoff almost always clears it.
+    for delay in (0, 1.5, 4.0):
+        time.sleep(delay)
+        status, doc = claude_http("GET", f"{CLAUDE_API_BASE}/api/oauth/usage", access)
+        if status != 429:
+            break
+    if status is None:
+        return {"ok": False, "error": (doc or {}).get("error", "unavailable")}
+    if status != 200 or not isinstance(doc, dict):
+        return {"ok": False, "error": f"HTTP {status}", "http_status": status}
+    now = time.time()
+
+    def window(key, minutes):
+        w = doc.get(key)
+        if not isinstance(w, dict):
+            return None
+        used = _num(w.get("utilization_precise"))
+        used = used if used is not None else _num(w.get("utilization"))
+        if used is None:
+            return None
+        reset = _iso_epoch(w.get("resets_at")) if w.get("resets_at") else None
+        return {"used_percent": used, "window_minutes": minutes, "reset_at": reset,
+                "reset_in_minutes": max(0, round((reset - now) / 60)) if reset else None}
+
+    primary, secondary = window("five_hour", 300), window("seven_day", 10080)
+    snap = {"ok": True, "observed_at": now, "plan_type": (identity or {}).get("plan"),
+            "primary": primary, "secondary": secondary,
+            "seven_day_opus": window("seven_day_opus", 10080),
+            "seven_day_sonnet": window("seven_day_sonnet", 10080),
+            "extra_usage_enabled": bool((doc.get("extra_usage") or {}).get("is_enabled"))}
+    walls = [w for w in (primary, secondary) if w]
+    snap["limit_reached"] = any(w["used_percent"] >= 100 for w in walls) if walls else None
+    snap["allowed"] = (not snap["limit_reached"]) if walls else None
+    snap["evidence"] = "quota" if walls else "none"
+    return snap
+
+
+def _claude_usage_cache():
+    try:
+        doc = read_json(os.path.join(store_dir("claude"), ".usage-cache.json"))
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def claude_refresh_grant(record):
+    """OAuth refresh grant. ROTATES the refresh token; the caller must persist
+    the returned record at once. A recovery copy is written first."""
+    oauth = _claude_oauth(record)
+    if not oauth.get("refreshToken"):
+        raise AuthError(6, "record carries no refreshToken — cannot refresh")
+    status, doc = claude_http("POST", CLAUDE_TOKEN_URL, None, {
+        "grant_type": "refresh_token", "refresh_token": oauth["refreshToken"], "client_id": CLAUDE_CLIENT_ID})
+    if status is None:
+        raise AuthError(5, "refresh grant unavailable", {"reason": "refresh_unavailable"})
+    if status != 200 or not isinstance(doc, dict) or not doc.get("access_token"):
+        reason = "refresh_invalid" if status in (400, 401, 403) else "refresh_unavailable"
+        raise AuthError(5, f"refresh grant rejected: HTTP {status}", {"reason": reason, "http_status": status})
+    new = json.loads(json.dumps(record))
+    out = new["claudeAiOauth"]
+    out["accessToken"] = doc["access_token"]
+    if doc.get("refresh_token"):
+        out["refreshToken"] = doc["refresh_token"]
+    expires_in = _num(doc.get("expires_in"))
+    if expires_in:
+        out["expiresAt"] = int((time.time() + expires_in) * 1000)
+    atomic_write_json(os.path.join(store_dir("claude"), ".recovery", record_hash(new) + ".json"), new)
+    return new
+
+
+def claude_refresh_stored(slug):
+    """Refresh a STORED, non-live profile in place (host-local family). Caller holds the lock."""
+    path = os.path.join(store_dir("claude"), f"{slug}.json")
+    record = read_json(path)
+    try:
+        fresh = claude_refresh_grant(record)
+    except AuthError as exc:
+        if exc.details.get("reason") == "refresh_invalid":
+            record_failure("claude", slug, "refresh_invalid")
+        raise
+    atomic_write_json(path, fresh)
+    stamp_provenance("claude", slug, record=fresh, writer=HOSTNAME, source="refresh",
+                     writer_updated_at=time.time())
+    recovery = os.path.join(store_dir("claude"), ".recovery", record_hash(fresh) + ".json")
+    if os.path.exists(recovery):
+        os.unlink(recovery)
+    return fresh
+
+
+def claude_measure(slug, live_slug, allow_refresh=True, use_cache=True):
+    """One measured snapshot for a profile, cached CLAUDE_USAGE_TTL_S seconds.
+    The LIVE account is measured from the live file and is never refreshed from
+    here (the CLI owns that grant). A stored profile with a stale access token
+    is refreshed first when allowed. A failed measurement keeps `last_known`."""
+    cache = _claude_usage_cache()
+    hit = cache.get(slug) or {}
+    snap_hit = hit.get("snap")
+    if use_cache and snap_hit and snap_hit.get("ok") and time.time() - hit.get("at", 0) < CLAUDE_USAGE_TTL_S:
+        return {**snap_hit, "cached": True}
+    is_live = slug == live_slug
+    try:
+        record = live_record("claude") if is_live else read_json(os.path.join(store_dir("claude"), f"{slug}.json"))
+        if record is None:
+            return {"ok": False, "error": "no record"}
+        if not is_live and claude_access_expired(record) and allow_refresh and not claude_expired_refresh(record):
+            record = claude_refresh_stored(slug)
+        snap = claude_usage_snapshot(record, claude_identity(record))
+    except AuthError as exc:
+        snap = {"ok": False, "error": str(exc), **{k: v for k, v in exc.details.items() if k == "reason"}}
+    except (OSError, ValueError):
+        snap = {"ok": False, "error": "unreadable record"}
+    if snap.get("ok"):
+        cache[slug] = {"at": time.time(), "snap": snap}
+        try:
+            atomic_write_json(os.path.join(store_dir("claude"), ".usage-cache.json"), cache)
+        except OSError:
+            pass
+        return snap
+    if snap_hit and snap_hit.get("ok"):
+        snap["last_known"] = {"observed_at": snap_hit.get("observed_at"), "primary": snap_hit.get("primary"),
+                              "secondary": snap_hit.get("secondary")}
+        # An exhausted window cannot drop before its reset, so a throttled or
+        # briefly unreachable meter must not hide a wall we already measured:
+        # carry it forward (flagged stale) until that window resets.
+        now = time.time()
+        walls = [w for w in (snap_hit.get("primary"), snap_hit.get("secondary")) if w]
+        if any(w["used_percent"] >= 100 and (w.get("reset_at") or 0) > now for w in walls):
+            return {**snap_hit, "stale": True, "stale_reason": snap.get("error"), "cached": True}
+    if snap.get("http_status") == 429:
+        snap["rate_limited"] = True
+    return snap
+
+
+def claude_expired_refresh(record):
+    rexp = _num(_claude_oauth(record).get("refreshTokenExpiresAt"))
+    return rexp is not None and rexp < time.time() * 1000
+
+
+def claude_rows(allow_refresh=True, use_cache=True):
+    """One row per stored profile (+ the live account if unstored): the single
+    view `usage`, `autoswitch`, `publish` all read."""
+    live_rec = live_record("claude")
+    live_ident = claude_identity(live_rec) if live_rec else None
+    live_slug = active_slug("claude", live_rec) if live_rec else None
+    profiles = {p["slug"]: p for p in stored_profiles("claude") if not p.get("unreadable")}
+    if live_slug and live_slug not in profiles and live_rec is not None:
+        profiles[live_slug] = {"slug": live_slug, **(live_ident or {}), "unstored": True}
+    rows = []
+    for slug, p in sorted(profiles.items()):
+        is_live = slug == live_slug
+        entry = claude_accounts().get(slug) or {}
+        if p.get("unstored"):
+            ident = live_ident
+        else:
+            try:
+                ident = claude_identity(read_json(p["path"]))
+            except (OSError, ValueError):
+                ident = {"expired": False}
+        health = {"state": "unknown"}
+        if not p.get("unstored"):
+            try:
+                health = profile_health("claude", slug, read_json(p["path"]))
+            except (AuthError, OSError, ValueError):
+                pass
+        cool = cooling_until("claude", slug)
+        dead = ident.get("expired") or health.get("state") == "reauthorization_required"
+        snap = ({"ok": False, "error": "refresh token expired or revoked; run `login --harness claude`"}
+                if dead else claude_measure(slug, live_slug, allow_refresh=allow_refresh, use_cache=use_cache))
+        rows.append({"slug": slug, "email": ident.get("email") or entry.get("email") or slug,
+                     "plan": ident.get("plan"), "live": is_live, "host": HOSTNAME,
+                     "refresh_expires_at": ident.get("refresh_expires_at"),
+                     "access_expires_at": ident.get("expires_at"),
+                     "auth_health": "reauthorization_required" if dead else
+                                    ("ok" if snap.get("ok") else "unmeasured"),
+                     "cooling_until": cool, "usage": snap, "stored": not p.get("unstored")})
+    return rows
+
+
+def _claude_exhausted(snap, threshold):
+    if not snap.get("ok"):
+        return None
+    walls = [w for w in (snap.get("primary"), snap.get("secondary")) if w]
+    if not walls:
+        return None
+    return any(w["used_percent"] >= threshold for w in walls)
+
+
+def _claude_peak(snap):
+    walls = [w["used_percent"] for w in (snap.get("primary"), snap.get("secondary")) if w]
+    return max(walls) if walls else None
+
+
+def cmd_autoswitch(args):
+    """The rate-limit reflex: when the LIVE claude account is exhausted and
+    another stored one has headroom, switch. Idempotent; safe on a timer."""
+    global _CLAUDE_NET_LEARN
+    _CLAUDE_NET_LEARN = True
+    harness = require_harness(args.harness)
+    if harness != "claude":
+        raise AuthError(6, "autoswitch is implemented for claude (codex: `rotate`/`fallback`)")
+    threshold = args.threshold
+    state_path = os.path.join(store_dir("claude"), ".autoswitch.json")
+    try:
+        state = read_json(state_path)
+    except (OSError, ValueError):
+        state = {}
+    result = {"schema_version": SCHEMA_VERSION, "harness": harness, "host": HOSTNAME, "threshold": threshold,
+              "dry_run": bool(args.dry_run), "action": "none"}
+    with fleet_lock():
+        rows = claude_rows(allow_refresh=True)
+        live = next((r for r in rows if r["live"]), None)
+        result["live"] = live["slug"] if live else None
+        if live is None:
+            result["reason"] = "no live claude account"
+        else:
+            exhausted = _claude_exhausted(live["usage"], threshold)
+            result["live_peak_percent"] = _claude_peak(live["usage"])
+            if exhausted is None:
+                result["reason"] = "live account not measurable; leaving it alone"
+            elif not exhausted:
+                result["reason"] = "live account has headroom"
+            else:
+                since = time.time() - state.get("last_switch_at", 0)
+                candidates = []
+                for r in rows:
+                    if r["live"] or r["auth_health"] == "reauthorization_required" or r["cooling_until"]:
+                        continue
+                    peak, ex = _claude_peak(r["usage"]), _claude_exhausted(r["usage"], threshold)
+                    if ex is False and peak is not None and peak <= threshold - args.min_headroom:
+                        candidates.append((peak, r["slug"], r))
+                if since < args.hold_seconds and not args.force:
+                    result["reason"] = f"flipped {int(since)}s ago; holding for {args.hold_seconds}s"
+                elif not candidates:
+                    soonest = min((w["reset_at"] for r in rows for w in
+                                   [(r["usage"].get("primary") or {})] if w.get("reset_at")), default=None)
+                    result.update(reason="live account exhausted and no stored account has headroom",
+                                  soonest_reset_at=soonest)
+                else:
+                    candidates.sort(key=lambda c: (c[0], c[1]))
+                    target = candidates[0][2]
+                    result.update(action="would_switch" if args.dry_run else "switched", to=target["slug"],
+                                  to_peak_percent=candidates[0][0])
+                    if not args.dry_run:
+                        sw = switch("claude", target["slug"], lock_held=True)
+                        resets = [w["reset_at"] for w in ((live["usage"].get("primary") or {}),
+                                  (live["usage"].get("secondary") or {})) if w.get("reset_at")
+                                  and w.get("used_percent", 0) >= threshold]
+                        until = max(resets) if resets else time.time() + 3600
+                        mark_cooldown("claude", live["slug"], max(1, round((until - time.time()) / 60)))
+                        state.update(last_switch_at=time.time(), last_from=live["slug"], last_to=target["slug"])
+                        atomic_write_json(state_path, state)
+                        result.update(from_account=live["slug"], claude_json=sw.get("claude_json"),
+                                      session_action="new sessions use the new account at once; a running session "
+                                                     "re-reads credentials on its next token use — retry the turn")
+        result["accounts"] = [{k: r[k] for k in ("slug", "live", "auth_health")} | {
+            "peak_percent": _claude_peak(r["usage"])} for r in rows]
+        if args.publish:
+            result["published"] = claude_publish(rows)
+    return result
+
+
+# -- feed to the llmproxy dashboard ------------------------------------------
+def claude_feed_payload(rows):
+    def win(w):
+        return ({"used_percent": w["used_percent"], "resets_at": w.get("reset_at")} if w else None)
+    accounts = []
+    for r in rows:
+        u = r["usage"]
+        accounts.append({
+            "slug": r["slug"], "email": r["email"], "plan": r["plan"], "live": r["live"],
+            "auth_health": r["auth_health"], "cooling_until": r["cooling_until"],
+            "refresh_expires_at": r["refresh_expires_at"],
+            "observed_at": u.get("observed_at") if u.get("ok") else (u.get("last_known") or {}).get("observed_at"),
+            "measured": bool(u.get("ok")), "error": None if u.get("ok") else u.get("error"),
+            "five_hour": win(u.get("primary") if u.get("ok") else (u.get("last_known") or {}).get("primary")),
+            "seven_day": win(u.get("secondary") if u.get("ok") else (u.get("last_known") or {}).get("secondary")),
+            "seven_day_opus": win(u.get("seven_day_opus")), "seven_day_sonnet": win(u.get("seven_day_sonnet")),
+            "extra_usage_enabled": u.get("extra_usage_enabled")})
+    payload = {"schema": "CLAUDE-ACCOUNTS/1", "host": HOSTNAME, "generated_at": time.time(), "accounts": accounts}
+    try:
+        st = read_json(os.path.join(store_dir("claude"), ".autoswitch.json"))
+        if st.get("last_switch_at"):
+            payload["last_switch"] = {"at": st["last_switch_at"], "from": st.get("last_from"), "to": st.get("last_to")}
+    except (OSError, ValueError, AttributeError):
+        pass
+    return payload
+
+
+def claude_feed_target():
+    """(url, key) of the usage feed, or (None, None) when this host has none configured."""
+    url, key = os.environ.get("LLMPROXY_URL"), os.environ.get("LLMPROXY_API_KEY")
+    if not (url and key):
+        try:
+            cfg = read_json(os.path.join(STORE_ROOT, "llmproxy.json"))
+            url, key = url or cfg.get("url"), key or cfg.get("key")
+        except (OSError, ValueError, AttributeError):
+            pass
+    return (url.rstrip("/"), key) if url and key else (None, None)
+
+
+def claude_publish(rows):
+    url, key = claude_feed_target()
+    if not url:
+        return {"ok": False, "error": "not configured (set LLMPROXY_URL and LLMPROXY_API_KEY, or write "
+                                      f"{os.path.join(STORE_ROOT, 'llmproxy.json')})"}
+    payload = claude_feed_payload(rows)
+    req = urllib.request.Request(f"{url}/web/api/claude/feed", data=json.dumps(payload).encode(),
+                                 headers={"Authorization": f"Bearer {key}",
+                                          "Content-Type": "application/json"}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return {"ok": True, "http_status": resp.status, "accounts": len(payload["accounts"])}
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "http_status": exc.code}
+    except (urllib.error.URLError, OSError) as exc:
+        return {"ok": False, "error": type(exc).__name__}
+
+
+def cmd_publish(args):
+    global _CLAUDE_NET_LEARN
+    _CLAUDE_NET_LEARN = True
+    if require_harness(args.harness) != "claude":
+        raise AuthError(6, "publish is implemented for claude")
+    with fleet_lock():
+        rows = claude_rows(allow_refresh=True)
+    if args.dry_run:
+        return {"schema_version": SCHEMA_VERSION, "dry_run": True, "payload": claude_feed_payload(rows)}
+    return {"schema_version": SCHEMA_VERSION, "host": HOSTNAME, **claude_publish(rows)}
+
+
+# -- login (two-step PKCE; the live account is never touched) ----------------
+def _b64url(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def claude_login_start():
+    import secrets
+    verifier = _b64url(secrets.token_bytes(48))
+    state = _b64url(secrets.token_bytes(24))
+    pending = {"verifier": verifier, "state": state, "created_at": time.time()}
+    atomic_write_json(os.path.join(store_dir("claude"), ".login-pending.json"), pending)
+    query = urllib.parse.urlencode({
+        "code": "true", "client_id": CLAUDE_CLIENT_ID, "response_type": "code",
+        "redirect_uri": CLAUDE_REDIRECT_URI, "scope": CLAUDE_LOGIN_SCOPES,
+        "code_challenge": _b64url(hashlib.sha256(verifier.encode()).digest()),
+        "code_challenge_method": "S256", "state": state})
+    return {"step": "authorize", "url": f"{CLAUDE_AUTHORIZE_URL}?{query}",
+            "next": "open the URL in a browser signed in to the target account, approve, then run "
+                    "`ygg auth login --harness claude --code '<code shown on the page>'`"}
+
+
+def claude_login_finish(code, activate=False):
+    try:
+        pending = read_json(os.path.join(store_dir("claude"), ".login-pending.json"))
+    except (OSError, ValueError):
+        raise AuthError(6, "no pending login; run `login --harness claude` first")
+    if time.time() - pending.get("created_at", 0) > 1800:
+        raise AuthError(6, "pending login expired (30 min); start again")
+    code, _, pasted_state = code.strip().partition("#")
+    if pasted_state and pasted_state != pending["state"]:
+        raise AuthError(5, "state mismatch — the code belongs to a different login attempt")
+    status, doc = claude_http("POST", CLAUDE_TOKEN_URL, None, {
+        "grant_type": "authorization_code", "code": code, "state": pending["state"],
+        "redirect_uri": CLAUDE_REDIRECT_URI, "client_id": CLAUDE_CLIENT_ID, "code_verifier": pending["verifier"]})
+    if status != 200 or not isinstance(doc, dict) or not doc.get("access_token"):
+        raise AuthError(5, f"code exchange rejected: HTTP {status}", {"http_status": status})
+    now = time.time()
+    scopes = str(doc.get("scope") or CLAUDE_LOGIN_SCOPES).split()
+    record = {"claudeAiOauth": {
+        "accessToken": doc["access_token"], "refreshToken": doc.get("refresh_token"),
+        "expiresAt": int((now + (_num(doc.get("expires_in")) or 28800)) * 1000), "scopes": scopes}}
+    profile = claude_fetch_profile(record)
+    if not profile:
+        raise AuthError(5, "signed in, but the profile could not be read; nothing stored")
+    oauth = record["claudeAiOauth"]
+    oauth["subscriptionType"] = profile["plan"]
+    oauth["rateLimitTier"] = profile.get("rate_limit_tier")
+    if profile.get("account_uuid"):
+        oauth["accountUuid"] = profile["account_uuid"]
+    if profile.get("organization_uuid"):
+        oauth["organizationUuid"] = profile["organization_uuid"]
+    slug = slug_for(profile["email"])
+    with fleet_lock():
+        path = os.path.join(store_dir("claude"), f"{slug}.json")
+        atomic_write_json(path, record)
+        claude_save_account(slug, email=profile["email"], plan=profile["plan"], account_uuid=profile.get("account_uuid"),
+                            organization_uuid=profile.get("organization_uuid"),
+                            rate_limit_tier=profile.get("rate_limit_tier"), display_name=profile.get("display_name"),
+                            oauth_account=_oauth_account_block(profile), families=[claude_family(record)],
+                            learned_at=time.time())
+        stamp_provenance("claude", slug, record=record, writer=HOSTNAME, source="login",
+                         writer_updated_at=time.time())
+        os.unlink(os.path.join(store_dir("claude"), ".login-pending.json"))
+    out = {"stored": slug, "email": profile["email"], "plan": profile["plan"], "activated": False}
+    if activate:
+        out.update(activated=True, **{k: v for k, v in switch("claude", slug).items() if k == "claude_json"})
+    return out
+
+
+def cmd_login_claude(args):
+    if getattr(args, "code", None):
+        return claude_login_finish(args.code, activate=getattr(args, "activate", False))
+    return claude_login_start()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="ygg-auth.py",
@@ -3132,7 +3869,10 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_exec)
 
-    p = sub.add_parser("login", parents=[sub_parent], help="device-code OAuth into a NEW account (codex)")
+    p = sub.add_parser("login", parents=[sub_parent],
+                       help="sign in a NEW account: codex device-code; claude two-step PKCE (prints a URL, then --code)")
+    p.add_argument("--code", help="claude: the code the approval page shows (finishes the login)")
+    p.add_argument("--activate", action="store_true", help="claude: also make the new account live")
     p.add_argument("--force", action="store_true",
                    help="owner override: sign in even when the fleet shows a live lineage")
     p.add_argument("--name", help="override the profile slug")
@@ -3210,6 +3950,26 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_assign)
 
+    p = sub.add_parser("autoswitch", parents=[sub_parent],
+                       help="claude rate-limit reflex: switch off the live account when it is exhausted and another has headroom (timer-safe)")
+    p.add_argument("--threshold", type=float, default=CLAUDE_AUTOSWITCH_THRESHOLD,
+                   help=f"a window at/over this %% counts as exhausted (default {CLAUDE_AUTOSWITCH_THRESHOLD:g})")
+    p.add_argument("--min-headroom", type=float, default=CLAUDE_AUTOSWITCH_MIN_HEADROOM,
+                   help="the target must sit this many points under the threshold")
+    p.add_argument("--hold-seconds", type=int, default=CLAUDE_AUTOSWITCH_HOLD_S,
+                   help="never flip twice inside this window")
+    p.add_argument("--force", action="store_true", help="ignore the hold window")
+    p.add_argument("--dry-run", action="store_true", help="decide and report; switch nothing")
+    p.add_argument("--publish", action="store_true", help="also push the account view to the llmproxy dashboard")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_autoswitch)
+
+    p = sub.add_parser("publish", parents=[sub_parent],
+                       help="push this host's claude account usage to the llmproxy dashboard feed")
+    p.add_argument("--dry-run", action="store_true", help="print the payload instead of sending")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_publish)
+
     p = sub.add_parser("refresh", parents=[sub_parent], help="renew tokens via the OAuth refresh grant")
     p.add_argument("slug", nargs="?", help="stored profile (default: the live account)")
     p.add_argument("--force", action="store_true",
@@ -3223,6 +3983,9 @@ def main(argv=None):
 
     args = parser.parse_args(argv)
     os.umask(0o077)  # consult 2026-09-20: nothing this tool writes is ever group/other-readable
+    if getattr(args, "harness", None) in ("claude", "all") and args.verb in ("status", "list", "capture", "switch", "rotate", "fleet"):
+        global _CLAUDE_NET_LEARN
+        _CLAUDE_NET_LEARN = True   # one profile call per UNKNOWN credential, then cached in the sidecar
     args.json = getattr(args, "json", False)
     try:
         out = args.func(args)
@@ -3261,6 +4024,14 @@ def main(argv=None):
                 print(f"   {vac['slug']} cooling for ~{mins}m (skip on next rotates)")
         elif args.verb == "capture":
             print(f"💾 captured {out['captured']} → {out['path']}")
+        elif args.verb == "login" and args.harness == "claude":
+            if out.get("step") == "authorize":
+                print("Open this URL in a browser signed in to the target Claude account, approve, then paste the code:\n")
+                print(out["url"])
+                print("\nThen: ygg auth login --harness claude --code '<code>'")
+            else:
+                print(f"✅ stored {out['email']} ({out['plan']}) as {out['stored']}"
+                      + (" and made it live" if out.get("activated") else " (live account untouched)"))
         elif args.verb == "login":
             idt = out["identity"]
             print(f"🎉 logged in as {idt['email']} ({idt['plan']}); profile {out['logged_in']} stored + live")
@@ -3283,6 +4054,39 @@ def main(argv=None):
                 print("  no lineages on this host")
         elif args.verb == "evidence":
             print(json.dumps(out, indent=2))
+        elif args.verb == "autoswitch":
+            act = out["action"]
+            if act in ("switched", "would_switch"):
+                print(f"{'🔄 switched' if act == 'switched' else '… would switch'} {out.get('from_account') or out.get('live')} → {out['to']} "
+                      f"(target at {out['to_peak_percent']:.0f}%)")
+                if out.get("session_action"):
+                    print("   " + out["session_action"])
+            else:
+                live = out.get("live") or "(none)"
+                peak = out.get("live_peak_percent")
+                print(f"· no switch — live {live}" + (f" at {peak:.0f}%" if peak is not None else "") + f": {out.get('reason')}")
+            if out.get("published"):
+                print(f"   feed: {'ok' if out['published'].get('ok') else 'FAILED'}")
+        elif args.verb == "publish":
+            if out.get("dry_run"):
+                print(json.dumps(out["payload"], indent=2))
+            else:
+                print(f"feed {'ok' if out.get('ok') else 'FAILED'} ({out.get('accounts', 0)} accounts)")
+        elif args.verb == "usage" and args.harness == "claude":
+            def cw(w):
+                if not w:
+                    return "—"
+                when = f"{w['reset_in_minutes'] // 60}h{w['reset_in_minutes'] % 60:02d}m" if w.get("reset_in_minutes") is not None else "?"
+                return f"{w['used_percent']:5.1f}% (resets {when})"
+            for acct in out["accounts"]:
+                u = acct["usage"]
+                name = acct["slug"] + (" ←live" if acct["live"] else "")
+                if not u.get("ok"):
+                    print(f"  {name:<44} ⛔ {' '.join(str(u.get('error', 'unmeasured')).split())[:70]}")
+                    continue
+                flag = "⛔ LIMIT" if u.get("limit_reached") else "ok"
+                cool = " cooling" if acct.get("cooling_until") else ""
+                print(f"  {name:<44} {flag:<8} 5h {cw(u['primary'])} | 7d {cw(u['secondary'])}{cool}")
         elif args.verb == "usage":
             for acct in out["accounts"]:
                 u = acct["usage"]
