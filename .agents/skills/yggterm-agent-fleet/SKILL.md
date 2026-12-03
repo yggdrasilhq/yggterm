@@ -1392,6 +1392,41 @@ Every verb takes `--json`; `--harness claude` targets another harness (see
 so `CODEX_HOME=~/.codex-litellm ygg-auth.py rotate` rotates a parallel codex
 root independently.
 
+### One roster for the whole fleet, and an API on top of it
+
+Every account any host signs in is available on every host, with no second sign-in, for
+both **claude** and **codex**:
+
+- **Add.** `sync` installs any account a peer holds (a reader copy; only the writer ever
+  holds the refresh grant). A login (`ygg auth login`, either harness) tells every host at once
+  (`sync --now`, which also installs an account a host has never held); a host that was offline
+  or missed it catches up on its next discovery pass (every 30 min, run by
+  `yggterm-claude-autoswitch.timer`, and `sync --discover-only` does only that).
+- **Remove.** `ygg auth forget <slug> --harness H` removes an account from the whole fleet
+  (`--local` for this host only). The stored file is moved to `<store>/H/.forgotten/`, never
+  deleted; the live account is refused. Removal is a tombstone `{slug: time}` that peers adopt on
+  their next sync; a copy re-created or re-signed-in AFTER the tombstone wins, so a forget never
+  blocks a later login and a stale peer cannot resurrect it.
+- **Native logins.** An account first seen live on a host is announced to the others by that
+  host's next `sync`.
+
+**The account API is the design: ygg auth owns the truth, a dashboard is only a reader.** One
+versioned document, never a token:
+
+    ygg auth accounts [--only claude,codex] [--measure]      # this host,  YGG-AUTH-ACCOUNTS/1
+    ygg auth accounts --fleet [--measure]                     # every host merged, YGG-AUTH-FLEET/1
+    ygg auth serve --bind <addr> --port 8787                  # read-only HTTP, bearer key
+
+`serve` answers `GET /v1/fleet`, `/v1/accounts[/<harness>/<slug>]`, `/v1/health`, `/v1/schema`
+(all `?harness=claude,codex`), reads the key from `$YGG_AUTH_SERVE_KEY` or
+`~/.ygg/auth/serve.key` (`serve --init-key` creates it and prints only the path), and refuses
+to bind off-loopback without one. Each account row: `harness slug email plan live role(writer|
+reader|unreconciled) writer access_expires_at refresh_expires_at auth_health cooling_until
+usage{measured observed_at five_hour seven_day seven_day_opus seven_day_sonnet error stale}`;
+the fleet row adds `held_by{host: role, live, expiries}` and `live_on`, and the freshest reading.
+Readings come from a cache the timer keeps warm; `--measure` takes them fresh. Build any
+dashboard from this; the llmproxy page is just one consumer.
+
 ### One home: `~/.ygg` (`ygg-home-migrate.py`)
 
 `~/.ygg` is the real fleet home. `~/.yggterm` survives only as a compatibility
