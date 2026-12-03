@@ -1,0 +1,10 @@
+[Unit]
+Description=yggterm claude account reflex (switch off an exhausted account; publish usage to the dashboard)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.yggterm/bin/ygg/ygg-auth.py --harness claude autoswitch --publish
+# a pass is a handful of HTTPS calls; the timeout is only a backstop
+TimeoutStartSec=120
+# no auto-restart: the timer is the scheduler
