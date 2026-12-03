@@ -1410,22 +1410,25 @@ both **claude** and **codex**:
 - **Native logins.** An account first seen live on a host is announced to the others by that
   host's next `sync`.
 
-**The account API is the design: ygg auth owns the truth, a dashboard is only a reader.** One
-versioned document, never a token:
+**ygg auth is the auth control center: everything about accounts and their usage is a ygg-auth
+sentence.** There is no server and no open port. A dashboard, a usage page, or another machine
+asks with a sentence and gets one versioned JSON document, never a token:
 
     ygg auth accounts [--only claude,codex] [--measure]      # this host,  YGG-AUTH-ACCOUNTS/1
     ygg auth accounts --fleet [--measure]                     # every host merged, YGG-AUTH-FLEET/1
-    ygg auth serve --bind <addr> --port 8787                  # read-only HTTP, bearer key
 
-`serve` answers `GET /v1/fleet`, `/v1/accounts[/<harness>/<slug>]`, `/v1/health`, `/v1/schema`
-(all `?harness=claude,codex`), reads the key from `$YGG_AUTH_SERVE_KEY` or
-`~/.ygg/auth/serve.key` (`serve --init-key` creates it and prints only the path), and refuses
-to bind off-loopback without one. Each account row: `harness slug email plan live role(writer|
-reader|unreconciled) writer access_expires_at refresh_expires_at auth_health cooling_until
-usage{measured observed_at five_hour seven_day seven_day_opus seven_day_sonnet error stale}`;
-the fleet row adds `held_by{host: role, live, expiries}` and `live_on`, and the freshest reading.
-Readings come from a cache the timer keeps warm; `--measure` takes them fresh. Build any
-dashboard from this; the llmproxy page is just one consumer.
+Each account row: `harness slug email plan live role(writer|reader|unreconciled) writer
+access_expires_at refresh_expires_at auth_health cooling_until usage{measured observed_at
+five_hour seven_day seven_day_opus seven_day_sonnet error stale}`; the fleet row adds
+`held_by{host: role, live, expiries}` and `live_on`, and the freshest reading. Readings come from
+a cache the timer keeps warm; `--measure` takes them fresh.
+
+**Another machine asks through the gateway.** Give its ssh key an `authorized_keys` entry of
+`restrict,command="<home>/.ygg/bin/ygg/ygg-auth.py gateway --scope read" <key>` (`--scope control`
+adds switch/rotate/redeem/assign/sync/forget/login). Then `ssh <host> accounts --fleet` runs that
+one allowlisted sentence: the client's words are data (tokenised, never shell-evaluated), paths
+and shell punctuation are refused, `--json` is forced, and grant-bearing verbs (`access`, `give`,
+`exec`, `import`, `adopt`, `fetch`, `refresh`) are on no list.
 
 ### One home: `~/.ygg` (`ygg-home-migrate.py`)
 
