@@ -1,0 +1,14 @@
+[Unit]
+Description=ygg auth account API (read-only, bearer key): every account the fleet holds, no tokens
+After=network-online.target
+
+[Service]
+Type=simple
+# The key lives in ~/.ygg/auth/serve.key (0600); create it once with `ygg-auth.py serve --init-key`.
+ExecStart=%h/.ygg/bin/ygg/ygg-auth.py serve --bind 0.0.0.0 --port 8787
+Restart=always
+RestartSec=5
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target
