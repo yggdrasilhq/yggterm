@@ -3787,6 +3787,28 @@ def _claude_exhausted(snap, threshold):
     return any(w["used_percent"] >= threshold for w in walls)
 
 
+CLAUDE_CANDIDATE_RECENT_S = 30 * 60   # a throttled meter may lean on a reading this fresh when CHOOSING a target
+
+
+def _claude_candidate_view(usage, now=None):
+    """The reading used to judge a switch TARGET. A throttled meter (HTTP 429) must not
+    veto the only account with headroom: a window's usage only grows until it resets, so a
+    recent last-known reading whose windows have not reset is sound evidence of headroom.
+    Returns a usage-shaped dict (flagged `from_last_known`) or the input unchanged."""
+    if usage.get("ok"):
+        return usage
+    lk = usage.get("last_known") or {}
+    now = time.time() if now is None else now
+    observed = lk.get("observed_at")
+    walls = [w for w in (lk.get("primary"), lk.get("secondary")) if w]
+    if not walls or observed is None or now - observed > CLAUDE_CANDIDATE_RECENT_S:
+        return usage
+    if any((w.get("reset_at") or 0) <= now for w in walls):
+        return usage
+    return {"ok": True, "primary": lk.get("primary"), "secondary": lk.get("secondary"), "observed_at": observed,
+            "from_last_known": True}
+
+
 def _claude_peak(snap):
     walls = [w["used_percent"] for w in (snap.get("primary"), snap.get("secondary")) if w]
     return max(walls) if walls else None
@@ -3827,7 +3849,8 @@ def cmd_autoswitch(args):
                 for r in rows:
                     if r["live"] or r["auth_health"] == "reauthorization_required" or r["cooling_until"]:
                         continue
-                    peak, ex = _claude_peak(r["usage"]), _claude_exhausted(r["usage"], threshold)
+                    view = _claude_candidate_view(r["usage"])
+                    peak, ex = _claude_peak(view), _claude_exhausted(view, threshold)
                     if ex is False and peak is not None and peak <= threshold - args.min_headroom:
                         candidates.append((peak, r["slug"], r))
                 if since < args.hold_seconds and not args.force:
@@ -3855,7 +3878,7 @@ def cmd_autoswitch(args):
                                       session_action="new sessions use the new account at once; a running session "
                                                      "re-reads credentials on its next token use — retry the turn")
         result["accounts"] = [{k: r[k] for k in ("slug", "live", "auth_health")} | {
-            "peak_percent": _claude_peak(r["usage"])} for r in rows]
+            "peak_percent": _claude_peak(_claude_candidate_view(r["usage"]))} for r in rows]
         if args.publish:
             result["published"] = claude_publish(rows)
     return result
