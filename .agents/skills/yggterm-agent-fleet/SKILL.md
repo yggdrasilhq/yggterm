@@ -1417,10 +1417,11 @@ asks with a sentence and gets one versioned JSON document, never a token:
     ygg auth accounts [--only claude,codex] [--measure]      # this host,  YGG-AUTH-ACCOUNTS/1
     ygg auth accounts --fleet [--measure]                     # every host merged, YGG-AUTH-FLEET/1
 
-Each account row: `harness slug email plan live role(writer|reader|unreconciled) writer
+Each account row: `harness slug email plan live role(writer|reader|unreconciled|native) writer
 access_expires_at refresh_expires_at auth_health cooling_until usage{measured observed_at
 five_hour seven_day seven_day_opus seven_day_sonnet error stale}`; the fleet row adds
-`held_by{host: role, live, expiries}` and `live_on`, and the freshest reading. Readings come from
+`held_by{host: role, live, expiries}` and `live_on`, and the freshest reading. `native` marks a row
+for an observed harness (below): ygg auth reports it but holds no switchable profile for it. Readings come from
 a cache the timer keeps warm; `--measure` takes them fresh.
 
 **Another machine asks through the gateway.** Give its ssh key an `authorized_keys` entry of
@@ -1432,43 +1433,61 @@ and shell punctuation are refused, `--json` is forced, and grant-bearing verbs (
 
 ### Observed harnesses: vercel, opencode, jev
 
-Beside the OAuth/plan harnesses, `accounts` also reports three that ygg auth only *observes*
+Beside the OAuth/plan harnesses, `accounts` also reports harnesses that ygg auth only *observes*
 (`capabilities()` says so, and every verb that would activate, capture, export or hand over a
 record — `switch`, `rotate`, `capture`, `fallback`, `exec`, `give`, `access`, `fetch`, `adopt`,
 `litellm-switch`, `assign` — refuses them with a typed `unsupported_operation` error before it
 touches any file, process or network; the same entry guard covers `agy`). Each is one function in
-`OBSERVERS` and returns rows already in the account-document shape. Behaviour is not identical,
-so it is stated per kind:
+`OBSERVERS` and returns rows already in the account-document shape, with `role: "native"`.
+Behaviour is not identical, so it is stated per kind:
 
-- **HTTP observers (`vercel`, `opencode`, and the earlier `agy` / `zcode`)** serve a cached reading
-  unless `--measure` is given and the reading is older than 5 minutes. Only a *good* fetch is
-  cached (vercel: a measured balance; opencode: a probe answered 2xx), and a failure of any kind —
-  unreachable, truncated body, HTTP 4xx/5xx, a refused redirect — returns the last good reading
-  with `stale: true` and the failure in `error`, leaving the stored reading intact. A reading is
-  bound to the credential that produced it (a salted digest kept in the cache file's private
-  field): replacing a key under the same label discards the old reading. The per-harness cache is
-  updated under an advisory lock, so concurrent measures keep each other's readings. Probes never
-  follow a redirect (the bearer key goes to the one configured origin only), read at most 1 MiB,
-  and report a transport fault as the fixed `unreachable`.
+- **HTTP observers (`agy`, `zcode`, `vercel`, `opencode`)** serve a cached reading unless
+  `--measure` is given and the reading is older than 5 minutes. Only a *good* fetch is cached
+  (vercel: a measured balance; opencode: a parsed, non-empty model catalogue), and a failure of any
+  kind — unreachable, truncated or malformed body, HTTP 4xx/5xx, a refused redirect, a 2xx with
+  the wrong shape — returns the last good reading with `stale: true` and the failure in `error`,
+  leaving the stored reading intact. **Binding differs by harness.** `zcode`, `vercel` and
+  `opencode` readings are bound to the credential that produced them (a salted digest kept in the
+  cache file's private field): replacing a key under the same label discards the old reading, a
+  refresh that was still on the network when the key changed cannot overwrite the newer key's
+  reading, and a record with no key is reported unmeasured instead of inheriting a cached one.
+  `agy` is *not* credential-bound: its token rotates on every run of the CLI and its identity is
+  the account e-mail, so binding would defeat the cache. The per-harness cache is updated under an
+  advisory lock, so concurrent measures keep each other's readings.
+- **One shared transport.** `observer_http` never follows a redirect, reads at most 1 MiB,
+  rejects malformed `Content-Length` framing, returns a body **only for a 2xx reply** (any other
+  status is its number and nothing else), and reports a transport fault as the fixed
+  `unreachable`. Observers build error strings from fixed text and the numeric status only; the
+  few remote strings that are rendered (window names, plan level) are admitted by shape — a short
+  plain label that does not look like a credential — and dropped otherwise.
 - **`jev` is a local read, not a cache.** There is no network and no last-good fallback: the feed
   file is re-read and re-validated on every call, and a feed that fails validation is a row with a
   named `error` and no figures, never the previous reading. Validation checks what the producer
   wrote before applying any default: every object field must be an object, every enum list element
   a string from its closed set, calendar dates must exist, amounts are plain non-negative decimal
-  text.
+  text, and the call triple (`calls`, `successes`, `failures`) must be present and coherent — a
+  feed with empty totals is refused (`feed_totals_incomplete`), never shown as measured nulls.
 
-Neither kind ever puts a key in a row, an error string or a cache file.
+No kind ever puts a key in a row, an error string or a cache file.
 
 | harness | records | what it can honestly say |
 |---|---|---|
 | `vercel` | `<store>/vercel/<label>.json` = `{"key": "..."}` | the AI-gateway credit **balance** (`GET /v1/credits`); no percent window, no reset date, never summed across keys |
-| `opencode` | `<store>/opencode/<tier>-<label>.json` = `{"tier": "free\|go", "key": "..."}` (the tier must match the file name prefix; a record that does not is a named unmeasured row) | **no quota exists** to measure: identity plus a reachability probe of the tier's public model list; `usage.measured` stays false and `error` always says why (an uncached row carries the no-quota reason too), and `auth_health` is never `ok` (a public list does not authenticate the key; only a 401/403 is evidence) |
+| `opencode` | `<store>/opencode/<tier>-<label>.json` = `{"tier": "free\|go", "key": "..."}` (the tier must match the file name prefix; a record that does not is a named unmeasured row) | **no quota exists** to measure: identity plus a reachability probe, the router's own request — `GET <free base>/models`, a public catalogue, sent **without any credential** and expected to return `{"data": [{"id": ...}]}`, one request per call whatever the label count. `usage.measured` stays false and `error` always says why, and `auth_health` is never `ok` and never a rejection (a public list says nothing about the key) |
 | `jev` | feed `$YGG_JEV_USAGE_VIEW` (default `~/.ygg/jev/usage-view.json`), schema `JEV-USAGE-VIEW/1` | whitelisted **counts** for a recorded period, read locally with no network; a stale, future, oversize, symlinked or malformed feed is a row with a named `error` and no figures; no feed file means no row |
 
-Bounds: at most 8 records are *opened* and probed per call per harness (every later label is listed
-without being read, with `usage.measured=false, error="not fetched: over the per-call bound"`), at
-most 256 store entries are considered, a record over 16 KB is unread, a label must be a slug, a key
-must be printable ASCII, and the jev feed is capped at 64 KB.
+Bounds: a harness named twice in one call is read once. At most 8 records are *opened* per call per
+harness; every admitted label (file name `[A-Za-z0-9._-]{1,64}.json`, up to 256) is still *listed*, the
+ones past the read bound without being read (`usage.measured=false, error="not fetched: over the
+per-call bound"`), and labels past 256 are summarised in one row (`slug: "+overflow"`, `error:
+"label overflow: N more"`). A record over 16 KB is unread, a key must be printable ASCII, and the jev
+feed is capped at 64 KB.
+
+**Labels never carry a credential.** A label derived from a file name that merely looks like one — it
+contains the record's stored key, starts with a common key prefix, or is a long mixed-class token — is
+shown as `label-<first 8 hex of sha256(name)>` in every output, including the `slugs` verb; the record
+is still read under its real file name. Only an *opened* record can be checked against its own key, so
+a label past the read bound is judged by shape alone.
 
 **The usage object consumers render, with no per-harness special cases.** Every field is optional
 except `measured`, and a consumer draws whichever are present:

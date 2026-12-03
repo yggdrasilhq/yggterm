@@ -31,13 +31,23 @@ with tempfile.TemporaryDirectory() as d:
             if auth == "Bearer VK-test-bad":
                 return 401, {"error": {"message": "invalid key"}}
             return 200, {"balance": "4.25000000", "total_used": "0.75"}
-        if url.endswith("/models") and "opencode.ai" in url:
+        if "opencode.ai" in url:
+            if url != "https://opencode.ai/zen/v1/models":
+                return 404, None                      # the router's contract names exactly one catalogue path
             if mode["opencode"] == "unreachable":
                 return None, None
             if mode["opencode"] == "http503":
                 return 503, None
-            if auth == "Bearer OC-test-bad":
-                return 401, {"error": "nope"}
+            if mode["opencode"] == "http401":
+                return 401, None
+            if mode["opencode"] == "empty":
+                return 200, {"object": "list", "data": []}
+            if mode["opencode"] == "noids":
+                return 200, {"object": "list", "data": [{"name": "x"}, {"id": ""}, 7]}
+            if mode["opencode"] == "nodata":
+                return 200, {"object": "list"}
+            if mode["opencode"] == "notjson":
+                return 200, None
             return 200, {"object": "list", "data": [{"id": "model-a"}, {"id": "model-b"}, {"id": "model-c"}]}
         return 404, None
     m.observer_http = http
@@ -179,17 +189,15 @@ with tempfile.TemporaryDirectory() as d:
           not f["usage"]["measured"] and "no quota" in f["usage"]["error"] and f["auth_health"] == "unknown", str(f))
     check("opencode (b): the probe is recorded (reachable, model count)", f["usage"]["probe"]["reachable"] is True and f["usage"]["probe"]["http"] == 200
           and f["usage"]["probe"]["models"] == 3)
-    check("opencode: each tier probes its own base, with its own key",
-          ("GET", "https://opencode.ai/zen/v1/models", "Bearer OC-test-free") in calls
-          and ("GET", "https://opencode.ai/zen/go/v1/models", "Bearer OC-test-bad") in calls)
-    check("opencode: a 401 means the key was rejected", rows["go-main"]["auth_health"] == "reauthorization_required"
-          and "auth_failed" in rows["go-main"]["usage"]["error"])
+    oc_calls = [c for c in calls if "opencode.ai" in c[1]]
+    check("opencode: every probe is the router's own public catalogue request, and no credential is sent",
+          oc_calls and all(c[:2] == ("GET", "https://opencode.ai/zen/v1/models") and c[2] is None for c in oc_calls), str(oc_calls[:2]))
     check("opencode: an empty key is refused without a request", rows["go-empty"]["auth_health"] == "reauthorization_required"
-          and not any(c[2] == "Bearer " for c in calls) and len([c for c in calls if "go/v1" in c[1]]) == 1)
-    good_oc = lambda: len([c for c in calls if c[2] == "Bearer OC-test-free"])
+          and len(oc_calls) == 1, str(len(oc_calls)))   # one shared catalogue request per call, whatever the label count
+    good_oc = lambda: len([c for c in calls if "opencode.ai" in c[1]])
     n = good_oc()
     m.local_accounts(("opencode",), measure=True)
-    check("opencode: a second measure inside the TTL is served from the cache (a rejected key is asked again)", good_oc() == n)
+    check("opencode: a second measure inside the TTL is served from the cache", good_oc() == n)
     cache = os.path.join(d, "auth", "opencode", ".usage-cache.json"); c = json.load(open(cache))
     for k in c: c[k]["at"] = 0
     json.dump(c, open(cache, "w"))
@@ -216,7 +224,10 @@ with tempfile.TemporaryDirectory() as d:
     check("opencode (c): with nothing good cached, the 503 is reported as itself and not persisted",
           f4["usage"]["probe"]["http"] == 503 and f4["usage"]["stale"] is False and not os.path.exists(cache), str(f4["usage"]))
     mode["opencode"] = "ok"
-    blob = json.dumps(doc) + json.dumps(f2) + open(cache).read() if os.path.exists(cache) else json.dumps(doc) + json.dumps(f2)
+    os.path.exists(cache) and os.remove(cache)
+    pop = m.local_accounts(("opencode",), measure=True)           # populate the cache, then read THAT file
+    check("opencode (d): the cache file exists and is populated before it is inspected", os.path.exists(cache) and len(json.load(open(cache))) >= 1)
+    blob = json.dumps(doc) + json.dumps(f2) + json.dumps(pop) + open(cache).read()
     check("opencode (d): no key anywhere in the document or the cache file", "OC-test" not in blob)
     put("opencode", "free-list", {"tier": ["free"], "key": "OC-test-l"})
     put("opencode", "free-dict", {"tier": {"free": 1}, "key": "OC-test-d"})
@@ -330,6 +341,11 @@ with tempfile.TemporaryDirectory() as d:
     refused("a non-string rate instant", "feed_text_invalid", lambda x: x["totals"]["rate"].update(as_of_utc=123))
     refused("an unknown window scope", "feed_text_invalid", lambda x: x["window_utc"].update(scope="whatever"))
     refused("a non-string schema", "feed_unknown_schema", lambda x: x.update(schema=["JEV-USAGE-VIEW/1"]))
+    refused("empty totals", "feed_totals_incomplete", lambda x: x.update(totals={}))
+    refused("totals with every count null", "feed_totals_incomplete", lambda x: x.update(totals={"calls": None, "successes": None, "failures": None}))
+    refused("totals without calls", "feed_totals_incomplete", lambda x: x["totals"].pop("calls"))
+    refused("totals without the success count", "feed_totals_incomplete", lambda x: x["totals"].pop("successes"))
+    refused("totals without the failure count", "feed_totals_incomplete", lambda x: x["totals"].update(failures=None))
     # a document shaped like the producer's own output: nulls for what it cannot know, extra keys it may add
     prod = feed(totals={"calls": 3, "successes": 3, "failures": 0, "http_status_classes": {}, "input_tokens": None, "output_tokens": None,
                         "latency_ms": {"count": None, "p95": None, "scope": None}, "estimated_cost_usd": None,
@@ -344,9 +360,24 @@ with tempfile.TemporaryDirectory() as d:
           and pc["period"]["since"] == "2026-12" and pc["partial_reasons"] == [] and pr["auth_health"] == "ok", str(pr["usage"])[:200])
     feed()
     # (e) bounds: size, file type, symlink
-    open(FEED, "w").write(" " * (64 * 1024 + 1))
+    dd = feed(); dd["pad"] = "x" * (64 * 1024 + 1); json.dump(dd, open(FEED, "w"))      # valid JSON: only the size bound refuses it
     r = m.local_accounts(("jev",), measure=True)["accounts"]
-    check("jev (e): an oversize feed is refused", r[0]["usage"]["error"] == "feed_too_large" and "counters" not in r[0]["usage"])
+    check("jev (e): an oversize (valid JSON) feed is refused", r[0]["usage"]["error"] == "feed_too_large" and "counters" not in r[0]["usage"])
+    # the read bound itself: the file grows after the stat said it was small
+    json.dump({**feed(), "pad": "x" * 70000}, open(FEED, "w"))
+    real_lstat, real_osread, got_bytes = os.lstat, os.read, [0]
+    def small_lstat(p, *a, **k):
+        st = real_lstat(p, *a, **k)
+        return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid, st.st_gid, 100, int(st.st_atime), int(st.st_mtime), int(st.st_ctime))) if p == FEED else st
+    def counting_read(fd, n):
+        b = real_osread(fd, n); got_bytes[0] += len(b); return b
+    os.lstat, os.read = small_lstat, counting_read
+    try:
+        r = m.local_accounts(("jev",), measure=True)["accounts"]
+    finally:
+        os.lstat, os.read = real_lstat, real_osread
+    check("jev (e): the read itself is bounded when the file outgrows its stat",
+          r[0]["usage"]["error"] == "feed_too_large" and got_bytes[0] <= 64 * 1024 + 1, f"{r[0]['usage']['error']} read {got_bytes[0]}")
     os.remove(FEED); feed(); real_feed = FEED + ".real"; os.rename(FEED, real_feed); os.symlink(real_feed, FEED)
     r = m.local_accounts(("jev",), measure=True)["accounts"]
     check("jev (e): a symlinked feed is refused, not followed", r[0]["usage"]["error"] in ("feed_not_regular_file", "feed_unreadable") and "counters" not in r[0]["usage"],
@@ -379,5 +410,179 @@ with tempfile.TemporaryDirectory() as d:
     jcnt = fa.get("jev/jev", {}).get("usage", {}).get("counters")
     check("a fleet document carries credits through the merge (decimal text intact)", bool(vcred) and all(set(c) == {"kind", "balance_text", "used_text"} for c in vcred), str(vcred))
     check("a fleet document carries counters through the merge", bool(jcnt) and jcnt["values"]["calls"] == 10 and jcnt["kind"] == "counts", str(jcnt))
+
+    # ══ round 2 ═════════════════════════════════════════════════════════════
+    import hashlib
+    def reset_store(h):
+        shutil.rmtree(os.path.join(d, "auth", h), ignore_errors=True)
+    def hashed(name):
+        return "label-" + hashlib.sha256(name.encode()).hexdigest()[:8]
+
+    # ── labels: a file name that merely LOOKS like a credential is never shown ──
+    reset_store("vercel"); mode["vercel"] = "ok"
+    names = {"VK-test-leak": "VK-test-leak",                       # a key used as its own file name (vk- prefix)
+             "prod-ZZ-test-k9": "ZZ-test-k9",                       # the label contains the stored key
+             "AbCdEfGhIjKlMnOpQrStUvWx12": "VK-test-c",             # long mixed-class token shape
+             "sk-live-abc": "VK-test-d",                            # common key prefix
+             "ghp_AAAA": "VK-test-e"}
+    for nm, key in names.items(): put("vercel", nm, {"key": key})
+    put("vercel", "team-a", {"key": "VK-test-a"})
+    put("vercel", "production-team-eu-west", {"key": "VK-test-f"})   # long, one class: a plain label, kept
+    doc = m.local_accounts(("vercel",), measure=True)
+    rows = {r["slug"]: r for r in doc["accounts"]}
+    blob = json.dumps(doc) + open(os.path.join(d, "auth", "vercel", ".usage-cache.json")).read()
+    check("labels: no credential-shaped file name appears in the document or the cache",
+          not any(nm in blob for nm in names) and not any(k in blob for k in ("ZZ-test", "VK-test")), blob[:200])
+    check("labels: each is replaced by label-<8 hex of sha256> and is still measured with its own key",
+          all(hashed(nm) in rows and rows[hashed(nm)]["usage"]["measured"] for nm in names), str(sorted(rows)))
+    check("labels: ordinary labels are untouched", "team-a" in rows and "production-team-eu-west" in rows)
+    sl = m.cmd_slugs(type("A", (), {"harness": "vercel"})())
+    check("labels: the slugs verb and stored_slugs show the same admitted catalogue",
+          not any(nm in json.dumps(sl) for nm in names) and hashed("sk-live-abc") in sl["slugs"]
+          and not any(nm in m.stored_slugs("vercel") for nm in names), json.dumps(sl)[:200])
+    put("vercel", "has space", {"key": "VK-test-g"}); put("vercel", "x" * 65, {"key": "VK-test-h"})
+    check("labels: names outside [A-Za-z0-9._-]{1,64} are not listed at all",
+          not any(("has space" in r or "x" * 65 in r) for r in (json.dumps(m.local_accounts(("vercel",), measure=False)),)))
+    put("opencode", "free-AbCdEfGhIjKlMnOpQrStUvWx12", {"tier": "free", "key": "OC-test-q"})
+    oc = m.local_accounts(("opencode",), measure=True)
+    ocrow = [r for r in oc["accounts"] if r["slug"] == hashed("free-AbCdEfGhIjKlMnOpQrStUvWx12")]
+    check("labels (opencode): a replaced label keeps its tier check (the raw name is compared, never shown)",
+          len(ocrow) == 1 and "AbCdEf" not in json.dumps(oc) and "tier" not in (ocrow[0]["usage"].get("error") or "").replace("no quota", ""),
+          json.dumps(ocrow)[:200])
+    os.remove(os.path.join(d, "auth", "opencode", "free-AbCdEfGhIjKlMnOpQrStUvWx12.json"))
+
+    # ── harness selection is deduplicated; reads are capped, listing is not ─────
+    reset_store("vercel")
+    for i in range(12): put("vercel", f"dup-{i:02d}", {"key": f"VK-test-d{i}"})
+    opened = []
+    real_read_json = m.read_json
+    m.read_json = lambda path, *a, **k: (opened.append(path), real_read_json(path, *a, **k))[1]
+    calls.clear()
+    once = m.local_accounts(("vercel",), measure=True)["accounts"]
+    n_once = len([c for c in calls if "credits" in c[1]])
+    opened.clear(); calls.clear()
+    thrice = m.local_accounts(("vercel", "vercel", "vercel"), measure=True)["accounts"]
+    recs = [p for p in opened if os.sep + "vercel" + os.sep in p and not os.path.basename(p).startswith(".")]
+    check("dedupe: a repeated harness is read once (<= 8 record opens, <= 8 probes in one call)",
+          len(recs) <= 8 and len([c for c in calls if "credits" in c[1]]) <= 8, f"{len(recs)} opens")
+    check("dedupe: every admitted label is listed exactly once", [r["slug"] for r in thrice] == [r["slug"] for r in once] and len(thrice) == 12)
+    opened.clear(); calls.clear()
+    cmd = m.cmd_accounts(type("A", (), {"only": "vercel,vercel,vercel,vercel", "fleet": False, "measure": True})())
+    recs = [p for p in opened if os.sep + "vercel" + os.sep in p and not os.path.basename(p).startswith(".")]
+    check("dedupe: the CLI --only parse deduplicates too", len(recs) <= 8 and len(cmd["accounts"]) == 12, f"{len(recs)} opens, {len(cmd['accounts'])} rows")
+    reset_store("vercel")
+    for i in range(260): put("vercel", f"lbl-{i:03d}", {"key": f"VK-test-l{i}"})
+    opened.clear(); calls.clear()
+    big = m.local_accounts(("vercel",), measure=True)["accounts"]
+    recs = [p for p in opened if os.sep + "vercel" + os.sep in p and not os.path.basename(p).startswith(".")]
+    ov = [r for r in big if r["usage"].get("error") == m.OBSERVE_OVER_BOUND]
+    tail = [r for r in big if r["slug"] not in {f"lbl-{i:03d}" for i in range(256)}]
+    check("bounds: 256 labels listed, 8 opened, the rest named over-bound", len(recs) <= 8 and len(ov) == 248, f"{len(recs)} opens, {len(ov)} over")
+    check("bounds: labels past 256 are summarised in ONE row, not dropped silently",
+          len(tail) == 1 and tail[0]["usage"]["error"] == "label overflow: 4 more" and not tail[0]["usage"]["measured"], str([r["slug"] for r in tail]))
+    check("bounds: no key in the 260-label document", "VK-test" not in json.dumps(big))
+    m.read_json = real_read_json
+    reset_store("vercel")
+
+    # ── the cache: a superseded writer cannot evict the newer credential's reading ──
+    good = lambda tag: {"measured": True, "tag": tag, "stale": False, "error": None}
+    def inflight_old():
+        m._observer_cached("probe-s", "lab", lambda: good("new"), True, bind="K2")      # the rotated key's refresh lands first
+        return good("old")
+    r_old = m._observer_cached("probe-s", "lab", inflight_old, True, bind="K1")
+    kept = json.load(open(os.path.join(d, "auth", "probe-s", ".usage-cache.json")))["lab"]
+    check("cache: a late refresh for the OLD key does not evict the NEW key's reading", kept["usage"]["tag"] == "new", str(kept["usage"]))
+    check("cache: the superseded caller is told so, with no figures", not r_old.get("measured"), str(r_old))
+    m._observer_cached("probe-s", "lab2", lambda: good("k1"), True, bind="K1"); time.sleep(0.02)
+    m._observer_cached("probe-s", "lab2", lambda: good("k2"), True, bind="K2")
+    check("cache: an ordinary rotation (new key after old, sequential) is written",
+          json.load(open(os.path.join(d, "auth", "probe-s", ".usage-cache.json")))["lab2"]["usage"]["tag"] == "k2")
+    r_nb = m._observer_cached("probe-s", "lab2", lambda: good("never"), True, bind=None)
+    check("cache: a caller with no credential never receives a cached reading", not r_nb.get("measured"), str(r_nb))
+
+    # ── zcode: removing the key must not leave the old reading measured ──────────
+    zrec = lambda k: {"schemaVersion": 1, "config": {"providerConfigRules": {"providerRules": [{"providerId": "zai-api", "config": {"access": {"type": "api-key", "apiKey": k}}}]}}} if k else {"schemaVersion": 1}
+    real_stub = m.observer_http
+    m.observer_http = lambda *a, **k: (200, {"success": True, "data": {"level": "pro", "limits": [{"unit": 3, "percentage": 40}]}})
+    reset_store("zcode"); put("zcode", "zai-nk", zrec("ZK-test-nk"))
+    zr = m.local_accounts(("zcode",), measure=True)["accounts"][0]
+    check("zcode: a keyed record is measured", zr["usage"]["measured"], str(zr["usage"]))
+    put("zcode", "zai-nk", zrec(None))
+    zr = m.local_accounts(("zcode",), measure=False)["accounts"][0]
+    check("zcode: removing the key bypasses the cached reading — unmeasured, needs the owner",
+          not zr["usage"]["measured"] and zr["auth_health"] == "reauthorization_required" and zr["usage"]["five_hour"] is None, str(zr["usage"])[:200])
+    # hostile remote fields in a 2xx body: dropped, never echoed, never raising
+    m.observer_http = lambda *a, **k: (200, {"success": True, "data": {"level": "sk-live-" + "A" * 30, "limits": [
+        {"unit": 3, "percentage": "forty"}, {"unit": [1], "percentage": 3}, "junk", {"unit": 6, "percentage": 12.5, "usage": "ECHO-MARKER"}]}})
+    reset_store("zcode"); put("zcode", "zai-h", zrec("ZK-test-h"))
+    try:
+        zh = m.local_accounts(("zcode",), measure=True)["accounts"][0]; raised = None
+    except Exception as exc:
+        zh, raised = None, repr(exc)
+    check("zcode: malformed limits, a credential-shaped level and prose never raise or reach the document",
+          raised is None and zh["usage"]["level"] is None and [w["name"] for w in zh["usage"]["windows"]] == ["week"]
+          and "ECHO-MARKER" not in json.dumps(zh) and "sk-live" not in json.dumps(zh), str(raised or zh["usage"]))
+    reset_store("zcode")
+
+    # ── agy: remote window names are admitted by rule, the token is never echoed ─
+    json.dump({"auth_method": "oauth", "id_token_email": "agy-user@example.test",
+               "token": {"access_token": "AT-test-xyz", "refresh_token": "RT-test", "expiry": "2099-01-01T00:00:00Z"}},
+              open(os.environ["AGY_OAUTH_TOKEN"], "w"))
+    m.observer_http = lambda *a, **k: (200, {"groups": [
+        {"displayName": "Gemini 3 Pro", "buckets": [{"window": "5h", "remainingFraction": 0.75, "resetTime": "2026-12-04T00:00:00Z", "bucketId": "b1"}]},
+        {"displayName": "sk-live-" + "B" * 30, "buckets": [{"window": "AT-test-xyz echo", "remainingFraction": 0.5, "resetTime": "ECHO-MARKER\nline", "bucketId": "AT-test-xyz"}]},
+        "junk", {"displayName": "Other", "buckets": "not-a-list"}]})
+    shutil.rmtree(os.path.join(d, "auth", "agy"), ignore_errors=True)
+    ag = m.local_accounts(("agy",), measure=True)
+    names_seen = [w["name"] for w in ag["accounts"][0]["usage"]["windows"]]
+    check("agy: a plain remote label passes", "Gemini 3 Pro · 5h" in names_seen, str(names_seen))
+    check("agy: credential-shaped, echoed-token and prose fields never reach the document or the cache",
+          not any(t in json.dumps(ag) + open(os.path.join(d, "auth", "agy", ".usage-cache.json")).read() for t in ("sk-live", "AT-test-xyz", "ECHO-MARKER")), json.dumps(ag)[:300])
+    check("agy: a reset time that is not a timestamp is dropped", [w["resets_at"] for w in ag["accounts"][0]["usage"]["windows"]] == ["2026-12-04T00:00:00Z", None])
+    json.dump({"id_token_email": "bad email\nnewline", "token": {"access_token": "AT-test-xyz", "refresh_token": "RT-test"}}, open(os.environ["AGY_OAUTH_TOKEN"], "w"))
+    check("agy: an identity that is not an e-mail shape yields no row", m.local_accounts(("agy",), measure=False)["accounts"] == [])
+    os.remove(os.environ["AGY_OAUTH_TOKEN"]); shutil.rmtree(os.path.join(d, "auth", "agy"), ignore_errors=True)
+    m.observer_http = real_stub
+
+    # ── opencode: the router's contract is a parsed, non-empty catalogue ────────
+    reset_store("opencode"); put("opencode", "free-main", {"tier": "free", "key": "OC-test-free"})
+    mode["opencode"] = "ok"; calls.clear()
+    ok0 = m.local_accounts(("opencode",), measure=True)["accounts"][0]
+    check("opencode (contract): a catalogue with ids is a good probe", ok0["usage"]["probe"]["models"] == 3 and ok0["usage"]["probe"]["reachable"] is True)
+    ocache = os.path.join(d, "auth", "opencode", ".usage-cache.json")
+    for shape in ("empty", "noids", "nodata", "notjson"):
+        c = json.load(open(ocache))
+        for k in c: c[k]["at"] = 0
+        json.dump(c, open(ocache, "w")); mode["opencode"] = shape
+        r = m.local_accounts(("opencode",), measure=True)["accounts"][0]
+        check(f"opencode (contract): a 200 with {shape} keeps the good probe, stale, and does not replace it",
+              r["usage"]["stale"] is True and r["usage"]["probe"]["models"] == 3 and "catalogue" in (r["usage"]["error"] or "")
+              and json.load(open(ocache))["free-main"]["usage"]["probe"]["models"] == 3, str(r["usage"]))
+    os.remove(ocache)
+    r = m.local_accounts(("opencode",), measure=True)["accounts"][0]
+    check("opencode (contract): with nothing cached, a 200 with no catalogue is reported as a failure and not persisted",
+          not r["usage"]["measured"] and "catalogue" in (r["usage"]["error"] or "") and not os.path.exists(ocache), str(r["usage"]))
+    mode["opencode"] = "http401"
+    r = m.local_accounts(("opencode",), measure=True)["accounts"][0]
+    check("opencode (contract): a 401 from the PUBLIC catalogue says nothing about the key — an HTTP failure, never auth_failed",
+          r["auth_health"] == "unknown" and "auth_failed" not in (r["usage"]["error"] or "") and "401" in r["usage"]["error"], str(r["usage"]))
+    mode["opencode"] = "ok"; reset_store("opencode")
+
+    # ── jev: a document shaped like the router's own whitelisted view is accepted ──
+    now = time.time()
+    routerview = {"schema": "JEV-USAGE-VIEW/1", "generated_at_utc": iso(now - 120),
+                  "window_utc": {"since": "2026-12", "until": "2026-12-03", "scope": "recorded_period_monthly_aggregate"},
+                  "totals": {"calls": 40, "successes": 38, "failures": 2, "http_status_classes": {"2xx": 38, "5xx": 2},
+                             "input_tokens": 5100, "output_tokens": 900, "latency_ms": {"count": 40, "p95": 310, "scope": "retained_raw_events"},
+                             "estimated_cost_usd": "0.0214", "rate": {"usd_per_1m_input_tokens": "0.042", "as_of_utc": iso(now - 86400)}},
+                  "coverage": {"complete": False, "partial_reasons": ["local_observations_only", "inferred_event_times"],
+                               "notes": "local observations only; calls made elsewhere are not observed"},
+                  "balance": {"state": "unknown", "reason": "no_authoritative_source", "value": None, "source": None, "observed_at_utc": None}}
+    os.makedirs(os.path.dirname(FEED), exist_ok=True); json.dump(routerview, open(FEED, "w"))
+    jr = m.local_accounts(("jev",), measure=False)["accounts"][0]
+    check("jev (contract): the router's own view is accepted with every count",
+          jr["usage"]["measured"] and jr["usage"]["counters"]["values"]["calls"] == 40 and jr["usage"]["counters"]["values"]["http_5xx"] == 2
+          and jr["usage"]["counters"]["partial_reasons"] == ["local_observations_only", "inferred_event_times"], str(jr["usage"])[:200])
+    feed()
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed"); sys.exit(1 if FAIL else 0)
