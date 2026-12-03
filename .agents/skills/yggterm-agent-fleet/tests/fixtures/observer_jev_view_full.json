@@ -1,0 +1,10 @@
+{"schema": "JEV-USAGE-VIEW/1", "generated_at_utc": "@NOW-120@",
+ "window_utc": {"since": "2026-12", "until": "2026-12-03", "scope": "recorded_period_monthly_aggregate"},
+ "totals": {"calls": 40, "successes": 38, "failures": 2, "http_status_classes": {"2xx": 38, "5xx": 2},
+            "input_tokens": 5100, "output_tokens": 900,
+            "latency_ms": {"count": 40, "p95": 310, "scope": "retained_raw_events"},
+            "estimated_cost_usd": "0.0214",
+            "rate": {"usd_per_1m_input_tokens": "0.042", "as_of_utc": "@NOW-86400@"}},
+ "coverage": {"complete": false, "partial_reasons": ["local_observations_only", "inferred_event_times"],
+              "notes": "local observations only; calls made elsewhere are not observed"},
+ "balance": {"state": "unknown", "reason": "no_authoritative_source", "value": null, "source": null, "observed_at_utc": null}}
