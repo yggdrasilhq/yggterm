@@ -1190,13 +1190,13 @@ def capabilities(harness):
 def rotation_policy(harness):
     path = os.path.join(store_dir(harness), ".policy.json")
     if not os.path.exists(path):
-        return {"version": 1, "mode": "assignment", "automatic_fallback": False,
+        return {"version": 1, "mode": "any", "automatic_fallback": False,
                 "source_authority": "legacy-default"}
     try:
         doc = read_json(path)
         keys = {"version", "mode", "host", "profiles", "source_authority", "automatic_fallback"}
         valid = (isinstance(doc, dict) and set(doc) == keys and type(doc["version"]) is int
-                 and doc["version"] == 1 and doc["mode"] in ("assignment", "local-pool")
+                 and doc["version"] == 1 and doc["mode"] in ("any", "assignment", "local-pool")
                  and doc["host"] == HOSTNAME and isinstance(doc["profiles"], list)
                  and bool(doc["profiles"]) and all(isinstance(x, str) and x and slug_for(x) == x for x in doc["profiles"])
                  and isinstance(doc["source_authority"], str) and bool(doc["source_authority"].strip())
@@ -1412,11 +1412,18 @@ def cmd_switch(args):
     if not args.slug:
         raise AuthError(6, "switch needs a profile slug (see `list`)")
     slug = slug_for(args.slug)
-    home = assignment_of(slug)
-    if home and home != HOSTNAME and not getattr(args, "force", False) and not _store_is_reader(harness, slug):
+    # Any host may switch to any stored account, and every host may run the same account at once. The one
+    # real constraint is that a single host holds an account's refresh grant (the lineage writer) while
+    # every other host holds an access-token reader copy. So the only refusal left is the one that
+    # protects that: a FULL grant on this host for an account whose writer is a different host would be
+    # a second refresh writer. A home assignment is advisory and never refuses a switch.
+    writer = (get_writer(harness, slug)
+              if os.path.exists(os.path.join(store_dir(harness), f"{slug}.json")) else None)
+    if (writer and writer not in (HOSTNAME, "unknown") and not getattr(args, "force", False)
+            and not _store_is_reader(harness, slug)):
         raise AuthError(
-            6, f"{slug}'s deterministic home is {home!r} — this host is {HOSTNAME!r}. "
-               f"Run the switch there, reassign with `assign {slug} {HOSTNAME}`, or override with --force (owner).")
+            6, f"{slug}'s refresh grant belongs to {writer!r} (single-writer lineage) and this host holds a full copy "
+               f"rather than a reader copy. Run `sync` here to convert it to a reader copy, or --force (owner).")
     with fleet_lock():
         health = {'state': 'unknown', 'measured': False}
         original_native = live_record(harness)
