@@ -53,12 +53,16 @@ with tempfile.TemporaryDirectory() as d:
     m.local_accounts(("agy", "zcode"), measure=True)
     check("a second measure inside the TTL is served from the cache", len(calls) == n)
     # an expired token is reported as such and keeps the last good reading
-    json.dump({"auth_method": "oauth", "id_token_email": "agy-user@example.test", "token": {"access_token": "expired", "expiry": "2020-01-01T00:00:00Z"}},
+    json.dump({"auth_method": "oauth", "id_token_email": "agy-user@example.test", "token": {"access_token": "expired", "refresh_token": "RT-agy", "expiry": "2020-01-01T00:00:00Z"}},
               open(os.environ["AGY_OAUTH_TOKEN"], "w"))
     cache = os.path.join(d, "auth", "agy", ".usage-cache.json"); c = json.load(open(cache)); c[next(iter(c))]["at"] = 0; json.dump(c, open(cache, "w"))
     a2 = m.local_accounts(("agy",), measure=True)["accounts"][0]
     check("a 401 keeps the last good reading, flagged stale, with the failure beside it",
           a2["usage"]["stale"] and "auth_failed" in a2["usage"]["error"] and len(a2["usage"]["windows"]) == 2)
     check("a 401 on a CLI-refreshed token is unknown, not a lost login", a2["auth_health"] == "unknown", a2["auth_health"])
+    json.dump({"auth_method": "oauth", "id_token_email": "agy-user@example.test", "token": {"access_token": "x", "expiry": "2020-01-01T00:00:00Z"}},
+              open(os.environ["AGY_OAUTH_TOKEN"], "w"))
+    check("a token file with no refresh grant at all does need the owner",
+          m.local_accounts(("agy",), measure=False)["accounts"][0]["auth_health"] == "reauthorization_required")
     check("capabilities say agy is observed, not switchable", not m.capabilities("agy")["switch"] and m.capabilities("agy")["quota_measurement"])
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed"); sys.exit(1 if FAIL else 0)
