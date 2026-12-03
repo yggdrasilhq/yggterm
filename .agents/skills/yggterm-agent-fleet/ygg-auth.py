@@ -269,6 +269,12 @@ HARNESSES = {
                      "credentials.json is host-keyring-bound and is NOT replicated — per-host "
                      "desktop sign-in mints it; the coding-plan api key is picked up by consumers (llmproxy's internal seeder)",
     },
+    "agy": {
+        "auth_file": lambda harness: os.environ.get("AGY_OAUTH_TOKEN") or os.path.expanduser("~/.gemini/antigravity-cli/antigravity-oauth-token"),
+        "login": None,
+        "live_note": "OBSERVED: the antigravity CLI owns and refreshes its own OAuth token file; ygg auth reports "
+                     "the identity and the quota buckets (replayed from the CLI's own quota RPC). No switching yet.",
+    },
     "autoclaw": {
         "auth_file": harness_auth_file,
         "login": None,
@@ -287,7 +293,7 @@ class AuthError(Exception):
 
 
 # Provider identity for receipts — public names only, never account data.
-PROVIDERS = {"codex": "openai", "claude": "anthropic", "zcode": "zai", "autoclaw": "zai"}
+PROVIDERS = {"codex": "openai", "claude": "anthropic", "zcode": "zai", "autoclaw": "zai", "agy": "google"}
 
 
 def provider_of(harness):
@@ -1172,9 +1178,11 @@ TYPED_FAILURES = ("auth_invalid", "token_expired", "rate_limited")
 
 def capabilities(harness):
     require_harness(harness)
-    return {"capture": True, "switch": True, "rotate": True, "fallback": True,
-            "oauth_refresh": harness in ("codex", "claude"), "quota_measurement": harness in ("codex", "claude"),
-            "login": harness in ("codex", "claude"), "native_exec": True,
+    observed = harness == "agy"
+    return {"capture": not observed, "switch": not observed, "rotate": not observed, "fallback": not observed,
+            "oauth_refresh": harness in ("codex", "claude"),
+            "quota_measurement": harness in ("codex", "claude", "zcode", "agy"),
+            "login": harness in ("codex", "claude"), "native_exec": not observed,
             "native_health_verification": False,
             "host_keyring_migration": False}
 
@@ -2752,7 +2760,7 @@ def cmd_sync(args):
 ACCOUNTS_SCHEMA = "YGG-AUTH-ACCOUNTS/1"
 FLEET_SCHEMA = "YGG-AUTH-FLEET/1"
 CODEX_MEASURE_EVERY_S = 600
-ACCOUNT_HARNESSES = ("claude", "codex")
+ACCOUNT_HARNESSES = ("claude", "codex", "zcode", "agy")
 
 
 def _window_view(w):
@@ -2801,9 +2809,175 @@ def is_expired_access(rec):
     return exp is not None and exp < time.time()
 
 
+# ── Observed harnesses ───────────────────────────────────────────────────────
+# Some harnesses own their grant themselves (the CLI refreshes its own token file), or are plan
+# keys rather than OAuth lineages. ygg auth still has to see them: identity, health and usage go
+# through the same account document as every other harness, produced by an OBSERVER that reads the
+# harness's own files and asks the provider's usage endpoint. One observer per harness; each
+# returns rows already in the document's shape. A new harness is one function in OBSERVERS.
+OBSERVE_TTL_S = 300
+AGY_TOKEN_ENV = "AGY_OAUTH_TOKEN"
+AGY_RPC_URL = "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary"
+AGY_UA = "antigravity/cli/1.4.7 (aidev_client; os_type=linux; arch=amd64; cl=1006008713; auth_method=consumer)"
+ZAI_BASE = "https://api.z.ai"
+
+
+def observer_http(method, url, headers=None, body=None, timeout=12):
+    """(status, parsed-json|None). Replaceable in tests; never raises."""
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={"Accept": "application/json", **(headers or {}),
+                                 **({"Content-Type": "application/json"} if data is not None else {})})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            return resp.status, (json.loads(raw) if raw.strip() else None)
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read().decode("utf-8", "replace"))
+        except (ValueError, OSError):
+            return exc.code, None
+    except (urllib.error.URLError, OSError, ValueError):
+        return None, None
+
+
+def _win(name, used, resets_at=None, window_minutes=None, **extra):
+    return {"name": name, "used_percent": None if used is None else max(0.0, min(100.0, float(used))),
+            "resets_at": resets_at, "window_minutes": window_minutes, **extra}
+
+
+def _observed_usage(windows, level=None, error=None, observed_at=None):
+    """Windows -> the shared usage shape: the generic `windows` list, plus five_hour/seven_day when present."""
+    by = {w["name"]: w for w in windows}
+    pick = lambda *names: next((by[n] for n in names if n in by and by[n]["used_percent"] is not None), None)
+    shape = lambda w: None if w is None else {k: w[k] for k in ("used_percent", "resets_at", "window_minutes")}
+    return {"measured": error is None and bool(windows), "observed_at": observed_at or time.time(),
+            "five_hour": shape(pick("5h")), "seven_day": shape(pick("week", "7d")), "seven_day_opus": None,
+            "seven_day_sonnet": None, "windows": windows, "level": level, "error": error, "stale": False}
+
+
+def _observer_cached(harness, slug, fetch, measure):
+    """Serve a recent reading from the harness's usage cache; take a fresh one only when asked and due."""
+    path = _usage_cache_file(harness)
+    try:
+        cache = read_json(path) or {}
+    except (OSError, ValueError):
+        cache = {}
+    hit = cache.get(slug) or {}
+    if measure and time.time() - hit.get("at", 0) > OBSERVE_TTL_S:
+        usage = fetch()
+        if usage.get("measured"):
+            cache[slug] = {"at": time.time(), "usage": usage}
+            os.makedirs(store_dir(harness), mode=0o700, exist_ok=True)
+            atomic_write_json(path, cache)
+            return usage
+        if hit.get("usage"):   # keep the last good reading, flagged, with the failure beside it
+            return {**hit["usage"], "stale": True, "error": usage.get("error")}
+        return usage
+    return hit.get("usage") or {"measured": False}
+
+
+def _agy_token_path():
+    return os.environ.get(AGY_TOKEN_ENV) or os.path.expanduser("~/.gemini/antigravity-cli/antigravity-oauth-token")
+
+
+def _agy_fetch(access):
+    status, doc = observer_http("POST", AGY_RPC_URL, {"Authorization": f"Bearer {access}", "User-Agent": AGY_UA},
+                                {"project": "aicode-consumers"})
+    if status in (401, 403):
+        return _observed_usage([], error=f"auth_failed HTTP {status}: the CLI refreshes its own token on its next run")
+    if status is None or status >= 400 or not isinstance(doc, dict):
+        return _observed_usage([], error=f"HTTP {status}" if status else "unreachable")
+    windows = []
+    for g in doc.get("groups", []):
+        for b in g.get("buckets", []):
+            frac = b.get("remainingFraction")
+            nm = str(b.get("window") or b.get("displayName") or b.get("bucketId") or "?")
+            windows.append(_win(f"{g.get('displayName') or '?'} · {nm}", None if frac is None else (1 - frac) * 100,
+                                b.get("resetTime"), group=g.get("displayName"), bucket=b.get("bucketId")))
+    return _observed_usage(windows)
+
+
+def observe_agy(measure=False):
+    try:
+        d = read_json(_agy_token_path())
+    except (OSError, ValueError):
+        return []
+    tok = d.get("token") or {}
+    email = d.get("id_token_email")
+    if not (email and tok.get("access_token")):
+        return []
+    slug = slug_for(email)
+    expiry = tok.get("expiry")
+    exp_epoch = None
+    try:
+        exp_epoch = datetime.fromisoformat(str(expiry).replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError):
+        pass
+    usage = _observer_cached("agy", slug, lambda: _agy_fetch(tok["access_token"]), measure)
+    # a 401 on a token the CLI itself refreshes is "waiting for the CLI's next run", not a lost login;
+    # only a token file with no refresh grant at all needs the owner
+    health = ("reauthorization_required" if not tok.get("refresh_token")
+              else "ok" if usage.get("measured") and not usage.get("stale") else "unknown")
+    return [{"harness": "agy", "slug": slug, "email": email, "plan": "antigravity", "live": True, "role": "native",
+             "writer": HOSTNAME, "access_expires_at": exp_epoch, "refresh_expires_at": None, "auth_health": health,
+             "cooling_until": None, "usage": usage}]
+
+
+def _zcode_key(record):
+    try:
+        for rule in (record.get("config", {}).get("providerConfigRules", {}).get("providerRules") or []):
+            access = rule.get("config", {}).get("access") or {}
+            if access.get("type") == "api-key" and access.get("apiKey"):
+                return access["apiKey"]
+    except AttributeError:
+        pass
+    return None
+
+
+def _zai_fetch(key):
+    status, doc = observer_http("GET", f"{ZAI_BASE}/api/monitor/usage/quota/limit", {"Authorization": f"Bearer {key}"})
+    if status is None or not isinstance(doc, dict) or status >= 400 or not doc.get("success"):
+        msg = (doc or {}).get("msg") if isinstance(doc, dict) else None
+        return _observed_usage([], error=f"HTTP {status}: {str(msg)[:100]}" if status else "unreachable")
+    windows = []
+    for lim in (doc.get("data") or {}).get("limits", []):
+        nm = {3: "5h", 6: "week"}.get(lim.get("unit"))
+        if nm:
+            reset = (lim.get("nextResetTime") or 0) / 1000 or None
+            windows.append(_win(nm, lim.get("percentage") or 0, reset, 300 if nm == "5h" else 10080,
+                                points={"bucket": lim.get("usage"), "used": lim.get("currentValue"),
+                                        "remaining": lim.get("remaining")}))
+    return _observed_usage(windows, level=(doc.get("data") or {}).get("level"))
+
+
+def observe_zcode(measure=False):
+    rows = []
+    for slug in stored_slugs("zcode"):
+        _src, rec = local_lineage("zcode", slug)
+        if rec is None:
+            continue
+        ident = identity_of(rec, "zcode")
+        key = _zcode_key(rec)
+        usage = _observer_cached("zcode", slug, (lambda k=key: _zai_fetch(k)) if key else
+                                 (lambda: _observed_usage([], error="no plan key in the stored record")), measure)
+        rows.append({"harness": "zcode", "slug": slug, "email": ident.get("email"), "plan": ident.get("plan"),
+                     "live": False, "role": "reader" if is_reader_record(rec) else "writer",
+                     "writer": get_writer("zcode", slug) or HOSTNAME, "access_expires_at": None,
+                     "refresh_expires_at": None,
+                     "auth_health": "ok" if usage.get("measured") else ("unknown" if key else "reauthorization_required"),
+                     "cooling_until": cooling_until("zcode", slug), "usage": usage})
+    return rows
+
+
+OBSERVERS = {"agy": observe_agy, "zcode": observe_zcode}
+
+
 def local_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
     rows = []
     for harness in harnesses:
+        if harness in OBSERVERS:
+            rows.extend(OBSERVERS[harness](measure))
+            continue
         live_rec = live_record(harness)
         live_slug = identity_of(live_rec, harness)["slug"] if live_rec is not None else None
         claude_meta = claude_accounts() if harness == "claude" else {}
