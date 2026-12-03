@@ -192,6 +192,21 @@ def main():
         rc, out = run("--harness", "claude", "status")
         check("status shows re-authorization need", "health reauthorization_required" in out, out)
 
+        # --- a throttled meter must not veto the only target that has headroom
+        now = time.time()
+        lk = {"observed_at": now - 300, "primary": {"used_percent": 30.0, "reset_at": now + 7200},
+              "secondary": {"used_percent": 5.0, "reset_at": now + 86400}}
+        view = m._claude_candidate_view({"ok": False, "http_status": 429, "last_known": lk})
+        check("a recent last-known reading stands in for a throttled meter when choosing a target",
+              view.get("ok") and view["primary"]["used_percent"] == 30.0, str(view))
+        old = dict(lk, observed_at=now - 4000)
+        check("an old reading is not trusted", not m._claude_candidate_view({"ok": False, "last_known": old}).get("ok"))
+        gone = dict(lk, primary={"used_percent": 99.0, "reset_at": now - 5})
+        check("a reading whose window has reset is not trusted",
+              not m._claude_candidate_view({"ok": False, "last_known": gone}).get("ok"))
+        check("a failed meter with no history stays unmeasured",
+              not m._claude_candidate_view({"ok": False, "http_status": 429}).get("ok"))
+
         # --- grant export is refused
         rc, out = run("--harness", "claude", "give", "somewhere", "alpha_example.test")
         check("give refuses claude (it would export the refresh grant)", rc != 0 and "refresh grant" in out, out)
