@@ -1195,11 +1195,7 @@ def capabilities(harness):
     observed = harness in OBSERVED_HARNESSES
     return {"capture": not observed, "switch": not observed, "rotate": not observed, "fallback": not observed,
             "oauth_refresh": harness in ("codex", "claude"),
-<<<<<<< HEAD
-            "quota_measurement": harness in ("codex", "claude", "zcode", "agy", "vercel", "jev"),
-=======
-            "quota_measurement": harness in ("codex", "claude", "zcode", "agy", "autoclaw"),
->>>>>>> 58228189d (ygg-auth: codex reset credits, a non-blocking device login, and an autoclaw credits observer)
+            "quota_measurement": harness in ("codex", "claude", "zcode", "agy", "vercel", "jev", "autoclaw"),
             "login": harness in ("codex", "claude"), "native_exec": not observed,
             "native_health_verification": False,
             "host_keyring_migration": False}
@@ -3158,11 +3154,7 @@ def _router_policy_section(harnesses):
 ACCOUNTS_SCHEMA = "YGG-AUTH-ACCOUNTS/1"
 FLEET_SCHEMA = "YGG-AUTH-FLEET/1"
 CODEX_MEASURE_EVERY_S = 600
-<<<<<<< HEAD
-ACCOUNT_HARNESSES = ("claude", "codex", "zcode", "agy", "vercel", "opencode", "jev")
-=======
-ACCOUNT_HARNESSES = ("claude", "codex", "zcode", "agy", "autoclaw")
->>>>>>> 58228189d (ygg-auth: codex reset credits, a non-blocking device login, and an autoclaw credits observer)
+ACCOUNT_HARNESSES = ("claude", "codex", "zcode", "agy", "vercel", "opencode", "jev", "autoclaw")
 
 
 def _window_view(w):
