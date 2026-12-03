@@ -20,7 +20,7 @@ naive implementation it names:
   • Reflex discipline. `autoswitch` switches only when the live account is
     exhausted AND another has headroom, holds against flip-flopping, honours
     --dry-run, and cools the vacated account.
-  • Host-local families. fetch/give refuse for claude.
+  • No grant export. `give` refuses for claude; hosts pull access-only copies (see the fleet test).
   • Redaction. No verb output contains a token.
 """
 import argparse
@@ -192,9 +192,9 @@ def main():
         rc, out = run("--harness", "claude", "status")
         check("status shows re-authorization need", "health reauthorization_required" in out, out)
 
-        # --- host-local families
-        rc, out = run("--harness", "claude", "fetch", "dev", "alpha_example.test")
-        check("fetch refuses claude (host-local families)", rc != 0 and "host-local" in out, out)
+        # --- grant export is refused
+        rc, out = run("--harness", "claude", "give", "somewhere", "alpha_example.test")
+        check("give refuses claude (it would export the refresh grant)", rc != 0 and "refresh grant" in out, out)
 
         # --- redaction
         allout = ""

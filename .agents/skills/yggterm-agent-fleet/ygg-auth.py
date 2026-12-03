@@ -55,12 +55,20 @@ VERBS:
                                    device-code OAuth (codex; owner completes it);
                                    the code also lands on a pinned infra/auth
                                    card that auto-closes when the poll ends
-  login   --harness claude [--code CODE [--activate]]
+  login   --harness claude [--code CODE [--activate] [--no-propagate]]
                                    two-step PKCE: the first call prints an
                                    authorize URL (open it signed in as the target
                                    account), the second takes the code the page
-                                   shows and stores the profile on THIS host; the
-                                   live account is not touched unless --activate
+                                   shows, stores the profile here as the account's
+                                   new WRITER and pushes it to every other host at
+                                   once; the live account is not touched unless
+                                   --activate
+  sync    [--harness H] [--slug S] [--now]
+                                   keep every account fresh on this host: the
+                                   writer refreshes, readers pull an access-only
+                                   copy, and (claude) accounts held elsewhere are
+                                   installed here. --now compares with the fleet
+                                   immediately instead of when a token runs down
   autoswitch --harness claude [--dry-run] [--force] [--publish]
                                    the rate-limit reflex: when the live account's
                                    5h/7d window is at/over 98% and another stored
@@ -156,7 +164,14 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
-STORE_ROOT = os.environ.get("YGG_AUTH_HOME") or os.path.expanduser("~/.yggterm/auth")
+def _default_store_root():
+    """~/.ygg/auth is the store. The legacy ~/.yggterm/auth is used only on a host that has
+    not been migrated yet (no ~/.ygg at all)."""
+    new, old = os.path.expanduser("~/.ygg/auth"), os.path.expanduser("~/.yggterm/auth")
+    return old if (os.path.isdir(old) and not os.path.isdir(os.path.dirname(new))) else new
+
+
+STORE_ROOT = os.environ.get("YGG_AUTH_HOME") or _default_store_root()
 LOCK_FILE = os.path.join(STORE_ROOT, ".lock")
 DEFAULT_COOLDOWN_MINUTES = 30
 def _self_name():
@@ -231,9 +246,10 @@ HARNESSES = {
         "auth_file": harness_auth_file,
         "login": "two-step OAuth (PKCE): `login` prints a URL, the owner approves in a browser, "
                  "`login --code <code>` stores the account WITHOUT touching the live one",
-        "live_note": "profiles are HOST-LOCAL (refresh tokens rotate; never copied between hosts); identity from "
-                     "the profile endpoint; quota from oauth/usage; `autoswitch` is the rate-limit reflex; "
-                     "switching also repoints ~/.claude.json oauthAccount",
+        "live_note": "one WRITER host per account holds the refresh grant and refreshes it; every other host holds a "
+                     "READER copy (access token only) pulled by `sync`; a re-login anywhere is pushed to all hosts; "
+                     "identity from the CLI account block / profile endpoint; quota from oauth/usage; `autoswitch` is "
+                     "the rate-limit reflex; switching also repoints ~/.claude.json oauthAccount",
     },
     # Plan harnesses (zcode-tui 2.0.0): the official apps are the SSOTs and
     # login is a per-host, owner-performed step inside them; ygg-auth
@@ -636,6 +652,11 @@ def capture(harness, name=None, lock_held=False):
 
 def _native_epoch(record):
     """Native refresh timestamp orders records; expiry/mtime do not prove lineage."""
+    if "claudeAiOauth" in record:
+        # A claude credential has no refresh stamp, but its access token always lives
+        # CLAUDE_ACCESS_LIFETIME_S, so the issue time is recoverable from the expiry.
+        exp = _num(_claude_oauth(record).get("expiresAt"))
+        return exp / 1000 - CLAUDE_ACCESS_LIFETIME_S if exp is not None else None
     value = record.get("last_refresh")
     if type(value) is not str:
         return None
@@ -1995,9 +2016,6 @@ def fetch_remote(host, harness, slug, activate=False):
     (or on the writer `host` reports). No refresh token crosses: the writer serves
     an access bundle, and this host stores it with the reader sentinel."""
     require_harness(harness)
-    if harness == "claude":
-        raise AuthError(6, "claude profiles are host-local (rotating refresh tokens race across hosts); "
-                           f"sign in on this host instead: `ygg auth login --harness claude`")
     slug = slug_for(slug)
     script_bytes = _self_bytes()
     writer = host
@@ -2050,17 +2068,51 @@ def _tokens_of(record):
 
 
 def is_reader_record(record):
-    rt = _tokens_of(record).get("refresh_token")
+    if "claudeAiOauth" in record:
+        rt = _claude_oauth(record).get("refreshToken")
+    else:
+        rt = _tokens_of(record).get("refresh_token")
     return isinstance(rt, str) and rt.startswith(READER_RT_PREFIX)
 
 
 def access_expiry(record):
+    if "claudeAiOauth" in record:
+        exp = _num(_claude_oauth(record).get("expiresAt"))
+        return exp / 1000 if exp is not None else None
     exp = decode_jwt_claims(_tokens_of(record).get("access_token") or "").get("exp")
     return float(exp) if type(exp) in (int, float) else None
 
 
-def access_bundle(record):
+def claude_access_bundle(record, slug):
+    """What a claude writer hands a reader: the access token and who it belongs to. The
+    credential carries no email, so the account block travels with it. Never the grant."""
+    oauth = _claude_oauth(record)
+    acct = claude_accounts().get(slug) or {}
+    keep = ("email", "plan", "account_uuid", "organization_uuid", "rate_limit_tier", "display_name", "oauth_account")
+    return {"kind": "claude", "access_token": oauth.get("accessToken"),
+            "access_expires_at": access_expiry(record), "expires_at_ms": oauth.get("expiresAt"),
+            "refresh_expires_at_ms": oauth.get("refreshTokenExpiresAt"), "scopes": oauth.get("scopes"),
+            "subscription_type": oauth.get("subscriptionType"), "rate_limit_tier": oauth.get("rateLimitTier"),
+            "account_uuid": oauth.get("accountUuid"), "organization_uuid": oauth.get("organizationUuid"),
+            "account": {k: acct.get(k) for k in keep if acct.get(k) is not None},
+            "family": claude_family(record)}
+
+
+def claude_reader_record(bundle, writer):
+    oauth = {"accessToken": bundle["access_token"], "refreshToken": READER_RT_PREFIX + writer,
+             "expiresAt": bundle.get("expires_at_ms"), "scopes": bundle.get("scopes") or [],
+             "subscriptionType": bundle.get("subscription_type"), "rateLimitTier": bundle.get("rate_limit_tier")}
+    for key, field in (("refresh_expires_at_ms", "refreshTokenExpiresAt"), ("account_uuid", "accountUuid"),
+                       ("organization_uuid", "organizationUuid")):
+        if bundle.get(key) is not None:
+            oauth[field] = bundle[key]
+    return {"claudeAiOauth": {k: v for k, v in oauth.items() if v is not None}}
+
+
+def access_bundle(record, harness="codex", slug=None):
     """The only thing a writer hands a reader: access + id token, never the grant."""
+    if harness == "claude":
+        return claude_access_bundle(record, slug)
     t = _tokens_of(record)
     return {"access_token": t.get("access_token"), "id_token": t.get("id_token"),
             "account_id": t.get("account_id"), "last_refresh": record.get("last_refresh"),
@@ -2068,6 +2120,8 @@ def access_bundle(record):
 
 
 def reader_record(bundle, writer):
+    if bundle.get("kind") == "claude":
+        return claude_reader_record(bundle, writer)
     return {"auth_mode": "chatgpt", "OPENAI_API_KEY": None,
             "tokens": {"id_token": bundle["id_token"], "access_token": bundle["access_token"],
                        "refresh_token": READER_RT_PREFIX + writer,
@@ -2115,7 +2169,12 @@ def _persist_writer(harness, slug, rec, refreshed):
     file when it IS this lineage, and restarts the daemons that cache it."""
     atomic_write_json(_store_path(harness, slug), rec)
     stamp_provenance(harness, slug, record=rec, writer=HOSTNAME, role="writer",
-                     source="refresh" if refreshed else "capture", writer_updated_at=time.time())
+                     source="refresh" if refreshed else "capture", writer_updated_at=time.time(),
+                     **({"family": claude_family(rec)} if harness == "claude" else {}))
+    if harness == "claude":
+        recovery = os.path.join(store_dir("claude"), ".recovery", record_hash(rec) + ".json")
+        if os.path.exists(recovery):
+            os.unlink(recovery)
     if refreshed:
         live = live_record(harness)
         if live is not None and identity_of(live, harness)["slug"] == slug:
@@ -2136,24 +2195,26 @@ def _writer_access(harness, slug):
             raise AuthError(6, f"{slug} is a reader copy here; its writer is {writer}",
                             {"reason": "not_writer", "writer": writer})
         exp = access_expiry(rec)
-        if exp is not None and exp - time.time() > ACCESS_REFRESH_AHEAD_S:
+        ahead = CLAUDE_REFRESH_AHEAD_S if harness == "claude" else ACCESS_REFRESH_AHEAD_S
+        if exp is not None and exp - time.time() > ahead:
             if src == "live":
                 _persist_writer(harness, slug, rec, refreshed=False)
-            return access_bundle(rec), False
+            return access_bundle(rec, harness, slug), False
         if profile_health(harness, slug, rec).get("state") == "reauthorization_required":
             # The provider refused this exact grant. Presenting it again on every sync
             # adds nothing and repeats the refusal; a new grant changes the hash and re-arms.
             raise AuthError(5, f"{slug}: this grant was refused by the provider and is not presented again",
                             {"reason": "reauth_required"})
-        why = _refresh_gate(fleet_evidence(harness, slug, _self_bytes()), _native_epoch(rec) or 0)
+        why = _refresh_gate(fleet_evidence(harness, slug, _self_bytes()), _native_epoch(rec) or 0,
+                            strict=harness != "claude")
         if why:
             raise AuthError(5, f"refresh held for {slug}: {why}", {"reason": "held_unproven"})
         fresh = refresh_profile(harness, slug, rec)   # raises refresh_invalid on a dead grant
         _persist_writer(harness, slug, fresh, refreshed=True)
-        return access_bundle(fresh), True
+        return access_bundle(fresh, harness, slug), True
 
 
-def _refresh_gate(rows, local_epoch):
+def _refresh_gate(rows, local_epoch, strict=True):
     """A grant may be presented to the provider ONLY when this host can prove it holds
     the newest grant: the roster is known, every peer answered, and no peer holds a newer
     writer grant. Anything less holds the refresh. Presenting a rotated-out grant can get
@@ -2161,7 +2222,9 @@ def _refresh_gate(rows, local_epoch):
     if not load_fleet_hosts():
         return "fleet roster missing: cannot prove this grant is the newest"
     peers = [r for r in rows if r.get("host") != HOSTNAME]
-    if any(r.get("kind") == "unreachable" for r in peers):
+    # `strict` is off for claude: its access token lives hours, not days, so a laptop that is
+    # asleep must not freeze every other host's refresh. Only a REACHABLE newer writer holds it.
+    if strict and any(r.get("kind") == "unreachable" for r in peers):
         return "a peer is unreachable: cannot prove this grant is the newest"
     newer = [r for r in peers if r.get("kind") == "writer" and (r.get("last_refresh_epoch") or 0) > local_epoch]
     if newer:
@@ -2177,10 +2240,21 @@ def apply_reader_bundle(harness, slug, bundle, writer, lock_held=False, supersed
     if not lock_held:
         with fleet_lock():
             return apply_reader_bundle(harness, slug, bundle, writer, lock_held=True, supersede=supersede)
-    for key in ("access_token", "id_token", "account_id", "last_refresh"):
+    is_claude = bundle.get("kind") == "claude"
+    required = ("access_token",) if is_claude else ("access_token", "id_token", "account_id", "last_refresh")
+    for key in required:
         if not isinstance(bundle.get(key), str) or not bundle.get(key):
             raise AuthError(5, f"{writer} returned an incomplete access bundle", {"reason": "bad_bundle"})
+    if is_claude and (not isinstance(bundle.get("account"), dict) or not bundle["account"].get("email")
+                      or not isinstance(bundle.get("expires_at_ms"), (int, float))):
+        raise AuthError(5, f"{writer} returned an incomplete access bundle", {"reason": "bad_bundle"})
     rec = reader_record(bundle, writer)
+    if is_claude:
+        # The credential carries no email: register who this is BEFORE the identity check.
+        if slug_for(bundle["account"]["email"]) != slug:
+            raise AuthError(5, f"{writer} returned an access bundle for a different account; not stored",
+                            {"reason": "identity_mismatch"})
+        claude_save_account(slug, families=[bundle.get("family")], **bundle["account"])
     # The bundle must be THIS account. A wrong store (another login behind the same
     # alias) must never be accepted under this slug.
     ident = identity_of(rec, harness)
@@ -2207,6 +2281,8 @@ def apply_reader_bundle(harness, slug, bundle, writer, lock_held=False, supersed
     if live_here and record_hash(live) != record_hash(rec):
         atomic_write_json(HARNESSES[harness]["auth_file"](harness), rec)
         _restart_codex_for(harness)
+        if is_claude:
+            claude_apply_account(slug)
     return {"slug": slug, "writer": writer, "access_expires_at": bundle.get("access_expires_at")}
 
 
@@ -2243,7 +2319,7 @@ def local_evidence(harness, slug):
         return {"kind": "reader", "writer": get_writer(harness, slug),
                 "access_expires_at": access_expiry(rec)}
     of_record = get_writer(harness, slug)
-    return {"kind": "writer" if of_record in (None, HOSTNAME) else "orphan",
+    return {"kind": "writer" if (of_record in (None, HOSTNAME) or harness == "claude") else "orphan",
             "of_record": of_record, "last_refresh_epoch": _native_epoch(rec),
             "access_expires_at": access_expiry(rec)}
 
@@ -2320,7 +2396,113 @@ def recover_lineage(harness, slug, script_bytes, failure, lock_held=False):
     return {"slug": slug, "state": "lineage_moved", "writer": best["host"]}
 
 
-def sync_lineage(harness, slug, script_bytes):
+def _sync_state():
+    try:
+        return read_json(os.path.join(STORE_ROOT, ".sync-state.json"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _due(key, every_s):
+    """True (and stamped) when `key` has not run for `every_s` seconds."""
+    st = _sync_state()
+    if time.time() - st.get(key, 0) < every_s:
+        return False
+    st[key] = time.time()
+    try:
+        atomic_write_json(os.path.join(STORE_ROOT, ".sync-state.json"), st)
+    except OSError:
+        pass
+    return True
+
+
+def _claude_sync_reader(slug, rec, of_record, script_bytes, force):
+    """A claude reader pulls only when its access token is within CLAUDE_PULL_AHEAD_S of
+    expiry (or when forced), from the NEWEST reachable writer, not from whoever the
+    provenance last named: a re-login elsewhere makes that host the writer."""
+    left = (access_expiry(rec) or 0) - time.time()
+    if is_reader_record(rec) and not force and left > CLAUDE_PULL_AHEAD_S:
+        return {"slug": slug, "state": "reader_fresh", "writer": of_record, "note": f"{left / 3600:.1f}h of access left"}
+    rows = fleet_evidence("claude", slug, script_bytes)
+    cands = [r for r in rows if r.get("kind") == "writer" and r.get("host") != HOSTNAME]
+    writer = max(cands, key=lambda r: r.get("last_refresh_epoch") or 0)["host"] if cands else of_record
+    if not writer or writer == HOSTNAME:
+        return {"slug": slug, "state": "reader_no_writer", "note": "no reachable host holds a grant for this account"}
+    try:
+        bundle = pull_access("claude", slug, writer, script_bytes)
+        apply_reader_bundle("claude", slug, bundle, writer)
+        return {"slug": slug, "state": "reader_pulled", "writer": writer}
+    except AuthError as exc:
+        return {"slug": slug, "state": "pull_failed", "writer": writer, "note": str(exc)[:200]}
+
+
+def _remote_slugs(host, harness, script_bytes):
+    for dest in ssh_dest_candidates(host):
+        proc = ssh_script(dest, ["slugs", "--harness", harness, "--json"], script_bytes, timeout=40)
+        if proc is None or proc.returncode != 0:
+            continue
+        try:
+            doc = json.loads(proc.stdout.decode("utf-8"))
+        except ValueError:
+            continue
+        doc = doc.get("data", doc) if isinstance(doc, dict) else {}
+        if isinstance(doc.get("slugs"), list):
+            remember_ssh_dest(dest)
+            return [x for x in doc["slugs"] if isinstance(x, str)]
+    return None
+
+
+def claude_discover(script_bytes, force=False):
+    """Every account any fleet host holds is installed here as a reader copy, so no host
+    ever needs its own sign-in. Cheap enough to run on every timer tick but throttled."""
+    if not _due("discover", 0 if force else CLAUDE_DISCOVERY_EVERY_S):
+        return []
+    have, out = set(stored_slugs("claude")), []
+    for host in load_fleet_hosts():
+        if host == HOSTNAME:
+            continue
+        slugs = _remote_slugs(host, "claude", script_bytes)
+        for slug in sorted(set(slugs or []) - have):
+            try:
+                res = fetch_remote(host, "claude", slug)
+                have.add(slug)
+                out.append({"slug": slug, "state": "installed", "writer": res.get("writer"), "seen_on": host})
+            except AuthError as exc:
+                out.append({"slug": slug, "state": "install_failed", "seen_on": host, "note": str(exc)[:160]})
+    return out
+
+
+def claude_propagate(slug, script_bytes=None):
+    """After a re-login (or a native `claude` login) every other host re-syncs this account NOW
+    instead of waiting for its access token to run down."""
+    script_bytes = script_bytes or _self_bytes()
+    out = []
+    for host in load_fleet_hosts():
+        if host == HOSTNAME:
+            continue
+        state = "unreachable"
+        for dest in ssh_dest_candidates(host):
+            proc = ssh_script(dest, ["sync", "--harness", "claude", "--slug", slug, "--now", "--json"],
+                              script_bytes, timeout=120)
+            if proc is None:
+                continue
+            if proc.returncode != 0:
+                state = f"error rc={proc.returncode}"
+                continue
+            remember_ssh_dest(dest)
+            try:
+                doc = json.loads(proc.stdout.decode("utf-8"))
+                doc = doc.get("data", doc)
+                row = next((r for r in doc.get("lineages", []) if r.get("slug") == slug), {})
+                state = row.get("state", "synced")
+            except ValueError:
+                state = "synced"
+            break
+        out.append({"host": host, "state": state})
+    return out
+
+
+def sync_lineage(harness, slug, script_bytes, force=False):
     """One account on this host. A reader pulls when due. A writer keeps its grant
     alive when due. A writer-capable copy this host does not own is demoted by pulling
     from its writer. Never refreshes a grant it does not own."""
@@ -2328,7 +2510,9 @@ def sync_lineage(harness, slug, script_bytes):
     if rec is None:
         return {"slug": slug, "state": "absent"}
     of_record = get_writer(harness, slug)
-    if is_reader_record(rec) or of_record not in (None, HOSTNAME):
+    if harness == "claude" and is_reader_record(rec):
+        return _claude_sync_reader(slug, rec, of_record, script_bytes, force)
+    if is_reader_record(rec) or (of_record not in (None, HOSTNAME) and harness != "claude"):
         writer = of_record or "unknown"
         # A reader asks its writer on EVERY run, not only near expiry: the writer answers
         # from its own copy unless its access token is close to expiry, and the reader's
@@ -2346,7 +2530,10 @@ def sync_lineage(harness, slug, script_bytes):
     # member of the family. Presenting it can make the provider revoke the whole family,
     # so it is never refreshed here: it is demoted by pulling from the newest writer.
     local_epoch = _native_epoch(rec) or 0
-    rows = fleet_evidence(harness, slug, script_bytes)
+    # claude: asking every peer on every tick would wake a laptop for nothing; the question
+    # "does someone hold a newer grant" is asked at most every CLAUDE_DISCOVERY_EVERY_S.
+    ask_peers = harness != "claude" or _due("peers:" + slug, 0 if force else CLAUDE_DISCOVERY_EVERY_S)
+    rows = fleet_evidence(harness, slug, script_bytes) if ask_peers else []
     newer = [r for r in rows if r.get("host") != HOSTNAME and r.get("kind") == "writer"
              and (r.get("last_refresh_epoch") or 0) > local_epoch]
     if newer:
@@ -2360,7 +2547,16 @@ def sync_lineage(harness, slug, script_bytes):
                     "note": str(exc)[:160]}
     try:
         _bundle, refreshed = _writer_access(harness, slug)
-        return {"slug": slug, "state": "writer_refreshed" if refreshed else "writer_fresh"}
+        row = {"slug": slug, "state": "writer_refreshed" if refreshed else "writer_fresh"}
+        if harness == "claude":
+            fam = claude_family(local_lineage(harness, slug)[1] or {})
+            prev = (load_provenance(harness).get(slug) or {}).get("family")
+            if fam and fam != prev:
+                stamp_provenance(harness, slug, family=fam)
+                if prev:   # a new login family: this host now holds the newest grant. Tell everyone.
+                    row["propagated"] = claude_propagate(slug, script_bytes)
+                    row["state"] = "writer_relogged"
+        return row
     except AuthError as exc:
         if exc.details.get("reason") == "held_unproven":
             return {"slug": slug, "state": "held", "note": str(exc)[:200]}
@@ -2386,17 +2582,27 @@ def cmd_sync(args):
     """Timer verb: keep every lineage on this host alive. Readers pull, writers refresh
     when due. Safe to run any time; a fresh copy costs nothing and makes no request."""
     harness = require_harness(args.harness)
-    require_token_harness(harness, "sync")
+    require_token_harness(harness, "sync", allow=("codex", "claude"))
     script_bytes = _self_bytes()
+    force = bool(getattr(args, "now", False))
+    discovered = claude_discover(script_bytes, force) if harness == "claude" else []
     rows = []
     scope = [slug_for(args.slug)] if getattr(args, "slug", None) else stored_slugs(harness)
     for slug in scope:
         try:
-            rows.append(sync_lineage(harness, slug, script_bytes))
+            rows.append(sync_lineage(harness, slug, script_bytes, force))
         except AuthError as exc:
             rows.append({"slug": slug, "state": "error", "reason": exc.details.get("reason"),
                          "message": str(exc)[:240]})
-    return {"harness": harness, "lineages": rows}
+    out = {"harness": harness, "lineages": rows}
+    if discovered:
+        out["discovered"] = discovered
+    return out
+
+
+def cmd_slugs(args):
+    """Machine verb for peers: which accounts this host holds (names only)."""
+    return {"harness": require_harness(args.harness), "slugs": stored_slugs(require_harness(args.harness))}
 
 
 def cmd_access(args):
@@ -2932,7 +3138,7 @@ def cmd_give(args):
     provenance records the give. The consumer owns what happens next."""
     harness = require_harness(args.harness)
     if harness == "claude":
-        raise AuthError(6, "claude profiles are host-local; they are not given to other hosts")
+        raise AuthError(6, "give would export the refresh grant; claude hosts pull an access-only copy with `sync` instead")
     if not args.host or not args.slug:
         raise AuthError(6, "give needs <host> <slug>")
     slug = slug_for(args.slug)
@@ -2955,6 +3161,16 @@ def cmd_give(args):
 
 
 def refresh_profile(harness, slug, record):
+    if harness == "claude":
+        try:
+            return claude_refresh_grant(record)
+        except AuthError as exc:
+            if exc.details.get("reason") == "refresh_invalid" and slug:
+                try:
+                    record_failure("claude", slug, "refresh_invalid")
+                except (OSError, ValueError):
+                    pass   # a live-only lineage has no stored file to annotate
+            raise
     try:
         fresh = refresh_grant(record)
     except AuthError as exc:
@@ -2971,8 +3187,8 @@ def cmd_refresh(args):
     harness = require_harness(args.harness)
     live_path = HARNESSES[harness]["auth_file"](harness)
     if harness == "claude":
-        # Host-local families: only a STORED, non-live profile is refreshed from here;
-        # the live grant belongs to the running CLI.
+        # Only the WRITER's stored, non-live profile is refreshed from here (`sync` does the
+        # fleet-aware version); the live grant belongs to the running CLI.
         if not args.slug:
             raise AuthError(6, "claude: the live grant is refreshed by the CLI itself; name a stored slug")
         slug = slug_for(args.slug)
@@ -2981,6 +3197,8 @@ def cmd_refresh(args):
                 raise AuthError(5, f"{slug} is the live account; the CLI refreshes its own grant")
             if not os.path.exists(os.path.join(store_dir("claude"), slug + ".json")):
                 raise AuthError(6, f"no stored profile {slug!r} for claude")
+            if is_reader_record(read_json(os.path.join(store_dir("claude"), slug + ".json"))):
+                raise AuthError(5, f"{slug} is a reader copy here; its writer refreshes it. Run `ygg auth sync --harness claude`")
             claude_refresh_stored(slug)
         return {"refreshed": slug, "persisted": "store"}
     with fleet_lock():
@@ -3094,14 +3312,18 @@ def render_fields(value, indent=0):
 #      (`.accounts.json`, learned once from Anthropic's profile endpoint, or
 #      from the CLI's own ~/.claude.json oauthAccount block for the live
 #      record), never from the token.
-#   2. Refresh tokens rotate, and each host holds its OWN login family per
-#      account. Claude profiles are therefore HOST-LOCAL: they are never copied
-#      between hosts (`fetch`/`give` refuse), because two copies of one family
-#      race and the loser is logged out. Each host signs in once per account
-#      (`login --harness claude`, two-step, the live account is not touched).
-#   3. Access tokens live hours, not days, so "expired" means the REFRESH
-#      token is dead; a stored profile with a stale access token is normal and
-#      is refreshed (host-local, under the fleet lock) when it must be measured.
+#   2. Refresh tokens rotate, so a second copy of one is a second writer. The
+#      codex lineage law applies unchanged: ONE writer host per account holds
+#      the refresh grant and refreshes it; every other host holds a READER copy
+#      (the access token plus a sentinel where the refresh token was) pulled
+#      over ssh by `sync`. No host signs in twice, `sync` installs any account
+#      another host holds, and a re-login anywhere is pushed to every host at
+#      once (the newest grant wins and the old writer is demoted to a reader).
+#   3. Access tokens live 8 hours, not days, so the windows are shorter than
+#      codex's: the writer refreshes when under 3h is left, a reader pulls when
+#      under 3h is left, and an unreachable peer does not hold a refresh (a
+#      sleeping laptop must not freeze the fleet). A reader whose writer stays
+#      away for the last 3h of its token needs the writer to return, or a login.
 # Switching also swaps the `oauthAccount` block in ~/.claude.json so the CLI's
 # own display and org context follow the credential.
 CLAUDE_CLIENT_ID = os.environ.get("CLAUDE_CODE_OAUTH_CLIENT_ID") or "9d1c250a-e61b-44d9-88ed-5944d1962f5e"
@@ -3114,6 +3336,10 @@ CLAUDE_USER_AGENT = "claude-cli/2.1.335 (external, cli)"
 CLAUDE_LOGIN_SCOPES = ("user:file_upload user:inference user:mcp_servers user:plugins "
                        "user:privacy_consents:write user:profile user:sessions:claude_code")
 CLAUDE_USAGE_TTL_S = 60
+CLAUDE_ACCESS_LIFETIME_S = 8 * 3600     # an access token lives 8h, so issue time = expiry - 8h
+CLAUDE_REFRESH_AHEAD_S = 3 * 3600       # the writer refreshes once less than this is left
+CLAUDE_PULL_AHEAD_S = 3 * 3600          # a reader pulls once less than this is left
+CLAUDE_DISCOVERY_EVERY_S = 1800         # how often hosts compare rosters and writers
 CLAUDE_AUTOSWITCH_THRESHOLD = 98.0     # a window at/over this % counts as exhausted
 CLAUDE_AUTOSWITCH_MIN_HEADROOM = 5.0   # target must be at least this far below the threshold
 CLAUDE_AUTOSWITCH_HOLD_S = 600         # never flip twice inside this window
@@ -3441,7 +3667,7 @@ def claude_refresh_grant(record):
 
 
 def claude_refresh_stored(slug):
-    """Refresh a STORED, non-live profile in place (host-local family). Caller holds the lock."""
+    """Refresh a STORED, non-live profile this host WRITES, in place. Caller holds the lock."""
     path = os.path.join(store_dir("claude"), f"{slug}.json")
     record = read_json(path)
     try:
@@ -3474,8 +3700,12 @@ def claude_measure(slug, live_slug, allow_refresh=True, use_cache=True):
         record = live_record("claude") if is_live else read_json(os.path.join(store_dir("claude"), f"{slug}.json"))
         if record is None:
             return {"ok": False, "error": "no record"}
-        if not is_live and claude_access_expired(record) and allow_refresh and not claude_expired_refresh(record):
-            record = claude_refresh_stored(slug)
+        if not is_live and claude_access_expired(record):
+            if is_reader_record(record):
+                raise AuthError(5, f"access expired; waiting for {get_writer('claude', slug) or 'the writer'} to sync",
+                                {"reason": "reader_expired"})
+            if allow_refresh and not claude_expired_refresh(record):
+                record = claude_refresh_stored(slug)
         snap = claude_usage_snapshot(record, claude_identity(record))
     except AuthError as exc:
         snap = {"ok": False, "error": str(exc), **{k: v for k, v in exc.details.items() if k == "reason"}}
@@ -3721,7 +3951,7 @@ def claude_login_start():
                     "`ygg auth login --harness claude --code '<code shown on the page>'`"}
 
 
-def claude_login_finish(code, activate=False):
+def claude_login_finish(code, activate=False, propagate=True):
     try:
         pending = read_json(os.path.join(store_dir("claude"), ".login-pending.json"))
     except (OSError, ValueError):
@@ -3760,18 +3990,21 @@ def claude_login_finish(code, activate=False):
                             rate_limit_tier=profile.get("rate_limit_tier"), display_name=profile.get("display_name"),
                             oauth_account=_oauth_account_block(profile), families=[claude_family(record)],
                             learned_at=time.time())
-        stamp_provenance("claude", slug, record=record, writer=HOSTNAME, source="login",
-                         writer_updated_at=time.time())
+        stamp_provenance("claude", slug, record=record, writer=HOSTNAME, source="login", role="writer",
+                         family=claude_family(record), writer_updated_at=time.time())
         os.unlink(os.path.join(store_dir("claude"), ".login-pending.json"))
     out = {"stored": slug, "email": profile["email"], "plan": profile["plan"], "activated": False}
     if activate:
         out.update(activated=True, **{k: v for k, v in switch("claude", slug).items() if k == "claude_json"})
+    if propagate:
+        out["propagated"] = claude_propagate(slug)
     return out
 
 
 def cmd_login_claude(args):
     if getattr(args, "code", None):
-        return claude_login_finish(args.code, activate=getattr(args, "activate", False))
+        return claude_login_finish(args.code, activate=getattr(args, "activate", False),
+                                   propagate=not getattr(args, "no_propagate", False))
     return claude_login_start()
 
 
@@ -3792,8 +4025,13 @@ def main(argv=None):
     p = sub.add_parser("sync", parents=[sub_parent],
                        help="keep this host's lineages alive: readers pull access, writers refresh when due")
     p.add_argument("--slug", help="limit to one account (default: every account on this host)")
+    p.add_argument("--now", action="store_true", help="pull/compare now instead of waiting until the access token runs down (claude)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_sync)
+
+    p = sub.add_parser("slugs", parents=[sub_parent], help="machine verb: the account names this host holds")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_slugs)
 
     p = sub.add_parser("access", parents=[sub_parent],
                        help="writer side of a reader pull (machine verb; emits access tokens on stdout only)")
@@ -3873,6 +4111,7 @@ def main(argv=None):
                        help="sign in a NEW account: codex device-code; claude two-step PKCE (prints a URL, then --code)")
     p.add_argument("--code", help="claude: the code the approval page shows (finishes the login)")
     p.add_argument("--activate", action="store_true", help="claude: also make the new account live")
+    p.add_argument("--no-propagate", action="store_true", help="claude: do not push the new login to the other hosts")
     p.add_argument("--force", action="store_true",
                    help="owner override: sign in even when the fleet shows a live lineage")
     p.add_argument("--name", help="override the profile slug")
@@ -4032,6 +4271,8 @@ def main(argv=None):
             else:
                 print(f"✅ stored {out['email']} ({out['plan']}) as {out['stored']}"
                       + (" and made it live" if out.get("activated") else " (live account untouched)"))
+                for row in out.get("propagated", []):
+                    print(f"   · {row['host']}: {row['state']}")
         elif args.verb == "login":
             idt = out["identity"]
             print(f"🎉 logged in as {idt['email']} ({idt['plan']}); profile {out['logged_in']} stored + live")
@@ -4050,6 +4291,8 @@ def main(argv=None):
             for row in out["lineages"]:
                 note = row.get("message") or row.get("note") or ""
                 print(f"  {row['slug']:<38} {row['state']:<18} {(row.get('writer') or ''):<12} {note}")
+            for row in out.get("discovered", []):
+                print(f"  {row['slug']:<38} {row['state']:<18} {(row.get('writer') or ''):<12} {row.get('note') or ''}")
             if not out["lineages"]:
                 print("  no lineages on this host")
         elif args.verb == "evidence":
