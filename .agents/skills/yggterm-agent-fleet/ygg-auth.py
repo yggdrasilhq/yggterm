@@ -1178,10 +1178,10 @@ TYPED_FAILURES = ("auth_invalid", "token_expired", "rate_limited")
 
 def capabilities(harness):
     require_harness(harness)
-    observed = harness == "agy"
+    observed = harness in OBSERVED_HARNESSES
     return {"capture": not observed, "switch": not observed, "rotate": not observed, "fallback": not observed,
             "oauth_refresh": harness in ("codex", "claude"),
-            "quota_measurement": harness in ("codex", "claude", "zcode", "agy"),
+            "quota_measurement": harness in ("codex", "claude", "zcode", "agy", "vercel", "jev"),
             "login": harness in ("codex", "claude"), "native_exec": not observed,
             "native_health_verification": False,
             "host_keyring_migration": False}
@@ -2760,7 +2760,7 @@ def cmd_sync(args):
 ACCOUNTS_SCHEMA = "YGG-AUTH-ACCOUNTS/1"
 FLEET_SCHEMA = "YGG-AUTH-FLEET/1"
 CODEX_MEASURE_EVERY_S = 600
-ACCOUNT_HARNESSES = ("claude", "codex", "zcode", "agy")
+ACCOUNT_HARNESSES = ("claude", "codex", "zcode", "agy", "vercel", "opencode", "jev")
 
 
 def _window_view(w):
@@ -2855,8 +2855,10 @@ def _observed_usage(windows, level=None, error=None, observed_at=None):
             "seven_day_sonnet": None, "windows": windows, "level": level, "error": error, "stale": False}
 
 
-def _observer_cached(harness, slug, fetch, measure):
-    """Serve a recent reading from the harness's usage cache; take a fresh one only when asked and due."""
+def _observer_cached(harness, slug, fetch, measure, good=None):
+    """Serve a recent reading from the harness's usage cache; take a fresh one only when asked and due.
+    `good(usage)` says which fetches are worth keeping (default: a measured one)."""
+    good = good or (lambda u: u.get("measured"))
     path = _usage_cache_file(harness)
     try:
         cache = read_json(path) or {}
@@ -2865,7 +2867,7 @@ def _observer_cached(harness, slug, fetch, measure):
     hit = cache.get(slug) or {}
     if measure and time.time() - hit.get("at", 0) > OBSERVE_TTL_S:
         usage = fetch()
-        if usage.get("measured"):
+        if good(usage):
             cache[slug] = {"at": time.time(), "usage": usage}
             os.makedirs(store_dir(harness), mode=0o700, exist_ok=True)
             atomic_write_json(path, cache)
@@ -2970,6 +2972,362 @@ def observe_zcode(measure=False):
 
 
 OBSERVERS = {"agy": observe_agy, "zcode": observe_zcode}
+
+
+# ── Observed harnesses, second batch: vercel · opencode · jev ────────────────
+# Three more observers in the same contract as the two above. They differ in WHAT they can say:
+#   vercel   a prepaid credit meter: a BALANCE (decimal text), never a percent window, never summed;
+#   opencode a key-per-tier proxy with NO usage or balance endpoint at all: identity + a reachability
+#            probe, reported as exactly that (usage.measured stays false, with an honest error);
+#   jev      a local usage ledger fed as a cached whitelisted document: counters, no network.
+# Consumers render a usage object from these optional fields, no special cases per harness:
+#   usage.windows   [{name, used_percent, resets_at, window_minutes, ...}]   (percent windows)
+#   usage.credits   {kind:"balance", balance_text, used_text}                (a balance; text, never floats)
+#   usage.counters  {kind:"counts", values:{name:int}, period, ...}          (counts over a period)
+#   usage.probe     {reachable, http, models, observed_at, key_checked}      (reachability only)
+OBSERVED_HARNESSES = ("agy", "vercel", "opencode", "jev")
+_NO_LIVE_FILE = lambda harness: os.path.join(store_dir(harness), ".no-live-file")   # observed: nothing to switch
+HARNESSES.update({
+    "vercel": {"auth_file": _NO_LIVE_FILE, "login": None,
+               "live_note": "OBSERVED: AI-gateway keys held in ygg auth's own store (<store>/vercel/<label>.json = "
+                            "{\"key\": ...}); reports the credit balance the gateway states. No switching."},
+    "opencode": {"auth_file": _NO_LIVE_FILE, "login": None,
+                 "live_note": "OBSERVED: zen tier keys held in ygg auth's own store (<store>/opencode/<tier>-<label>.json "
+                              "= {\"tier\": \"free|go\", \"key\": ...}); the service states no usage or balance, so only "
+                              "identity and a reachability probe are reported. No switching."},
+    "jev": {"auth_file": _NO_LIVE_FILE, "login": None,
+            "live_note": "OBSERVED: the cached usage-ledger feed ($YGG_JEV_USAGE_VIEW, default ~/.ygg/jev/usage-view.json); "
+                         "whitelisted counts only, read locally with no network. No switching."},
+})
+PROVIDERS.update({"vercel": "vercel", "opencode": "opencode", "jev": "jev"})
+
+OBSERVE_MAX_KEYS = 8             # records read (and probes made) per call, per harness
+OBSERVE_MAX_LABELS = 256         # store entries considered per harness
+OBSERVE_MAX_RECORD_BYTES = 16 * 1024
+OBSERVE_OVER_BOUND = "not fetched: over the per-call bound"
+OBSERVE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+VERCEL_BASE = "https://ai-gateway.vercel.sh"
+OPENCODE_BASES = {"free": "https://opencode.ai/zen/v1", "go": "https://opencode.ai/zen/go/v1"}
+OPENCODE_NO_QUOTA = "no quota endpoint exists for this service; reachability probe only"
+JEV_SCHEMA = "JEV-USAGE-VIEW/1"
+JEV_VIEW_ENV = "YGG_JEV_USAGE_VIEW"
+
+
+def _observed_store(harness):
+    """[(label, record|None)] for the harness's store, sorted, bounded. A record too large, unreadable or
+    not an object is returned as None (the row says so); a file that is not a slug is not a record."""
+    d = store_dir(harness)
+    try:
+        names = sorted(f for f in os.listdir(d) if f.endswith(".json") and not f.startswith("."))
+    except OSError:
+        return []
+    out = []
+    for fname in names[:OBSERVE_MAX_LABELS]:
+        label = fname[:-5]
+        if not OBSERVE_LABEL_RE.match(label):
+            continue
+        path = os.path.join(d, fname)
+        try:
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > OBSERVE_MAX_RECORD_BYTES:
+                out.append((label, None))
+                continue
+            rec = read_json(path)
+        except (OSError, ValueError):
+            out.append((label, None))
+            continue
+        out.append((label, rec if isinstance(rec, dict) else None))
+    return out
+
+
+def _observed_failure(error):
+    """A usage object that carries no reading, only the reason."""
+    return _observed_usage([], error=error)
+
+
+def _observed_key_row(harness, slug, plan, usage, health):
+    return {"harness": harness, "slug": slug, "email": None, "plan": plan, "live": False, "role": "native",
+            "writer": HOSTNAME, "access_expires_at": None, "refresh_expires_at": None, "auth_health": health,
+            "cooling_until": None, "usage": usage}
+
+
+def _key_health(usage, has_key=True):
+    """ok only on a fresh measured reading; a rejected key needs the owner; anything else is unknown."""
+    if not has_key or str(usage.get("error") or "").startswith("auth_failed"):
+        return "reauthorization_required"
+    return "ok" if usage.get("measured") and not usage.get("stale") else "unknown"
+
+
+_DECIMAL_RE = re.compile(r"^-?\d{1,20}(\.\d{1,20})?$")
+
+
+def _decimal_text(v):
+    """The provider's own decimal text. Exact JSON integers become text; a JSON float has already lost
+    its digits and is refused."""
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, int):
+        v = str(v)
+    return v if isinstance(v, str) and _DECIMAL_RE.match(v) else None
+
+
+def _vercel_fetch(key):
+    status, doc = observer_http("GET", f"{VERCEL_BASE}/v1/credits", {"Authorization": f"Bearer {key}"})
+    if status in (401, 403):
+        return _observed_failure(f"auth_failed HTTP {status}: the gateway rejected this key")
+    if status is None or status >= 400:
+        return _observed_failure(f"HTTP {status}" if status else "unreachable")
+    bal, used = (_decimal_text(doc.get(k)) for k in ("balance", "total_used")) if isinstance(doc, dict) else (None, None)
+    if bal is None or used is None:
+        return _observed_failure("unexpected credits shape")
+    usage = _observed_usage([])
+    usage.update(measured=True, credits={"kind": "balance", "balance_text": bal, "used_text": used})
+    return usage
+
+
+def observe_vercel(measure=False):
+    rows = []
+    for i, (label, rec) in enumerate(_observed_store("vercel")):
+        key = rec.get("key") if isinstance(rec, dict) and isinstance(rec.get("key"), str) and rec["key"].strip() else None
+        if key is None:
+            usage = _observed_failure("no key in the stored record")
+        elif i >= OBSERVE_MAX_KEYS:
+            usage = _observed_failure(OBSERVE_OVER_BOUND)
+        else:
+            usage = _observer_cached("vercel", label, lambda k=key: _vercel_fetch(k), measure)
+        rows.append(_observed_key_row("vercel", label, "vercel-ai-gateway", usage,
+                                      _key_health(usage, has_key=key is not None)
+                                      if usage.get("error") != OBSERVE_OVER_BOUND else "unknown"))
+    return rows
+
+
+def _opencode_probe(tier, key):
+    """One GET of the tier's own model list with the key. The list is public, so a 200 proves the service
+    is reachable and says nothing about the key; only a rejection is evidence about it."""
+    status, doc = observer_http("GET", f"{OPENCODE_BASES[tier]}/models", {"Authorization": f"Bearer {key}"})
+    if status is None:
+        return _observed_failure("unreachable")
+    usage = _observed_failure(OPENCODE_NO_QUOTA)
+    models = len(doc["data"]) if isinstance(doc, dict) and isinstance(doc.get("data"), list) else None
+    usage["probe"] = {"reachable": status < 500, "http": status, "models": models, "observed_at": usage["observed_at"],
+                      "key_checked": False}
+    if status in (401, 403):
+        usage["error"] = f"auth_failed HTTP {status}: the service rejected this key"
+    elif status >= 400:
+        usage["error"] = f"HTTP {status}; {OPENCODE_NO_QUOTA}"
+    return usage
+
+
+def observe_opencode(measure=False):
+    rows = []
+    for i, (label, rec) in enumerate(_observed_store("opencode")):
+        tier = rec.get("tier") if isinstance(rec, dict) else None
+        key = rec.get("key") if isinstance(rec, dict) and isinstance(rec.get("key"), str) else None
+        key = key.strip() if key else None
+        if tier not in OPENCODE_BASES:
+            rows.append(_observed_key_row("opencode", label, "opencode", _observed_failure("record has no valid tier (free|go)"),
+                                          "reauthorization_required"))
+            continue
+        plan = f"opencode-{tier}"
+        if not key:
+            usage, health = _observed_failure("no key in the stored record"), "reauthorization_required"
+        elif i >= OBSERVE_MAX_KEYS:
+            usage, health = _observed_failure(OBSERVE_OVER_BOUND), "unknown"
+        else:
+            usage = _observer_cached("opencode", label, lambda t=tier, k=key: _opencode_probe(t, k), measure,
+                                     good=lambda u: "probe" in u)
+            # a reachable public catalogue never authenticates the key, so this is never "ok"
+            health = "reauthorization_required" if _key_health(usage) == "reauthorization_required" else "unknown"
+        rows.append(_observed_key_row("opencode", label, plan, usage, health))
+    return rows
+
+
+class _JevRefused(Exception):
+    pass
+
+
+JEV_MAX_BYTES = 64 * 1024
+JEV_MAX_AGE_S = 2 * 3600
+JEV_FUTURE_S = 300
+JEV_MAX_COUNT = 10 ** 13
+JEV_CLASSES = ("2xx", "3xx", "4xx", "5xx", "error")
+JEV_PARTIAL_REASONS = frozenset({
+    "local_observations_only", "usage_unconfirmed_on_some_successes", "inferred_event_times", "store_absent",
+    "store_refused", "raw_events_trimmed_by_retention", "recorded_period_token_completeness_unproven",
+    "latency_from_retained_raw_events_only", "shadow_log_successes_only"})
+JEV_WINDOW_SCOPES = frozenset({"recorded_period_monthly_aggregate"})
+JEV_LATENCY_SCOPES = frozenset({"retained_raw_events"})
+_JEV_PERIOD_RE = re.compile(r"^\d{4}-\d{2}(-\d{2})?$")
+
+
+def _jev_epoch(text):
+    if not isinstance(text, str) or len(text) > 40:
+        return None
+    try:
+        return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except ValueError:
+        return None
+
+
+def _jev_count(v):
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= JEV_MAX_COUNT:
+        raise _JevRefused("feed_count_invalid")
+    return v
+
+
+def _jev_enum(v, allowed):
+    if v is None:
+        return None
+    if not isinstance(v, str) or v not in allowed:
+        raise _JevRefused("feed_text_invalid")
+    return v
+
+
+def _jev_period(v):
+    if v is None:
+        return None
+    if not isinstance(v, str) or not (_JEV_PERIOD_RE.fullmatch(v) or _jev_epoch(v) is not None):
+        raise _JevRefused("feed_text_invalid")
+    return v
+
+
+def _jev_instant(v):
+    if v is not None and _jev_epoch(v) is None:
+        raise _JevRefused("feed_text_invalid")
+    return v
+
+
+def _jev_money(v):
+    if v is None:
+        return None
+    if not isinstance(v, str) or len(v) > 24:
+        raise _JevRefused("feed_money_invalid")
+    try:
+        f = float(v)
+    except ValueError:
+        raise _JevRefused("feed_money_invalid")
+    if not math.isfinite(f) or f < 0:
+        raise _JevRefused("feed_money_invalid")
+    return v
+
+
+def _jev_reject_constant(name):
+    raise _JevRefused("feed_non_finite_number")
+
+
+def _jev_read(path):
+    """One bounded read of a regular file (never a symlink, never a device); the parsed JSON."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise _JevRefused("feed_absent")
+    except OSError:
+        raise _JevRefused("feed_unreadable")
+    if not stat.S_ISREG(st.st_mode):
+        raise _JevRefused("feed_not_regular_file")
+    if st.st_size > JEV_MAX_BYTES:
+        raise _JevRefused("feed_too_large")
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        raise _JevRefused("feed_unreadable")
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise _JevRefused("feed_not_regular_file")
+        chunks, total = [], 0
+        while total <= JEV_MAX_BYTES:
+            chunk = os.read(fd, JEV_MAX_BYTES + 1 - total)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        raw = b"".join(chunks)
+    except OSError:
+        raise _JevRefused("feed_unreadable")
+    finally:
+        os.close(fd)
+    if len(raw) > JEV_MAX_BYTES:
+        raise _JevRefused("feed_too_large")
+    try:
+        return json.loads(raw.decode("utf-8"), parse_constant=_jev_reject_constant)
+    except _JevRefused:
+        raise
+    except (ValueError, UnicodeDecodeError):
+        raise _JevRefused("feed_not_json")
+
+
+def _jev_clean(doc, now):
+    """The whitelist: every field is a count, an enum or a format; nothing a producer writes as prose
+    reaches the document. Returns (generated_epoch, counters) or raises _JevRefused with a named reason."""
+    if not isinstance(doc, dict) or doc.get("schema") != JEV_SCHEMA:
+        raise _JevRefused("feed_unknown_schema")
+    gen = _jev_epoch(doc.get("generated_at_utc"))
+    if gen is None:
+        raise _JevRefused("feed_time_invalid")
+    if gen - now > JEV_FUTURE_S:
+        raise _JevRefused("feed_time_in_future")
+    if now - gen > JEV_MAX_AGE_S:
+        raise _JevRefused("feed_stale")
+    t = doc.get("totals")
+    if not isinstance(t, dict):
+        raise _JevRefused("feed_totals_invalid")
+    classes = t.get("http_status_classes") or {}
+    if not isinstance(classes, dict) or not set(classes) <= set(JEV_CLASSES):
+        raise _JevRefused("feed_classes_invalid")
+    lat, rate = t.get("latency_ms") or {}, t.get("rate") or {}
+    if not isinstance(lat, dict) or not isinstance(rate, dict):
+        raise _JevRefused("feed_totals_invalid")
+    p95 = lat.get("p95")
+    # range first: a huge JSON integer is rejected without ever being converted to a float
+    if p95 is not None and (isinstance(p95, bool) or not isinstance(p95, (int, float))
+                            or not 0 <= p95 <= 3_600_000 or not math.isfinite(p95)):
+        raise _JevRefused("feed_latency_invalid")
+    w, cov = doc.get("window_utc") or {}, doc.get("coverage") or {}
+    if not isinstance(w, dict) or not isinstance(cov, dict) or not isinstance(doc.get("balance") or {}, dict):
+        raise _JevRefused("feed_shape_invalid")
+    reasons = cov.get("partial_reasons") or []
+    if not isinstance(reasons, list) or len(reasons) > 16:
+        raise _JevRefused("feed_coverage_invalid")
+    calls, ok, bad = _jev_count(t.get("calls")), _jev_count(t.get("successes")), _jev_count(t.get("failures"))
+    if None not in (calls, ok, bad) and ok + bad != calls:
+        raise _JevRefused("feed_counts_incoherent")
+    values = {"calls": calls, "successes": ok, "failures": bad,
+              "input_tokens": _jev_count(t.get("input_tokens")), "output_tokens": _jev_count(t.get("output_tokens"))}
+    values.update({f"http_{k}": _jev_count(v) for k, v in classes.items()})
+    return gen, {
+        "kind": "counts", "values": values,
+        "period": {"since": _jev_period(w.get("since")), "until": _jev_period(w.get("until")),
+                   "scope": _jev_enum(w.get("scope"), JEV_WINDOW_SCOPES)},
+        "latency_ms": {"count": _jev_count(lat.get("count")), "p95": p95, "scope": _jev_enum(lat.get("scope"), JEV_LATENCY_SCOPES)},
+        "estimated_cost_text": _jev_money(t.get("estimated_cost_usd")),
+        "rate_usd_per_1m_input_text": _jev_money(rate.get("usd_per_1m_input_tokens")),
+        "rate_as_of": _jev_instant(rate.get("as_of_utc")),
+        # the feed can never claim completeness, and it has no authoritative balance to offer
+        "complete": False, "partial_reasons": [_jev_enum(r, JEV_PARTIAL_REASONS) for r in reasons]}
+
+
+def observe_jev(measure=False):
+    """A local read: no network, so `measure` changes nothing. No feed means jev is not on this host (no row);
+    a feed that fails the whitelist is a row with the named reason and no figures."""
+    path = os.environ.get(JEV_VIEW_ENV) or os.path.expanduser("~/.ygg/jev/usage-view.json")
+    try:
+        gen, counters = _jev_clean(_jev_read(path), time.time())
+    except _JevRefused as exc:
+        if str(exc) == "feed_absent":
+            return []
+        usage, health = _observed_failure(str(exc)), "unknown"
+    except (RecursionError, OverflowError, ValueError, TypeError):
+        usage, health = _observed_failure("feed_shape_invalid"), "unknown"
+    else:
+        usage = _observed_usage([], observed_at=gen)
+        usage.update(measured=True, counters=counters)
+        health = "ok"
+    return [_observed_key_row("jev", "jev", "jev-usage-ledger", usage, health)]
+
+
+OBSERVERS.update({"vercel": observe_vercel, "opencode": observe_opencode, "jev": observe_jev})
 
 
 def local_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
