@@ -142,7 +142,7 @@ with tempfile.TemporaryDirectory() as d:
             os.unlink(cache)
         row()
         check(f"YGG_AUTOCLAW_RELAY {url} is used", calls and calls[0][1] == want, str(calls))
-    for url in ("http://198.51.100.5:8731", "http://example.com", "https://127.0.0.1.example.com", "http://127.0.0.1@evil.example.com/",
+    for url in ("http://192.0.2.5:8731", "http://example.com", "https://127.0.0.1.example.com", "http://127.0.0.1@evil.example.com/",
                 "ftp://127.0.0.1", "127.0.0.1:8731", ""):
         os.environ["YGG_AUTOCLAW_RELAY"] = url
         calls.clear()
