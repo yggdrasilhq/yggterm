@@ -2,7 +2,7 @@
 """ygg-auth observers, shared guards: a credentialed probe never leaves its origin, transport faults become one
 sanitized failure, observed harnesses refuse every state-changing or exporting verb before any I/O, the per-harness
 cache survives concurrent writers, and a reading is bound to the credential that produced it."""
-import contextlib, hashlib, http.server, importlib.util, io, json, os, subprocess, sys, tempfile, threading, time
+import contextlib, hashlib, http.server, importlib.util, io, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 
 PASS, FAIL = [], []
 def check(name, cond, detail=""):
@@ -62,11 +62,12 @@ with tempfile.TemporaryDirectory() as d:
     class Big(http.server.BaseHTTPRequestHandler):
         def do_GET(self):
             self.send_response(200); self.end_headers()
-            try: self.wfile.write(b" " * (3 * 1024 * 1024))
+            try: self.wfile.write(b'{"pad": "' + b"x" * (3 * 1024 * 1024) + b'"}')   # valid JSON: only the cap can refuse it
             except OSError: pass
         def log_message(self, *a): pass
     srv_big = serve(Big)
-    check("transport: an oversize body is bounded, not swallowed", real_http("GET", f"http://127.0.0.1:{srv_big.server_port}/", {})[1] is None)
+    check("transport: an oversize (valid JSON) body is refused by the cap, not parsed",
+          real_http("GET", f"http://127.0.0.1:{srv_big.server_port}/", {}) == (None, None))
     # end to end: the account command returns the stale reading across a truncated refresh
     m.VERCEL_BASE = f"http://127.0.0.1:{srv_t.server_port}"
     pdir = os.path.join(d, "auth", "vercel"); os.makedirs(pdir)
@@ -83,6 +84,55 @@ with tempfile.TemporaryDirectory() as d:
         check("transport: a truncated refresh returns the stale last reading instead of aborting the document", False, repr(exc))
     m.VERCEL_BASE = "https://ai-gateway.vercel.sh"
     import shutil; shutil.rmtree(pdir)
+
+    # ── 2b. only a 2xx body is ever read; remote prose never reaches a document ──
+    class Framing(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def do_GET(self):
+            code = 500 if self.path.startswith("/err") else 200
+            body = b'{"success": true, "data": {"limits": []}}'
+            self.send_response(code); self.send_header("Content-Length", "\u00b2".encode("latin-1").decode("latin-1")); self.end_headers()
+            self.wfile.write(body); self.wfile.flush(); self.close_connection = True
+        def log_message(self, *a): pass
+    srv_f = serve(Framing)
+    try:
+        f200 = real_http("GET", f"http://127.0.0.1:{srv_f.server_port}/ok", {})
+        f500 = real_http("GET", f"http://127.0.0.1:{srv_f.server_port}/err", {})
+        raised = None
+    except Exception as exc:
+        raised = repr(exc); f200 = f500 = None
+    check("transport: a malformed Content-Length does not raise (success or error reply)", raised is None, str(raised))
+    check("transport: a malformed Content-Length on a 200 is the fixed failure", f200 == (None, None), str(f200))
+    check("transport: a malformed Content-Length on an error keeps the status and no body", f500 == (500, None), str(f500))
+
+    class Echo(http.server.BaseHTTPRequestHandler):
+        mode = "redirect"
+        def do_GET(self):
+            body = json.dumps({"success": False, "msg": "ECHO-MARKER bearer " + (self.headers.get("Authorization") or "")}).encode()
+            code = {"redirect": 302, "client": 400, "ok-false": 200}[Echo.mode]
+            self.send_response(code)
+            if code == 302: self.send_header("Location", "http://127.0.0.1:1/x")
+            self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+        def log_message(self, *a): pass
+    srv_e = serve(Echo)
+    st302 = real_http("GET", f"http://127.0.0.1:{srv_e.server_port}/", {"Authorization": "Bearer ZK-test-leak"})
+    check("transport: a non-2xx reply never returns its body", st302 == (302, None), str(st302))
+    zdir = os.path.join(d, "auth", "zcode"); os.makedirs(zdir, exist_ok=True)
+    json.dump({"schemaVersion": 1, "config": {"providerConfigRules": {"providerRules": [{"providerId": "zai-api", "config": {"access": {"type": "api-key", "apiKey": "ZK-test-leak"}}}]}}},
+              open(os.path.join(zdir, "zai-leak.json"), "w"))
+    m.ZAI_BASE = f"http://127.0.0.1:{srv_e.server_port}"
+    for mode in ("redirect", "client", "ok-false"):
+        Echo.mode = mode
+        shutil.rmtree(os.path.join(zdir, ".usage-cache.json"), ignore_errors=True)
+        if os.path.exists(os.path.join(zdir, ".usage-cache.json")): os.remove(os.path.join(zdir, ".usage-cache.json"))
+        doc = m.local_accounts(("zcode",), measure=True)
+        blob = json.dumps(doc) + (open(os.path.join(zdir, ".usage-cache.json")).read() if os.path.exists(os.path.join(zdir, ".usage-cache.json")) else "")
+        zr = [r for r in doc["accounts"] if r["slug"] == "zai-leak"][0]
+        check(f"zcode ({mode}): neither the echoed key nor any remote text reaches the document, error or cache",
+              "ZK-test" not in blob and "ECHO-MARKER" not in blob and not zr["usage"]["measured"], blob[:200])
+        check(f"zcode ({mode}): the error is a fixed string", re.fullmatch(r"HTTP \d{3}|unreachable|unexpected quota response", zr["usage"]["error"] or "") is not None, str(zr["usage"]["error"]))
+    m.ZAI_BASE = "https://api.z.ai"
+    shutil.rmtree(zdir, ignore_errors=True)
 
     # ── 3. every state-changing / exporting verb refuses observed harnesses before any I/O ──
     calls = []

@@ -2727,6 +2727,8 @@ def sync_lineage(harness, slug, script_bytes, force=False):
 
 
 def stored_slugs(harness):
+    if harness in ("vercel", "opencode"):      # observed key stores: only admitted labels, never a raw file name
+        return sorted(e.label for e in _observed_store(harness) if not isinstance(e.rec, _Overflow))
     slugs = set()
     d = store_dir(harness)
     if os.path.isdir(d):
@@ -2851,18 +2853,26 @@ _OBSERVER_OPENER = urllib.request.build_opener(_RefuseRedirect)
 _UNREAD = object()   # the body could not be read at all (truncated, reset, over the bound)
 
 
+_CONTENT_LENGTH_RE = re.compile(r"[0-9]{1,12}")
+
+
 def _observer_body(resp):
-    """The bounded, parsed JSON body of a reply; None when it is empty or is not JSON; _UNREAD when the transport
-    failed while reading it. No fault text survives either way."""
+    """The bounded, parsed JSON body of a 2xx reply; None when it is empty or is not JSON; _UNREAD when the
+    transport failed while reading it or the framing is malformed. No fault text survives either way."""
     try:
         raw = resp.read(OBSERVE_MAX_BODY + 1)
     except (OSError, http.client.HTTPException):
         return _UNREAD
     if len(raw) > OBSERVE_MAX_BODY:
         return _UNREAD
-    declared = (getattr(resp, "headers", None) or {}).get("Content-Length")
-    if declared is not None and declared.strip().isdigit() and int(declared) != len(raw):
-        return _UNREAD   # a short read is not an EOF the transport reports as an error, so check the framing here
+    headers = getattr(resp, "headers", None)
+    declared = headers.get("Content-Length") if headers is not None else None
+    if declared is not None:
+        # ASCII digits only: str.isdigit() admits characters int() then refuses
+        if not isinstance(declared, str) or not _CONTENT_LENGTH_RE.fullmatch(declared.strip()):
+            return _UNREAD
+        if int(declared.strip()) != len(raw):
+            return _UNREAD   # a short read is not an EOF the transport reports as an error, so check the framing here
     try:
         text = raw.decode("utf-8", "replace")
         return json.loads(text) if text.strip() else None
@@ -2871,19 +2881,22 @@ def _observer_body(resp):
 
 
 def observer_http(method, url, headers=None, body=None, timeout=12):
-    """(status, parsed-json|None). Replaceable in tests; never raises, never follows a redirect, never returns
-    more than a bounded body, and never echoes anything the transport said about a failure."""
+    """(status, parsed-json|None). Replaceable in tests. The ONE transport every observer shares, defensive once:
+    it never raises, never follows a redirect, never reads more than a bounded body, never echoes anything the
+    transport said about a failure, and returns a body ONLY for a 2xx reply. A non-2xx reply (a refused redirect
+    included) is its numeric status and nothing else, so no observer can copy remote text from a failure."""
     data = json.dumps(body).encode() if body is not None else None
     try:
         req = urllib.request.Request(url, data=data, method=method, headers={"Accept": "application/json", **(headers or {}),
                                      **({"Content-Type": "application/json"} if data is not None else {})})
         with _OBSERVER_OPENER.open(req, timeout=timeout) as resp:
             doc = _observer_body(resp)
-            return (None, None) if doc is _UNREAD else (resp.status, doc)
+            if doc is _UNREAD:
+                return None, None
+            return (resp.status, doc) if 200 <= resp.status < 300 else (resp.status, None)
     except urllib.error.HTTPError as exc:
         try:
-            doc = _observer_body(exc)
-            return exc.code, (None if doc is _UNREAD else doc)
+            return exc.code, None      # the body of a failure is never read
         finally:
             exc.close()
     except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
@@ -2909,11 +2922,17 @@ def _bind_digest(secret, salt):
     return hashlib.sha256(salt.encode() + b"\0" + str(secret).encode()).hexdigest()
 
 
+_UNBOUND = object()   # a reading that is about an identity, not about one credential (agy: the token rotates every run)
+
+
 def _bind_matches(entry, secret):
     """True when a cache entry was produced under this credential. The entry keeps only a salted digest, in a
-    private field of the cache file; nothing derived from the credential is ever part of a returned reading."""
-    if secret is None:
+    private field of the cache file; nothing derived from the credential is ever part of a returned reading.
+    No credential (None) matches nothing: a record without a key has no reading to inherit."""
+    if secret is _UNBOUND:
         return True
+    if secret is None:
+        return False
     b = entry.get("_bind") if isinstance(entry, dict) else None
     return (isinstance(b, dict) and isinstance(b.get("salt"), str) and isinstance(b.get("digest"), str)
             and b["digest"] == _bind_digest(secret, b["salt"]))
@@ -2940,24 +2959,35 @@ def _observer_cache_lock(harness):
         os.close(fd)   # closing releases the lock
 
 
-def _observer_cached(harness, slug, fetch, measure, good=None, bind=None):
+def _observer_cached(harness, slug, fetch, measure, good=None, bind=_UNBOUND):
     """Serve a recent reading from the harness's usage cache; take a fresh one only when asked and due.
     `good(usage)` says which fetches are worth keeping (default: a measured one). `bind` is the credential the
-    reading is about: a cached reading made under another credential is not served and not kept."""
+    reading is about: a cached reading made under another credential is not served and not kept, and a writer
+    whose credential was replaced while it was on the network cannot overwrite the newer credential's reading.
+    bind=None means the record holds no credential: nothing is served, nothing is fetched, nothing is kept."""
+    if bind is None:
+        return {"measured": False}
     good = good or (lambda u: u.get("measured"))
     path = _usage_cache_file(harness)
     hit = _read_observer_cache(path).get(slug) or {}
     if not _bind_matches(hit, bind):
         hit = {}
     if measure and time.time() - hit.get("at", 0) > OBSERVE_TTL_S:
+        started = time.time()
         usage = fetch()     # the network happens outside the lock
         if good(usage):
             entry = {"at": time.time(), "usage": usage}
-            if bind is not None:
+            if bind is not _UNBOUND:
                 salt = os.urandom(8).hex()
                 entry["_bind"] = {"salt": salt, "digest": _bind_digest(bind, salt)}
             with _observer_cache_lock(harness):
                 cache = _read_observer_cache(path)
+                cur = cache.get(slug)
+                # a reading under ANOTHER credential that landed after this fetch began belongs to a newer
+                # credential: this writer was superseded, so its reading is dropped rather than evicting it
+                if (bind is not _UNBOUND and isinstance(cur, dict) and isinstance(cur.get("at"), (int, float))
+                        and cur["at"] >= started and not _bind_matches(cur, bind)):
+                    return _observed_failure("credential changed during the refresh")
                 cache[slug] = entry
                 atomic_write_json(path, cache)
             return usage
@@ -2967,8 +2997,44 @@ def _observer_cached(harness, slug, fetch, measure, good=None, bind=None):
     return hit.get("usage") or {"measured": False}
 
 
+_EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,190}$")
+
+
 def _agy_token_path():
     return os.environ.get(AGY_TOKEN_ENV) or os.path.expanduser("~/.gemini/antigravity-cli/antigravity-oauth-token")
+
+
+_PLAIN_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._()/+-]{0,47}$")
+_CRED_PREFIXES = ("sk-", "vk-", "ghp_")
+
+
+def _credential_shaped(text, secrets=()):
+    """True for text that merely LOOKS like a credential: it contains a given secret, starts with a common key
+    prefix, or is a long token-shaped run (>= 24 of [A-Za-z0-9_-]) mixing character classes."""
+    t = str(text)
+    if any(s and str(s) in t for s in secrets):
+        return True
+    if t.lower().startswith(_CRED_PREFIXES):
+        return True
+    if len(t) >= 24 and re.fullmatch(r"[A-Za-z0-9_-]+", t):
+        return sum(bool(re.search(r, t)) for r in ("[a-z]", "[A-Z]", "[0-9]")) >= 2
+    return False
+
+
+def _plain_text(v, secrets=()):
+    """Remote or record-derived text may enter a document only as a short plain label that does not look like a
+    credential; anything else is dropped (None), never repaired or echoed."""
+    return v if isinstance(v, str) and _PLAIN_LABEL_RE.fullmatch(v) and not _credential_shaped(v, secrets) else None
+
+
+def _iso_or_none(v):
+    if not isinstance(v, str) or len(v) > 40:
+        return None
+    try:
+        datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return v
 
 
 def _agy_fetch(access):
@@ -2976,15 +3042,23 @@ def _agy_fetch(access):
                                 {"project": "aicode-consumers"})
     if status in (401, 403):
         return _observed_usage([], error=f"auth_failed HTTP {status}: the CLI refreshes its own token on its next run")
-    if status is None or status >= 400 or not isinstance(doc, dict):
-        return _observed_usage([], error=f"HTTP {status}" if status else "unreachable")
+    if status is None:
+        return _observed_usage([], error="unreachable")
+    if not 200 <= status < 300:
+        return _observed_usage([], error=f"HTTP {status}")
+    if not isinstance(doc, dict) or not isinstance(doc.get("groups", []), list):
+        return _observed_usage([], error="unexpected quota response")
     windows = []
     for g in doc.get("groups", []):
-        for b in g.get("buckets", []):
-            frac = b.get("remainingFraction")
-            nm = str(b.get("window") or b.get("displayName") or b.get("bucketId") or "?")
-            windows.append(_win(f"{g.get('displayName') or '?'} · {nm}", None if frac is None else (1 - frac) * 100,
-                                b.get("resetTime"), group=g.get("displayName"), bucket=b.get("bucketId")))
+        g = g if isinstance(g, dict) else {}
+        group = _plain_text(g.get("displayName"), (access,))
+        for b in g.get("buckets", []) if isinstance(g.get("buckets"), list) else []:
+            if not isinstance(b, dict):
+                continue
+            frac = _num(b.get("remainingFraction"))
+            nm = next((t for t in (_plain_text(b.get(k), (access,)) for k in ("window", "displayName", "bucketId")) if t), "?")
+            windows.append(_win(f"{group or '?'} · {nm}", None if frac is None else (1 - frac) * 100,
+                                _iso_or_none(b.get("resetTime")), group=group, bucket=_plain_text(b.get("bucketId"), (access,))))
     return _observed_usage(windows)
 
 
@@ -2993,9 +3067,10 @@ def observe_agy(measure=False):
         d = read_json(_agy_token_path())
     except (OSError, ValueError):
         return []
-    tok = d.get("token") or {}
+    d = d if isinstance(d, dict) else {}
+    tok = d.get("token") if isinstance(d.get("token"), dict) else {}
     email = d.get("id_token_email")
-    if not (email and tok.get("access_token")):
+    if not (isinstance(email, str) and _EMAIL_RE.fullmatch(email) and isinstance(tok.get("access_token"), str) and tok["access_token"]):
         return []
     slug = slug_for(email)
     expiry = tok.get("expiry")
@@ -3027,18 +3102,26 @@ def _zcode_key(record):
 
 def _zai_fetch(key):
     status, doc = observer_http("GET", f"{ZAI_BASE}/api/monitor/usage/quota/limit", {"Authorization": f"Bearer {key}"})
-    if status is None or not isinstance(doc, dict) or status >= 400 or not doc.get("success"):
-        msg = (doc or {}).get("msg") if isinstance(doc, dict) else None
-        return _observed_usage([], error=f"HTTP {status}: {str(msg)[:100]}" if status else "unreachable")
+    if status is None:
+        return _observed_usage([], error="unreachable")
+    if not 200 <= status < 300:
+        return _observed_usage([], error=f"HTTP {status}")
+    data = doc.get("data") if isinstance(doc, dict) else None
+    if not isinstance(doc, dict) or doc.get("success") is not True or not isinstance(data, dict) \
+            or not isinstance(data.get("limits", []), list):
+        return _observed_usage([], error="unexpected quota response")
     windows = []
-    for lim in (doc.get("data") or {}).get("limits", []):
-        nm = {3: "5h", 6: "week"}.get(lim.get("unit"))
-        if nm:
-            reset = (lim.get("nextResetTime") or 0) / 1000 or None
-            windows.append(_win(nm, lim.get("percentage") or 0, reset, 300 if nm == "5h" else 10080,
-                                points={"bucket": lim.get("usage"), "used": lim.get("currentValue"),
-                                        "remaining": lim.get("remaining")}))
-    return _observed_usage(windows, level=(doc.get("data") or {}).get("level"))
+    for lim in data.get("limits", []):
+        if not isinstance(lim, dict) or not isinstance(lim.get("unit"), int):
+            continue
+        nm = {3: "5h", 6: "week"}.get(lim["unit"])
+        pct = _num(lim.get("percentage"))
+        if nm and pct is not None:
+            reset = (_num(lim.get("nextResetTime")) or 0) / 1000 or None
+            windows.append(_win(nm, pct, reset, 300 if nm == "5h" else 10080,
+                                points={"bucket": _num(lim.get("usage")), "used": _num(lim.get("currentValue")),
+                                        "remaining": _num(lim.get("remaining"))}))
+    return _observed_usage(windows, level=_plain_text(data.get("level"), (key,)))
 
 
 def observe_zcode(measure=False):
@@ -3049,9 +3132,8 @@ def observe_zcode(measure=False):
             continue
         ident = identity_of(rec, "zcode")
         key = _zcode_key(rec)
-        usage = _observer_cached("zcode", slug, (lambda k=key: _zai_fetch(k)) if key else
-                                 (lambda: _observed_usage([], error="no plan key in the stored record")), measure,
-                                 bind=key)
+        usage = (_observer_cached("zcode", slug, lambda k=key: _zai_fetch(k), measure, bind=key) if key
+                 else _observed_failure("no plan key in the stored record"))   # a keyless record inherits no reading
         rows.append({"harness": "zcode", "slug": slug, "email": ident.get("email"), "plan": ident.get("plan"),
                      "live": False, "role": "reader" if is_reader_record(rec) else "writer",
                      "writer": get_writer("zcode", slug) or HOSTNAME, "access_expires_at": None,
@@ -3091,49 +3173,92 @@ HARNESSES.update({
 })
 PROVIDERS.update({"vercel": "vercel", "opencode": "opencode", "jev": "jev"})
 
-OBSERVE_MAX_KEYS = 8             # records read (and probes made) per call, per harness
-OBSERVE_MAX_LABELS = 256         # store entries considered per harness
+OBSERVE_MAX_KEYS = 8             # credential records OPENED (and probes made) per call, per harness
+OBSERVE_MAX_LABELS = 256         # admitted labels LISTED per harness; the rest are summarised in one row
 OBSERVE_MAX_RECORD_BYTES = 16 * 1024
 OBSERVE_OVER_BOUND = "not fetched: over the per-call bound"
-OBSERVE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+OBSERVE_LABEL_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+OBSERVE_OVERFLOW_LABEL = "+overflow"      # not a legal label, so it can never collide with one
 VERCEL_BASE = "https://ai-gateway.vercel.sh"
 OPENCODE_BASES = {"free": "https://opencode.ai/zen/v1", "go": "https://opencode.ai/zen/go/v1"}
+OPENCODE_CATALOGUE_URL = OPENCODE_BASES["free"] + "/models"   # the router's own request: the free base's public catalogue
 OPENCODE_NO_QUOTA = "no quota endpoint exists for this service; reachability probe only"
 JEV_SCHEMA = "JEV-USAGE-VIEW/1"
 JEV_VIEW_ENV = "YGG_JEV_USAGE_VIEW"
 
 
-_OVER_BOUND = object()   # a label past the per-call bound: named, never opened
+_OVER_BOUND = object()   # a label past the per-call read bound: named, never opened
+
+
+class _Overflow:
+    """Admitted labels past OBSERVE_MAX_LABELS: counted, never listed individually."""
+    def __init__(self, n):
+        self.n = n
+
+
+class _StoreEntry:
+    """One admitted store label. `label` is the ONLY name that may appear in any output; the file name it came
+    from stays private and is offered only as a comparison (`raw_startswith`), never as a value."""
+    __slots__ = ("label", "rec", "_raw")
+
+    def __init__(self, label, rec, raw):
+        self.label, self.rec, self._raw = label, rec, raw
+
+    def raw_startswith(self, prefix):
+        return self._raw.startswith(prefix)
+
+
 OBSERVE_KEY_RE = re.compile(r"^[\x21-\x7e]{1,512}$")   # printable ASCII, no space: a bearer token, never a header injection
 
 
+def _public_label(raw, secrets=()):
+    """The one admission rule for a label derived from a file name: a name that merely looks like a credential
+    (contains a stored key, starts with a key prefix, or is a long mixed-class token) is replaced by
+    label-<first 8 hex of sha256(name)> in every output."""
+    return "label-" + hashlib.sha256(raw.encode()).hexdigest()[:8] if _credential_shaped(raw, secrets) else raw
+
+
 def _observed_store(harness):
-    """[(label, record|None|_OVER_BOUND)], sorted. Labels are enumerated first (cheap, bounded); only the first
-    OBSERVE_MAX_KEYS records are OPENED, every later label is returned as _OVER_BOUND without being read. A record
-    that is too large, unreadable or not an object comes back as None; a file that is not a slug is no record."""
+    """[_StoreEntry], sorted by file name: THE label catalogue every read verb uses. A file name is admitted when it
+    is [A-Za-z0-9._-]{1,64}.json and not a dot-file sidecar. At most OBSERVE_MAX_LABELS admitted labels are listed
+    (the rest become one `+overflow` entry carrying their count); only the first OBSERVE_MAX_KEYS are OPENED (a
+    later label comes back as _OVER_BOUND, never read). An opened record that is too large, unreadable or not an
+    object comes back as None. Labels pass through _public_label, with the opened record's key as a secret."""
     d = store_dir(harness)
     try:
-        names = sorted(f for f in os.listdir(d) if f.endswith(".json") and not f.startswith("."))
+        names = sorted(f[:-5] for f in os.listdir(d) if f.endswith(".json") and not f.startswith(".")
+                       and OBSERVE_LABEL_RE.match(f[:-5]))
     except OSError:
         return []
-    labels = [f[:-5] for f in names if OBSERVE_LABEL_RE.match(f[:-5])][:OBSERVE_MAX_LABELS]
     out = []
-    for i, label in enumerate(labels):
+    for i, raw in enumerate(names[:OBSERVE_MAX_LABELS]):
         if i >= OBSERVE_MAX_KEYS:
-            out.append((label, _OVER_BOUND))
+            out.append(_StoreEntry(_public_label(raw), _OVER_BOUND, raw))
             continue
-        path = os.path.join(d, label + ".json")
+        rec = None
+        path = os.path.join(d, raw + ".json")
         try:
             st = os.lstat(path)
-            if not stat.S_ISREG(st.st_mode) or st.st_size > OBSERVE_MAX_RECORD_BYTES:
-                out.append((label, None))
-                continue
-            rec = read_json(path)
+            if stat.S_ISREG(st.st_mode) and st.st_size <= OBSERVE_MAX_RECORD_BYTES:
+                rec = read_json(path)
         except (OSError, ValueError):
-            out.append((label, None))
-            continue
-        out.append((label, rec if isinstance(rec, dict) else None))
+            rec = None
+        rec = rec if isinstance(rec, dict) else None
+        key = rec.get("key") if rec else None
+        out.append(_StoreEntry(_public_label(raw, (key,) if isinstance(key, str) and len(key) >= 6 else ()), rec, raw))
+    if len(names) > OBSERVE_MAX_LABELS:
+        out.append(_StoreEntry(OBSERVE_OVERFLOW_LABEL, _Overflow(len(names) - OBSERVE_MAX_LABELS), OBSERVE_OVERFLOW_LABEL))
     return out
+
+
+def _observed_bound_row(harness, plan, entry):
+    """The row for a label that was listed but not opened (past the read bound, or the overflow summary); None for
+    an entry that was opened and is the observer's own business."""
+    if isinstance(entry.rec, _Overflow):
+        return _observed_key_row(harness, entry.label, plan, _observed_failure(f"label overflow: {entry.rec.n} more"), "unknown")
+    if entry.rec is _OVER_BOUND:
+        return _observed_key_row(harness, entry.label, plan, _observed_failure(OBSERVE_OVER_BOUND), "unknown")
+    return None
 
 
 def _record_key(rec):
@@ -3191,55 +3316,69 @@ def _vercel_fetch(key):
 
 def observe_vercel(measure=False):
     rows = []
-    for label, rec in _observed_store("vercel"):
-        if rec is _OVER_BOUND:
-            usage, health = _observed_failure(OBSERVE_OVER_BOUND), "unknown"
-        elif (key := _record_key(rec)) is None:
+    for e in _observed_store("vercel"):
+        row = _observed_bound_row("vercel", "vercel-ai-gateway", e)
+        if row is not None:
+            rows.append(row)
+            continue
+        if (key := _record_key(e.rec)) is None:
             usage, health = _observed_failure("no usable key in the stored record"), "reauthorization_required"
         else:
-            usage = _observer_cached("vercel", label, lambda k=key: _vercel_fetch(k), measure, bind=key)
+            usage = _observer_cached("vercel", e.label, lambda k=key: _vercel_fetch(k), measure, bind=key)
             health = _key_health(usage)
-        rows.append(_observed_key_row("vercel", label, "vercel-ai-gateway", usage, health))
+        rows.append(_observed_key_row("vercel", e.label, "vercel-ai-gateway", usage, health))
     return rows
 
 
-def _opencode_probe(tier, key):
-    """One GET of the tier's own model list with the key. The list is public, so a 200 proves the service
-    is reachable and says nothing about the key; only a rejection is evidence about it."""
-    status, doc = observer_http("GET", f"{OPENCODE_BASES[tier]}/models", {"Authorization": f"Bearer {key}"})
+def _opencode_probe():
+    """The router's own request: GET the free base's /models, which is PUBLIC (no credential is sent), expecting
+    200 and {"data": [{"id": ...}, ...]}. A good probe is a parsed, non-empty catalogue. It proves the service is
+    reachable and says nothing about any key; no usage or balance endpoint exists to ask."""
+    status, doc = observer_http("GET", OPENCODE_CATALOGUE_URL)
     if status is None:
         return _observed_failure("unreachable")
     usage = _observed_failure(OPENCODE_NO_QUOTA)
-    models = len(doc["data"]) if isinstance(doc, dict) and isinstance(doc.get("data"), list) else None
-    usage["probe"] = {"reachable": status < 500, "http": status, "models": models, "observed_at": usage["observed_at"],
-                      "key_checked": False}
-    if status in (401, 403):
-        usage["error"] = f"auth_failed HTTP {status}: the service rejected this key"
-    elif status >= 300:
+    ids = None
+    if 200 <= status < 300 and isinstance(doc, dict) and isinstance(doc.get("data"), list):
+        ids = [x["id"] for x in doc["data"] if isinstance(x, dict) and isinstance(x.get("id"), str) and x["id"]]
+    usage["probe"] = {"reachable": status < 500, "http": status, "models": None if ids is None else len(ids),
+                      "observed_at": usage["observed_at"], "key_checked": False}
+    if 200 <= status < 300:
+        if not ids:
+            usage["error"] = f"unexpected catalogue response; {OPENCODE_NO_QUOTA}"
+    else:
         usage["error"] = f"HTTP {status}; {OPENCODE_NO_QUOTA}"
     return usage
 
 
 def _opencode_probe_ok(usage):
-    """Only a probe the service answered with 2xx is worth keeping as the last good reading; a 4xx/5xx is a
-    failure and must not replace it."""
+    """Only a probe that returned a parsed, non-empty catalogue is worth keeping as the last good reading; a
+    failure, an empty answer or a malformed 2xx must not replace it."""
     probe = usage.get("probe") if isinstance(usage, dict) else None
-    return isinstance(probe, dict) and isinstance(probe.get("http"), int) and 200 <= probe["http"] < 300
+    return (isinstance(probe, dict) and isinstance(probe.get("http"), int) and 200 <= probe["http"] < 300
+            and isinstance(probe.get("models"), int) and probe["models"] >= 1)
 
 
 def observe_opencode(measure=False):
-    rows = []
-    for label, rec in _observed_store("opencode"):
-        plan = "opencode"
-        if rec is _OVER_BOUND:
-            usage, health = _observed_failure(OBSERVE_OVER_BOUND), "unknown"
-        elif rec is None:
+    rows, memo = [], {}
+
+    def probe():      # one catalogue request per call, however many labels are due
+        if "usage" not in memo:
+            memo["usage"] = _opencode_probe()
+        return {**memo["usage"], "probe": dict(memo["usage"]["probe"])} if "probe" in memo["usage"] else dict(memo["usage"])
+    for e in _observed_store("opencode"):
+        plan, rec = "opencode", e.rec
+        row = _observed_bound_row("opencode", plan, e)
+        if row is not None:
+            rows.append(row)
+            continue
+        if rec is None:
             usage, health = _observed_failure("record unreadable, oversize or not an object"), "reauthorization_required"
         else:
             tier = rec.get("tier")
             if not (isinstance(tier, str) and tier in OPENCODE_BASES):
                 usage, health = _observed_failure("record has no valid tier (free|go)"), "reauthorization_required"
-            elif not label.startswith(tier + "-"):
+            elif not e.raw_startswith(tier + "-"):
                 usage, health = (_observed_failure(f"record tier does not match its name (expected {tier}-<label>)"),
                                  "reauthorization_required")
             else:
@@ -3248,13 +3387,12 @@ def observe_opencode(measure=False):
                 if key is None:
                     usage, health = _observed_failure("no usable key in the stored record"), "reauthorization_required"
                 else:
-                    usage = _observer_cached("opencode", label, lambda t=tier, k=key: _opencode_probe(t, k), measure,
-                                             good=_opencode_probe_ok, bind=f"{tier}\0{key}")
+                    usage = _observer_cached("opencode", e.label, probe, measure, good=_opencode_probe_ok, bind=f"{tier}\0{key}")
                     if not usage.get("error"):   # a passive row says why there is nothing to measure
                         usage = {**usage, "error": OPENCODE_NO_QUOTA}
-                    # a reachable public catalogue never authenticates the key, so this is never "ok"
-                    health = "reauthorization_required" if _key_health(usage) == "reauthorization_required" else "unknown"
-        rows.append(_observed_key_row("opencode", label, plan, usage, health))
+                    # the public catalogue never authenticates a key, so this is never "ok" and never a rejection
+                    health = "unknown"
+        rows.append(_observed_key_row("opencode", e.label, plan, usage, health))
     return rows
 
 
@@ -3439,7 +3577,9 @@ def _jev_clean(doc, now):
     if not isinstance(reasons, list) or len(reasons) > 16:
         raise _JevRefused("feed_coverage_invalid")
     calls, ok, bad = _jev_count(t.get("calls")), _jev_count(t.get("successes")), _jev_count(t.get("failures"))
-    if None not in (calls, ok, bad) and ok + bad != calls:
+    if None in (calls, ok, bad):
+        raise _JevRefused("feed_totals_incomplete")      # the producer always states the call triple; absence is not zero
+    if ok + bad != calls:
         raise _JevRefused("feed_counts_incoherent")
     values = {"calls": calls, "successes": ok, "failures": bad,
               "input_tokens": _jev_count(t.get("input_tokens")), "output_tokens": _jev_count(t.get("output_tokens"))}
@@ -3480,6 +3620,7 @@ OBSERVERS.update({"vercel": observe_vercel, "opencode": observe_opencode, "jev":
 
 def local_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
     rows = []
+    harnesses = tuple(dict.fromkeys(harnesses))     # a repeated name is one harness: its store is read once
     for harness in harnesses:
         if harness in OBSERVERS:
             rows.extend(OBSERVERS[harness](measure))
@@ -3521,6 +3662,7 @@ def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
     """Every host's view merged: one row per account with who holds it, who writes it, who has
     it live, and the freshest reading. A host that cannot be reached is listed, not hidden."""
     script_bytes = _self_bytes()
+    harnesses = tuple(dict.fromkeys(harnesses))
     docs = {HOSTNAME: local_accounts(harnesses, measure)}
     hosts = {HOSTNAME: {"reachable": True, "age_s": 0}}
     for host in load_fleet_hosts():
@@ -3571,7 +3713,7 @@ def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
 
 
 def cmd_accounts(args):
-    names = [h for h in (args.only or ",".join(ACCOUNT_HARNESSES)).split(",") if h]
+    names = list(dict.fromkeys(h for h in (args.only or ",".join(ACCOUNT_HARNESSES)).split(",") if h))
     for h in names:
         require_token_harness(require_harness(h), "accounts", allow=ACCOUNT_HARNESSES)
     if args.fleet:
