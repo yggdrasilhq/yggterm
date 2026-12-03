@@ -1430,6 +1430,35 @@ one allowlisted sentence: the client's words are data (tokenised, never shell-ev
 and shell punctuation are refused, `--json` is forced, and grant-bearing verbs (`access`, `give`,
 `exec`, `import`, `adopt`, `fetch`, `refresh`) are on no list.
 
+### Observed harnesses: vercel, opencode, jev
+
+Beside the OAuth/plan harnesses, `accounts` also reports three that ygg auth only *observes*
+(no capture, switch or rotate; `capabilities()` says so). Each is one function in `OBSERVERS`,
+returns rows already in the account-document shape, serves a cached reading unless `--measure`
+is given and the reading is older than 5 minutes, keeps the last good reading (`stale: true`,
+the failure in `error`) when a refresh fails, and never puts a key in any output.
+
+| harness | records | what it can honestly say |
+|---|---|---|
+| `vercel` | `<store>/vercel/<label>.json` = `{"key": "..."}` | the AI-gateway credit **balance** (`GET /v1/credits`); no percent window, no reset date, never summed across keys |
+| `opencode` | `<store>/opencode/<tier>-<label>.json` = `{"tier": "free\|go", "key": "..."}` | **no quota exists** to measure: identity plus a reachability probe of the tier's public model list; `usage.measured` stays false with an honest `error`, and `auth_health` is never `ok` (a public list does not authenticate the key; only a 401/403 is evidence) |
+| `jev` | feed `$YGG_JEV_USAGE_VIEW` (default `~/.ygg/jev/usage-view.json`), schema `JEV-USAGE-VIEW/1` | whitelisted **counts** for a recorded period, read locally with no network; a stale, future, oversize, symlinked or malformed feed is a row with a named `error` and no figures; no feed file means no row |
+
+Bounds: at most 8 records are read and probed per call per harness (the rest are listed with
+`usage.measured=false, error="not fetched: over the per-call bound"`), at most 256 store entries are
+considered, a record over 16 KB is unread, a label must be a slug, and the jev feed is capped at 64 KB.
+
+**The usage object consumers render, with no per-harness special cases.** Every field is optional
+except `measured`, and a consumer draws whichever are present:
+
+- `windows` — `[{name, used_percent, resets_at, window_minutes, ...}]`, percent windows (plus the
+  convenience `five_hour` / `seven_day` pickers);
+- `credits` — `{kind: "balance", balance_text, used_text}`: a balance, as the provider's own decimal text, never a float;
+- `counters` — `{kind: "counts", values: {calls, successes, failures, input_tokens, output_tokens, http_2xx, ...},
+  period: {since, until, scope}, latency_ms: {count, p95, scope}, estimated_cost_text, rate_usd_per_1m_input_text,
+  rate_as_of, complete: false, partial_reasons: [...]}`: counts over a period, `null` for what the feed did not state;
+- `probe` — `{reachable, http, models, observed_at, key_checked: false}`: reachability only, no reading.
+
 ### One home: `~/.ygg` (`ygg-home-migrate.py`)
 
 `~/.ygg` is the real fleet home. `~/.yggterm` survives only as a compatibility
