@@ -55,6 +55,12 @@ VERBS:
                                    device-code OAuth (codex; owner completes it);
                                    the code also lands on a pinned infra/auth
                                    card that auto-closes when the poll ends
+  login   --harness codex --start [--name S] [--no-notify] [--json]
+                                   the same device flow without blocking: returns the
+                                   code, the verification URL, an expiry and a login_id
+  login   --harness codex --status LOGIN_ID [--json]
+                                   one poll of a started login: pending | ok | expired
+                                   | error (ok completes it like the blocking login)
   login   --harness claude [--code CODE [--activate] [--no-propagate]]
                                    two-step PKCE: the first call prints an
                                    authorize URL (open it signed in as the target
@@ -1178,12 +1184,22 @@ SCHEMA_VERSION = 1
 TYPED_FAILURES = ("auth_invalid", "token_expired", "rate_limited")
 
 
+# Harnesses whose quota is a credit BALANCE read by an observer. The codex-shaped meter (rotation
+# ranking, the exec receipt) measures windows through the codex usage endpoint and must never be
+# pointed at them, even though they do measure quota.
+CREDIT_HARNESSES = ("autoclaw",)
+
+
 def capabilities(harness):
     require_harness(harness)
     observed = harness in OBSERVED_HARNESSES
     return {"capture": not observed, "switch": not observed, "rotate": not observed, "fallback": not observed,
             "oauth_refresh": harness in ("codex", "claude"),
+<<<<<<< HEAD
             "quota_measurement": harness in ("codex", "claude", "zcode", "agy", "vercel", "jev"),
+=======
+            "quota_measurement": harness in ("codex", "claude", "zcode", "agy", "autoclaw"),
+>>>>>>> 58228189d (ygg-auth: codex reset credits, a non-blocking device login, and an autoclaw credits observer)
             "login": harness in ("codex", "claude"), "native_exec": not observed,
             "native_health_verification": False,
             "host_keyring_migration": False}
@@ -1345,7 +1361,7 @@ def pick_rotate_target(harness, measure=True):
     candidates, report = selection_inventory(harness)
     if not candidates:
         raise AuthError(2, "no eligible local profile; inspect selection counts and reasons", report)
-    measure = measure and capabilities(harness)["quota_measurement"]
+    measure = measure and capabilities(harness)["quota_measurement"] and harness not in CREDIT_HARNESSES
     ranked = [(rotate_score(p, measure, harness), p) for p in candidates]
     for score, p in ranked:
         if score[0] == 4:
@@ -1591,7 +1607,7 @@ def meter_snapshot(harness, record, measure=False):
     quota evidence is never labeled measured (fresh-P6)."""
     if not measure:
         return {"measured": False, "state": "unknown"}
-    if not capabilities(harness)["quota_measurement"]:
+    if not capabilities(harness)["quota_measurement"] or harness in CREDIT_HARNESSES:
         return {"measured": False, "state": "unsupported"}
     snap = claude_usage_snapshot(record) if harness == "claude" else usage_snapshot(record)
     if not snap.get("ok"):
@@ -1850,82 +1866,63 @@ def _msgboard_post(args_list):
     return m.group(0) if m else None
 
 
-def device_login(harness, name=None, notify=True, force=False):
-    """Ported from the proven litellm prototype: codex device-code OAuth.
-    Dream ACK-52ebf788f0: the code is the one thing a human must touch, so it
-    also goes where the owner actually looks — a pinned msgGraph card that
-    auto-closes when the poll completes."""
-    if HARNESSES[harness]["login"] is None:
-        raise AuthError(4, f"login is not implemented for {harness}: {HARNESSES[harness]['live_note']}")
+# ── Codex device-code login ──────────────────────────────────────────────────────────────────
+# One flow, two ways to drive it. The BLOCKING login (`login`) requests a code, prints it and polls
+# until the human has approved it in a browser. The STEPPED login (`login --start`, then
+# `login --status <id>`) is the same flow cut at its two seams, so a UI can show the code and poll:
+# `--start` requests the code, persists the pending flow and returns at once; each `--status` call
+# polls the provider ONCE and, when the approval has landed, completes exactly as the blocking login
+# does. Both finish through `_device_store` and `_login_finish`.
+DEVICE_VERIFY_PATH = "/codex/device"
+LOGIN_ID_RE = re.compile(r"[0-9a-f]{32}")
+LOGIN_KEEP_S = 2 * 3600         # a finished or abandoned stepped flow is swept this long after it was last touched
 
-    if not force:
-        _sign_in_gate(harness, name)
 
-    def post_json(url, payload, as_form=False):
-        if as_form:
-            data = urllib.parse.urlencode(payload).encode()
-            headers = {"Content-Type": "application/x-www-form-urlencoded"}
-        else:
-            data = json.dumps(payload).encode()
-            headers = {"Content-Type": "application/json"}
-        headers["User-Agent"] = CODEX_USER_AGENT
-        req = urllib.request.Request(url, data=data, headers=headers)
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+def _device_post_json(url, payload, as_form=False):
+    if as_form:
+        data = urllib.parse.urlencode(payload).encode()
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    else:
+        data = json.dumps(payload).encode()
+        headers = {"Content-Type": "application/json"}
+    headers["User-Agent"] = CODEX_USER_AGENT
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
+
+def _device_request():
+    """Ask the provider for a device code: {device_auth_id, user_code, interval}."""
     try:
-        code = post_json(f"{CHATGPT_AUTH_BASE}/api/accounts/deviceauth/usercode",
-                         {"client_id": CHATGPT_CLIENT_ID})
+        code = _device_post_json(f"{CHATGPT_AUTH_BASE}/api/accounts/deviceauth/usercode",
+                                 {"client_id": CHATGPT_CLIENT_ID})
     except (urllib.error.URLError, OSError, ValueError) as exc:
         raise AuthError(5, f"device-code request failed: {exc}")
     device_auth_id = code.get("device_auth_id")
     user_code = code.get("user_code") or code.get("usercode")
-    interval = int(code.get("interval", POLL_INTERVAL_SECONDS))
     if not device_auth_id or not user_code:
         raise AuthError(5, "device-code response missing device_auth_id/user_code")
+    return {"device_auth_id": device_auth_id, "user_code": user_code,
+            "interval": int(code.get("interval", POLL_INTERVAL_SECONDS))}
 
-    print(f"  1) open  {CHATGPT_AUTH_BASE}/codex/device  in a browser")
-    print(f"  2) enter the code:  {user_code}")
-    print(f"  polling every {interval}s (timeout {DEVICE_CODE_TIMEOUT_SECONDS // 60} min)…", file=sys.stderr)
-    notify_ack = None
-    if notify:
-        notify_ack = _msgboard_post([
-            "post", "infra/auth", "--kind", "question", "--ttl-days", "0",
-            "--tags", "ygg-auth,device-login",
-            "--body",
-            f"⏳ device login needed on {HOSTNAME} ({harness}): open "
-            f"{CHATGPT_AUTH_BASE}/codex/device and enter code {user_code} "
-            f"(expires in {DEVICE_CODE_TIMEOUT_SECONDS // 60} min). This card "
-            f"auto-closes when the poll completes.",
-        ])
-        if notify_ack:
-            print(f"  card posted: {notify_ack} (infra/auth)", file=sys.stderr)
 
-    deadline = time.time() + DEVICE_CODE_TIMEOUT_SECONDS
-    auth_code_data = None
-    while time.time() < deadline:
-        try:
-            got = post_json(f"{CHATGPT_AUTH_BASE}/api/accounts/deviceauth/token",
-                            {"device_auth_id": device_auth_id, "user_code": user_code})
-            if all(k in got for k in ("authorization_code", "code_challenge", "code_verifier")):
-                auth_code_data = got
-                break
-        except urllib.error.HTTPError as exc:
-            if exc.code not in (403, 404):
-                raise AuthError(5, f"device poll failed: HTTP {exc.code}")
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            raise AuthError(5, f"device poll failed: {exc}")
-        sys.stderr.write(".")
-        sys.stderr.flush()
-        time.sleep(interval)
-    if auth_code_data is None:
-        if notify_ack:
-            _msgboard_post(["answer", "infra/auth", notify_ack, "--body",
-                            f"⛔ poll timed out on {HOSTNAME} — run login again for a fresh code"])
-        raise AuthError(5, "timed out waiting for browser authorization")
-
+def _device_poll_once(device_auth_id, user_code):
+    """One poll. Returns the authorization data when the human has approved, None while they have not.
+    Raises urllib.error.HTTPError (anything but 'not yet') or URLError/OSError/ValueError (the network)."""
     try:
-        tokens = post_json(
+        got = _device_post_json(f"{CHATGPT_AUTH_BASE}/api/accounts/deviceauth/token",
+                                {"device_auth_id": device_auth_id, "user_code": user_code})
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 404):
+            return None
+        raise
+    return got if all(k in got for k in ("authorization_code", "code_challenge", "code_verifier")) else None
+
+
+def _device_exchange(auth_code_data):
+    """Trade the approved authorization for tokens; returns the record codex keeps."""
+    try:
+        tokens = _device_post_json(
             f"{CHATGPT_AUTH_BASE}/oauth/token",
             {"grant_type": "authorization_code", "code": auth_code_data["authorization_code"],
              "redirect_uri": f"{CHATGPT_AUTH_BASE}/deviceauth/callback",
@@ -1935,8 +1932,7 @@ def device_login(harness, name=None, notify=True, force=False):
         raise AuthError(5, f"token exchange failed: {exc}")
     if not all(k in tokens for k in ("access_token", "refresh_token", "id_token")):
         raise AuthError(5, "token exchange response missing required fields")
-
-    record = {
+    return {
         "auth_mode": "chatgpt",
         "OPENAI_API_KEY": None,
         "tokens": {
@@ -1947,18 +1943,14 @@ def device_login(harness, name=None, notify=True, force=False):
         },
         "last_refresh": now_rfc3339_nanos(),
     }
-    ident = identity_of(record)
-    slug = name or ident["slug"] or "unnamed-account"
-    if notify_ack:
-        _msgboard_post(["answer", "infra/auth", notify_ack, "--body",
-                        f"✅ login completed on {HOSTNAME} as {ident['email']} ({ident['plan']}); "
-                        f"profile {slug} stored + live"])
 
+
+def _device_store(harness, slug, record, ident):
+    """Make the new login the account's stored AND live record, capturing whoever was live. The
+    teardown of a running codex daemon is the same one switch() does: it caches auth at startup."""
     with fleet_lock():
         live_path = HARNESSES[harness]["auth_file"](harness)
         if harness == "codex":
-            # same daemon trap as switch(): the freshly logged-in record must
-            # be what a running app-server daemon serves, not its startup cache
             stop_codex_daemons(os.path.dirname(live_path))
         captured = None
         if os.path.exists(live_path):
@@ -1970,6 +1962,11 @@ def device_login(harness, name=None, notify=True, force=False):
                                            current_ident)
         atomic_write_json(os.path.join(store_dir(harness), f"{slug}.json"), record)
         atomic_write_json(live_path, record)
+        try:   # a sign-in makes this host the account's writer; a bad sidecar must not undo the sign-in
+            stamp_provenance(harness, slug, record=record, writer=HOSTNAME, source="login", role="writer",
+                             writer_updated_at=time.time())
+        except AuthError:
+            pass
         if harness == "codex":
             respawned = stop_codex_daemons(os.path.dirname(live_path))
             if respawned:
@@ -1984,18 +1981,220 @@ def device_login(harness, name=None, notify=True, force=False):
     return {"logged_in": slug, "identity": ident, "captured_before_leaving": captured}
 
 
+def _login_finish(harness, out, propagate=True):
+    """What follows a stored login, blocking or stepped: lift a forget tombstone, tell the fleet."""
+    if isinstance(out, dict) and out.get("logged_in"):
+        _set_forgotten(harness, out["logged_in"], clear=True)
+        if propagate:
+            out["propagated"] = fleet_propagate(harness, out["logged_in"])
+    return out
+
+
+def device_login(harness, name=None, notify=True, force=False):
+    """Ported from the proven litellm prototype: codex device-code OAuth.
+    Dream ACK-52ebf788f0: the code is the one thing a human must touch, so it
+    also goes where the owner actually looks — a pinned msgGraph card that
+    auto-closes when the poll completes."""
+    if HARNESSES[harness]["login"] is None:
+        raise AuthError(4, f"login is not implemented for {harness}: {HARNESSES[harness]['live_note']}")
+
+    if not force:
+        _sign_in_gate(harness, name)
+
+    code = _device_request()
+    device_auth_id, user_code, interval = code["device_auth_id"], code["user_code"], code["interval"]
+
+    print(f"  1) open  {CHATGPT_AUTH_BASE}{DEVICE_VERIFY_PATH}  in a browser")
+    print(f"  2) enter the code:  {user_code}")
+    print(f"  polling every {interval}s (timeout {DEVICE_CODE_TIMEOUT_SECONDS // 60} min)…", file=sys.stderr)
+    notify_ack = _device_card(user_code) if notify else None
+    if notify_ack:
+        print(f"  card posted: {notify_ack} (infra/auth)", file=sys.stderr)
+
+    deadline = time.time() + DEVICE_CODE_TIMEOUT_SECONDS
+    auth_code_data = None
+    while time.time() < deadline:
+        try:
+            auth_code_data = _device_poll_once(device_auth_id, user_code)
+            if auth_code_data is not None:
+                break
+        except urllib.error.HTTPError as exc:
+            raise AuthError(5, f"device poll failed: HTTP {exc.code}")
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise AuthError(5, f"device poll failed: {exc}")
+        sys.stderr.write(".")
+        sys.stderr.flush()
+        time.sleep(interval)
+    if auth_code_data is None:
+        if notify_ack:
+            _msgboard_post(["answer", "infra/auth", notify_ack, "--body",
+                            f"⛔ poll timed out on {HOSTNAME} — run login again for a fresh code"])
+        raise AuthError(5, "timed out waiting for browser authorization")
+
+    record = _device_exchange(auth_code_data)
+    ident = identity_of(record)
+    slug = slug_for(name) if name else ident["slug"] or "unnamed-account"
+    if notify_ack:
+        _msgboard_post(["answer", "infra/auth", notify_ack, "--body",
+                        f"✅ login completed on {HOSTNAME} as {ident['email']} ({ident['plan']}); "
+                        f"profile {slug} stored + live"])
+    return _device_store(harness, slug, record, ident)
+
+
+def _device_card(user_code):
+    """The pinned infra/auth card carrying the code (best effort; None when the board is absent)."""
+    return _msgboard_post([
+        "post", "infra/auth", "--kind", "question", "--ttl-days", "0",
+        "--tags", "ygg-auth,device-login",
+        "--body",
+        f"⏳ device login needed on {HOSTNAME} (codex): open "
+        f"{CHATGPT_AUTH_BASE}{DEVICE_VERIFY_PATH} and enter code {user_code} "
+        f"(expires in {DEVICE_CODE_TIMEOUT_SECONDS // 60} min). This card "
+        f"auto-closes when the poll completes."])
+
+
+# -- the stepped login ---------------------------------------------------------------------------
+# State lives in one 0600 file per flow beside the store: `.login-<id>.json`. It holds what the poll
+# needs (the device_auth_id and user code the provider issued) and, once finished, the outcome with
+# no token in it — so asking again after the answer was lost over ssh repeats the answer.
+def _login_path(login_id):
+    if not isinstance(login_id, str) or not LOGIN_ID_RE.fullmatch(login_id):
+        raise AuthError(6, "login: that is not a login id", {"reason": "bad_login_id"})
+    return os.path.join(store_dir("codex"), f".login-{login_id}.json")
+
+
+def _login_view(doc):
+    """The flow as a client sees it: state and what it needs to show, never anything the poll needs."""
+    view = {"state": doc["state"], "harness": "codex", "login_id": doc["login_id"],
+            "user_code": doc.get("user_code"), "verification_url": CHATGPT_AUTH_BASE + DEVICE_VERIFY_PATH,
+            "expires_at": doc.get("expires_at"), "interval": doc.get("interval")}
+    for key in ("logged_in", "identity", "captured_before_leaving", "propagated", "error", "warning"):
+        if doc.get(key) is not None:
+            view[key] = doc[key]
+    return view
+
+
+def _login_sweep():
+    directory = store_dir("codex")
+    if not os.path.isdir(directory):
+        return
+    for fname in os.listdir(directory):
+        if fname.startswith(".login-") and (fname.endswith(".json") or fname.endswith(".lock")):
+            path = os.path.join(directory, fname)
+            try:
+                if time.time() - os.stat(path).st_mtime > LOGIN_KEEP_S:
+                    os.unlink(path)
+            except OSError:
+                pass
+
+
+def device_login_start(harness, name=None, notify=True, force=False, propagate=True):
+    """Request a device code and return at once. The caller shows the code and polls `device_login_status`."""
+    if harness != "codex":
+        raise AuthError(6, f"login --start is the codex device flow; {harness} has its own login")
+    if not force:
+        _sign_in_gate(harness, name)
+    _login_sweep()
+    code = _device_request()
+    now = time.time()
+    doc = {"state": "pending", "login_id": os.urandom(16).hex(), "harness": harness, "name": name,
+           "device_auth_id": code["device_auth_id"], "user_code": code["user_code"], "interval": code["interval"],
+           "created_at": now, "expires_at": now + DEVICE_CODE_TIMEOUT_SECONDS, "last_polled_at": None,
+           "propagate": bool(propagate), "notify_ack": _device_card(code["user_code"]) if notify else None}
+    atomic_write_json(_login_path(doc["login_id"]), doc)
+    return _login_view(doc)
+
+
+def _login_close_card(doc, text):
+    if doc.get("notify_ack"):
+        _msgboard_post(["answer", "infra/auth", doc["notify_ack"], "--body", text])
+
+
+def _login_terminal(path, doc, state, **fields):
+    doc.update(state=state, finished_at=time.time(), **fields)
+    for secret in ("device_auth_id",):
+        doc.pop(secret, None)
+    atomic_write_json(path, doc)
+    return doc
+
+
+def device_login_status(login_id):
+    """Poll the provider ONCE for this flow. pending | ok | expired | error; terminal answers are kept and repeated."""
+    path = _login_path(login_id)
+    if not os.path.exists(path):
+        raise AuthError(6, f"login: unknown login id {login_id}", {"reason": "unknown_login"})
+    lock_fd = os.open(path[:-5] + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:   # another poll of this flow is in flight: it will settle the answer
+            return _login_view(read_json(path))
+        try:
+            doc = read_json(path)
+        except (OSError, ValueError):
+            raise AuthError(6, f"login: unknown login id {login_id}", {"reason": "unknown_login"})
+        if doc.get("state") != "pending":
+            return _login_view(doc)
+        now = time.time()
+        if now >= doc["expires_at"]:
+            _login_close_card(doc, f"⛔ device code expired on {HOSTNAME} — start the login again for a fresh code")
+            return _login_view(_login_terminal(path, doc, "expired"))
+        if doc.get("last_polled_at") and now - doc["last_polled_at"] < doc.get("interval", 0):
+            return _login_view(doc)       # the provider's own pacing: not yet time to ask again
+        doc["last_polled_at"] = now
+        doc.pop("warning", None)
+        try:
+            granted = _device_poll_once(doc["device_auth_id"], doc["user_code"])
+        except urllib.error.HTTPError as exc:
+            _login_close_card(doc, f"⛔ device login failed on {HOSTNAME}: HTTP {exc.code}")
+            return _login_view(_login_terminal(path, doc, "error", error=f"device poll failed: HTTP {exc.code}"))
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            doc["warning"] = f"device poll could not reach the provider: {type(exc).__name__}"
+            atomic_write_json(path, doc)
+            return _login_view(doc)
+        if granted is None:
+            atomic_write_json(path, doc)
+            return _login_view(doc)
+        try:   # the authorization code is single-use: whatever happens next, this flow is over
+            record = _device_exchange(granted)
+            ident = identity_of(record)
+            slug = slug_for(doc["name"]) if doc.get("name") else ident["slug"] or "unnamed-account"
+            _login_close_card(doc, f"✅ login completed on {HOSTNAME} as {ident['email']} ({ident['plan']}); "
+                                   f"profile {slug} stored + live")
+            stored = _device_store("codex", slug, record, ident)
+        except (AuthError, OSError) as exc:
+            _login_close_card(doc, f"⛔ device login failed on {HOSTNAME}: {exc}")
+            return _login_view(_login_terminal(path, doc, "error", error=str(exc)))
+        _login_terminal(path, doc, "ok", **stored)
+        propagate = bool(doc.get("propagate", True))
+        extra = _login_finish("codex", {"logged_in": slug}, propagate=propagate)
+        if extra.get("propagated") is not None:
+            doc["propagated"] = extra["propagated"]
+            atomic_write_json(path, doc)
+        return _login_view(doc)
+    finally:
+        os.close(lock_fd)
+
+
 def cmd_login(args):
     require_token_harness(require_harness(args.harness), "login", allow=("codex", "claude"))
+    start, status = getattr(args, "start", False), getattr(args, "status", None)
+    if start and status:
+        raise AuthError(6, "login: --start and --status are two different steps; pass one")
     if args.harness == "claude":
+        if start or status:
+            raise AuthError(6, "login --start/--status are the codex device flow; claude's login is `login`, then `login --code`")
         return cmd_login_claude(args)
+    if start:
+        return device_login_start(args.harness, name=args.name, notify=not args.no_notify,
+                                  force=getattr(args, "force", False),
+                                  propagate=not getattr(args, "no_propagate", False))
+    if status:
+        return device_login_status(status)
 
     out = device_login(require_harness(args.harness), name=args.name,
                        notify=not args.no_notify, force=getattr(args, "force", False))
-    if isinstance(out, dict) and out.get("logged_in"):
-        _set_forgotten(args.harness, out["logged_in"], clear=True)
-        if not getattr(args, "no_propagate", False):
-            out["propagated"] = fleet_propagate(args.harness, out["logged_in"])
-    return out
+    return _login_finish(args.harness, out, propagate=not getattr(args, "no_propagate", False))
 
 
 def import_foreign(path, harness, name=None, writer=None):
@@ -2775,7 +2974,11 @@ def cmd_sync(args):
 ACCOUNTS_SCHEMA = "YGG-AUTH-ACCOUNTS/1"
 FLEET_SCHEMA = "YGG-AUTH-FLEET/1"
 CODEX_MEASURE_EVERY_S = 600
+<<<<<<< HEAD
 ACCOUNT_HARNESSES = ("claude", "codex", "zcode", "agy", "vercel", "opencode", "jev")
+=======
+ACCOUNT_HARNESSES = ("claude", "codex", "zcode", "agy", "autoclaw")
+>>>>>>> 58228189d (ygg-auth: codex reset credits, a non-blocking device login, and an autoclaw credits observer)
 
 
 def _window_view(w):
@@ -2785,17 +2988,56 @@ def _window_view(w):
             "window_minutes": w.get("window_minutes")}
 
 
-def usage_view(snap, cached_at=None):
-    """A measurement (fresh or cached) in the one shape every consumer reads."""
+# ── Codex banked reset credits ────────────────────────────────────────────────────────────
+# A reset credit is a grant from the provider: a COUNT of resets the account may redeem, not how
+# full a window is. The usage endpoint reports it beside the rate-limit windows; a snapshot keeps
+# the count and the weekly headroom as plain numbers so a reader of the account document (or of a
+# peer's cached reading) can decide whether `redeem` is worth calling without re-deriving either.
+def _credit_count(credits):
+    """The redeemable count out of a provider credits object: a whole number >= 0, else 0."""
+    n = credits.get("available_count") if isinstance(credits, dict) else None
+    return n if type(n) is int and n > 0 else 0
+
+
+def _banked_fields(snap):
+    """{banked_reset_credits:int, banked_weekly_left:int|None} for one measured snapshot, derived
+    from the raw fields when a snapshot predates them (an older cache, an older peer)."""
+    snap = snap if isinstance(snap, dict) else {}
+    count = snap.get("banked_reset_credits")
+    if not (type(count) is int and count >= 0):
+        count = _credit_count(snap.get("reset_credits"))
+    left = snap.get("banked_weekly_left")
+    if not (type(left) in (int, float) and not isinstance(left, bool)):
+        sw = snap.get("secondary")
+        used = sw.get("used_percent") if isinstance(sw, dict) else None
+        left = round(max(0, 100 - used)) if type(used) in (int, float) else None
+    return {"banked_reset_credits": count, "banked_weekly_left": None if left is None else round(left)}
+
+
+def _banked_view(src):
+    """The credit fields a codex usage view adds: count, weekly headroom, the plan, and whether
+    a redeem is worth attempting (a paid plan with at least one credit)."""
+    fields = _banked_fields(src)
+    plan = src.get("plan_type") if isinstance(src, dict) else None
+    return {**fields, "plan_type": plan,
+            "redeemable": fields["banked_reset_credits"] > 0 and plan not in (None, "", "free")}
+
+
+def usage_view(snap, cached_at=None, with_banked=False):
+    """A measurement (fresh or cached) in the one shape every consumer reads. `with_banked` adds the
+    codex reset-credit fields (the other harnesses have no such grant)."""
     if not isinstance(snap, dict):
-        return {"measured": False}
+        return {"measured": False, **(_banked_view(None) if with_banked else {})}
     ok = bool(snap.get("ok"))
     src = snap if ok else (snap.get("last_known") or {})
-    return {"measured": ok, "observed_at": src.get("observed_at") or cached_at,
+    view = {"measured": ok, "observed_at": src.get("observed_at") or cached_at,
             "five_hour": _window_view(src.get("primary")), "seven_day": _window_view(src.get("secondary")),
             "seven_day_opus": _window_view(src.get("seven_day_opus")),
             "seven_day_sonnet": _window_view(src.get("seven_day_sonnet")),
             "error": None if ok else snap.get("error"), "stale": bool(snap.get("stale"))}
+    if with_banked:
+        view.update(_banked_view(src))
+    return view
 
 
 def _account_usage(harness, slug, rec, live_slug, measure):
@@ -2814,9 +3056,9 @@ def _account_usage(harness, slug, rec, live_slug, measure):
             elif hit.get("snap"):
                 hit = {"at": hit.get("at", 0), "snap": {**snap, "last_known": hit["snap"]}}
             else:
-                return usage_view(snap)
+                return usage_view(snap, with_banked=True)
     snap = hit.get("snap")
-    return usage_view(snap, hit.get("at")) if snap else {"measured": False}
+    return usage_view(snap, hit.get("at"), with_banked=True)
 
 
 def is_expired_access(rec):
@@ -3143,7 +3385,99 @@ def observe_zcode(measure=False):
     return rows
 
 
-OBSERVERS = {"agy": observe_agy, "zcode": observe_zcode}
+# ── autoclaw: a wallet CREDIT balance, read through the local signing relay ────────────────────
+# Autoclaw's metric is not a rate-limit window but a balance of credits. The balance is not behind a
+# key this tool holds: a signing relay running beside the plan (`GET /credits` -> {"code":0,"data":
+# {"total_balance":N}}, code 0 = ok) signs the gateway request with the plan's own credential. So the
+# observer asks that relay, over loopback only, and attributes the balance to the account whose plan
+# this host runs (the live plan file) and to no other. The relay fails while the account token is
+# mid-rotation: the last good balance is then re-served stale with the failure beside it.
+AUTOCLAW_RELAY_ENV = "YGG_AUTOCLAW_RELAY"
+AUTOCLAW_RELAY_DEFAULT = "http://127.0.0.1:8731"
+
+
+def _loopback_base(url):
+    """The relay base URL when it points at this machine (http/https to localhost or a loopback address), else None."""
+    import ipaddress
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        parts.port   # raises on a malformed port
+    except ValueError:
+        return None
+    if parts.scheme not in ("http", "https") or not host:
+        return None
+    if host != "localhost":
+        try:
+            if not ipaddress.ip_address(host).is_loopback:
+                return None
+        except ValueError:
+            return None
+    return url.rstrip("/")
+
+
+def _credits_usage(balance=None, error=None, observed_at=None):
+    """A credit balance in the shared usage shape: no windows, the number under `credits`."""
+    now = observed_at or time.time()
+    usage = _observed_usage([], error=error, observed_at=now)
+    usage["measured"] = error is None and balance is not None
+    if usage["measured"]:
+        usage["credits"] = {"kind": "credits", "balance": balance, "as_of": now}
+    return usage
+
+
+def _autoclaw_fetch(base):
+    status, doc = observer_http("GET", base + "/credits")
+    if status is None:
+        return _credits_usage(error=f"autoclaw relay unreachable at {base}")
+    if status >= 400:
+        return _credits_usage(error=f"autoclaw relay answered HTTP {status}")
+    if not isinstance(doc, dict):
+        return _credits_usage(error=f"autoclaw relay answered HTTP {status} without a JSON body")
+    if doc.get("code") != 0:
+        msg = " ".join(str(doc.get("msg") or "").split())[:100]
+        return _credits_usage(error=f"autoclaw relay answered code {doc.get('code')}: {msg}".rstrip(": "))
+    data = doc.get("data")
+    balance = data.get("total_balance") if isinstance(data, dict) else None
+    if type(balance) not in (int, float) or not math.isfinite(balance):
+        return _credits_usage(error="autoclaw relay answered without a numeric total_balance")
+    return _credits_usage(balance=balance)
+
+
+def observe_autoclaw(measure=False):
+    try:
+        live = live_record("autoclaw")
+        slugs = stored_slugs("autoclaw")
+    except AuthError:   # an unreadable plan file must not take the whole account document down with it
+        return []
+    live_slug = identity_of(live, "autoclaw")["slug"] if live is not None else None
+    configured = os.environ.get(AUTOCLAW_RELAY_ENV) or AUTOCLAW_RELAY_DEFAULT
+    base = _loopback_base(configured)
+    rows = []
+    for slug in slugs:
+        _src, rec = local_lineage("autoclaw", slug)
+        if rec is None:
+            continue
+        ident = identity_of(rec, "autoclaw")
+        if base is None:
+            fetch = lambda: _credits_usage(error="autoclaw relay must be on loopback; the configured address is refused")
+        elif live_slug is None:
+            fetch = lambda: _credits_usage(error="no live autoclaw plan on this host to attribute the relay's balance to")
+        elif slug != live_slug:
+            fetch = lambda: _credits_usage(error="this host's autoclaw relay serves another account")
+        else:
+            fetch = lambda b=base: _autoclaw_fetch(b)
+        usage = _observer_cached("autoclaw", slug, fetch, measure)
+        rows.append({"harness": "autoclaw", "slug": slug, "email": ident.get("email"), "plan": ident.get("plan"),
+                     "live": slug == live_slug, "role": "reader" if is_reader_record(rec) else "writer",
+                     "writer": get_writer("autoclaw", slug) or HOSTNAME,
+                     "access_expires_at": ident.get("expires_at") or None, "refresh_expires_at": None,
+                     "auth_health": "ok" if usage.get("measured") and not usage.get("stale") else "unknown",
+                     "cooling_until": cooling_until("autoclaw", slug), "usage": usage})
+    return rows
+
+
+OBSERVERS = {"agy": observe_agy, "zcode": observe_zcode, "autoclaw": observe_autoclaw}
 
 
 # ── Observed harnesses, second batch: vercel · opencode · jev ────────────────
@@ -3758,6 +4092,8 @@ def _peer_usage(harness, slug):
         return None
     snap = hit.get("snap")
     if isinstance(snap, dict) and snap.get("ok") and isinstance(hit.get("at"), (int, float)):
+        if harness == "codex":   # offer the credit fields even from a cache written before they existed
+            snap = {**snap, **_banked_fields(snap)}
         return {"at": hit["at"], "snap": snap}
     return None
 
@@ -3873,7 +4209,10 @@ def usage_snapshot(record):
     # BANKED = OpenAI granted a rate-limit-reset credit that is still available
     # (owner 2026-09-30: it is the credit, not window fullness — windows are
     # the windows). Paid plans only; free accounts have no reset credits.
-    gift = ((payload.get("rate_limit_reset_credits") or {}).get("available_count")) or 0
+    credits = payload.get("reset_credits")
+    if not isinstance(credits, dict):
+        credits = payload.get("rate_limit_reset_credits")   # the field's earlier name
+    gift = _credit_count(credits)
     banked = gift > 0 and (payload.get("plan_type") or "") not in ("", "free")
     quota = {"ok": True,
             "email": payload.get("email"),
@@ -3885,7 +4224,8 @@ def usage_snapshot(record):
             "banked": banked,
             "banked_weekly_left": (round(max(0, 100 - sw["used_percent"]))
                                    if sw and type(sw.get("used_percent")) in (int, float) else None),
-            "reset_credits": payload.get("rate_limit_reset_credits")}
+            "banked_reset_credits": gift,
+            "reset_credits": credits}
     quota["evidence"] = "quota" if _quota_evidence(quota) else "none"
     return quota
 
@@ -5402,6 +5742,10 @@ def main(argv=None):
     p.add_argument("--name", help="override the profile slug")
     p.add_argument("--no-notify", action="store_true",
                    help="do not post the device-code card to infra/auth")
+    p.add_argument("--start", action="store_true",
+                   help="codex: request the device code and return at once (state, user_code, verification_url, expires_at, login_id); poll with --status")
+    p.add_argument("--status", metavar="LOGIN_ID",
+                   help="codex: poll a started login once: pending | ok | expired | error (ok completes it like the blocking login)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_login)
 
@@ -5558,6 +5902,18 @@ def main(argv=None):
                       + (" and made it live" if out.get("activated") else " (live account untouched)"))
                 for row in out.get("propagated", []):
                     print(f"   · {row['host']}: {row['state']}")
+        elif args.verb == "login" and out.get("state") == "pending":
+            print(f"  1) open  {out['verification_url']}  in a browser")
+            print(f"  2) enter the code:  {out['user_code']}")
+            if out.get("warning"):
+                print(f"  ({out['warning']})")
+            print(f"  then: ygg auth login --harness codex --status {out['login_id']}")
+        elif args.verb == "login" and out.get("state") == "ok":
+            idt = out["identity"]
+            print(f"🎉 logged in as {idt['email']} ({idt['plan']}); profile {out['logged_in']} stored + live")
+        elif args.verb == "login" and out.get("state"):
+            print(f"⛔ login {out['state']}" + (f": {out['error']}" if out.get("error") else "")
+                  + " — start again with `login --start`")
         elif args.verb == "login":
             idt = out["identity"]
             print(f"🎉 logged in as {idt['email']} ({idt['plan']}); profile {out['logged_in']} stored + live")
