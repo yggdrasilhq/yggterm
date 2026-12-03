@@ -1381,6 +1381,8 @@ python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py switch <email>          #
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py rotate                  # next fresh account (the rate-limit verb)
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py usage                   # MEASURED limits per profile (5h + 7d windows)
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py login                   # device-code OAuth for a NEW account (owner's browser)
+python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py login --start --name <email> --json   # the same flow, non-blocking: returns the code + URL + login_id
+python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py login --status <login_id> --json      # one poll: pending | ok | expired | error
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py import <flat.json>     # seed from a litellm-prototype record
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py fetch <host> <email> --activate   # pull a profile from another host
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py refresh                 # renew tokens (live by default) — see single-writer law
@@ -1423,6 +1425,17 @@ five_hour seven_day seven_day_opus seven_day_sonnet error stale}`; the fleet row
 `held_by{host: role, live, expiries}` and `live_on`, and the freshest reading. `native` marks a row
 for an observed harness (below): ygg auth reports it but holds no switchable profile for it. Readings come from
 a cache the timer keeps warm; `--measure` takes them fresh.
+
+A codex row's usage also carries the account's **banked reset credits** — a count the provider
+grants, not window fullness: `banked_reset_credits` (int, 0 when none), `banked_weekly_left`
+(percent left in the weekly window), `plan_type` and `redeemable` (a paid plan with at least one
+credit, i.e. `redeem` is worth calling). A reader host shows the writer's last reading.
+**Observed harnesses** (antigravity, zcode, autoclaw) own their own grant; ygg auth reports them
+through the same document. Autoclaw's metric is a wallet balance, not windows: `usage.credits =
+{kind:"credits", balance, as_of}` with `windows: []`. The balance is read from the local signing
+relay (loopback only; `$YGG_AUTOCLAW_RELAY`, default `http://127.0.0.1:8731`) and attributed only to the
+account whose plan this host runs; a relay that is down or mid-rotation leaves the last good balance
+`stale: true` with the error beside it, and a host with no relay reports `measured: false`.
 
 **Another machine asks through the gateway.** Give its ssh key an `authorized_keys` entry of
 `restrict,command="<home>/.ygg/bin/ygg/ygg-auth.py gateway --scope read" <key>` (`--scope control`
@@ -1627,6 +1640,14 @@ piecemeal edit of harness state. Everything else in that law stands.
 - **login surfaces its code where the owner looks** (dream ACK-52ebf788f0):
   the device code also posts as a pinned `infra/auth` card that auto-closes
   when the poll completes. `--no-notify` silences it.
+- **A UI drives the same login in two steps.** `login --start --name <email> --json` requests the
+  device code and returns at once: `{state:"pending", user_code, verification_url, expires_at,
+  login_id}` (the pending flow is kept 0600 beside the store). `login --status <login_id> --json`
+  polls the provider once per call and answers `pending | ok | expired | error`; on `ok` it has
+  completed exactly like the blocking login (account stored and live, daemon teardown, provenance,
+  propagate) and a repeated `--status` repeats the answer without a second exchange. Both go through
+  the `control` gateway. The blocking `login` is unchanged. Codex only: claude's login is already
+  two-step (`login`, then `login --code`).
 
 Origin: the owner's switch-chatgpt.py prototype on the litellm LXC
 (device-code login + per-account snapshots), productized 2026-09-20 after a
