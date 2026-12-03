@@ -1366,13 +1366,13 @@ The owner keeps multiple paid subscriptions per harness so the fleet can
 rotate; `ygg-auth.py` makes rotation a verb instead of a human hand-editing
 `~/.codex/auth.json`. THE rate-limit remedy: when a harness walls you on
 usage, rotate to another account and keep working.
-**Deterministic homes (owner law 2026-09-30):** every account has ONE home
-host (`ygg-auth.py assign <slug> <host>`, fleet-propagated to
-`~/.yggterm/auth/.assignments.json`); `switch`/`rotate` refuse to activate
-an account off its home (`--force` = owner override), and switching away
-refreshes the outgoing grant first so the captured copy never holds a
-consumed token. This is what killed accounts before: rotating refresh
-tokens + ad-hoc cross-host lives = grants invalidated under each other.
+**Any host, any account.** Every host may switch to any stored account, and every host may run the same account at the same time.
+The thing that used to kill accounts (rotating refresh tokens plus ad-hoc cross-host use, grants invalidated under each other)
+is prevented by the lineage law, not by pinning accounts to hosts: one host (the writer) holds an account's refresh grant, every
+other host holds an access-token reader copy. `switch` therefore refuses only one case, a FULL copy on this host of an account
+whose writer is a different host (that would be a second refresh writer); `sync` converts it to a reader copy. The older home
+table (`assign <slug> <host>`, `.assignments.json`) is advisory: it never refuses a switch, and the default rotation policy
+mode is `any` (filters nothing by home); `assignment` mode remains available as an explicit opt-in policy.
 
 ```
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py status                  # live identity + every profile
