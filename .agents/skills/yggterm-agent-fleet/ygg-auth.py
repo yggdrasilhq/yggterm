@@ -3303,7 +3303,30 @@ def cmd_assign(args):
     return {"assignments": a, "propagated": prop}
 
 
+REDEEM_LOCK = ".redeem-locked"
+
+
+def redeem_gate(slug):
+    """A banked reset credit is a one-shot, irreversible grant from the provider: spending it by
+    accident cannot be undone. So spending is a human act, and three independent things must all
+    hold before a single byte goes to the provider: no lock file in the store, a person at a
+    terminal (stdin and stderr both ttys), and the exact phrase typed back. There is no flag,
+    environment variable or remote sentence that bypasses any of them. Listing credits and reading
+    counts never needs this gate; only the consume call does."""
+    if os.path.exists(os.path.join(STORE_ROOT, REDEEM_LOCK)):
+        raise AuthError(2, f"redeem is locked: {os.path.join(STORE_ROOT, REDEEM_LOCK)} exists. "
+                           "Only the account's owner removes it, deliberately, and only to spend a credit.")
+    if not (sys.stdin.isatty() and sys.stderr.isatty()):
+        raise AuthError(2, "redeem needs a person at a terminal; it is refused for scripts, agents and remote sentences")
+    phrase = f"redeem {slug or 'live'}"
+    sys.stderr.write(f"This SPENDS a one-shot banked reset credit and cannot be undone.\nType exactly: {phrase}\n> ")
+    sys.stderr.flush()
+    if sys.stdin.readline().strip() != phrase:
+        raise AuthError(2, "confirmation phrase did not match; nothing was sent")
+
+
 def cmd_redeem(args):
+    redeem_gate(args.slug)
     require_token_harness(require_harness(args.harness), "redeem")
 
     """Redeem the account's banked rate-limit-reset credit (fresh weekly + 5h).
@@ -4582,7 +4605,7 @@ def cmd_login_claude(args):
 # exec, import, adopt, fetch, refresh) are on no list.
 GATEWAY_READ = frozenset({"accounts", "usage", "status", "list", "slugs", "harnesses", "evidence", "fleet",
                           "policy", "doctor", "provenance"})
-GATEWAY_CONTROL = GATEWAY_READ | frozenset({"switch", "rotate", "autoswitch", "sync", "forget", "redeem", "assign",
+GATEWAY_CONTROL = GATEWAY_READ | frozenset({"switch", "rotate", "autoswitch", "sync", "forget", "assign",
                                            "capture", "reconcile", "fallback", "publish", "login"})
 GATEWAY_NAMES = ("ygg-auth", "ygg-auth.py", "ygg", "auth")
 
