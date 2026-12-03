@@ -1433,20 +1433,42 @@ and shell punctuation are refused, `--json` is forced, and grant-bearing verbs (
 ### Observed harnesses: vercel, opencode, jev
 
 Beside the OAuth/plan harnesses, `accounts` also reports three that ygg auth only *observes*
-(no capture, switch or rotate; `capabilities()` says so). Each is one function in `OBSERVERS`,
-returns rows already in the account-document shape, serves a cached reading unless `--measure`
-is given and the reading is older than 5 minutes, keeps the last good reading (`stale: true`,
-the failure in `error`) when a refresh fails, and never puts a key in any output.
+(`capabilities()` says so, and every verb that would activate, capture, export or hand over a
+record — `switch`, `rotate`, `capture`, `fallback`, `exec`, `give`, `access`, `fetch`, `adopt`,
+`litellm-switch`, `assign` — refuses them with a typed `unsupported_operation` error before it
+touches any file, process or network; the same entry guard covers `agy`). Each is one function in
+`OBSERVERS` and returns rows already in the account-document shape. Behaviour is not identical,
+so it is stated per kind:
+
+- **HTTP observers (`vercel`, `opencode`, and the earlier `agy` / `zcode`)** serve a cached reading
+  unless `--measure` is given and the reading is older than 5 minutes. Only a *good* fetch is
+  cached (vercel: a measured balance; opencode: a probe answered 2xx), and a failure of any kind —
+  unreachable, truncated body, HTTP 4xx/5xx, a refused redirect — returns the last good reading
+  with `stale: true` and the failure in `error`, leaving the stored reading intact. A reading is
+  bound to the credential that produced it (a salted digest kept in the cache file's private
+  field): replacing a key under the same label discards the old reading. The per-harness cache is
+  updated under an advisory lock, so concurrent measures keep each other's readings. Probes never
+  follow a redirect (the bearer key goes to the one configured origin only), read at most 1 MiB,
+  and report a transport fault as the fixed `unreachable`.
+- **`jev` is a local read, not a cache.** There is no network and no last-good fallback: the feed
+  file is re-read and re-validated on every call, and a feed that fails validation is a row with a
+  named `error` and no figures, never the previous reading. Validation checks what the producer
+  wrote before applying any default: every object field must be an object, every enum list element
+  a string from its closed set, calendar dates must exist, amounts are plain non-negative decimal
+  text.
+
+Neither kind ever puts a key in a row, an error string or a cache file.
 
 | harness | records | what it can honestly say |
 |---|---|---|
 | `vercel` | `<store>/vercel/<label>.json` = `{"key": "..."}` | the AI-gateway credit **balance** (`GET /v1/credits`); no percent window, no reset date, never summed across keys |
-| `opencode` | `<store>/opencode/<tier>-<label>.json` = `{"tier": "free\|go", "key": "..."}` | **no quota exists** to measure: identity plus a reachability probe of the tier's public model list; `usage.measured` stays false with an honest `error`, and `auth_health` is never `ok` (a public list does not authenticate the key; only a 401/403 is evidence) |
+| `opencode` | `<store>/opencode/<tier>-<label>.json` = `{"tier": "free\|go", "key": "..."}` (the tier must match the file name prefix; a record that does not is a named unmeasured row) | **no quota exists** to measure: identity plus a reachability probe of the tier's public model list; `usage.measured` stays false and `error` always says why (an uncached row carries the no-quota reason too), and `auth_health` is never `ok` (a public list does not authenticate the key; only a 401/403 is evidence) |
 | `jev` | feed `$YGG_JEV_USAGE_VIEW` (default `~/.ygg/jev/usage-view.json`), schema `JEV-USAGE-VIEW/1` | whitelisted **counts** for a recorded period, read locally with no network; a stale, future, oversize, symlinked or malformed feed is a row with a named `error` and no figures; no feed file means no row |
 
-Bounds: at most 8 records are read and probed per call per harness (the rest are listed with
-`usage.measured=false, error="not fetched: over the per-call bound"`), at most 256 store entries are
-considered, a record over 16 KB is unread, a label must be a slug, and the jev feed is capped at 64 KB.
+Bounds: at most 8 records are *opened* and probed per call per harness (every later label is listed
+without being read, with `usage.measured=false, error="not fetched: over the per-call bound"`), at
+most 256 store entries are considered, a record over 16 KB is unread, a label must be a slug, a key
+must be printable ASCII, and the jev feed is capped at 64 KB.
 
 **The usage object consumers render, with no per-harness special cases.** Every field is optional
 except `measured`, and a consumer draws whichever are present:
