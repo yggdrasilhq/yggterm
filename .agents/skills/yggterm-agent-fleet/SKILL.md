@@ -1402,23 +1402,36 @@ The same verbs (`status`, `capture`, `switch`, `rotate`, `usage`, `list`) work o
   `/api/oauth/profile` call, then resolved offline by account id and refresh
   family, so it survives the CLI rotating tokens in place. A `switch` also
   repoints `oauthAccount`, so `claude auth status` agrees with the credential.
-- **Profiles are host-local.** Refresh tokens rotate, so a stored Claude profile is
-  never copied between hosts: `fetch`/`give` refuse. Each host that should be able
-  to use an account signs that account in itself:
-  `ygg auth login --harness claude` prints an authorize URL; open it in a browser
-  signed in as the target account, approve, then
-  `ygg auth login --harness claude --code '<code shown>'` (add `--activate` to
-  make it the live account). Anti-bot challenges on the sign-in page are for the
-  human to answer.
+- **One writer per account, readers everywhere, no second sign-in.** Same lineage
+  law as codex (see "One writer per lineage" below), adapted to an 8-hour access
+  token. The writer host holds the refresh grant and refreshes it when under 3h of
+  access is left. Every other host holds a READER copy (access token, with a sentinel
+  where the refresh token was) and pulls a fresh one over ssh when under 3h is left.
+  Refresh grants never cross hosts. `sync` also installs any account another host
+  holds, so a new account signed in anywhere appears on every host within one
+  discovery interval (30 min, or at once with `sync --now`), and each host's
+  `autoswitch` can then use it. Accounts live in `~/.ygg/auth/claude/<slug>.json`,
+  like every other harness.
+- **Re-authentication refreshes everything.** If an account must be signed in again
+  (`ygg auth login --harness claude`, open the URL in a browser signed in as that
+  account, then `--code '<code>'`; or a native `claude` login on any host), that
+  host becomes the account's writer and the other hosts are told immediately: they
+  pull from the newest grant and the old writer is demoted to a reader. Anti-bot
+  challenges on the sign-in page are for the human to answer.
+- **Failure shape.** A reader cannot refresh itself. If the writer is unreachable for
+  the last 3h of a reader's token, that reader's `claude` asks for a login when the
+  token expires; the writer returning (or a login) repairs every host on the next
+  sync. Prefer an always-on host as the writer (the first host to refresh wins the
+  role; a re-login on an always-on host moves it).
 - **`usage` is measured** from the OAuth usage endpoint (5h and 7d windows, plus
   per-model 7d where present). The endpoint throttles; readings back off and
   retry, and a window already measured as exhausted is carried forward until its
-  reset instead of being forgotten. A stored profile whose access token has lapsed
-  is refreshed on this host to measure it; the live account is never refreshed by
-  this tool. A profile whose refresh is rejected is marked
+  reset instead of being forgotten. A reader whose access token has lapsed is not
+  measured until the writer's next sync delivers a fresh one; the live account is
+  refreshed only by the writer's `sync` (or by the CLI itself). A profile whose refresh is rejected is marked
   `reauthorization_required` and excluded from rotation.
 - **`autoswitch` is the reflex**, run every few minutes by
-  `systemd/yggterm-claude-autoswitch.timer` (user units; enable with
+  `systemd/yggterm-claude-autoswitch.timer` (it runs `sync`, then the reflex; user units; enable with
   `systemctl --user enable --now yggterm-claude-autoswitch.timer`, and make sure
   linger is on). It switches only when the live account is exhausted and another
   stored account has headroom, holds against flip-flopping, and `--dry-run` shows

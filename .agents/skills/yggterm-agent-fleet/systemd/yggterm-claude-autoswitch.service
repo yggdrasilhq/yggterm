@@ -1,10 +1,14 @@
 [Unit]
-Description=yggterm claude account reflex (switch off an exhausted account; publish usage to the dashboard)
+Description=yggterm claude accounts: sync the fleet's logins, switch off an exhausted account, publish usage
 After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=%h/.yggterm/bin/ygg/ygg-auth.py --harness claude autoswitch --publish
-# a pass is a handful of HTTPS calls; the timeout is only a backstop
-TimeoutStartSec=120
+# 1. keep every account fresh on this host: the writer refreshes, readers pull an access-only copy,
+#    missing accounts are installed. A failure here must not stop the reflex below.
+ExecStart=-%h/.ygg/bin/ygg/ygg-auth.py --harness claude sync
+# 2. the rate-limit reflex, then report the measurements to the dashboard
+ExecStart=%h/.ygg/bin/ygg/ygg-auth.py --harness claude autoswitch --publish
+# a pass is a few HTTPS calls plus, only when something is due, a few ssh pulls
+TimeoutStartSec=240
 # no auto-restart: the timer is the scheduler
