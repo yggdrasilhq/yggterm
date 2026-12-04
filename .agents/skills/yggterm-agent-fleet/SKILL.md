@@ -1430,6 +1430,94 @@ one allowlisted sentence: the client's words are data (tokenised, never shell-ev
 and shell punctuation are refused, `--json` is forced, and grant-bearing verbs (`access`, `give`,
 `exec`, `import`, `adopt`, `fetch`, `refresh`) are on no list.
 
+### Reading usage (`ygg auth board`)
+
+For a human terminal view or a single agent-ready JSON document (`YGG-AUTH-BOARD/1`), use `board`.
+The board **displays what the readers already hold**: it never measures (there is no `--measure`), never
+writes (no usage cache, no learned ssh destination, no identity sidecar: the reads run with the process's one
+write primitive switched off), and never asks a peer to measure. To refresh readings use `accounts --measure`.
+
+```
+ygg auth board                          # claude + codex, last known readings
+ygg auth board --fleet                  # add per-host liveness, writer, reachability and freshness
+ygg auth board --harness codex,vercel   # pick specific harnesses (or --all)
+ygg auth board --watch [SECONDS]        # refresh in place on a tty (default 30, min 10); not with --json
+ygg auth board --json                   # YGG-AUTH-BOARD/1 document for agents
+```
+
+Every option is spelled in full on every verb (`--meas` is an error, not `--measure`): the parser and each
+subparser are built with abbreviations off, so the gateway's allowlist sees the spelling that will run.
+
+Example rendering (invented labels and numbers):
+
+```
+CLAUDE
+  ● alice@example.test (max)
+    5h           █████░░░░░░░░░░░░░░░  25%  in 2h 14m
+    weekly       ██████████████░░░░░░  72%  tomorrow 09:20
+
+CODEX
+  ○ bob@example.test (pro)  stale (12m)
+    5h           ██░░░░░░░░░░░░░░░░░░   9%  in 3h 02m   (grey: not a current reading)
+
+VERCEL
+  ○ team-alpha
+    credits $12.40 left · $7.60 spent
+
+hosts: hosta ok · hostb unreachable
+incomplete: unreachable hosts may hold accounts or live sessions not shown above
+next with headroom: claude/alice@example.test
+hosta · 09:00:00 · last known readings; the board never measures (`accounts --measure` refreshes)
+```
+
+**What a reading is.** A reading is `current` only if it was measured successfully, is not flagged stale, and
+is at most 5 minutes old (a reading stamped more than a minute in the future is not believed). Otherwise it is
+`stale` (it still carries figures, shown grey with `stale (<age>)`) or `unavailable` (no figures). Only
+`current` readings can be offered as `next_with_headroom`.
+
+**Closed vocabularies.** Nothing a provider or peer wrote as prose is shown. `plan` is one of `free plus pro
+max team business enterprise edu unknown`; `role` one of `writer reader unreconciled native unknown`; `health`
+one of `ok reauthorization_required failed unknown`; `unmeasured_reason` one of `unmeasured unreachable
+timeout auth_required unavailable malformed unknown`; a window `name` one of `5h weekly monthly other
+weekly opus weekly sonnet`, derived from the window's length (a provider's wording only selects among
+these); counter keys are the fixed set `calls successes failures input_tokens output_tokens http_<class>`.
+Host names are printed only if they are this host or in the local fleet list (else `?`). `label` is the
+account's email address or its slug, and `unlabelled` when it is neither.
+
+**`YGG-AUTH-BOARD/1`** (every key is always present; `null` means unknown or not applicable):
+
+| field | type | meaning |
+|---|---|---|
+| `schema` | string | `"YGG-AUTH-BOARD/1"` |
+| `host` | string | the host that produced the document |
+| `generated_at` | number | epoch seconds of the underlying account document |
+| `fleet` | bool | true when built from the fleet document (`--fleet`) |
+| `complete` | bool | every host in `hosts` was reachable; false means accounts or `live_on` may be missing |
+| `hosts[]` | list | per host: `host`, `reachable` (bool), `age_s` (int seconds since that host's document was generated, or null when unreachable). One entry (this host) without `--fleet` |
+| `harnesses[]` | list | one block per requested harness, in request order |
+| `harnesses[].harness` | string | harness name |
+| `harnesses[].scope` | string | `fleet`, or `this-host` for harnesses whose keys live on one host and are never read from peers (so an unreachable peer does not make them incomplete) |
+| `harnesses[].accounts[]` | list | one row per account (below) |
+| `next_with_headroom` | object or null | `{harness, label}`: the non-live, non-cooling, authorised account with the lowest peak usage under 100% among `current` readings |
+
+Account row: `label` (string); `plan`, `role`, `health` (vocabularies above); `live` (bool, live on this host) and
+`live_on` (hosts where it is live: only reachable hosts can be listed); `writer` (host or null);
+`cooling_until` (epoch seconds or null); `windows[]` of `{name, used_percent (0-100 or null), resets_at (epoch
+seconds or null), resets_in_s (int or null)}`; `credits` (`{kind: "balance", balance_text, used_text}` decimal
+strings, in the provider's currency units, or null); `counters` (`{kind: "counts", values{}, estimated_cost_text?}` or null);
+`banked_resets` (int count or null; display only, the board has no action); `observed_at` (epoch seconds or
+null); `reading` (`current`, `stale`, `unavailable`); `stale` (bool, `reading == "stale"`);
+`unmeasured_reason` (null when current); `from_host` (the host whose reading is shown, fleet only, else null);
+`readings` (list of `{host, age_s, state}`: each holding host's reading age in seconds or null, and `state` in
+`current`/`stale`/`unavailable`).
+
+**Fleet semantics and freshness.** With `--fleet` each account appears once, merged across hosts; the reading
+shown is the freshest one any host holds and `from_host` names it, while `readings[]` keeps every holding host's
+own reading age and state. Document age per host is `hosts[].age_s`; an
+unreachable host is listed with `reachable: false` and the text view says `incomplete` and never prints "no
+accounts" for a harness it could not fully see. Balances (vercel) are amounts: no percentage is shown because
+the record carries no budget to divide by.
+
 ### Observed harnesses: vercel, opencode, jev
 
 Beside the OAuth/plan harnesses, `accounts` also reports harnesses that ygg auth only *observes*
