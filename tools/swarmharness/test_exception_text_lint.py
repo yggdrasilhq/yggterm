@@ -1,5 +1,23 @@
-"""Closed-set exception argument audit; runtime values require explicit review."""
+"""Closed-set exception argument audit; runtime values require explicit review.
+
+Four shapes put runtime text into an exception that our code emits (R5: exception
+args and default traceback text are sinks), and the lint checks all of them:
+
+1. ``raise E(<dynamic>)``;
+2. an exception CONSTRUCTED anywhere else with dynamic args: built before the
+   raise (``e = E(f"...")``; ``raise e``), or passed as a value (``f(E(f"..."))``);
+3. an explicit cause, ``raise E(...) from <anything but None>``, which prints the
+   cause's text in the default traceback;
+4. an implicit chain, ``raise E(...)`` inside an ``except`` block without ``from``,
+   which prints the handled exception as "During handling ...".
+
+An exception class is any builtin exception or any class in the closed set that
+derives from one (transitively, by name: a name collision only over-reports).
+A ``Name.CONSTANT`` attribute (an enum member or module constant) is fixed text.
+"""
 import ast
+import builtins
+import re
 import unittest
 from pathlib import Path
 
@@ -104,36 +122,110 @@ ALLOWLIST = (
     ('review_snapshot.py', '_stage', "Hold('durability_uncertain' if visible else 'storage_failure')", 'conditional selects fixed durability_uncertain or storage_failure codes'),
     ('session_review.py', 'create', "ValueError(f'tier must be one of {TIERS}')", 'TIERS module constant is the fixed review-tier set'),
     ('session_review.py', '_read_rows', "ValueError(f'corrupt review at record {seq}')", 'enumerate seq is an integer record count'),
+    # constructions outside a raise (bypass shape 2), reviewed:
+    ('auth_lease_authority.py', '_decode_hold', "Hold(HoldCause(data['cause']), data['detail'])", 'auth_run_lease.Hold is a frozen dataclass result value, not an exception (name collision with the broker Hold); cause is a HoldCause member and detail a bounded validated string'),
+    ('auth_lease_authority.py', '_hold_for', 'Hold(AuthorityHoldCause.LEASE_AUTHORITY_UNAVAILABLE, detail)', 'auth_run_lease.Hold dataclass value (not an exception); detail is a TransportError kind or fixed transport code'),
+    ('auth_run_lease.py', 'begin', "Hold(HoldCause.INVALID_STATE, f'state_{rec.state.value}')", 'auth_run_lease.Hold dataclass value (not an exception); rec.state is a LeaseState enum member'),
+    ('composer_managed_assembly.py', '_fail', "cr.ManagedHold('managed_dispatch_unavailable', reason=reason)", 'every _fail caller passes a string literal reason'),
+    ('composer_review.py', '_verdict_schema_error', "ValueError(f'verdict_schema:{code}')", 'code is checked against _VERDICT_SCHEMA_CODES in the line above, else a fixed fallback'),
+    ('review_invocation.py', 'launch', 'Hold(code, _register_pending_child(process), released)', 'Hold passes only code to Exception.__init__; code is in _LAUNCH_HOLD_CODES or invocation_unresolved; token and released are attributes'),
+    ('worker_entry.py', 'guarded_spawn', "Held('entry_launch_unresolved', str(stage) if stage else None, process)", 'Held passes only the fixed code to Exception.__init__; the receipt path is an attribute, never args or traceback text'),
 )
 
 
-def violations(source, module):
+_CONSTANT = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_BUILTIN_EXCEPTIONS = frozenset(
+    name for name in dir(builtins)
+    if isinstance(getattr(builtins, name), type)
+    and issubclass(getattr(builtins, name), BaseException))
+
+
+def exception_names(sources):
+    """Builtin exception names plus every class in ``sources`` deriving from one."""
+    names = set(_BUILTIN_EXCEPTIONS)
+    trees = [ast.parse(text) for text in sources]
+    changed = True
+    while changed:
+        changed = False
+        for tree in trees:
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef) and node.name not in names:
+                    bases = {b.attr if isinstance(b, ast.Attribute) else getattr(b, 'id', '')
+                             for b in node.bases}
+                    if bases & names:
+                        names.add(node.name)
+                        changed = True
+    return frozenset(names)
+
+
+def _dynamic(arg):
+    for n in ast.walk(arg):
+        if (isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name)
+                and _CONSTANT.match(n.attr)):
+            continue                     # Name.CONSTANT: an enum member / constant
+        if isinstance(n, ast.Name) and any(
+                isinstance(a, ast.Attribute) and a.value is n and _CONSTANT.match(a.attr)
+                for a in ast.walk(arg)):
+            continue                     # the Name of such an attribute
+        if isinstance(n, (ast.JoinedStr, ast.BinOp, ast.Name, ast.Attribute,
+                          ast.Subscript, ast.Call)):
+            return True
+    return False
+
+
+def violations(source, module, exc_names=None):
     tree = ast.parse(source, filename=module)
+    if exc_names is None:
+        exc_names = exception_names([source])
     found = []
+
+    def allowed(name, expression):
+        return any((module, name, expression) == entry[:3] and entry[3]
+                   for entry in ALLOWLIST)
 
     class Visitor(ast.NodeVisitor):
         def __init__(self):
             self.scope = []
+            self.handlers = 0
 
         def visit_FunctionDef(self, node):
             self.scope.append(node.name)
+            saved, self.handlers = self.handlers, 0
             self.generic_visit(node)
+            self.handlers = saved
             self.scope.pop()
 
         visit_AsyncFunctionDef = visit_FunctionDef
 
+        def visit_ExceptHandler(self, node):
+            self.handlers += 1
+            self.generic_visit(node)
+            self.handlers -= 1
+
+        def name(self):
+            return self.scope[-1] if self.scope else '<module>'
+
+        def visit_Call(self, node):
+            f = node.func
+            callee = f.attr if isinstance(f, ast.Attribute) else getattr(f, 'id', '')
+            if callee in exc_names:
+                args = list(node.args) + [k.value for k in node.keywords]
+                if any(_dynamic(arg) for arg in args):
+                    expression = ast.unparse(node)
+                    if not allowed(self.name(), expression):
+                        found.append((module, self.name(), node.lineno, expression))
+            self.generic_visit(node)
+
         def visit_Raise(self, node):
-            if isinstance(node.exc, ast.Call):
-                args = list(node.exc.args) + [k.value for k in node.exc.keywords]
-                unsafe = any(isinstance(n, (ast.JoinedStr, ast.BinOp, ast.Name,
-                                             ast.Attribute, ast.Subscript, ast.Call))
-                             for arg in args for n in ast.walk(arg))
-                if unsafe:
-                    name = self.scope[-1] if self.scope else '<module>'
-                    expression = ast.unparse(node.exc)
-                    if not any((module, name, expression) == entry[:3]
-                               and entry[3] for entry in ALLOWLIST):
-                        found.append((module, name, node.lineno, expression))
+            if node.cause is not None and not (isinstance(node.cause, ast.Constant)
+                                               and node.cause.value is None):
+                expression = 'cause: ' + ast.unparse(node)
+                if not allowed(self.name(), expression):
+                    found.append((module, self.name(), node.lineno, expression))
+            elif node.exc is not None and node.cause is None and self.handlers:
+                expression = 'implicit: ' + ast.unparse(node)
+                if not allowed(self.name(), expression):
+                    found.append((module, self.name(), node.lineno, expression))
             self.generic_visit(node)
 
     Visitor().visit(tree)
@@ -149,10 +241,40 @@ class ExceptionTextLint(unittest.TestCase):
                 self.assertTrue(violations('def f(secret):\n raise ValueError(' + sample + ')\n', 'sample.py'))
         self.assertFalse(violations('def f():\n raise ValueError("fixed")\n', 'sample.py'))
 
+    def test_every_bypass_shape_is_caught(self):
+        # each shape the gate found escaping the raise-only lint (invented sources)
+        shapes = {
+            'constructed_before_raise':
+                'def f(secret):\n    e = ValueError(f"{secret}")\n    raise e\n',
+            'passed_as_value':
+                'def f(secret, h):\n    return h(KeyError(secret))\n',
+            'local_exception_class_as_value':
+                'class Hold(Exception):\n    pass\n'
+                'def f(host, h):\n    return h(Hold("code", f"on {host!r}"))\n',
+            'explicit_cause':
+                'def f(p):\n    try:\n        open(p)\n    except OSError as exc:\n'
+                '        raise ValueError("fixed") from exc\n',
+            'explicit_cause_constructed':
+                'def f(s):\n    raise ValueError("fixed") from KeyError(s)\n',
+            'implicit_chain':
+                'def f(p):\n    try:\n        open(p)\n    except OSError:\n'
+                '        raise ValueError("fixed")\n',
+        }
+        for label, source in shapes.items():
+            with self.subTest(shape=label):
+                self.assertTrue(violations(source, 'sample.py'), label)
+        clean = ('def f(p):\n    try:\n        open(p)\n    except OSError:\n'
+                 '        raise ValueError("fixed") from None\n'
+                 'def g():\n    try:\n        pass\n    except OSError:\n        raise\n'
+                 'def h():\n    return KeyError(Cause.EXPIRED, "fixed")\n')
+        self.assertEqual(violations(clean, 'sample.py'), [])
+
     def test_closed_set(self):
         root = Path(__file__).resolve().parent
-        errors = [v for name in sorted(CLOSED_MODULE_SET)
-                  for v in violations((root / name).read_text(), name)]
+        sources = {name: (root / name).read_text() for name in sorted(CLOSED_MODULE_SET)}
+        names = exception_names(sources.values())
+        errors = [v for name, text in sources.items()
+                  for v in violations(text, name, names)]
         self.assertEqual([], errors, '\n'.join(map(str, errors)))
 
 

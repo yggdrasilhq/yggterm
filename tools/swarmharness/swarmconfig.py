@@ -1784,27 +1784,53 @@ def _lookup_error(exc):
     return isinstance(exc, OSError) and exc.errno not in (errno.ENOENT, errno.ENOTDIR)
 
 
-def _read_release_strict(P, h):
-    """_read_release, except a lookup error raises (never reads as absent)."""
-    try:
-        return _read_release(P, h, _strict=True)
-    except OSError:
-        raise
-
-
-def _read_release(P, h, _strict=False):
+def _read_release(P, h):
+    """The sealed release ``h`` as a dict, or None when it is CONFIRMED absent
+    (ENOENT/ENOTDIR) or its content is unparseable or does not hash to ``h``.
+    Any other lookup error RAISES: an unreadable release is never "no release",
+    so no fallback release is ever chosen in its place."""
     rj = P["releases"] / h / "release.json"
     try:
-        obj = json.loads(_read_storage_text(rj))
-    except Exception as exc:
-        if _strict and _lookup_error(exc):
-            raise
+        text = _read_storage_text(rj)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None
+        raise
+    except ValueError:
+        return None                     # unsafe/oversized/undecodable content
+    try:
+        obj = json.loads(text)
+    except ValueError:
         return None
     if not isinstance(obj, dict):
         return None
     if content_hash(obj) != h:
         return None
     return obj
+
+
+_read_release_strict = _read_release
+
+
+def _active_head_state(state_dir=DEFAULT_STATE):
+    """``("absent", None)`` ONLY when the activation pointer is confirmed absent,
+    ``("corrupt", None)`` when it exists but its content is malformed, else
+    ``("ok", head)``. A lookup error raises. A corrupt pointer is never genesis."""
+    try:
+        text = _read_storage_text(_paths(state_dir)["active"])
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return "absent", None
+        raise
+    except ValueError:
+        return "corrupt", None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return "corrupt", None
+    if not isinstance(data, dict) or not HEX64.fullmatch(str(data.get("content_hash") or "")):
+        return "corrupt", None
+    return "ok", data
 
 
 def _committed_hashes(state_dir):
@@ -1903,18 +1929,26 @@ def load(state_dir=DEFAULT_STATE, live_yaml=DEFAULT_YAML):
             releases_present = False
             committed = set()
         if releases_present:
-            for d in sorted(P["releases"].iterdir()):
-                if not _strict_is_dir(d) or not HEX64.fullmatch(d.name):
-                    continue
-                if committed is not None and d.name not in committed:
-                    continue
-                cfg = _read_release(P, d.name)
-                if cfg is None or validate(cfg):
-                    continue
-                key = ((cfg.get("identity") or {}).get("authority_epoch") or 0,
-                       (cfg.get("identity") or {}).get("revision") or 0)
-                if best is None or key > best[0]:
-                    best = (key, cfg, d.name)
+            try:
+                for name in sorted(os.listdir(P["releases"])):
+                    d = P["releases"] / name
+                    if not HEX64.fullmatch(name) or not _strict_is_dir(d):
+                        continue
+                    if committed is not None and name not in committed:
+                        continue
+                    cfg = _read_release(P, name)
+                    if cfg is None or validate(cfg):
+                        continue
+                    key = ((cfg.get("identity") or {}).get("authority_epoch") or 0,
+                           (cfg.get("identity") or {}).get("revision") or 0)
+                    if best is None or key > best[0]:
+                        best = (key, cfg, name)
+            except OSError:
+                # one unreadable release may be the newest: never choose an older
+                # fallback in its place. Containment-only, recorded.
+                best = None
+                faults.append({"code": "releases_unreadable",
+                               "detail": "a release lookup failed (not absent)"})
         if best is not None:
             _, cfg, h = best
             result["mode"] = "last_good"
@@ -2017,15 +2051,46 @@ def _accept_locked(cfg_or_bytes, *, proposed_by, authority_class="owner",
     receipt["content_hash"] = h
     try:
         head = _active_head_strict(state_dir)
+        # None is absent OR corrupt; under the acceptance lock the pointer is
+        # stable, so the two are told apart by one more strict read
+        head_state = "ok" if head is not None else _active_head_state(state_dir)[0]
     except OSError:
         # an unreadable head is not genesis: treating it as absent would skip
         # the parent and authority checks below
         receipt["faults"].append({"code": "active_unreadable",
                                   "detail": "chain head lookup failed"})
         return finish("rejected_stale", {"detail": "chain head unreadable; retry"})
+    if head_state == "corrupt":
+        # a pointer that EXISTS but cannot be parsed is not genesis either: only a
+        # confirmed-absent pointer is. Reconciliation repairs it, accept never does.
+        receipt["faults"].append({"code": "active_corrupt",
+                                  "detail": "chain head present but malformed"})
+        return finish("rejected_stale", {"detail": "chain head corrupt; reconcile"})
     head_hash = head["content_hash"] if head else None
 
     if head_hash == h:
+        # "already active" is a SUCCESS claim: it is made only for an active release
+        # that exists and verifies (parses, hashes to the head) and, for an agent,
+        # only with a verified principal. Otherwise it is the corrupt-pointer hold.
+        try:
+            active_release = _read_release_strict(P, h)
+        except OSError:
+            receipt["faults"].append({"code": "active_unreadable",
+                                      "detail": "active release lookup failed"})
+            return finish("rejected_stale", {"detail": "chain head unreadable; retry"})
+        if active_release is None:
+            receipt["faults"].append({"code": "active_corrupt",
+                                      "detail": "active release missing or corrupt"})
+            return finish("rejected_stale", {"detail": "chain head corrupt; reconcile"})
+        if authority_class != "owner" and (
+                principal_verifier is None or verified_principal is None
+                or not principal_verifier(verified_principal)
+                or (issuer_role_ref is not None
+                    and issuer_role_ref != principal_verifier(verified_principal))):
+            receipt["faults"].append({
+                "code": "invariant_violation",
+                "detail": "agent-class accept requires a verified principal"})
+            return finish("rejected_unauthorized")
         return finish("already_active")
 
     parent = (cfg.get("identity") or {}).get("parent_hash") or GENESIS_HASH
@@ -2035,37 +2100,45 @@ def _accept_locked(cfg_or_bytes, *, proposed_by, authority_class="owner",
 
     # authority: owner-only semantic paths; agent-class proposals carry a
     # verified principal whose resolved role IS the authorization role
-    if authority_class != "owner" and head is not None:
-        try:
-            old = _read_release_strict(P, head_hash)
-        except OSError:
-            # cannot judge the semantic delta against an unreadable release:
-            # an absent-looking "old" would skip the authority check
-            receipt["faults"].append({"code": "active_unreadable",
-                                      "detail": "active release lookup failed"})
+    if authority_class != "owner":
+        # An agent-class change is judged as a DELTA against its verified
+        # predecessor. No predecessor (genesis), a missing or corrupt predecessor
+        # release, or an unreadable one: nothing to judge against, so refuse.
+        # Only the owner may found or re-found the chain.
+        old = None
+        if head is not None:
+            try:
+                old = _read_release_strict(P, head_hash)
+            except OSError:
+                receipt["faults"].append({"code": "active_unreadable",
+                                          "detail": "active release lookup failed"})
+                return finish("rejected_unauthorized")
+        if old is None:
+            receipt["faults"].append({
+                "code": "invariant_violation",
+                "detail": "agent-class accept requires a verified predecessor release"})
             return finish("rejected_unauthorized")
-        if old is not None:
-            if principal_verifier is None or verified_principal is None:
-                receipt["faults"].append({
-                    "code": "invariant_violation",
-                    "detail": "agent-class accept requires a verified "
-                              "principal through an injected verifier; a "
-                              "claimed role is not authorization"})
-                return finish("rejected_unauthorized")
-            resolved = principal_verifier(verified_principal)
-            if not resolved or (issuer_role_ref is not None and
-                                issuer_role_ref != resolved):
-                receipt["faults"].append({
-                    "code": "invariant_violation",
-                    "detail": f"principal {verified_principal!r} does not "
-                              f"verify as {issuer_role_ref!r}"})
-                return finish("rejected_unauthorized")
-            bad = _agent_unauthorized(old, cfg, issuer_role_ref=resolved)
-            if bad:
-                receipt["faults"].append({
-                    "code": "invariant_violation",
-                    "detail": f"unauthorized semantic paths for {authority_class}: {bad[:8]}"})
-                return finish("rejected_unauthorized")
+        if principal_verifier is None or verified_principal is None:
+            receipt["faults"].append({
+                "code": "invariant_violation",
+                "detail": "agent-class accept requires a verified "
+                          "principal through an injected verifier; a "
+                          "claimed role is not authorization"})
+            return finish("rejected_unauthorized")
+        resolved = principal_verifier(verified_principal)
+        if not resolved or (issuer_role_ref is not None and
+                            issuer_role_ref != resolved):
+            receipt["faults"].append({
+                "code": "invariant_violation",
+                "detail": f"principal {verified_principal!r} does not "
+                          f"verify as {issuer_role_ref!r}"})
+            return finish("rejected_unauthorized")
+        bad = _agent_unauthorized(old, cfg, issuer_role_ref=resolved)
+        if bad:
+            receipt["faults"].append({
+                "code": "invariant_violation",
+                "detail": f"unauthorized semantic paths for {authority_class}: {bad[:8]}"})
+            return finish("rejected_unauthorized")
 
     # seal the immutable release, then CAS the activation pointer.
     # commit_point: "seal-only" (ledger writes the journal first and re-enters
@@ -2102,9 +2175,11 @@ def _accept_locked(cfg_or_bytes, *, proposed_by, authority_class="owner",
                 pass
             return finish("rejected_stale", {"detail": "chain head unreadable during accept; retry"})
         cur = None
-    except Exception:
-        cur = None
-    if cur is not None and cur.get("content_hash") != head_hash:
+    except ValueError:
+        cur = "corrupt"                 # the pointer changed under us into garbage
+    if cur == "corrupt" or (cur is None and head_hash is not None) or (
+            isinstance(cur, dict) and cur.get("content_hash") != head_hash) or (
+            cur is not None and not isinstance(cur, dict)):
         # lost the CAS race; discard our pointer file
         try:
             tmp.unlink()
@@ -2139,7 +2214,8 @@ def acks(state_dir=DEFAULT_STATE):
     d = Path(state_dir).expanduser() / "config" / "acks"
     out = {}
     if _strict_is_dir(d):
-        for p_ in sorted(d.glob("*.json")):
+        # a strict listing (glob swallows a directory read error into "no files")
+        for p_ in [d / n for n in sorted(os.listdir(d)) if n.endswith(".json")]:
             try:
                 rec = json.loads(_read_storage_text(p_))
                 out[p_.stem] = rec.get("content_hash")

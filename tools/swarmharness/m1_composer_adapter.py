@@ -151,7 +151,7 @@ def _code(error):
     return str(error.args[0]) if error.args else type(error).__name__
 
 
-def load_reviewed_batch(composer_state):
+def load_reviewed_batch(composer_state, receipt_authority=None):
     """Validate and freeze a composer reviewed batch from its state dir.
 
     Reads dispatch.json (marker advisory-ok), verdict.json and
@@ -177,8 +177,11 @@ def load_reviewed_batch(composer_state):
         snapshot_path = (batch_dir / cr.SNAPSHOT_NAME).resolve()
         if not snapshot_path.is_relative_to(state.resolve()):
             raise ValueError('marker_snapshot_outside_state')
+        # Only an ACCEPTED attempt yields a verdict: the marker's managed acceptance
+        # is verified in full against the controller's pinned receipt authority.
         verdict = json.loads(cr.read_managed_artifact('verdict.json', marker=marker,
-                                                       state_root=state))
+                                                       state_root=state,
+                                                       receipt_authority=receipt_authority))
         snapshot_bytes = snapshot_path.read_bytes()
         outbox_bytes = (state / 'outbox.jsonl').read_bytes()
     except (OSError, ValueError) as e:
@@ -597,8 +600,12 @@ def run_reviewed_transport(*, batch, batch_id, command, brief_bytes, cwd,
                            repo, request, roots, gate, policy_refs, selection,
                            criteria, task_id, requested, environment, attempt,
                            wait_timeout=None, readback=None,
-                           worker_harness='pilot-worker', owner_stop_generation=0):
+                           worker_harness='pilot-worker', owner_stop_generation=0,
+                           receipt_authority=None):
     """Run one reviewed transport through the joined planes.
+
+    ``receipt_authority`` is the controller's pinned authority: the reviewed batch
+    is re-verified through it (an accepted attempt only) before anything launches.
 
     Order: sealed artifact -> admit (deterministic ids, replay-safe) -> claim
     -> stage -> one durable Dispatcher launch. `command` must read its
@@ -618,7 +625,7 @@ def run_reviewed_transport(*, batch, batch_id, command, brief_bytes, cwd,
         if not isinstance(batch, dict) or not isinstance(batch_id, str):
             raise Hold('batch_identity_mismatch')
         snapshot = _reviewed_snapshot(batch)
-        verified = load_reviewed_batch(batch.get('state'))
+        verified = load_reviewed_batch(batch.get('state'), receipt_authority)
         if (batch_id != verified['batch'] or batch.get('batch') != verified['batch']
                 or snapshot != verified['snapshot_bytes']):
             raise Hold('batch_identity_mismatch')

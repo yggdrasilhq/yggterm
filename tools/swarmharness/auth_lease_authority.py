@@ -245,6 +245,42 @@ _EVIDENCE_KEYS = frozenset({
 _ENVELOPE_KEYS = frozenset({"v", "op", "args", "authority_id", "db_identity", "controller_id"})
 
 
+# Closed value formats (cycle 5b): every string an authority request carries is an
+# identifier, a sha256 digest or a challenge. Free text (a session, a note, any
+# private payload) matches none of them and is refused before anything persists.
+_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}")
+_CHALLENGE_RE = re.compile(r"[A-Za-z0-9._:-]{1,256}")
+_ID_KEYS = frozenset({"attempt_id", "job_id", "provider", "pool_id", "host_id", "slot_id",
+                      "binding_id", "producer_code"})
+_SHA256_KEYS = frozenset({"evidence_digest", "terminal_ref", "producer_instance_id"})
+
+
+def _value_ok(key: str, val: Any) -> bool:
+    if val is None:
+        return True
+    if key in _ID_KEYS:
+        return type(val) is str and _ID_RE.fullmatch(val) is not None
+    if key in _SHA256_KEYS:
+        return type(val) is str and _SHA256_RE.fullmatch(val) is not None
+    if key == "activation_challenge":
+        return type(val) is str and _CHALLENGE_RE.fullmatch(val) is not None
+    return True
+
+
+def _record_values_ok(rec: LeaseRecord) -> bool:
+    """Every string field of a reservation record a request carries has its format."""
+    return all(_value_ok(key, getattr(rec, key)) for key in (
+        "attempt_id", "job_id", "provider", "pool_id", "host_id", "slot_id", "binding_id",
+        "evidence_digest", "terminal_ref", "activation_challenge"))
+
+
+_INT_MAX = 2 ** 63 - 1
+# Integer fields with their ranges: parsed as ints, never accepted as text.
+_INT_RANGES = {"valid_until": (1, _INT_MAX), "policy_revision": (0, _INT_MAX),
+               "stop_generation": (0, _INT_MAX), "observed_at": (0, _INT_MAX),
+               "activation_valid_until": (1, _INT_MAX)}
+
+
 def _validate_args(spec: _Op, args: Any) -> dict[str, Any]:
     if type(args) is not dict:
         raise ValueError("args")
@@ -255,17 +291,109 @@ def _validate_args(spec: _Op, args: Any) -> dict[str, Any]:
     for key, val in args.items():
         if key in _RECORD_ARGS:
             out[key] = decode_lease_arg(val)
+            if not _record_values_ok(out[key]):
+                raise ValueError("record")
         elif key in _JSON_ARGS:
             if type(val) is not dict or len(_dumps(val)) > _MAX_EVIDENCE_BYTES:
                 raise ValueError(key)
             out[key] = val
         elif val is None and key in spec.optional:
             out[key] = None
-        elif _is_int(val) or _is_str(val):
+        elif key in _INT_RANGES:
+            low, high = _INT_RANGES[key]
+            if not _is_int(val) or not low <= val <= high:
+                raise ValueError("args value")
+            out[key] = val
+        elif (key in _ID_KEYS or key in _SHA256_KEYS or key == "activation_challenge") \
+                and _is_str(val) and _value_ok(key, val):
             out[key] = val
         else:
-            raise ValueError(key)
+            # a closed schema: every field has a declared type and format
+            raise ValueError("args value")
     return out
+
+
+class _TerminalSchema(ValueError):
+    """A release whose terminal binding is not the minimal schema: refused as
+    unverified, before any persistence."""
+
+
+def _validate_nested(op: str, args: dict[str, Any]) -> None:
+    """Nested schemas and field types, checked BEFORE anything is persisted. A
+    release's terminal evidence is exactly the minimal binding (four bounded
+    strings, a sha256 digest, naming THIS attempt) and its terminal reference a
+    sha256 digest; anything else (a full private terminal record included) is
+    ``bad_args`` and never reaches the ledger."""
+    if op == "release":
+        ref = args.get("terminal_ref")
+        if ref is not None and (type(ref) is not str or _SHA256_RE.fullmatch(ref) is None):
+            raise ValueError("terminal_ref")
+        ev = args.get("terminal_evidence")
+        if ev is None:
+            return
+        if (type(ev) is not dict or set(ev) != TERMINAL_BINDING_KEYS
+                or not all(type(ev[k]) is str and _ID_RE.fullmatch(ev[k]) is not None
+                           for k in ("attempt_id", "job_id", "binding_id"))
+                or type(ev["terminal_digest"]) is not str
+                or _SHA256_RE.fullmatch(ev["terminal_digest"]) is None
+                or ev["attempt_id"] != args["attempt_id"] or ref is None):
+            raise _TerminalSchema("terminal_evidence")
+
+
+def _fd(value: Any) -> str:
+    """The ledger's digest of a value it has NOT verified against stored state."""
+    return "sha256:" + hashlib.sha256(_dumps(value)).hexdigest()
+
+
+def _same(recorded: Any, value: Any) -> bool:
+    """A recorded (raw verified, or digested) value against a current value."""
+    if isinstance(recorded, str) and recorded.startswith("sha256:"):
+        return recorded == _fd(value)
+    if isinstance(recorded, dict) and isinstance(value, dict):
+        return set(recorded) == set(value) and all(_same(recorded[k], value[k]) for k in recorded)
+    return recorded == value
+
+
+def _recorded_none(recorded: Any) -> bool:
+    return recorded is None or recorded == _fd(None)
+
+
+def _ledger_projection(op: str, args: dict[str, Any], raw_args: dict[str, Any],
+                       stored: LeaseRecord | None) -> bytes:
+    """The ONLY request content the ledger keeps. A value is kept as itself only when
+    it was VERIFIED equal to the stored lease before this point; every other value
+    (new identifiers, numbers, digests, evidence) is kept only as its digest, which
+    is all recovery needs to re-derive an interrupted outcome. ``None`` stays None."""
+    verified: set[str] = set()
+    if stored is not None:
+        verified.add("attempt_id")
+        if op == "begin":
+            # _unbound_to_stored proved these equal to the stored lease
+            verified |= {"expected_reservation", "activation_challenge", "evidence_digest",
+                         "policy_revision", "stop_generation"}
+    keep: dict[str, Any] = {}
+    for key, val in raw_args.items():
+        if val is None or key in verified:
+            keep[key] = val
+        elif key == "terminal_evidence" and stored is not None and type(val) is dict:
+            # ids verified against the stored lease; the claimed digest is not
+            keep[key] = {k: (val[k] if k in ("attempt_id", "job_id", "binding_id")
+                             else _fd(val[k])) for k in sorted(val)}
+        else:
+            keep[key] = _fd(val)
+    return _dumps(keep)
+
+
+def _skeleton(outcome: dict) -> dict:
+    """A recorded outcome without the lease row it carried (stored state, kept in the
+    store): only its digest. A replay re-reads the lease from the store."""
+    result = outcome.get("result")
+    if outcome.get("ok") and isinstance(result, dict) and "lease" in result:
+        result = dict(result)
+        lease = result.pop("lease")
+        result["lease_sha256"] = None if lease is None else _fd(lease)
+        return {"ok": True, "result": result}
+    return outcome
 
 
 def decode_lease_arg(val: Any) -> LeaseRecord:
@@ -483,12 +611,27 @@ class _Ledger:
         finally:
             conn.close()
 
+    def refuse_result(self, op_id: str, digest: str, now: int, op: str,
+                      attempt_key: str | None, outcome: dict) -> None:
+        """Bind an op id to its request digest for a request answered WITHOUT an
+        effect (an unrecorded store refusal): the id can never be reused with other
+        arguments. Only the digest-skeleton outcome is kept, no request values."""
+        conn = self._conn()
+        try:
+            conn.execute(
+                "INSERT INTO ops (op_id, req_digest, state, outcome, created_at, op, attempt_id) "
+                "VALUES (?, ?, 'done', ?, ?, ?, ?)",
+                (op_id, digest, _dumps(_skeleton(outcome)).decode("ascii"), now, op,
+                 attempt_key))
+        finally:
+            conn.close()
+
     def finish(self, op_id: str, outcome: dict) -> None:
         conn = self._conn()
         try:
             conn.execute("UPDATE ops SET state = 'done', outcome = ? "
                          "WHERE op_id = ? AND state = 'pending'",
-                         (_dumps(outcome).decode("ascii"), op_id))
+                         (_dumps(_skeleton(outcome)).decode("ascii"), op_id))
         finally:
             conn.close()
 
@@ -508,7 +651,7 @@ class _Ledger:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "INSERT OR IGNORE INTO cancelled_attempts (attempt_id, cancelled_at) VALUES (?, ?)",
-                (attempt_id, now),
+                (_fd(attempt_id), now),
             )
             conn.execute("COMMIT")
         finally:
@@ -519,7 +662,8 @@ class _Ledger:
         conn = self._conn()
         try:
             row = conn.execute(
-                "SELECT 1 FROM cancelled_attempts WHERE attempt_id = ?", (attempt_id,)
+                "SELECT 1 FROM cancelled_attempts WHERE attempt_id IN (?, ?)",
+                (attempt_id, _fd(attempt_id))
             ).fetchone()
             return row is not None
         finally:
@@ -621,15 +765,40 @@ class LeaseAuthorityServer:
             return self._error(echo, "identity_mismatch")
         if req["controller_id"] != self.controller_id:
             return self._error(echo, "controller_mismatch")
+        if spec.mutating:
+            # A mutating request binds its operation id to the digest of its RAW
+            # request before any schema validation (inside _mutate): a refused,
+            # schema-invalid request still owns its id, so the id can never be reused
+            # with corrected arguments.
+            try:
+                return self._mutate(echo, req["op"], op_id, req["args"], spec)
+            except _Busy:
+                return self._error(echo, "authority_busy")
+            except _LedgerMismatch:
+                return self._error(echo, "ledger_mismatch")
+            except (LeaseSchemaError, LeaseIdentityError, sqlite3.Error, OSError):
+                return self._error(echo, "store_unavailable")
+            except Exception:  # noqa: BLE001 - fixed codes only, never exception text
+                return self._error(echo, "internal")
         try:
             args = _validate_args(spec, req["args"])
+            _validate_nested(req["op"], args)
+        except _TerminalSchema:
+            # Refused exactly like an unverifiable terminal binding, but decided from
+            # the request alone: nothing (not the ledger, not the store) is written.
+            try:
+                lease = self._snapshot(req["args"]["attempt_id"])
+            except Exception:  # noqa: BLE001 - fixed codes only
+                return self._error(echo, "store_unavailable")
+            return self._envelope(echo, ok=True, replayed=False, result={
+                "ok": False, "released": False, "lease": lease,
+                "hold": {"cause": HoldCause.TERMINAL_UNVERIFIED.value,
+                         "detail": "terminal_evidence_schema"}})
         except ValueError:
             return self._error(echo, "bad_args")
         try:
-            if not spec.mutating:
-                return self._envelope(echo, ok=True, replayed=False,
-                                      result=self._execute(req["op"], args))
-            return self._mutate(echo, req["op"], op_id, req["args"], args)
+            return self._envelope(echo, ok=True, replayed=False,
+                                  result=self._execute(req["op"], args))
         except ValueError:
             return self._error(echo, "bad_args")
         except _Busy:
@@ -710,25 +879,33 @@ class LeaseAuthorityServer:
             return None
         args = json.loads(row.request)
         pre = None if row.pre is None else json.loads(row.pre)
-        post = self._snapshot(row.attempt_id)
+        attempt = row.attempt_id
+        if attempt.startswith("sha256:"):
+            # an unverified attempt id was recorded only as a digest: find the row the
+            # operation stamped, and accept it only when its id has that digest
+            attempt = self._store.attempt_for_op(row.op_id)
+            if attempt is None or _fd(attempt) != row.attempt_id:
+                return None
+        post = self._snapshot(attempt)
         if post is None:
             return None
         # Attribution: only a lease row stamped with THIS operation id was written by
         # this operation. Matching fields alone are not evidence (an out-of-band write
         # can produce an identical row), so an unstamped or differently stamped row is
         # not attributed: the operation stays held as unknown.
-        if self._store.get_op_id(row.attempt_id) != row.op_id:
+        if self._store.get_op_id(attempt) != row.op_id:
             return None
         if row.op == "reserve":
+            parts = (post["activation_challenge"] or "").split(":")
             if (pre is not None or post["state"] != "reserved"
-                    or any(post[key] != args[key] for key in self._RESERVE_FIELDS)
-                    or not post["activation_challenge"].startswith(
-                        f"{args['producer_code']}:{args['producer_instance_id']}:")):
+                    or any(not _same(args[key], post[key]) for key in self._RESERVE_FIELDS)
+                    or len(parts) != 3 or not _same(args["producer_code"], parts[0])
+                    or not _same(args["producer_instance_id"], parts[1])):
                 return None
             if now >= post["valid_until"]:
                 # The RESERVED deadline is checked: an expired reservation is not a
                 # recovered success, whatever the lost reply said.
-                expired = self._store.expire_if_due(row.attempt_id, observed_at=now,
+                expired = self._store.expire_if_due(attempt, observed_at=now,
                                                     op_id=row.op_id)
                 return {"ok": True, "result": {
                     "ok": False, "created": True, "launch_granted": False,
@@ -739,22 +916,22 @@ class LeaseAuthorityServer:
                 "hold": None}}
         if row.op == "begin":
             if (pre is None or pre["state"] != "reserved"
-                    or pre != args["expected_reservation"]
+                    or not _same(args["expected_reservation"], pre)
                     or post["state"] != "starting" or not post["challenge_consumed"]
-                    or post["activation_challenge"] != args["activation_challenge"]
-                    or post["activation_valid_until"] != args["activation_valid_until"]):
+                    or not _same(args["activation_challenge"], post["activation_challenge"])
+                    or not _same(args["activation_valid_until"], post["activation_valid_until"])):
                 return None
             return {"ok": True, "result": self._already_started(post)}
         if row.op == "release":
             if (pre is None or pre["state"] not in ("reserved", "starting")
                     or post["state"] != "released"
-                    or post["terminal_ref"] != args.get("terminal_ref")):
+                    or not _same(args.get("terminal_ref"), post["terminal_ref"])):
                 return None
             result = {"ok": True, "released": True, "lease": post, "hold": None}
-            if args.get("terminal_ref") is None:
+            if _recorded_none(args.get("terminal_ref")):
                 # a recovered cancellation acknowledges its tombstone only once it is
                 # committed (idempotent), exactly like a live one
-                self._ledger.mark_cancelled(row.attempt_id, now)
+                self._ledger.mark_cancelled(attempt, now)
                 result["cancelled"] = True
             return {"ok": True, "result": result}
         if row.op == "expire_if_due":
@@ -816,10 +993,15 @@ class LeaseAuthorityServer:
                                  "detail": f"state_{current['state']}"}}
         return result
 
-    def _mutate(self, echo: str, op: str, op_id: str, raw_args: Any, args: dict) -> bytes:
-        request = _dumps(raw_args)
-        digest = hashlib.sha256(_dumps([op, raw_args])).hexdigest()
-        attempt_id = args.get("attempt_id")
+    def _mutate(self, echo: str, op: str, op_id: str, raw_args: Any, spec: "_Op") -> bytes:
+        try:
+            digest = hashlib.sha256(_dumps([op, raw_args])).hexdigest()
+        except (TypeError, ValueError):
+            digest = hashlib.sha256(json.dumps(
+                [op, raw_args], sort_keys=True, separators=(",", ":"), allow_nan=True,
+                default=repr).encode("utf-8")).hexdigest()
+        raw_attempt = raw_args.get("attempt_id") if isinstance(raw_args, dict) else None
+        attempt_id = raw_attempt if isinstance(raw_attempt, str) else None
         with self._flock():
             self._bind_ledger()
             self._settle_pending()
@@ -834,17 +1016,65 @@ class LeaseAuthorityServer:
                     return self._error(echo, "op_outcome_unknown")
                 recorded = json.loads(row.outcome)
                 if recorded["ok"]:
+                    result = dict(recorded["result"])
+                    if "lease_sha256" in result:
+                        # the lease is re-read from the store (the ledger kept only its
+                        # digest); the request's own attempt id is digest-bound to it
+                        result["lease"] = (None if result.pop("lease_sha256") is None
+                                           else self._snapshot(attempt_id))
                     return self._envelope(echo, ok=True, replayed=True,
-                                          result=self._replay_result(op, recorded["result"]))
+                                          result=self._replay_result(op, result))
                 return self._error(echo, recorded["code"])
+            now = int(self._clock())
+            try:
+                args = _validate_args(spec, raw_args)
+                _validate_nested(op, args)
+            except _TerminalSchema:
+                # refused from the request alone, with no effect; only the binding
+                # op id -> request digest is kept (and a digest-skeleton refusal)
+                lease = self._snapshot(args["attempt_id"])
+                result = {"ok": False, "released": False, "lease": lease,
+                          "hold": {"cause": HoldCause.TERMINAL_UNVERIFIED.value,
+                                   "detail": "terminal_evidence_schema"}}
+                self._ledger.refuse_result(
+                    op_id, digest, now, op,
+                    args["attempt_id"] if lease is not None else _fd(args["attempt_id"]),
+                    {"ok": True, "result": result})
+                return self._envelope(echo, ok=True, replayed=False, result=result)
+            except ValueError:
+                self._ledger.refuse(op_id, digest, now, op, None, "bad_args")
+                return self._error(echo, "bad_args")
+            stored = None if attempt_id is None else self._store.get_lease(attempt_id)
+            attempt_key = (attempt_id if stored is not None
+                           else None if attempt_id is None else _fd(attempt_id))
             if not self._route_ok(op, args):
-                self._ledger.refuse(op_id, digest, int(self._clock()), op, attempt_id,
+                self._ledger.refuse(op_id, digest, int(self._clock()), op, attempt_key,
                                     "route_not_owned")
                 return self._error(echo, "route_not_owned")
+            if self._unbound_to_stored(op, args):
+                # The request names a reservation or terminal binding that is NOT the
+                # stored lease. The store refuses it with no effect. Its values were
+                # never verified, so none is persisted; only op id -> request digest
+                # is bound (with the digest-skeleton refusal), so the id can never be
+                # reused with other arguments.
+                self._evidence = args.get("terminal_evidence")
+                try:
+                    result = self._execute(op, args, None, op_id)
+                except ValueError:
+                    # a semantically invalid request (e.g. a reservation for another
+                    # attempt): refused with no effect, its id bound like any other
+                    self._ledger.refuse(op_id, digest, now, op, attempt_key, "bad_args")
+                    return self._error(echo, "bad_args")
+                if result.get("launch_granted") or result.get("released"):
+                    return self._error(echo, "internal")     # unreachable: store refuses
+                self._ledger.refuse_result(op_id, digest, int(self._clock()), op,
+                                           attempt_key, {"ok": True, "result": result})
+                return self._envelope(echo, ok=True, replayed=False, result=result)
+            request = _ledger_projection(op, args, raw_args, stored)
             pre = self._snapshot(attempt_id)
             token = secrets.token_hex(16) if op == "begin" else None
             self._ledger.begin(
-                op_id, digest, int(self._clock()), op, attempt_id,
+                op_id, digest, int(self._clock()), op, attempt_key,
                 None if pre is None else _dumps(pre).decode("ascii"), request.decode("ascii"),
                 None if token is None else hashlib.sha256(token.encode()).hexdigest())
             try:
@@ -859,6 +1089,23 @@ class LeaseAuthorityServer:
             recorded_result = dict(result, launch_token=None) if op == "begin" else result
             self._ledger.finish(op_id, {"ok": True, "result": recorded_result})
             return self._envelope(echo, ok=True, replayed=False, result=result)
+
+    def _unbound_to_stored(self, op: str, args: dict[str, Any]) -> bool:
+        """True when a begin's ``expected_reservation`` or a release's terminal
+        binding does not match the STORED lease (or there is none)."""
+        if op == "begin":
+            stored = self._store.get_lease(args["attempt_id"])
+            return (stored is None or args["expected_reservation"] != stored
+                    or args["activation_challenge"] != stored.activation_challenge
+                    or args["evidence_digest"] != stored.evidence_digest
+                    or (args["policy_revision"], args["stop_generation"])
+                    != (stored.policy_revision, stored.stop_generation))
+        if op == "release" and args.get("terminal_evidence") is not None:
+            stored = self._store.get_lease(args["attempt_id"])
+            ev = args["terminal_evidence"]
+            return (stored is None or ev["attempt_id"] != stored.attempt_id
+                    or ev["job_id"] != stored.job_id or ev["binding_id"] != stored.binding_id)
+        return False
 
     @contextmanager
     def _flock(self) -> Iterator[None]:

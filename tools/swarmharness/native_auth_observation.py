@@ -236,6 +236,15 @@ def _validate_private_dir(directory: Path) -> None:
         raise ValueError("acquisition log directory permissions too permissive")
 
 
+def _fsync_dir(directory: Path) -> None:
+    """fsync a directory so the entries created in it survive power loss."""
+    fd = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _ensure_private_dir(directory: Path) -> None:
     missing: list[Path] = []
     cur = directory
@@ -245,6 +254,7 @@ def _ensure_private_dir(directory: Path) -> None:
     for target in reversed(missing):
         os.mkdir(target, 0o700)
         os.chmod(target, 0o700)
+        _fsync_dir(target.parent)        # each new entry is durable in its parent
     _validate_private_dir(directory)
 
 
@@ -522,6 +532,12 @@ class TrustedAcquisitionLog:
                     os.fsync(fd)
                 finally:
                     os.close(fd)
+                # Still under the append lock and BEFORE the acquisition is exposed
+                # (returned, or found by lookup_by_nonce for admission): the log's
+                # directory entry is made durable too. The first append creates the
+                # file, and a grant must never rest on a record a power loss can drop.
+                # Synced on EVERY append, so a retry after a failed sync re-syncs.
+                _fsync_dir(self._path.parent)
             finally:
                 try:
                     fcntl.flock(lock_fd, fcntl.LOCK_UN)

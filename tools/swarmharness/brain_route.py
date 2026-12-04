@@ -269,13 +269,58 @@ def load_ledger(path):
     return {"counts": dict(counts)}
 
 
+def _strict_tree_files(root):
+    """Every regular file under ``root`` (symlinks never followed). Unlike rglob,
+    a directory that cannot be listed RAISES instead of reading as empty."""
+    import stat as _stat
+    found, stack = [], [Path(root)]
+    while stack:
+        directory = stack.pop()
+        for name in sorted(os.listdir(directory)):
+            path = directory / name
+            info = os.lstat(path)
+            if _stat.S_ISDIR(info.st_mode):
+                stack.append(path)
+            elif _stat.S_ISREG(info.st_mode):
+                found.append(path)
+    return found
+
+
+def _fsync_dir(directory):
+    fd = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def save_ledger(path, ledger):
-    """Atomic persist: write a sibling temp file, then replace."""
+    """Durable atomic persist: the route ledger counts a dispatch BEFORE its paid
+    call, so the count must survive power loss: write and fsync a sibling temp file,
+    replace, then fsync the directory (and the parent of a directory just created)."""
     p = Path(path)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps(ledger, sort_keys=True, indent=1) + "\n", encoding="utf-8")
-    os.replace(tmp, p)
+    try:
+        p.parent.mkdir(parents=True)
+    except FileExistsError:
+        pass
+    else:
+        _fsync_dir(p.parent.parent)
+    # exclusive, random, private, never following a planted link; removed on failure
+    tmp = p.with_name(f".{p.name}.{os.urandom(8).hex()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(ledger, sort_keys=True, indent=1) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _fsync_dir(p.parent)
 
 
 def _pins_match(member, pins):
@@ -553,7 +598,7 @@ def codex_rollout_for_session(session_id, sessions_dir, *, workspace,
         try:
             if not _strict_is_dir(root):
                 raise BrainHold("native_attestation_missing", "sessions dir absent")
-            hits = [p for p in root.rglob(f"*{session_id}.jsonl") if _strict_is_file(p)]
+            hits = [p for p in _strict_tree_files(root) if p.name.endswith(f"{session_id}.jsonl")]
         except OSError:
             raise BrainHold("untrusted_native_attestation", "rollout lookup failed") from None
     if len(hits) != 1:

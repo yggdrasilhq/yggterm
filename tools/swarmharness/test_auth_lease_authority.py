@@ -1085,10 +1085,13 @@ class ActivationBinding(Fixture):
     def test_a_reservation_must_carry_the_producer_instance_binding(self):
         args, attempt, job = self.reserve_args()
         base = dict(args, attempt_id=attempt, job_id=job)
-        for drop in ("producer_code", "producer_instance_id"):
+        for n, drop in enumerate(("producer_code", "producer_instance_id")):
             with self.subTest(drop):
                 body = {k: v for k, v in base.items() if k != drop}
-                self.assertEqual(self.run_server(self.req("reserve", body, "op-" + "1" * 20))["code"],
+                # one operation id per distinct request: since cycle 5d a refused
+                # request still owns its id, and a reuse with other arguments conflicts
+                self.assertEqual(self.run_server(self.req("reserve", body,
+                                                          "op-" + "cd"[n] * 20))["code"],
                                  "bad_args")
         short = dict(base, producer_instance_id="abc")
         self.assertEqual(self.run_server(self.req("reserve", short, "op-" + "2" * 20))["code"],

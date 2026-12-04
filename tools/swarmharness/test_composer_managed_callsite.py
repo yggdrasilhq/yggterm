@@ -1077,7 +1077,10 @@ class Round3ManagedRunTests(_ManagedRunBase):
         self.assertNotIn(self.SECRET, body)
         self.assertNotIn(str(state), body)
         self.assertNotIn(self.SECRET, json.dumps(emitted))
-        self.assertIn(self.SECRET, cr.read_managed_artifact("verdict.md", marker=_m, state_root=state))
+        with dispatch_tests.fixture_terminal_attempt():
+            self.assertIn(self.SECRET, cr.read_managed_artifact(
+                "verdict.md", marker=_m, state_root=state,
+                receipt_authority=dispatch_tests.fixture_read_authority()))
 
     def test_typed_runner_hold_reason_is_a_fixed_code(self) -> None:
         self._patch_review_env()
@@ -1127,9 +1130,13 @@ class Round3ManagedRunTests(_ManagedRunBase):
         self.assertEqual(rc1, 0, emitted1)
         batch_dir = self._batch_dir(state)
         attempt1 = marker1["attempt_id"]
-        with mock.patch.object(cr, "MARKER", state / "dispatch.json"):
-            md1 = cr.read_managed_artifact("verdict.md", marker=marker1, state_root=state)
-            js1 = cr.read_managed_artifact("verdict.json", marker=marker1, state_root=state)
+        auth = dispatch_tests.fixture_read_authority()
+        with mock.patch.object(cr, "MARKER", state / "dispatch.json"), \
+                dispatch_tests.fixture_terminal_attempt():
+            md1 = cr.read_managed_artifact("verdict.md", marker=marker1, state_root=state,
+                                           receipt_authority=auth)
+            js1 = cr.read_managed_artifact("verdict.json", marker=marker1, state_root=state,
+                                           receipt_authority=auth)
 
         # Attempting to overwrite an existing attempt artifact via O_CREAT|O_EXCL fails
         with self.assertRaises(FileExistsError):
@@ -1164,10 +1171,13 @@ class Round3ManagedRunTests(_ManagedRunBase):
             rc2 = self._managed_main(self._stub_runner())
         self.assertEqual(rc2, 2)
         self.assertEqual(emitted2[-1]["status"], "hold:storage-failure")
-        with mock.patch.object(cr, "MARKER", state / "dispatch.json"):
+        with mock.patch.object(cr, "MARKER", state / "dispatch.json"), \
+                dispatch_tests.fixture_terminal_attempt():
             self.assertEqual(cr.read_marker(), marker1)
-            self.assertEqual(cr.read_managed_artifact("verdict.md", state_root=state), md1)
-            self.assertEqual(cr.read_managed_artifact("verdict.json", state_root=state), js1)
+            self.assertEqual(cr.read_managed_artifact("verdict.md", state_root=state,
+                                                      receipt_authority=auth), md1)
+            self.assertEqual(cr.read_managed_artifact("verdict.json", state_root=state,
+                                                      receipt_authority=auth), js1)
 
 
 class BootstrapTrustTests(_CallsiteBase):
@@ -1627,7 +1637,7 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
                  fingerprint="f" * 64)
         j.append("child_started", invocation_digest="a" * 64, broker_evidence=str(op_dir),
                  child={"operation_id": op_id, "pid": 999999, "pgid": 999999,
-                        "starttime": 1, "boot_id": self.bwa._boot_id()})
+                        "starttime": "1", "boot_id": self.bwa._boot_id()})
         res = self.lease_store.reserve(
             att_id, job_id, binding_id="b1", host_id="example-host",
             provider="anthropic", pool_id="p1", slot_id="s1",
@@ -1681,13 +1691,31 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
     def test_crash_after_terminal_evidence_and_authority_unreachable(self) -> None:
         from . import review_jobs as jobs
         self.batch_dir.mkdir(parents=True, mode=0o700)
-        digest = hashlib.sha256(b"term-ev").hexdigest()
+        # cycle 5b: the terminal record's request digest is DERIVED from its inputs
+        # (batch, outbox, batch dir, snapshot, brief, route), as a real request's is
+        inp = hashlib.sha256(b"term-ev-inputs").hexdigest()
+        # cycle 5c: a REAL snapshot of this batch (artifacts are re-derived from it)
+        rows, _faults = cr.load_outbox_bytes((self.state / "outbox.jsonl").read_bytes())
+        _batch, entries = cr.build_batch(rows)
+        snapshot = "".join(cr._canonical(e["row"]) + "\n" for e in entries).encode()
+        snap_sha = hashlib.sha256(snapshot).hexdigest()
+        (self.batch_dir / cr.SNAPSHOT_NAME).write_bytes(snapshot)
+        route = {"invented": "route-of-this-request"}
+        route_bytes = json.dumps(route, sort_keys=True).encode()
+        route_sha = hashlib.sha256(route_bytes).hexdigest()
+        digest = hashlib.sha256(json.dumps(
+            ["composer-managed-review-v1", self.batch, inp, str(self.batch_dir),
+             snap_sha, snap_sha, inp, route_sha], separators=(",", ":")).encode()).hexdigest()
+        # (cycle 5d) the request's route record, as the tick writes it before launch
+        cr._write_private_evidence(self.batch_dir, cr._route_evidence_name(digest),
+                                   route_bytes.decode())
         op_id = "77777777-7777-4777-8777-777777777777"
         att_id = "88888888-8888-4888-8888-888888888888"
         job_id = "99999999-9999-4999-8999-999999999999"
         op_dir = self.dispatch_root / "ops" / op_id
         op_dir.mkdir(parents=True, mode=0o700)
-        stdout_bytes = b"VERDICT p1 accept - ok\nBATCH b reviewed=1 accepts=1 rebut=0 defers=0\n"
+        stdout_bytes = (f"VERDICT {entries[0]['id']} defer - invented reviewer reason text\n"
+                        f"BATCH {self.batch} reviewed=1 accepts=0 rebut=0 defers=1\n").encode()
         (op_dir / "stdout").write_bytes(stdout_bytes)
         (op_dir / "stderr").write_bytes(b"")
         seal = {
@@ -1700,7 +1728,7 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         inv_digest = hashlib.sha256(b"inv").hexdigest()
         start_digest = hashlib.sha256(b"start").hexdigest()
         j.append("child_started", invocation_digest=inv_digest, broker_evidence=str(op_dir),
-                 child={"operation_id": op_id, "pid": 123, "pgid": 123, "starttime": 1,
+                 child={"operation_id": op_id, "pid": 123, "pgid": 123, "starttime": "1",
                         "boot_id": self.bwa._boot_id()})
         j.append("child_exited", child={"operation_id": op_id, "pid": 123},
                  exit=0, timed_out=False, capture_seal=seal)
@@ -1720,8 +1748,8 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
             "job_id": job_id, "attempt_id": att_id, "operation_id": op_id,
             "start_receipt_sha256": start_digest, "invocation_sha256": inv_digest,
             "child_exit_sha256": hashlib.sha256(jobs._bytes(exited)).hexdigest(),
-            "request_sha256": digest, "snapshot_sha256": digest,
-            "brief_sha256": digest, "route_sha256": digest, "outbox_sha256": digest,
+            "request_sha256": digest, "snapshot_sha256": snap_sha,
+            "brief_sha256": inp, "route_sha256": route_sha, "outbox_sha256": inp,
             "journal_digest": hashlib.sha256(jobs._bytes(outcome_row)).hexdigest(),
             "stdout_sha256": seal["stdout"]["sha256"],
             "native_stdout_sha256": seal["stdout"]["sha256"],
@@ -1787,11 +1815,18 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         # THREE fields accepts it; every other marker is ignored for acceptance
         binding = json.loads(self._binding_path().read_text())
 
-        def marker(**acceptance):
+        def full_acceptance(**changes):
             fields = {"lease_binding_id": binding["lease_binding_id"],
                       "attempt_id": binding["attempt_id"],
-                      "request_sha256": binding["intent_sha256"]}
-            fields.update(acceptance)
+                      "request_sha256": binding["intent_sha256"],
+                      "operation_id": binding["operation_id"], "job_id": binding["job_id"],
+                      "terminal_digest": term_digest, "batch_dir": str(self.batch_dir),
+                      "outbox_sha256": inp}
+            fields.update(changes)
+            return fields
+
+        def marker(**acceptance):
+            fields = full_acceptance(**acceptance)
             (self.state / "dispatch.json").write_text(json.dumps({
                 "protocol": cr.REVIEW_PROTOCOL, "batch": self.batch, "status": "advisory-ok",
                 "acceptance": fields}) + "\n")
@@ -1830,18 +1865,45 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         art_dir = self.batch_dir / "private-evidence" / "attempts" / binding["attempt_id"]
         art_dir.mkdir(parents=True, mode=0o700)
         digests = {}
+        # (cycle 5c) the artifacts are the ones the verified evidence implies
+        artifacts = dispatch_tests.verified_artifacts(stdout_bytes, snapshot, inp, route)
         for name, key in (("verdict.md", "verdict_md_sha256"),
                           ("verdict.json", "verdict_json_sha256")):
-            data = f"invented {name} of the accepted attempt\n".encode()
+            data = artifacts[name]
             (art_dir / name).write_bytes(data)
             digests[key] = hashlib.sha256(data).hexdigest()
-        (self.state / "dispatch.json").write_text(json.dumps({
-            "protocol": cr.REVIEW_PROTOCOL, "batch": self.batch, "status": "advisory-ok",
-            "attempt_id": binding["attempt_id"], "review_dir": str(self.batch_dir),
-            "artifacts": {"attempt_id": binding["attempt_id"], **digests},
-            "acceptance": {"lease_binding_id": binding["lease_binding_id"],
-                           "attempt_id": binding["attempt_id"],
-                           "request_sha256": binding["intent_sha256"]}}) + "\n")
+        def accepted_marker(**changes):
+            fields = {
+                "protocol": cr.REVIEW_PROTOCOL, "batch": self.batch, "status": "advisory-ok",
+                "attempt_id": binding["attempt_id"], "review_dir": str(self.batch_dir),
+                "outbox_sha256": inp, "snapshot_sha256": snap_sha,
+                "artifacts": {"attempt_id": binding["attempt_id"], **digests},
+                "acceptance": full_acceptance()}
+            fields.update(changes)
+            (self.state / "dispatch.json").write_text(json.dumps(fields) + "\n")
+
+        # the old three-field acceptance (no operation, terminal reference, batch dir
+        # or outbox) accepts nothing, and every identifier must name THIS attempt
+        for changes in (
+                {"acceptance": {"lease_binding_id": binding["lease_binding_id"],
+                                "attempt_id": binding["attempt_id"],
+                                "request_sha256": binding["intent_sha256"]}},
+                {"acceptance": full_acceptance(operation_id="another-operation")},
+                {"acceptance": full_acceptance(job_id="another-job")},
+                {"acceptance": full_acceptance(terminal_digest="e" * 64)},
+                {"acceptance": full_acceptance(outbox_sha256="e" * 64)},
+                {"acceptance": full_acceptance(batch_dir="reviews/batch-another")},
+                {"artifacts": {"attempt_id": "another-attempt", **digests}}):
+            with self.subTest(changes=sorted(changes)):
+                accepted_marker(**changes)
+                with mock.patch.object(cr, "verify_job_exit_and_captures",
+                                       return_value=verified_stub):
+                    held()
+        # ... and with the exit receipt or a capture seal unavailable, a fully matching
+        # marker is still no acceptance (the FULL verifier runs at clearing)
+        accepted_marker()
+        held()
+        accepted_marker()
         with mock.patch.object(cr, "verify_job_exit_and_captures", return_value=verified_stub):
             rc_acc, emitted_acc = self._run_managed(runner)
         self.assertEqual(self._recovered(emitted_acc)["outcome"], "released")
@@ -2351,7 +2413,7 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         inv_digest = hashlib.sha256(b"inv").hexdigest()
         start_digest = hashlib.sha256(b"start").hexdigest()
         j.append("child_started", invocation_digest=inv_digest, broker_evidence=str(op_dir),
-                 child={"operation_id": op_id, "pid": 123, "pgid": 123, "starttime": 1,
+                 child={"operation_id": op_id, "pid": 123, "pgid": 123, "starttime": "1",
                         "boot_id": self.bwa._boot_id()})
         j.append("child_exited", child={"operation_id": op_id, "pid": 123},
                  exit=0, timed_out=False, capture_seal=seal)

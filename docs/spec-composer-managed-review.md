@@ -69,10 +69,10 @@ next): I (exclusive create of `managed-review-intent.json` inside a private
 0700 staging directory of the batch, fsync, `link` to the batch, never
 replacing; staging removed; then batch and reviews dirs; a crash leaves only an
 ignorable staging entry, swept by the next publish)
-→ B → L `reserved` → J `opened` → `broker.json` → store authorize → L
+→ B → L `reserved` → J `opened` → `broker.json` (pid, start time, process group, boot id: the launch identity, fixed BEFORE the grant) → store authorize → L
 `starting` → grant byte → J `child_started` → J `child_exited`, `outcome`,
 `native_attested` → T → L `terminal` (release with the journalled digest,
-read back) → M (exact bytes, temp then rename; the previous marker is never
+read back) → M (exact bytes carrying the 8-field acceptance: operation, job, attempt, lease binding, request, terminal reference, batch directory, outbox digest; temp then rename; the previous marker is never
 retracted before the new one is renamed, and only the exact attempted bytes
 are ever retracted) → recovery-ledger row `accepted_marker_cleared` (the
 forward path's acceptance decision, durable before it is accounted) →
@@ -105,7 +105,7 @@ the grant byte is written only after L committed `starting`.
 | SETTLED_NOT_OK | J `outcome` not ok/exit 0 | persist K `unresolved`, count the failure once; reconcile |
 | SETTLED_OK_NO_TERMINAL | J `outcome` ok, T absent | preserve; reconcile (`missing_terminal_evidence`) |
 | TERMINAL_UNRELEASED | ok + T; L starting | verify through the evidence barrier, release with the digest, read back, re-derive |
-| TERMINAL_RELEASED | ok + T; L terminal | verify (ref = digest); clear only with a durable binding-exact acceptance (M), else keep (`_unaccepted_kept`) |
+| TERMINAL_RELEASED | ok + T; L terminal | verify (ref = digest); clear only when M's acceptance names THIS binding and the verified terminal reference AND re-verifies in full (`accepted_attempt`), else keep (`_unaccepted_kept`) |
 | TERMINAL_CONFLICT | ok + T; any other L | preserve; `hold:managed-terminal-unverified` |
 
 **Confirmed cancellation.** A cancel clears only when the cancellation is
@@ -119,8 +119,12 @@ keeps every record.
 **Grant-to-`child_started` cut** (`Dispatcher.recover(authority_state=...)`):
 a lease that never left RESERVED (`absent`, `reserved`, `cancelled`) is a
 confirmed pre-grant cut (`Hold('pre_grant_cut')`, nothing written); a
-`broker.json` identity naming the same live process (pid and start token) is
-`Hold('launch_child_live')`; anything else is an ambiguous launch, which
+`broker.json` identity whose ORIGINAL process group still has a running member
+is `Hold('launch_child_live')`. A process is (boot, process group, pid, start
+time): a zombie leader or a reaped one is not running, a changed boot or a new
+group leader on the recorded pid proves the group gone, and unknown visibility
+holds (`child_identity_unverifiable`), never settles. Once the original group
+is gone the attempt settles; anything else is an ambiguous launch, which
 settles to a durable `unresolved` outcome or holds. A missing `broker.json`
 beside a STARTING lease is ambiguous, never a pre-grant proof. After
 `child_started`, a managed recovery that finds the process group gone with no
@@ -128,6 +132,38 @@ observed exit (FROZEN-GATE §6.2 P8) records `unresolved`
 (`child_exited_unresolved`), never `not_accepted`: the child's effect is
 unknown, so the lease stays STARTING and the batch is kept for reconciliation.
 The unmanaged dispatcher keeps its `not_accepted` reading of a vanished group.
+
+**Acceptance is believed only through `accepted_attempt`.** Replay
+(`already-reviewed`), `read_managed_artifact` and recovery clearing all call the
+evidence barrier with `require=("accepted_attempt", ...)`: phase 1 reads the
+durable marker and requires its acceptance to name every identifier the caller
+holds and to agree with the marker's own attempt id, artifact attempt id,
+batch directory and outbox digest; phase 2 runs the FULL terminal verification
+(journal, job-store exit receipt, both capture seals, terminal file, RELEASED
+lease row of the pinned authority) bound to the acceptance's identifiers and
+re-reads the very same marker. No pinned authority, a lease authority
+unavailable, an unreadable exit receipt or a missing capture is never success.
+
+**Recovery ledger.** Appends take the ledger's own exclusive `flock` (every
+caller also holds the review lock). Before appending, a tail without a newline
+is repaired: a complete row only gets its newline; a confirmed torn tail is
+recorded (length and digest) in `recovery/ledger.repairs.jsonl`, durably, and
+only then truncated to the last complete row. A crash inside the repair leaves
+the torn tail for the next append to repair again.
+
+**Cycle 5b.** The accepted-attempt barrier also RE-DERIVES the batch directory and
+outbox digest: `ManagedReviewRequest.digest` is recomputed from the marker's batch,
+the acceptance's batch directory and outbox digest and the verified terminal
+record's input digests, and must equal the verified request digest (consistent
+copies in the marker prove nothing). After `child_started`, a reused pid settles
+only once the original group has no live member; a missing or corrupt pre-start
+identity holds (`launch_identity_unverifiable`). The broker binds the working
+directory by descriptor (O_DIRECTORY|O_NOFOLLOW after resolution), the child
+enters it through `/proc/self/fd/N`, and `/proc/<pid>/cwd` must match the
+recorded (dev, ino) before any grant. The lease authority accepts only closed
+value formats (ids, sha256 digests, challenges, every reservation field) and
+answers a begin or release that does not match the STORED lease without any
+ledger write. The recovery repair log's own torn tail is repaired like the ledger's.
 
 ## Absence versus error
 
@@ -159,6 +195,40 @@ evidence root cannot run the barrier and holds
 graph.
 
 ## Known limitations
+
+- **Cycle 5c.** Served artifacts are checked against the verified terminal evidence:
+  `verdict.md` must be the attested output (managed output must be UTF-8),
+  `native-session.json` the journal session, and `verdict.json` is re-derived from
+  the digest-verified snapshot and `verdict.md`; its `route` and `at` fields are
+  display metadata, not verified (N3) — superseded in cycle 5d: the managed
+  `verdict.json` is canonical (sorted keys, no timestamp, the request's route from the
+  batch's private `route-<request>.json`, written before launch) and must equal its
+  re-derivation byte for byte; each artifact is read once and the checked buffer is
+  the one served. The lease authority binds an op id to its raw request digest
+  before any schema validation. The lease authority's ledger keeps a request
+  value only once it is verified equal to the stored lease, everything else as a
+  sha256 (unsalted: low-entropy ids can be guessed from it; N3), and binds every
+  operation id, including a no-effect refusal, to its request digest.
+
+- **Working-directory binding is Linux-only and requires procfs (cycle 5c).** The
+  broker opens the reviewer's working directory with `O_PATH|O_DIRECTORY|O_NOFOLLOW`
+  (an execute-only directory works), enters it through `/proc/self/fd/N`, verifies
+  `/proc/<pid>/cwd`, and the barrier closes every inherited descriptor above 2
+  before exec (the executable's own descriptor is kept only for `#!` scripts). A
+  host without a mounted, usable procfs is unsupported.
+
+- **Executables are replaced atomically (R10, N1).** The descriptor binding
+  covers atomic pathname replacement of an installed executable (a new inode).
+  Modifying an installed executable IN PLACE by the same OS user changes what a
+  bound descriptor runs; that is same-UID tampering under R6/C12 and out of
+  scope. Executables must be installed by atomic replacement.
+- **Cycle 5 (N1/N3, recorded):** two managed ticks probe legacy presence one at
+  a time (`review-presence-probe.lock`); failing to obtain that lock within 5 s
+  reads as `legacy-review-active` (a misreport, fail closed). An agent-class
+  configuration change needs a verified predecessor release; only the owner may
+  found or repair the chain, and a corrupt activation pointer holds every accept
+  until reconciled. Legacy markers with the earlier three-field acceptance hold
+  `hold:managed-reconciliation` on replay and recovery.
 
 - **Pre-effect holds and automatic recovery (rounds D2, D2b):** `_run_managed_review` writes `managed-review-intent.json` before invoking the runner, and `ManagedComposerRunner.run` writes the binding durably into the evidence root's `recovery` subtree before `Dispatcher.dispatch`. A prepare-time typed hold clears its own intent immediately. At the start of every managed tick, any leftover intent without a binding is cleared durably (provably no effect ran), and any bound intent is recovered via `Dispatcher.recover(operation_id, store=...)` and `ManagedReceiptAuthority.verify_for_recovery`, recording each outcome in the evidence root's recovery ledger; the tick then goes on to its own work. Remaining limits: (1) a crashed post-grant attempt that settles to `unresolved` leaves its lease `STARTING` until operator/authority reconciliation; (2) a crash after `child_exited` (`ok`) but before `terminal-evidence.json` is written holds `hold:managed-reconciliation` because the native session/attestation is not yet published; (3) after a crash that left a verified terminal record the controller never accepted, recovery finishes the release but preserves the intent (`hold:managed-reconciliation`): the verdict is not applied and the batch is not reviewed again until an operator reconciles it (N1); however, a marker that is visible after a crash, matches the current binding exactly (`lease_binding_id`, `attempt_id`, `request_sha256`), and is fsynced (file and directory) by recovery before acceptance IS accepted (it is then durable and true), while any non-matching marker is ignored and refusal/unresolved markers take precedence; (4) a crashed or unsuccessful attempt, and every refused result, is preserved the same way (round D2c).
 - **Acquisition clock-tick boundary (`native_auth_observation.py`, N1, fixed in hardening round A):** `observe_native_auth` takes an optional `clock`; when given, it is sampled again AFTER the producer returns and that sample, never the pre-acquisition one, judges future-dating, freshness and lease expiry (the sample may not run backwards, and an unreadable clock holds). A caller that passes no `clock` keeps the single pre-acquisition sample, and an acquisition that crosses a clock boundary is still rejected there.

@@ -85,6 +85,7 @@ _LAUNCH_HOLD_CODES = frozenset({
     'invalid_working_directory', 'invocation_intent_requires_reconciliation',
     'invocation_requires_reconciliation', 'job_storage_inside_worker_workspace',
     'managed_admission_binding_mismatch', 'managed_admission_held',
+    'process_identity_unverifiable', 'working_directory_changed',
     'managed_prepare_unresolved', 'managed_release_held', 'operation_identity_reuse',
     'start_receipt_requires_reconciliation', 'submission_authorization_requires_reconciliation',
 })
@@ -160,6 +161,10 @@ OUTPUT_CAP = 1024 * 1024
 # The managed release is 'G' + a 12-digit activation deadline epoch; the barrier
 # refuses at EOF acceptance if that deadline has been reached.
 _GRANT_DEADLINE_DIGITS = 12
+# The barrier closes EVERY inherited descriptor above 2 before exec (the bound
+# working-directory descriptor included); the one allowlisted descriptor is the
+# executable's own, close-on-exec unless the file is an interpreter (#!) script,
+# whose interpreter re-opens /proc/self/fd/N (judged from the same inode's bytes).
 _BARRIER = '''import os,sys,json,time
 fd=int(sys.argv[1])
 expected=sys.argv[4].encode()
@@ -179,6 +184,15 @@ environment_fd=int(sys.argv[2])
 environment=json.loads(os.read(environment_fd,262145))
 os.close(environment_fd)
 exec_fd=int(sys.argv[3])
+for name in os.listdir('/proc/self/fd'):
+ n=int(name)
+ if n>2 and n!=exec_fd:
+  try:os.close(n)
+  except OSError:pass
+try:
+ rfd=os.open('/proc/self/fd/%d'%exec_fd,os.O_RDONLY|os.O_CLOEXEC);head=os.read(rfd,2);os.close(rfd)
+except OSError:head=b''
+os.set_inheritable(exec_fd,head==b'#!')
 os.execve('/proc/self/fd/%d'%exec_fd,sys.argv[5:],environment)
 '''
 
@@ -230,7 +244,7 @@ class Broker:
         """
         process = None
         released = False
-        read_fd = write_fd = pidfd = input_fd = environment_fd = exec_fd = None
+        read_fd = write_fd = pidfd = input_fd = environment_fd = exec_fd = cwd_fd = None
         try:
             if (admission is None) != (admission_packet is None) or (
                 admission is not None and not isinstance(admission, AdmissionController)
@@ -256,8 +270,18 @@ class Broker:
                 jobs._uuid(value)
             if len(set(ids.values())) != 3:
                 raise Hold('operation_identity_reuse')
+            # The working directory is bound ONCE, by descriptor: resolved, opened
+            # O_DIRECTORY|O_NOFOLLOW (no symlink on the final component), and its
+            # (dev, ino) taken from that descriptor. The child enters THAT descriptor
+            # (cwd=/proc/self/fd/N via pass_fds), never the path again, and its
+            # /proc/<pid>/cwd is checked against the same identity before any grant.
             directory = Path(cwd).resolve(strict=True)
-            info = directory.stat()
+            try:
+                cwd_fd = os.open(directory, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+                                 | os.O_CLOEXEC)
+            except OSError:
+                raise Hold('invalid_working_directory') from None
+            info = os.fstat(cwd_fd)
             if not stat.S_ISDIR(info.st_mode):
                 raise Hold('invalid_working_directory')
             source = Path(stdin_path).resolve(strict=True)
@@ -333,9 +357,9 @@ class Broker:
                             os.chmod(root / stream_name, 0o600)
                     process = subprocess.Popen(
                         barrier_cmd,
-                        env=dict(PATH='/usr/bin:/bin', LC_ALL='C'), cwd=directory,
+                        env=dict(PATH='/usr/bin:/bin', LC_ALL='C'), cwd=f'/proc/self/fd/{cwd_fd}',
                         stdin=input_fd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                        pass_fds=(read_fd, environment_fd, exec_fd), start_new_session=True,
+                        pass_fds=(read_fd, environment_fd, exec_fd, cwd_fd), start_new_session=True,
                     )
                 else:
                     with (root/'stdout').open('xb') as out, (root/'stderr').open('xb') as err:
@@ -343,18 +367,31 @@ class Broker:
                         os.chmod(root/'stderr', 0o600)
                         process = subprocess.Popen(
                             barrier_cmd,
-                            env=dict(PATH='/usr/bin:/bin', LC_ALL='C'), cwd=directory,
+                            env=dict(PATH='/usr/bin:/bin', LC_ALL='C'), cwd=f'/proc/self/fd/{cwd_fd}',
                             stdin=input_fd, stdout=out, stderr=err,
-                            pass_fds=(read_fd, environment_fd, exec_fd), start_new_session=True,
+                            pass_fds=(read_fd, environment_fd, exec_fd, cwd_fd), start_new_session=True,
                         )
                 os.close(read_fd)
                 read_fd = None
                 os.close(exec_fd)
                 exec_fd = None
                 pidfd = os.pidfd_open(process.pid)
+                # the directory the child ACTUALLY entered is the bound one
+                entered = os.stat(f'/proc/{process.pid}/cwd')
+                if (entered.st_dev, entered.st_ino) != (info.st_dev, info.st_ino):
+                    raise Hold('working_directory_changed')
+                os.close(cwd_fd)
+                cwd_fd = None
                 fields = (Path('/proc')/str(process.pid)/'stat').read_text().rsplit(')', 1)[1].split()
+                # The process identity recovery needs to tell the ORIGINAL launch from a
+                # zombie, a reaped group or a reused pid is fixed here, before any grant:
+                # boot, process group (its own session, so == pid) and start time.
+                boot_id = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+                if not boot_id or int(fields[2]) != process.pid:
+                    raise Hold('process_identity_unverifiable')
                 started = dict(schema=1, invocation_digest=digest, broker_pid=process.pid,
-                    process_start_token=fields[19], native_session_identity='UNVERIFIED',
+                    process_start_token=fields[19], boot_id=boot_id,
+                    process_group=int(fields[2]), native_session_identity='UNVERIFIED',
                     execution_effect='UNKNOWN_AFTER_RELEASE', task_acceptance='PENDING')
                 storage._write(root/'broker.json', jobs._bytes(started))
                 storage._syncdir(root)
@@ -454,7 +491,7 @@ class Broker:
         finally:
             with _mask_signals():
                 active_error = sys.exc_info()[1]
-                for fd in (read_fd, write_fd, input_fd, environment_fd, exec_fd):
+                for fd in (read_fd, write_fd, input_fd, environment_fd, exec_fd, cwd_fd):
                     if fd is not None:
                         try:
                             os.close(fd)

@@ -923,6 +923,86 @@ class InvocationTests(unittest.TestCase):
         broker_meta = json.loads((self.base / 'invocation' / 'broker.json').read_text())
         _, _ = os.waitpid(broker_meta['broker_pid'], 0)
 
+    def test_process_identity_is_recorded_before_the_grant(self):
+        # item 1: boot, process group and start time are durable BEFORE the grant
+        # byte, so a crash between grant and child_started can be settled.
+        lease, controller, packet, attempt = self.managed_admission()
+        seen = {}
+
+        def checkpoint(phase):
+            if phase == 'before_managed_release':
+                meta = json.loads((self.base / 'invocation' / 'broker.json').read_text())
+                fields = (Path('/proc') / str(meta['broker_pid']) / 'stat').read_text(
+                    ).rsplit(')', 1)[1].split()
+                seen.update(meta=meta, group=int(fields[2]), token=fields[19],
+                            boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
+        self.broker._checkpoint = checkpoint
+        receipt = self.launch(admission=controller, admission_packet=packet,
+                              activation_evidence=self._managed_activation)
+        receipt.process.wait()
+        meta = seen['meta']
+        self.assertEqual(meta['boot_id'], seen['boot'])
+        self.assertEqual(meta['process_group'], seen['group'])
+        self.assertEqual(meta['process_group'], meta['broker_pid'])
+        self.assertEqual(meta['process_start_token'], seen['token'])
+
+    def test_working_directory_swapped_after_authorization_is_never_entered(self):
+        # cycle 5b item 10: the directory the child ENTERS is the one bound (by
+        # descriptor) before authorization, never whatever the path names at spawn
+        original = os.stat(self.workspace)
+        swapped = {}
+
+        def authorize(plan, state):
+            if not swapped:
+                os.rename(self.workspace, str(self.workspace) + '.authorized')
+                os.mkdir(self.workspace, 0o700)          # a different directory, same path
+                swapped['replacement'] = os.stat(self.workspace)
+            return True
+
+        def checkpoint(phase):
+            if phase == 'before_authorize':              # the child exists, pre-grant
+                meta = json.loads((self.base / 'invocation' / 'broker.json').read_text())
+                swapped['entered'] = os.stat(f"/proc/{meta['broker_pid']}/cwd")
+
+        self.broker._checkpoint = checkpoint
+        receipt = self.launch(authorize=authorize)
+        receipt.process.wait(timeout=5)
+        entered = swapped['entered']
+        self.assertEqual((entered.st_dev, entered.st_ino), (original.st_dev, original.st_ino))
+        self.assertNotEqual(entered.st_ino, swapped['replacement'].st_ino)
+        intent = json.loads((self.root / 'intent.json').read_text())
+        self.assertEqual(intent['cwd'][1:], [original.st_dev, original.st_ino])
+
+    def _reviewer_fds(self, **changes):
+        report = self.base / 'fds.json'
+        code = ("import os,sys,json\nout={}\n"
+                "for n in os.listdir('/proc/self/fd'):\n"
+                " try:out[n]=os.readlink('/proc/self/fd/'+n)\n"
+                " except OSError:pass\n"
+                "open(sys.argv[1],'w').write(json.dumps(out))\n")
+        receipt = self.launch(command=[sys.executable, '-I', '-c', code, str(report)], **changes)
+        self.assertEqual(receipt.process.wait(timeout=10), 0)
+        return {int(k): v for k, v in json.loads(report.read_text()).items()}
+
+    def test_no_inherited_descriptor_survives_into_the_reviewer(self):
+        # cycle 5c item 16: the bound cwd descriptor (and any fd > 2) is closed by the
+        # barrier before exec; only the reviewer's own descriptors remain
+        fds = self._reviewer_fds()
+        inherited = {n: t for n, t in fds.items()
+                     if n > 2 and not t.startswith('/proc/')}
+        self.assertEqual(inherited, {}, fds)
+        self.assertNotIn(os.path.realpath(self.workspace), fds.values())
+
+    def test_an_execute_only_working_directory_launches(self):
+        # cycle 5c item 17: a directory the child can enter but not read
+        os.chmod(self.workspace, 0o100)
+        fds = None
+        try:
+            fds = self._reviewer_fds()
+        finally:
+            os.chmod(self.workspace, 0o700)
+        self.assertIn(0, fds)
+
     def test_replaced_executable_between_verification_and_launch_runs_original_inode(self):
         lease, controller, packet, attempt = self.managed_admission()
         prog = self.base / 'prog.sh'

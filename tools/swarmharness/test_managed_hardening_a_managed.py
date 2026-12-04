@@ -23,6 +23,7 @@ from . import composer_review as cr
 from . import stage_managed_composer as smc
 from . import test_composer_managed_callsite as callsite
 from . import test_composer_managed_runner as rt
+from . import test_composer_managed_dispatch as dispatch_tests
 from . import test_native_auth_observation as tnao
 from .auth_run_lease import LeaseState
 from .native_auth_observation import (
@@ -852,7 +853,10 @@ class EvidenceBarrierSweepTests(unittest.TestCase):
         d_start = Path(cr.__file__).read_text(encoding="utf-8").index("def _dispatch_run(")
         d_src = Path(cr.__file__).read_text(encoding="utf-8")[d_start:]
         d_src = d_src[:d_src.find("\ndef ", 10)]
-        self.assertGreaterEqual(d_src.count("verify_attempt_evidence("), 2)
+        # (either call form of the ONE barrier; replay uses the detail form for its reason)
+        self.assertGreaterEqual(d_src.count("verify_attempt_evidence(")
+                                + d_src.count("_verify_attempt_evidence_detail("), 2)
+        self.assertIn("accepted_attempt", d_src)
 
     def test_unreadable_exit_receipt_and_stderr_seal_refused_at_release(self):
         for target in ("exit_receipt", "stderr_seal"):
@@ -946,7 +950,9 @@ class EvidenceBarrierSweepTests(unittest.TestCase):
             (state / "dispatch.json").write_text(json.dumps(marker), encoding="utf-8")
             with mock.patch.object(cr, "_marker_durable_at", return_value=False):
                 with self.assertRaises(OSError):
-                    cr.read_managed_artifact("verdict.json", state_root=state)
+                    cr.read_managed_artifact(
+                        "verdict.json", state_root=state,
+                        receipt_authority=dispatch_tests.fixture_read_authority())
 
     def test_substituted_terminal_digest_field_refused_on_recovery(self):
         world = _RunnerWorld()

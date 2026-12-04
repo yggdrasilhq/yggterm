@@ -759,7 +759,14 @@ class ManagedComposerRunner:
                         plan.get("executable"), credential_producer, challenge):
                     return False
             plan_cwd = plan.get("cwd")
-            if not isinstance(plan_cwd, list) or not plan_cwd or plan_cwd[0] != str(dispatch_cwd):
+            # The broker records the RESOLVED working directory (and its dev/inode);
+            # compare it with the resolved dispatch directory, so a root reached
+            # through a symlinked ancestor is not refused as a mismatch.
+            try:
+                dispatch_resolved = str(Path(dispatch_cwd).resolve(strict=True))
+            except (OSError, RuntimeError):
+                return False
+            if not isinstance(plan_cwd, list) or not plan_cwd or plan_cwd[0] != dispatch_resolved:
                 return False
             if plan.get("stdin_digest") != brief_sha:
                 return False

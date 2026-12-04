@@ -29,6 +29,7 @@ import unittest
 import uuid
 
 from . import composer_review as cr
+from . import test_composer_managed_dispatch as dispatch_tests
 from . import review_jobs as jobs
 from . import review_invocation as invocation
 from . import review_policy as rp
@@ -184,6 +185,10 @@ class M1JoinedPilot(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(dir=root)
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
+        # fixture digests: the accepted attempt's terminal half is stubbed, visibly;
+        # every reviewed-batch read passes the pinned (fixture) authority
+        self.enterContext(dispatch_tests.fixture_terminal_attempt())
+        self.authority = dispatch_tests.fixture_read_authority()
         self.home = self.base / 'home'
         self.home.mkdir(mode=0o700)
         if hasattr(sreview, 'TIP_INTAKE_ROOT'):
@@ -236,7 +241,8 @@ class M1JoinedPilot(unittest.TestCase):
         marker.update(review_dir=str(bdir), attempt_id='fixture-attempt',
                       artifacts={'verdict_json_sha256': sha(verdict)})
         marker_path.write_text(json.dumps(marker))
-        batch = pilot.load_reviewed_batch(state)
+        dispatch_tests.fixture_accept_marker(state)
+        batch = pilot.load_reviewed_batch(state, self.authority)
         self.assertEqual(batch['batch'], emitted['batch'])
         self.assertEqual(len(batch['proposal_ids']), 2)
         return state, batch
@@ -249,7 +255,8 @@ class M1JoinedPilot(unittest.TestCase):
         bdir = self.batch_dir(state, batch)
         marker = json.loads((Path(state) / 'dispatch.json').read_text())
         files = {n: (bdir / n).read_bytes() for n in ('outbox-snapshot.jsonl', 'brief.md')}
-        files['verdict.json'] = cr.read_managed_artifact('verdict.json', marker=marker, state_root=state).encode()
+        files['verdict.json'] = cr.read_managed_artifact('verdict.json', marker=marker, state_root=state,
+                                                           receipt_authority=self.authority).encode()
         repo, request = pilot.seal_subject_repo(self.base / ('repo-' + name), files)
         snapshots_root = self.base / ('snapshots-' + name)
         snapshots_root.mkdir(mode=0o700)
@@ -713,10 +720,10 @@ class M1JoinedPilot(unittest.TestCase):
                         for n in ('outbox-snapshot.jsonl', 'brief.md')},
                      'verdict.json': cr.read_managed_artifact(
                          'verdict.json', marker=json.loads((state / 'dispatch.json').read_text()),
-                         state_root=state).encode()})
+                         state_root=state, receipt_authority=self.authority).encode()})
             repo, request = self._sealed[name]
             roots = roots or pilot.batch_roots(self.base / ('seam-' + name), batch['batch'])
-            return pilot.run_reviewed_transport(
+            return pilot.run_reviewed_transport(receipt_authority=self.authority,
                 batch=batch, batch_id=batch['batch'],
                 command=[sys.executable, '-I', '-c', code], brief_bytes=brief,
                 cwd=cwd, repo=repo, request=request, roots=roots,
@@ -770,7 +777,7 @@ class M1JoinedPilot(unittest.TestCase):
         cwd = self.base / 'nest'
         cwd.mkdir(mode=0o700)
         roots = pilot.batch_roots(cwd / 'roots', 'a' * 16)
-        result = pilot.run_reviewed_transport(
+        result = pilot.run_reviewed_transport(receipt_authority=self.authority,
             batch=None, batch_id='a' * 16, command=['/bin/true'], brief_bytes=b'x',
             cwd=cwd, repo=cwd, request={}, roots=roots,
             gate=self.make_gate('nest', GATE_OK), policy_refs=self.policy_refs,
@@ -851,12 +858,12 @@ class M1JoinedPilot(unittest.TestCase):
             shutil.copytree(state, copy)
             marker_path = copy / 'dispatch.json'
             marker = json.loads(marker_path.read_text())
-            marker['review_dir'] = str(self.batch_dir(copy, batch))
+            marker['review_dir'] = marker['acceptance']['batch_dir'] = str(self.batch_dir(copy, batch))
             marker_path.write_text(json.dumps(marker))
             tamper(copy)
             with self.subTest(digest=name):
                 with self.assertRaises(pilot.Hold) as held:
-                    pilot.load_reviewed_batch(copy)
+                    pilot.load_reviewed_batch(copy, self.authority)
                 self.assertEqual(held.exception.code, 'batch_identity_mismatch')
 
     def test_copied_state_cannot_read_original_artifact(self):
@@ -869,36 +876,39 @@ class M1JoinedPilot(unittest.TestCase):
         local = self.batch_dir(copy, batch) / 'private-evidence' / 'attempts' / marker['attempt_id'] / 'verdict.json'
         self.assertTrue(original.is_file())
         with self.assertRaises(pilot.Hold):
-            pilot.load_reviewed_batch(copy)  # absolute path points at the original
-        marker['review_dir'] = str(self.batch_dir(copy, batch).relative_to(copy))
+            pilot.load_reviewed_batch(copy, self.authority)  # absolute path points at the original
+        marker['review_dir'] = marker['acceptance']['batch_dir'] = str(self.batch_dir(copy, batch).relative_to(copy))
         marker_path.write_text(json.dumps(marker))
-        self.assertEqual(pilot.load_reviewed_batch(copy)['batch'], batch['batch'])
+        self.assertEqual(pilot.load_reviewed_batch(copy, self.authority)['batch'], batch['batch'])
         local_snapshot = self.batch_dir(copy, batch) / cr.SNAPSHOT_NAME
         local_snapshot.unlink()
         local_snapshot.symlink_to(self.batch_dir(state, batch) / cr.SNAPSHOT_NAME)
         with self.assertRaises(pilot.Hold):
-            pilot.load_reviewed_batch(copy)
+            pilot.load_reviewed_batch(copy, self.authority)
         local_snapshot.unlink()
         shutil.copyfile(self.batch_dir(state, batch) / cr.SNAPSHOT_NAME, local_snapshot)
         local.unlink()
         local.symlink_to(original)
         with self.assertRaises(pilot.Hold):
-            pilot.load_reviewed_batch(copy)
+            pilot.load_reviewed_batch(copy, self.authority)
         local.unlink()
         with self.assertRaises(pilot.Hold):
-            pilot.load_reviewed_batch(copy)
+            pilot.load_reviewed_batch(copy, self.authority)
         self.assertTrue(original.is_file())
         with self.assertRaises((OSError, ValueError)):
-            cr.read_managed_artifact('verdict.json', marker=marker, state_root=copy)
-        marker['review_dir'] = '../' + state.name
+            cr.read_managed_artifact('verdict.json', marker=marker, state_root=copy,
+                                     receipt_authority=self.authority)
+        marker['review_dir'] = marker['acceptance']['batch_dir'] = '../' + state.name
         marker_path.write_text(json.dumps(marker))
         with self.assertRaises(ValueError):
-            cr.read_managed_artifact('verdict.json', marker=marker, state_root=copy)
+            cr.read_managed_artifact('verdict.json', marker=marker, state_root=copy,
+                                     receipt_authority=self.authority)
         (copy / 'escape').symlink_to(self.batch_dir(state, batch), target_is_directory=True)
-        marker['review_dir'] = 'escape'
+        marker['review_dir'] = marker['acceptance']['batch_dir'] = 'escape'
         marker_path.write_text(json.dumps(marker))
         with self.assertRaises(ValueError):
-            cr.read_managed_artifact('verdict.json', marker=marker, state_root=copy)
+            cr.read_managed_artifact('verdict.json', marker=marker, state_root=copy,
+                                     receipt_authority=self.authority)
 
     def test_subject_seal_ignores_the_callers_git_state(self):
         """N1: the seal is isolated from GIT_* exports, a global hooksPath and

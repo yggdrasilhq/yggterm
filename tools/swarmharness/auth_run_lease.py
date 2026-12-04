@@ -446,6 +446,15 @@ class LeaseStore:
             row = conn.execute("SELECT * FROM leases WHERE attempt_id = ?", (attempt_id,)).fetchone()
             return self._row_to_lease(row) if row else None
 
+    def attempt_for_op(self, op_id: str) -> str | None:
+        """The attempt whose lease row the operation ``op_id`` last stamped, or None."""
+        _req_str(op_id, "op_id")
+        with self._tx(immediate=False) as conn:
+            self._read_meta(conn)
+            row = conn.execute("SELECT attempt_id FROM leases WHERE op_id = ?",
+                               (op_id,)).fetchone()
+            return None if row is None else row["attempt_id"]
+
     def get_op_id(self, attempt_id: str) -> str | None:
         """The operation id stamped on the lease row by the mutation that last wrote
         it (None when the last writer stamped none, e.g. a direct store call or a lazy

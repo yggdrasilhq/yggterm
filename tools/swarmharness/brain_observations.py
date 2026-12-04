@@ -24,6 +24,7 @@ Codex lanes get auth_state "unknown": there is no proven local evidence of a
 codex login, and the resolver excludes codex until its attestation is proven.
 """
 import json
+import os
 from pathlib import Path
 
 try:  # package import (tools.swarmharness.*)
@@ -118,7 +119,9 @@ def claude_evidence(projects_dir, model, effort, now_epoch,
     files = []
     for d in root.iterdir():
         if _strict_is_dir(d):
-            files.extend(p for p in d.glob("*.jsonl") if _strict_is_file(p))
+            # strict listing: glob would read an unreadable directory as empty
+            files.extend(p for p in (d / n for n in sorted(os.listdir(d))
+                                     if n.endswith(".jsonl")) if _strict_is_file(p))
     try:
         files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     except OSError:

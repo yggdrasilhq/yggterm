@@ -340,7 +340,9 @@ def record_failure(reason, batch=None):
     if batch:
         a["last_batch"] = batch
     try:
-        ATTEMPTS.write_text(json.dumps(a, indent=1), encoding="utf-8")
+        # durable (temp, fsync, rename, directory fsync): a failure count lost to a
+        # power cut would silently shorten the cooldown in front of paid calls
+        durable_write_text(ATTEMPTS, json.dumps(a, indent=1))
     except (OSError, UnicodeError):
         pass
     return a
@@ -458,6 +460,25 @@ _ARTIFACT_KEY_BY_NAME = {
 }
 
 
+def _route_evidence_name(request_sha256: str) -> str:
+    """The batch's private record of the route of request ``request_sha256``."""
+    return f"route-{request_sha256}.json"
+
+
+def _canonical_verdict_json(batch, snapshot_sha256, outbox_sha256, ids, verdicts, counts,
+                            route) -> str:
+    """THE managed verdict.json: a pure function of verified inputs (the snapshot's
+    batch and ids, the verified verdict.md's verdicts and counts, the verified
+    request's route), canonical bytes (sorted keys, no timestamp). A reader
+    re-derives it and compares byte for byte; any changed or added field differs."""
+    return json.dumps(
+        {"protocol": REVIEW_PROTOCOL, "batch": batch, "snapshot_sha256": snapshot_sha256,
+         "outbox_sha256": outbox_sha256, "proposal_ids": list(ids),
+         "verdicts": {pid: verdicts[pid] for pid in ids}, "counts": counts,
+         "route": route, "advisory": True},
+        sort_keys=True, indent=1, ensure_ascii=True) + "\n"
+
+
 def _write_private_attempt_artifact(batch_dir, attempt_id: str, filename: str, text: str) -> tuple[Path, str]:
     """Write an immutable attempt-specific managed artifact under
     ``<batch_dir>/private-evidence/attempts/<attempt_id>/<filename>`` using
@@ -516,11 +537,13 @@ def _marker_durable_at(marker_path: Path) -> bool:
 # every other refusal is a content refusal (ValueError). Both are fixed codes.
 _ARTIFACT_OSERROR_REASONS = frozenset({
     "marker_not_durable", "marker_unreadable", "artifact_missing_or_oversize",
+    "lease_read_failed", "missing_or_unreadable_journal", "job_store_lookup_error",
 })
 
 
 def read_managed_artifact(filename: str, *, marker: dict | None = None,
-                          state_root: Path | str | None = None) -> str:
+                          state_root: Path | str | None = None,
+                          receipt_authority: "ManagedReceiptAuthority | None" = None) -> str:
     """Resolve and verify an artifact against the state's dispatch marker under
     the review lock, confirming marker durability before returning bytes.
 
@@ -530,6 +553,11 @@ def read_managed_artifact(filename: str, *, marker: dict | None = None,
     read durably and digest-checked against it. There is no fallback: a marker
     that cannot be confirmed durable, or that differs from the one supplied,
     raises; the artifact returned is the very bytes the barrier verified.
+
+    A verdict is returned only for an ACCEPTED attempt (``accepted_attempt``): the
+    marker's managed acceptance must name the attempt whose artifacts are read, and
+    that terminal attempt must verify in full against ``receipt_authority`` (the
+    controller's pinned authority). Without one nothing is returned.
     """
     if filename not in _ARTIFACT_KEY_BY_NAME:
         raise ValueError("unknown_artifact_name")
@@ -550,8 +578,9 @@ def read_managed_artifact(filename: str, *, marker: dict | None = None,
                     "expected_marker": marker,
                     "artifact_filename": filename,
                     "check_marker_in_state": in_state,
+                    "receipt_authority": receipt_authority,
                 },
-                require=("marker", "artifact"),
+                require=("accepted_attempt", "artifact"),
             )
             if not ok or info is None or not isinstance(info.get("artifact_bytes"), bytes):
                 reason = reason or "artifact_unverified"
@@ -1156,7 +1185,7 @@ def _replace_marker(data: bytes) -> None:
                 except OSError:
                     pass
             if isinstance(exc, Exception):
-                raise _MarkerWriteFailed(renamed) from exc
+                raise _MarkerWriteFailed(renamed) from None
             exc.marker_renamed = renamed
             raise
     finally:
@@ -1566,6 +1595,8 @@ def _verify_attempt_evidence_detail(
     if not isinstance(binding, Mapping):
         return False, "invalid_binding", None
     req_set = frozenset(require)
+    if "accepted_attempt" in req_set:
+        return _verify_accepted_attempt(state_root, binding, req_set)
     info: dict[str, Any] = {}
 
     journal_reqs = {
@@ -1824,12 +1855,30 @@ def _verify_attempt_evidence_detail(
             req_d = binding.get("intent_sha256") or binding.get("request_digest")
             if req_d and acceptance["request_sha256"] != req_d:
                 return False, "acceptance_request_mismatch", None
+            for key in ("operation_id", "job_id", "terminal_digest"):
+                if binding.get(key) and acceptance[key] != binding[key]:
+                    return False, f"acceptance_{key}_mismatch", None
+            # One attempt, named the same way everywhere the marker names it: the
+            # acceptance, the marker's attempt id, its artifacts, its batch directory
+            # and the outbox it covers. A marker that accepts one attempt can never
+            # point the reader at another attempt's artifacts.
+            artifacts_named = m.get("artifacts")
+            review_dir = m.get("review_dir")
+            if (m.get("attempt_id") != acceptance["attempt_id"]
+                    or not isinstance(artifacts_named, dict)
+                    or artifacts_named.get("attempt_id") != acceptance["attempt_id"]):
+                return False, "acceptance_artifact_attempt_mismatch", None
+            if (acceptance["batch_dir"] != review_dir or type(m.get("batch")) is not str
+                    or Path(review_dir).name != "batch-" + m["batch"]):
+                return False, "acceptance_batch_dir_mismatch", None
+            if acceptance["outbox_sha256"] != m.get("outbox_sha256"):
+                return False, "acceptance_outbox_mismatch", None
 
         if "artifact" in req_set or "artifacts" in req_set:
             artifacts = m.get("artifacts")
             if not isinstance(artifacts, dict):
                 return False, "marker_missing_artifacts", None
-            art_attempt_id = artifacts.get("attempt_id") or m.get("attempt_id")
+            art_attempt_id = artifacts.get("attempt_id")
             if type(art_attempt_id) is not str or _ATTEMPT_ID_RE.fullmatch(art_attempt_id) is None:
                 return False, "marker_invalid_attempt_id", None
             review_dir = m.get("review_dir")
@@ -1880,6 +1929,199 @@ def _verify_attempt_evidence_detail(
                         return False, "artifact_digest_mismatch", None
 
     return True, "", info
+
+
+# The full evidence an ACCEPTED attempt must still carry whenever an acceptance is
+# believed (replay, the artifact reader, recovery clearing): the job-store exit
+# receipt, both capture seals, the ok outcome, the native attestation, the journalled
+# terminal digest and its file, and the RELEASED row of the pinned lease authority.
+_ACCEPTED_TERMINAL_REQUIRE = frozenset({
+    "exit", "captures", "outcome", "native_attested", "terminal_digest",
+    "terminal_file", "lease_released",
+})
+
+
+def _verify_accepted_attempt(state_root, binding, req_set):
+    """``require=("accepted_attempt", ...)``: believe an acceptance marker only after
+    THE FULL verifier, against the controller's pinned authority, re-derives the
+    terminal attempt the acceptance names.
+
+    Phase 1 reads the durable marker and its acceptance (every identifier present
+    and agreeing with the marker, its artifacts, and any identifier the caller
+    already holds). Phase 2 binds the journal, job store, captures, terminal file
+    and RELEASED lease row to the acceptance's operation, attempt, job, request,
+    lease binding and terminal reference, re-reading the marker, which must be the
+    very marker phase 1 read. ``binding["receipt_authority"]`` must be the pinned
+    ``ManagedReceiptAuthority``; nothing else supplies the ops root or lease store."""
+    authority = binding.get("receipt_authority")
+    if not isinstance(authority, ManagedReceiptAuthority):
+        return False, "authority_unpinned", None
+    # The barrier reads NO artifact here: each one is read exactly once, below, and
+    # the buffer checked is the buffer returned (cycle 5d).
+    marker_side = (req_set - {"accepted_attempt"} - _ACCEPTED_TERMINAL_REQUIRE
+                   - {"lease_unreleased", "artifact", "artifacts"}) | {"marker", "acceptance"}
+    ok, reason, info = _verify_attempt_evidence_detail(state_root, binding, require=marker_side)
+    if not ok or info is None:
+        return False, reason or "acceptance_unverified", None
+    marker = info["marker"]
+    acceptance = marker["acceptance"]
+    full = dict(binding)
+    for key in ("receipt_authority", "ops_root", "dispatch_root", "store_root",
+                "evidence_dir", "journal_digest", "returncode", "stdout", "native"):
+        full.pop(key, None)
+    full.update({
+        "operation_id": acceptance["operation_id"],
+        "job_id": acceptance["job_id"],
+        "attempt_id": acceptance["attempt_id"],
+        "intent_sha256": acceptance["request_sha256"],
+        "lease_binding_id": acceptance["lease_binding_id"],
+        "terminal_digest": acceptance["terminal_digest"],
+        "snapshot_sha256": marker.get("snapshot_sha256"),
+        "ops_root": str(authority.ops_root),
+        "dispatch_root": str(authority.dispatch_root),
+        "lease_store": authority.lease_store,
+        "expected_marker": marker,
+    })
+    full.pop("request_digest", None)
+    full.pop("binding_id", None)
+    ok, reason, info = _verify_attempt_evidence_detail(
+        state_root, full, require=marker_side | _ACCEPTED_TERMINAL_REQUIRE)
+    if not ok or info is None:
+        return ok, reason, info
+    verified = "terminal_file" in _ACCEPTED_TERMINAL_REQUIRE
+    if verified:
+        # The batch directory and outbox digest are RE-DERIVED from the request the
+        # terminal verifier bound, never taken from the marker: the verified terminal
+        # record carries that request's digest and its input digests, so the request
+        # digest is recomputed from (batch, outbox, batch dir) and must equal it.
+        if not _request_covers(state_root, marker, acceptance, info.get("payload")):
+            return False, "acceptance_request_inputs_mismatch", None
+    # Every artifact is read ONCE; that buffer is checked against the marker AND (in
+    # production) the VERIFIED terminal evidence, and that buffer is what is served.
+    bad, buffers = _read_attempt_artifacts(state_root, marker, info.get("payload"),
+                                           info.get("native_attested"), verified=verified)
+    if bad is not None:
+        return False, bad, None
+    info["artifact_buffers"] = buffers
+    if "artifact" in req_set:
+        name = binding.get("artifact_filename")
+        if name not in buffers:
+            return False, "artifact_missing_or_oversize", None
+        info["artifact_bytes"] = buffers[name]
+    return ok, reason, info
+
+
+def _read_attempt_artifacts(state_root, marker, payload, native_attested, *, verified):
+    """``(None, {name: bytes})`` or ``(reason, None)``. Each attempt artifact the
+    marker names is read exactly ONCE; that buffer must match the marker's digest and,
+    when ``verified``, what the verified terminal evidence implies:
+
+    - ``verdict.md``: sha256 == the record's ``native_stdout_sha256`` (attested output);
+    - ``native-session.json``: exactly the journal-attested session, re-serialised;
+    - ``verdict.json``: byte-for-byte the canonical re-derivation from the
+      digest-verified snapshot, the verified ``verdict.md`` and the verified route.
+
+    The buffers returned are the very buffers checked: no second read by path."""
+    artifacts = marker.get("artifacts")
+    attempt = artifacts.get("attempt_id") if isinstance(artifacts, dict) else None
+    if type(attempt) is not str or _ATTEMPT_ID_RE.fullmatch(attempt) is None:
+        return "marker_invalid_attempt_id", None
+    review_dir = marker.get("review_dir")
+    if type(review_dir) is not str or not review_dir:
+        return "marker_missing_review_dir", None
+    root = Path(state_root).resolve()
+    directory = Path(review_dir)
+    if not directory.is_absolute():
+        directory = root / directory
+    try:
+        if not directory.resolve().is_relative_to(root):
+            return "marker_review_dir_outside_state", None
+    except OSError:
+        return "marker_review_dir_outside_state", None
+    names = ["verdict.md", "verdict.json"]
+    if artifacts.get("native_session_sha256") is not None:
+        names.append("native-session.json")
+    buffers = {}
+    for name in names:
+        expected = artifacts.get(_ARTIFACT_KEY_BY_NAME[name])
+        if not _is_sha256_hex(expected):
+            return "marker_missing_artifact_digest", None
+        path = (directory / "private-evidence" / "attempts" / attempt / name).resolve()
+        if not path.is_relative_to(root):
+            return "marker_review_dir_outside_state", None
+        raw = _read_capped(path, _MANAGED_SERIALIZED_CAP, durable=True)    # the ONE read
+        if raw is None:
+            return "artifact_missing_or_oversize", None
+        if hashlib.sha256(raw).hexdigest() != expected:
+            return "artifact_digest_mismatch", None
+        buffers[name] = raw
+    if not verified:
+        return None, buffers
+    if not isinstance(payload, dict) or not isinstance(native_attested, dict):
+        return "artifact_evidence_unverified", None
+    md = buffers["verdict.md"]
+    if hashlib.sha256(md).hexdigest() != payload.get("native_stdout_sha256"):
+        return "artifact_not_the_verified_output", None
+    request_sha = payload.get("request_sha256")
+    route_raw = (_read_capped(directory / "private-evidence" / _route_evidence_name(request_sha),
+                              _MANAGED_SERIALIZED_CAP, durable=True)
+                 if _is_sha256_hex(request_sha) else None)
+    if route_raw is None or hashlib.sha256(route_raw).hexdigest() != payload.get("route_sha256"):
+        return "artifact_not_the_verified_route", None
+    if "native-session.json" in buffers and buffers["native-session.json"] != (
+            json.dumps({"session": native_attested.get("session")}) + "\n").encode("utf-8"):
+        return "artifact_not_the_verified_session", None
+    snapshot = _read_capped(directory / SNAPSHOT_NAME, _MANAGED_SERIALIZED_CAP, durable=True)
+    if snapshot is None or hashlib.sha256(snapshot).hexdigest() != payload.get("snapshot_sha256"):
+        return "artifact_not_the_verified_verdict", None
+    try:
+        rows, faults = load_outbox_bytes(snapshot)
+        batch, entries = build_batch(rows)
+        ids = [e["id"] for e in entries]
+        verdicts, counts = parse_verdict(md.decode("utf-8"), set(ids), batch)
+        route = json.loads(route_raw.decode("utf-8"))
+        canonical = _canonical_verdict_json(
+            batch, payload.get("snapshot_sha256"), payload.get("outbox_sha256"), ids,
+            verdicts, counts, route).encode("utf-8")
+    except (ValueError, UnicodeError, KeyError, TypeError):
+        return "artifact_not_the_verified_verdict", None
+    if faults or batch != marker.get("batch") or buffers["verdict.json"] != canonical:
+        return "artifact_not_the_verified_verdict", None
+    return None, buffers
+
+
+def _request_covers(state_root, marker, acceptance, payload) -> bool:
+    """True when the VERIFIED terminal record's request is exactly the request for
+    this marker's batch, batch directory and outbox: ``ManagedReviewRequest.digest``
+    recomputed from them and the record's input digests equals the record's
+    ``request_sha256``. The batch directory is tried as the state root was given
+    and as it resolves (the request records ``REVIEWS / batch-X`` unresolved)."""
+    if not isinstance(payload, dict):
+        return False
+    outbox = payload.get("outbox_sha256")
+    if (not _is_sha256_hex(outbox) or outbox != acceptance.get("outbox_sha256")
+            or outbox != marker.get("outbox_sha256")
+            or payload.get("snapshot_sha256") != marker.get("snapshot_sha256")
+            or payload.get("request_sha256") != acceptance.get("request_sha256")):
+        return False
+    batch, batch_dir = marker.get("batch"), acceptance.get("batch_dir")
+    if type(batch) is not str or type(batch_dir) is not str or not batch_dir:
+        return False
+    rel = Path(batch_dir)
+    roots = {os.fspath(state_root)}
+    try:
+        roots.add(os.fspath(Path(state_root).resolve()))
+    except (OSError, RuntimeError):
+        pass
+    candidates = {str(rel)} if rel.is_absolute() else {str(Path(r) / rel) for r in roots}
+    for directory in candidates:
+        values = ["composer-managed-review-v1", batch, outbox, directory,
+                  payload.get("snapshot_sha256"), payload.get("snapshot_sha256"),
+                  payload.get("brief_sha256"), payload.get("route_sha256")]
+        derived = hashlib.sha256(json.dumps(values, separators=(",", ":")).encode()).hexdigest()
+        if derived == payload.get("request_sha256"):
+            return True
+    return False
 
 
 def verify_attempt_evidence(
@@ -2239,10 +2481,14 @@ def _record_recovery_decision(evidence_root, batch: str, intent_sha256: str | No
         entry["state"] = state
     line = json.dumps(entry, sort_keys=True, separators=(",", ":"),
                       allow_nan=False).encode("utf-8") + b"\n"
+    # Every caller holds the review lock; the ledger's own exclusive flock also
+    # serializes the tail repair and the append against any other writer.
     fd = os.open(directory / _RECOVERY_LEDGER_NAME,
-                 os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+                 os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | _O_CLOEXEC, 0o600)
     try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
         os.fchmod(fd, 0o600)
+        _repair_recovery_ledger_tail(fd, directory)
         view = memoryview(line)
         while view:
             view = view[os.write(fd, view):]
@@ -2250,6 +2496,152 @@ def _record_recovery_decision(evidence_root, batch: str, intent_sha256: str | No
     finally:
         os.close(fd)
     _sync_dir_path(directory)
+
+
+_RECOVERY_REPAIRS_NAME = "ledger.repairs.jsonl"
+_RECOVERY_TAIL_SCAN = 1 << 20
+
+
+def _classify_tail(fd: int):
+    """``None`` when the file is empty or ends in a newline; ``("complete", ...)`` when
+    the text after the last newline parses as a complete row (only its newline was
+    lost); else ``("torn", keep, tail)``: a CONFIRMED torn tail to cut at ``keep``.
+    A tail with no newline within the scan bound raises (no blind truncation)."""
+    size = os.fstat(fd).st_size
+    if size == 0 or os.pread(fd, 1, size - 1) == b"\n":
+        return None
+    start = max(0, size - _RECOVERY_TAIL_SCAN)
+    data = os.pread(fd, size - start, start)
+    newline = data.rfind(b"\n")
+    if newline < 0 and start > 0:
+        raise OSError(errno.EIO, "ledger tail unbounded")
+    keep = start + newline + 1
+    tail = data[newline + 1:]
+    try:
+        complete = isinstance(json.loads(tail.decode("utf-8")), dict)
+    except (ValueError, UnicodeError):
+        complete = False
+    return ("complete", keep, tail) if complete else ("torn", keep, tail)
+
+
+def _tail_event(keep, tail, **extra):
+    """One cut's audit row. ``cut_id`` is STABLE for the cut (the log, the offset it
+    was cut at, the digest of the bytes cut), so re-recording it after a crash is
+    recognised and never appended twice."""
+    tail_sha = hashlib.sha256(tail).hexdigest()
+    cut_id = hashlib.sha256(json.dumps([extra.get("log", "ledger"), keep, tail_sha])
+                            .encode("utf-8")).hexdigest()
+    return json.dumps({"schema": 1, "at": _now(), "kept_bytes": keep, "cut_id": cut_id,
+                       "truncated_bytes": len(tail),
+                       "truncated_sha256": tail_sha, **extra},
+                      sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+
+
+def _logged_cut_ids(fd: int) -> set:
+    """The ``cut_id`` of every complete row already in the repair log."""
+    size = os.fstat(fd).st_size
+    ids = set()
+    for line in os.pread(fd, size, 0).splitlines():
+        try:
+            row = json.loads(line.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            continue
+        if isinstance(row, dict) and isinstance(row.get("cut_id"), str):
+            ids.add(row["cut_id"])
+    return ids
+
+
+def _cut_id_of(line: bytes) -> str | None:
+    return json.loads(line.decode("utf-8")).get("cut_id")
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def _repair_recovery_ledger_tail(fd: int, directory: Path) -> None:
+    """Before an append (under the ledger flock): a ledger that does not end in a
+    newline was cut mid-append. A tail that parses as a complete row only lost its
+    newline and is finished. A CONFIRMED torn tail is first recorded durably (its
+    length and digest, in ``ledger.repairs.jsonl``), then truncated to the last
+    complete row. The repair log's OWN appends get the same treatment: its torn tail
+    (a crash mid-record) is cut, and that cut is itself recorded, before the new
+    record is appended. A crash anywhere leaves a torn tail that the next append
+    repairs again: never a joined row, in either log."""
+    state = _classify_tail(fd)
+    if state is None:
+        return
+    kind, keep, tail = state
+    if kind == "complete":
+        os.write(fd, b"\n")
+        os.fsync(fd)
+        return
+    event = _tail_event(keep, tail)
+    rfd = os.open(directory / _RECOVERY_REPAIRS_NAME,
+                  os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | _O_CLOEXEC, 0o600)
+    try:
+        # The repair log's OWN cut is write-ahead: its record (offset, length,
+        # digest) is synced in an intent file BEFORE the truncation, and flushed into
+        # the log (then the intent removed) after it. A crash between the cut and the
+        # record keeps the audit: the next repair finds the intent and appends it.
+        pending = _read_repairs_intent(directory)
+        own = _classify_tail(rfd)
+        if own is not None and own[0] == "complete":
+            os.write(rfd, b"\n")
+        elif own is not None:
+            pending.append(_tail_event(own[1], own[2], log="repairs").decode("utf-8"))
+            _write_recovery_file(directory.parent, _RECOVERY_REPAIRS_INTENT,
+                                 {"schema": 1, "events": pending})
+            os.ftruncate(rfd, own[1])
+            os.fsync(rfd)
+        logged = _logged_cut_ids(rfd)
+        if pending:
+            for line in pending:
+                if _cut_id_of(line.encode("utf-8")) not in logged:
+                    _write_all(rfd, line.encode("utf-8"))
+                    logged.add(_cut_id_of(line.encode("utf-8")))
+            os.fsync(rfd)
+            _recovery_repair_checkpoint("before_intent_unlink")
+            os.unlink(directory / _RECOVERY_REPAIRS_INTENT)
+            _sync_dir_path(directory)
+        if _cut_id_of(event) not in logged:
+            half = len(event) // 2
+            _write_all(rfd, event[:half])
+            _recovery_repair_checkpoint("mid_repair_record")
+            _write_all(rfd, event[half:])
+            os.fsync(rfd)
+    finally:
+        os.close(rfd)
+    _sync_dir_path(directory)
+    _recovery_repair_checkpoint("after_repair_record")
+    os.ftruncate(fd, keep)
+    os.fsync(fd)
+
+
+_RECOVERY_REPAIRS_INTENT = "ledger.repairs.cut.json"
+
+
+def _read_repairs_intent(directory: Path) -> list:
+    """The pending (written-ahead, not yet appended) repair-log cut records; [] when
+    the intent is confirmed absent. A lookup error or a corrupt intent raises."""
+    raw = _read_exact(directory / _RECOVERY_REPAIRS_INTENT, 1 << 20, durable=True)
+    if raw is None:
+        return []
+    try:
+        intent = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        raise OSError(errno.EIO, "repair-log intent corrupt") from None
+    events = intent.get("events") if isinstance(intent, dict) else None
+    if (not isinstance(events, list)
+            or not all(type(e) is str and e.endswith("\n") for e in events)):
+        raise OSError(errno.EIO, "repair-log intent corrupt")
+    return list(events)
+
+
+def _recovery_repair_checkpoint(phase: str) -> None:
+    """Fault-injection seam for the tail repair; production does nothing."""
 
 
 def _parse_json_file(path: Path, max_bytes: int) -> dict | None:
@@ -2428,7 +2820,13 @@ def verify_job_exit_and_captures(
     }
 
 
-_ACCEPTANCE_KEYS = frozenset({"lease_binding_id", "attempt_id", "request_sha256"})
+# An acceptance names the WHOLE terminal attempt it accepts: operation, job, attempt,
+# lease binding, request, the terminal reference the lease was released with, the
+# batch directory holding its artifacts and the outbox bytes it covers.
+_ACCEPTANCE_KEYS = frozenset({
+    "lease_binding_id", "attempt_id", "request_sha256", "operation_id", "job_id",
+    "terminal_digest", "batch_dir", "outbox_sha256",
+})
 
 
 def _acceptance_record(runner, receipt_authority, batch, request_sha256,
@@ -2445,8 +2843,8 @@ def _acceptance_record(runner, receipt_authority, batch, request_sha256,
         raise _BindingInvalid()
     try:
         binding = _parse_json_file(_batch_file(root, "binding", batch), 65536)
-    except OSError as exc:
-        raise _BindingInvalid() from exc
+    except OSError:
+        raise _BindingInvalid() from None
     if (not isinstance(binding, dict)
             or binding.get("schema") != 1
             or binding.get("batch") != batch
@@ -2476,38 +2874,57 @@ def _acceptance_record(runner, receipt_authority, batch, request_sha256,
                 or evidence.get("binding_id") != binding["lease_binding_id"]):
             raise _BindingInvalid()
     return {"lease_binding_id": binding.get("lease_binding_id"),
-            "attempt_id": binding.get("attempt_id"), "request_sha256": request_sha256}
+            "attempt_id": binding.get("attempt_id"), "request_sha256": request_sha256,
+            "operation_id": binding.get("operation_id"), "job_id": binding.get("job_id")}
 
 
-def _accepted_durably(batch: str, binding) -> bool:
-    """True ONLY for a durable acceptance marker that matches the CURRENT binding in
-    all three fields (lease binding id, attempt id, request digest) AND whose
-    attempt-specific artifacts verify against it. Decided by THE evidence barrier
-    (``_verify_attempt_evidence_detail``): the marker is fsynced (file and directory)
-    and read through the same descriptor; any other marker (an older attempt, another
-    request, missing fields, a corrupt or missing artifact) is not an acceptance."""
-    if not isinstance(binding, dict):
+def _published_lease_binding_id(pub_binding):
+    """The lease binding id of a terminal attempt whose runner keeps no binding
+    file: read from the VERIFIED terminal evidence record (the same barrier), never
+    from the runner. None when it does not verify."""
+    ok, _reason, info = _verify_attempt_evidence_detail(
+        STATE, pub_binding, require=("terminal_digest", "terminal_file"))
+    if not ok or not isinstance(info, dict):
+        return None
+    return info["payload"].get("binding_id")
+
+
+def _accepted_durably(batch: str, binding, receipt_authority=None,
+                      terminal_digest=None) -> bool:
+    """True ONLY for a durable acceptance marker that names the CURRENT binding's
+    operation, job, attempt, lease binding and request and the VERIFIED terminal
+    reference, whose attempt-specific artifacts verify against it, and whose whole
+    terminal attempt still verifies against the pinned authority (THE evidence
+    barrier, ``accepted_attempt``). Any other marker (an older attempt, another
+    request, missing fields, a corrupt or missing artifact, an unavailable exit
+    receipt, capture seal or authority) is not an acceptance."""
+    if not isinstance(binding, dict) or not _is_sha256_hex(terminal_digest):
         return False
     return verify_attempt_evidence(
         STATE,
         {
             "marker_path": MARKER,
             "batch": batch,
+            "operation_id": binding.get("operation_id"),
+            "job_id": binding.get("job_id"),
             "lease_binding_id": binding.get("lease_binding_id"),
             "attempt_id": binding.get("attempt_id"),
             "intent_sha256": binding.get("intent_sha256"),
+            "terminal_digest": terminal_digest,
+            "receipt_authority": receipt_authority,
         },
-        require=("marker", "acceptance", "artifacts"),
+        require=("accepted_attempt",),
     )
 
 
 def _finish_terminal(batch_dir, root, batch, intent_sha256, binding, operation_id, outcome,
-                     state=None):
+                     state=None, *, receipt_authority=None, terminal_digest=None):
     """A verified terminal record whose lease is released. Only a result the controller
-    ACCEPTED durably (its marker) clears the intent. A completed result that was never
-    accepted (a refusal not yet recorded, a crash between the release and the marker)
-    is preserved: recovery cannot tell which, so it never re-dispatches silently."""
-    if _accepted_durably(batch, binding):
+    ACCEPTED durably (its marker, naming THIS verified terminal attempt) clears the
+    intent. A completed result that was never accepted (a refusal not yet recorded, a
+    crash between the release and the marker) is preserved: recovery cannot tell
+    which, so it never re-dispatches silently."""
+    if _accepted_durably(batch, binding, receipt_authority, terminal_digest):
         _record_recovery_decision(root, batch, intent_sha256, binding, outcome, state=state)
         _clear_managed_intent(batch_dir, root)
         _emit({"review": "recovered", "outcome": "released",
@@ -2956,7 +3373,8 @@ def _act_finish_terminal(f):
     outcome = "terminal_released" if f.get("released_now") else "terminal_already_released"
     return _finish_terminal(f["batch_dir"], f["root"], f["batch"], f["intent_sha256"],
                             f["binding"], f["binding"]["operation_id"], outcome,
-                            state=ST_TERMINAL_RELEASED)
+                            state=ST_TERMINAL_RELEASED, receipt_authority=f["authority"],
+                            terminal_digest=term.terminal_digest)
 
 
 _RECOVERY_ACTIONS = {
@@ -3202,7 +3620,12 @@ def _run_managed_review_core(runner, request, selection, receipt_authority):
                 "binding": getattr(runner, "writes_managed_binding", False) is True,
             }).encode() + b"\n"
             _publish_intent(request.batch_dir, payload)
-        except OSError:
+            # the request's route, durable BEFORE any effect: verdict.json's route is
+            # re-derived from these bytes (checked against the verified record's
+            # route_sha256), never taken from a served file
+            _write_private_evidence(request.batch_dir, _route_evidence_name(request.digest),
+                                    request.route.decode("utf-8"))
+        except (OSError, UnicodeError):
             return None, None, _hold_exit("hold:managed-intent-unavailable",
                                          "managed start not recorded", request.batch)
 
@@ -3250,6 +3673,13 @@ def _run_managed_review_core(runner, request, selection, receipt_authority):
     if type(result.stdout) is not bytes or len(result.stdout) > _MANAGED_OUTPUT_CAP:
         return refuse("hold:managed-output-unverified",
                                      "managed output outside protocol bounds", request.batch)
+    try:
+        # verdict.md must be EXACTLY the attested output bytes (its digest is checked
+        # against the verified terminal record), so no lossy decoding is allowed
+        result.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return refuse("hold:managed-output-unverified",
+                      "managed output is not UTF-8", request.batch)
     receipt = result.native
     if type(receipt) is not ManagedNativeReceipt or type(receipt.attestation) is not br.Attestation:
         return refuse("hold:managed-attestation-unverified",
@@ -3382,37 +3812,41 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
             _emit({"review": "noop", "why": "already-reviewed", "batch": batch})
             return 0
         # A managed replay trusts the marker only when it covers THIS outbox (the
-        # full digest, not just the batch id), carries a managed acceptance record,
-        # is durable now, and all attempt-specific artifacts verify against it.
-        # A genuine legacy marker without managed acceptance never yields success
-        # on the managed path.
-        if marker.get("outbox_sha256") == outbox_bytes_digest:
-            require_acceptance = (
-                getattr(managed_review, "writes_managed_binding", False) is True
-                or isinstance(marker.get("acceptance"), dict)
-            )
-            has_managed_fields = (
-                isinstance(marker.get("artifacts"), dict)
-                and (not require_acceptance or isinstance(marker.get("acceptance"), dict))
-            )
-            if has_managed_fields:
-                if not _marker_durable():
-                    return _hold_exit("hold:storage-failure",
-                                      "review marker durability unconfirmed", batch)
-                req = ("marker", "acceptance", "artifacts") if require_acceptance else ("marker", "artifacts")
-                if not verify_attempt_evidence(
+        # full digest, not just the batch id), carries a managed acceptance naming the
+        # whole terminal attempt, is durable now, its attempt-specific artifacts verify
+        # against it, AND that terminal attempt still verifies in full against the
+        # pinned authority (exit receipt, both capture seals, terminal file, RELEASED
+        # lease). A genuine legacy marker without managed fields never yields success
+        # on the managed path, and nothing short of that verification does either.
+        if (marker.get("outbox_sha256") == outbox_bytes_digest
+                and (isinstance(marker.get("artifacts"), dict)
+                     or isinstance(marker.get("acceptance"), dict))
+                and isinstance(receipt_authority, ManagedReceiptAuthority)
+                and receipt_authority is not managed_review):
+            try:
+                replay_ok, replay_reason, _replay = _verify_attempt_evidence_detail(
                     STATE,
                     {
                         "batch": batch,
                         "outbox_sha256": outbox_bytes_digest,
                         "marker_path": MARKER,
+                        "receipt_authority": receipt_authority,
                     },
-                    require=req,
-                ):
-                    return _hold_exit("hold:managed-reconciliation",
-                                      "managed marker or artifact verification failed", batch)
-                _emit({"review": "noop", "why": "already-reviewed", "batch": batch})
-                return 0
+                    require=("accepted_attempt",),
+                )
+            except Exception:
+                replay_ok, replay_reason = False, "replay_verification_error"
+            if not replay_ok:
+                if replay_reason in ("marker_not_durable", "marker_unreadable"):
+                    return _hold_exit("hold:storage-failure",
+                                      "review marker durability unconfirmed", batch)
+                if replay_reason in ("lease_read_failed", "missing_lease_store"):
+                    return _hold_exit("hold:managed-recovery-pending",
+                                      "lease authority unreachable during replay", batch)
+                return _hold_exit("hold:managed-reconciliation",
+                                  "managed marker or artifact verification failed", batch)
+            _emit({"review": "noop", "why": "already-reviewed", "batch": batch})
+            return 0
     if managed_review is not _DIRECT_REVIEW and not callable(managed_review):
         return _hold_exit("hold:managed-runner-unqualified", "invalid managed runner", batch)
     if managed_review is not _DIRECT_REVIEW and type(managed_review) is not ManagedHoldRunner and (
@@ -3457,10 +3891,9 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
     # host must never fund a paid call from this machine. Fail closed as a
     # typed route HOLD (review R1 BR-5), never a failure.
     if selection.get("host_id") != host:
+        # a FIXED code and detail: neither host name enters the exception's args
         return _route_hold(br.BrainHold(
-            "route_host_not_local",
-            f"selection observed on {selection.get('host_id')!r}, "
-            f"local host {host!r}"), batch)
+            "route_host_not_local", "selection host is not the local host"), batch)
 
     try:
         digest = stage_snapshot(batch_dir, entries)
@@ -3691,6 +4124,30 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
                 record_failure("managed-terminal-unverified", batch)
                 return _hold_exit("hold:managed-terminal-unverified",
                                   "terminal evidence verification failed before acceptance", batch)
+        if managed:
+            # The acceptance names the WHOLE verified terminal attempt (operation, job,
+            # attempt, lease binding, request, terminal reference, batch directory,
+            # outbox digest), so every later reader can re-derive exactly that attempt
+            # against the pinned authority. No managed success is published without it.
+            lease_binding_id = (acceptance.get("lease_binding_id")
+                                if isinstance(acceptance, dict) else None)
+            if pub_binding is not None and not lease_binding_id:
+                lease_binding_id = _published_lease_binding_id(pub_binding)
+            if (pub_binding is None or type(lease_binding_id) is not str
+                    or not lease_binding_id):
+                record_failure("managed-terminal-unverified", batch)
+                return _hold_exit("hold:managed-terminal-unverified",
+                                  "terminal evidence verification failed before acceptance", batch)
+            acceptance = {
+                "operation_id": verified_term.operation_id,
+                "job_id": verified_term.job_id,
+                "attempt_id": verified_term.attempt_id,
+                "lease_binding_id": lease_binding_id,
+                "request_sha256": request.digest,
+                "terminal_digest": verified_term.terminal_digest,
+                "batch_dir": str(batch_dir.relative_to(STATE)),
+                "outbox_sha256": outbox_bytes_digest,
+            }
         verdict_json = json.dumps(
             {"protocol": REVIEW_PROTOCOL, "batch": batch,
              "snapshot_sha256": digest,
@@ -3702,7 +4159,14 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
         attempt_id = None
         artifacts = None
         native_sess_text = None
+        route_text = None
         if managed:
+            # the managed verdict.json is CANONICAL (re-derivable byte for byte from
+            # verified inputs; the route from the request's private route record)
+            route_text = request.route.decode("utf-8")
+            verdict_json = _canonical_verdict_json(
+                batch, digest, outbox_bytes_digest, ids, verdicts, counts,
+                json.loads(route_text))
             attempt_id = (
                 acceptance["attempt_id"]
                 if isinstance(acceptance, dict) and acceptance.get("attempt_id")
@@ -3892,6 +4356,48 @@ def legacy_review_active():
     return _legacy_timer_marked() or _legacy_lock_held()
 
 
+MANAGED_PROBE_LOCK_NAME = "review-presence-probe.lock"
+_PROBE_WAIT_S = 5.0
+
+
+def _managed_presence_check():
+    """``legacy_review_active()`` for a MANAGED tick, serialized across managed
+    ticks. The legacy probe briefly takes the legacy-presence lock itself, so two
+    managed ticks probing at once would each read the other's probe as a legacy
+    reviewer (``legacy-review-active`` where the truth is ``busy``). Managed ticks
+    therefore probe one at a time under their own probe lock; legacy runs never
+    take it. Failing to obtain the probe lock within the bound reads as active
+    (fail closed, N1: a misreport, never an effect)."""
+    try:
+        fd = os.open(STATE / MANAGED_PROBE_LOCK_NAME,
+                     os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | _O_CLOEXEC, 0o600)
+    except FileNotFoundError:
+        return legacy_review_active()     # no state directory: nobody to race
+    except OSError:
+        return True
+    try:
+        deadline = time.monotonic() + _PROBE_WAIT_S
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return True
+                time.sleep(0.01)
+            except OSError:
+                return True
+        try:
+            return legacy_review_active()
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+
+
 def main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None, quota_source_factory=None,
          dispatch_factory=None):
     global _MANAGED_REDACT, _QUOTA_SOURCE_FACTORY
@@ -3917,7 +4423,7 @@ def _main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None, dispatch_fac
         if managed_enrolled():
             return _hold_exit("hold:managed-enrolled-legacy-refused",
                               "managed review owns this state")
-    elif legacy_review_active():
+    elif _managed_presence_check():
         return _hold_exit("hold:legacy-review-active",
                           "legacy review is active for this state")
     try:

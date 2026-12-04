@@ -405,11 +405,42 @@ def _intake_path(review_id, base=DEFAULT_REVIEWS, tips_root=None):
     return root / key / (review_id + TIP_INTAKE_SUFFIX)
 
 
+def _sync_dir(directory):
+    fd = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _mkdir_durable(directory, mode=0o777):
+    """mkdir -p whose every NEW entry is synced into its parent."""
+    directory = Path(directory)
+    missing = []
+    cur = directory
+    while cur != cur.parent:
+        try:
+            os.lstat(cur)
+            break
+        except FileNotFoundError:
+            missing.append(cur)
+            cur = cur.parent
+    for target in reversed(missing):
+        try:
+            os.mkdir(target, mode)
+        except FileExistsError:
+            pass
+        _sync_dir(target.parent)
+
+
 def _append_line(path, obj):
     with open(path, "a") as f:
         f.write(json.dumps(obj, sort_keys=True) + "\n")
         f.flush()
         os.fsync(f.fileno())
+    # the first append CREATES the chain/intake file: its entry must be durable
+    # before the row is relied on (synced on every append, so a retry re-syncs)
+    _sync_dir(Path(path).parent)
 
 
 def _read_intake_file(review_id, path):
@@ -532,7 +563,7 @@ def _serialized(method):
     fresh validated history every time — no stale-cache completion."""
     @wraps(method)
     def transaction(self, *args, **kwargs):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        _mkdir_durable(self.path.parent)
         with open(f"{self.path}.lock", "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
@@ -586,7 +617,7 @@ class SessionReview:
         r = cls(rid, base, provenance_verifier=provenance_verifier,
                 debt_verifier=debt_verifier, exemption_verifier=exemption_verifier,
                 tips_root=tips_root)
-        r.path.parent.mkdir(parents=True, exist_ok=True)
+        _mkdir_durable(r.path.parent)
         with open(f"{r.path}.lock", "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
@@ -736,7 +767,7 @@ class SessionReview:
                                 for i in range(done)):
             raise LegacyAdoptionHold('intake_diverged', 'session_review:redacted')
         prev = entries[-1]["intake_hash"] if entries else _GENESIS
-        self.intake_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _mkdir_durable(self.intake_path.parent, 0o700)
         for i in range(done, length):
             self._adoption_checkpoint(i)
             row = rows[i]
@@ -845,7 +876,7 @@ class SessionReview:
                 raise ReviewTipIntakeError('inconsistent', 'session_review:redacted')
         elif row["seq"] != 0:
             raise ReviewTipIntakeError('inconsistent', 'session_review:redacted')
-        self.intake_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _mkdir_durable(self.intake_path.parent, 0o700)
         body = {"intake_seq": len(entries), "review_id": self.review_id,
                 "chain_seq": row["seq"], "record_kind": row["kind"],
                 "record_hash": row["record_hash"],
@@ -882,8 +913,9 @@ class SessionReview:
                         or row.get("kind") not in RECORD_KINDS
                         or (seq == 0) != (row.get("kind") == "review_opened")):
                     raise ValueError("invalid record chain")
-            except (ValueError, TypeError) as e:
-                raise ValueError(f"corrupt review at record {seq}") from e
+            except (ValueError, TypeError):
+                # never chained: the parse error may quote record bytes
+                raise ValueError(f"corrupt review at record {seq}") from None
             rows.append(row)
             prev = digest
         if rows and rows[0].get("review_id") != self.review_id:

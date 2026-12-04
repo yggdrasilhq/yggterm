@@ -642,8 +642,12 @@ class DispatchTests(unittest.TestCase):
                 self.assertFalse(self.marker.exists())
         # A live process holding the recorded pid with a different start time is not the
         # recorded child: recovery settles durably unresolved instead of holding forever.
-        reused = self.identity(os.getpid(), 'unused', starttime='999')
-        outcome = self.dispatcher.recover(self.synthetic_op(reused))
+        # (cycle 5b: the ORIGINAL group must be gone before a reuse settles, so the
+        # recorded group is one that really ended, not this test runner's own group)
+        ended = subprocess.Popen(['true'], start_new_session=True)
+        ended.wait()
+        reused = self.identity(os.getpid(), 'unused', starttime='999', pgid=ended.pid)
+        outcome = self.dispatcher.recover(self.synthetic_op(reused), wait_timeout=1)
         self.assertEqual(outcome.result_status, 'unresolved')
         self.assertIn('recorded_child_pid_reused', outcome.reasons)
         self.assertEqual(outcome.child['starttime'], '999')

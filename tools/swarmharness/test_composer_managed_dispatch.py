@@ -75,13 +75,90 @@ class _FixtureAuthority(cr.ManagedReceiptAuthority):
         return self._runner.verify_terminal_receipt(term)
 
 
+class _FixtureLeaseStore:
+    """Pinned-shaped lease authority for FIXTURE worlds only (no rows)."""
+    authority_path = Path("/invented/fixture-authority.sqlite")
+
+    def get_lease(self, attempt_id):
+        return None
+
+
+def fixture_read_authority():
+    """A pinned-shaped authority for reading fixture-world artifacts. Only usable
+    under ``fixture_terminal_attempt``: it holds no terminal attempt to re-derive."""
+    return cr.ManagedReceiptAuthority(dispatch_root=Path("/invented/fixture-evidence"),
+                                      lease_store=_FixtureLeaseStore())
+
+
+@contextmanager
+def fixture_terminal_attempt():
+    """Fixture receipts carry fixture digests, so no real terminal attempt exists for
+    the ``accepted_attempt`` barrier to re-derive. Exactly its TERMINAL half (journal,
+    exit receipt, capture seals, terminal file, released lease) is stubbed here,
+    visibly; the marker, acceptance-identifier and artifact half still runs for real.
+    The terminal half runs against real worlds in test_c5_classes and the callsite
+    recovery tests."""
+    with mock.patch.object(cr, "_ACCEPTED_TERMINAL_REQUIRE", frozenset()):
+        yield
+
+
+def fixture_acceptance(*, batch, attempt_id, review_dir, outbox_sha256,
+                       request_sha256="a" * 64):
+    """A complete acceptance record for a fixture marker (invented identities)."""
+    return {"operation_id": "fixture-op", "job_id": "fixture-job",
+            "attempt_id": attempt_id, "lease_binding_id": "fixture-binding",
+            "request_sha256": request_sha256, "terminal_digest": "c" * 64,
+            "batch_dir": review_dir, "outbox_sha256": outbox_sha256}
+
+
+def fixture_accept_marker(state, *, attempt_id="fixture-attempt"):
+    """Upgrade a hand-built fixture marker in ``state`` to a managed ACCEPTED one:
+    attempt-specific artifacts (both verdict files) and a full acceptance naming its
+    own batch directory and outbox. Invented content only."""
+    state = Path(state)
+    path = state / "dispatch.json"
+    marker = json.loads(path.read_text())
+    review_dir = Path(marker["review_dir"])
+    batch_dir = review_dir if review_dir.is_absolute() else state / review_dir
+    attempt = batch_dir / "private-evidence" / "attempts" / attempt_id
+    attempt.mkdir(parents=True, exist_ok=True)
+    md = b"invented fixture verdict text\n"
+    (attempt / "verdict.md").write_bytes(md)
+    marker.setdefault("outbox_sha256",
+                      hashlib.sha256((state / "outbox.jsonl").read_bytes()).hexdigest())
+    marker["attempt_id"] = attempt_id
+    marker["artifacts"] = dict(marker.get("artifacts") or {}, attempt_id=attempt_id,
+                               verdict_md_sha256=hashlib.sha256(md).hexdigest())
+    marker["acceptance"] = fixture_acceptance(
+        batch=marker["batch"], attempt_id=attempt_id, review_dir=marker["review_dir"],
+        outbox_sha256=marker["outbox_sha256"])
+    path.write_text(json.dumps(marker))
+    return marker
+
+
+def verified_artifacts(verdict_md: bytes, snapshot: bytes, outbox_sha256: str,
+                       route: dict) -> dict:
+    """Attempt artifacts consistent with VERIFIED terminal evidence (cycle 5c/5d): the
+    attested output as verdict.md and the CANONICAL verdict.json derived from it, the
+    snapshot and the request's route. ``{name: bytes}``."""
+    rows, _faults = cr.load_outbox_bytes(snapshot)
+    batch, entries = cr.build_batch(rows)
+    ids = [e["id"] for e in entries]
+    verdicts, counts = cr.parse_verdict(verdict_md.decode("utf-8"), set(ids), batch)
+    verdict_json = cr._canonical_verdict_json(
+        batch, hashlib.sha256(snapshot).hexdigest(), outbox_sha256, ids, verdicts, counts,
+        route)
+    return {"verdict.md": verdict_md, "verdict.json": verdict_json.encode("utf-8")}
+
+
 @contextmanager
 def fixture_publication_barrier():
     """For tests about framing, redaction and verdict durability, NOT about the
     evidence barrier: fixture receipts carry fixture digests that the real barrier
-    refuses at PUBLICATION, so exactly that call is stubbed here, visibly, and the
-    fixture authority is given an evidence root under the test state. Every other
-    barrier call (replay, artifact reads, recovery) still runs the real verifier.
+    refuses at PUBLICATION, so exactly that call (and the lease binding id read from
+    the same unverifiable terminal record) is stubbed here, visibly, and the fixture
+    authority is given an evidence root under the test state. Replay and artifact
+    reads run the real verifier except its terminal half (``fixture_terminal_attempt``).
     Production never skips the barrier: an authority without an evidence root holds
     before acceptance (test_absence_vs_error, the S1 barrier test)."""
     real = cr.verify_attempt_evidence
@@ -93,6 +170,9 @@ def fixture_publication_barrier():
     root = cr.STATE / "fixture-evidence"
     root.mkdir(mode=0o700, exist_ok=True)
     with mock.patch.object(cr, "verify_attempt_evidence", side_effect=barrier), \
+            mock.patch.object(cr, "_published_lease_binding_id",
+                              return_value="fixture-binding"), \
+            fixture_terminal_attempt(), \
             mock.patch.object(_FixtureAuthority, "dispatch_root", root, create=True), \
             mock.patch.object(_FixtureAuthority, "lease_store", None, create=True):
         yield

@@ -91,12 +91,21 @@ def _hash(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _sync_dir(directory):
+    fd = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _write(path, data):
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, 'wb') as output:
         output.write(data)
         output.flush()
         os.fsync(output.fileno())
+    _sync_dir(Path(path).parent)     # the new entry is durable before it is relied on
 
 
 def _finish(process):
@@ -325,6 +334,7 @@ def guarded_spawn(gate, command, *, cwd, evidence_root, environment=None,
             raise Held('gate_evidence_inside_worker_workspace')
         stage = root / str(uuid.uuid4())
         stage.mkdir(mode=0o700)
+        _sync_dir(root)
         if type(gate) is not Gate:
             raise Held('invalid_gate_specification')
         _write(stage / 'REQUEST.json', json.dumps({

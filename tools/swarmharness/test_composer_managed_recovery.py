@@ -174,9 +174,15 @@ class CrashWindowTests(_TickBase):
         self.assertEqual(tick.returncode, 0, tick.stdout + tick.stderr)
         marker = json.loads((self.composer_state / "dispatch.json").read_text())
         evidence = json.loads((self._ops()[0] / cr._TERMINAL_EVIDENCE).read_text())
+        # the acceptance names the WHOLE verified terminal attempt (cycle 5, items 2/3)
+        terminal_digest = hashlib.sha256(json.dumps(
+            evidence, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
         self.assertEqual(marker["acceptance"], {
             "lease_binding_id": evidence["binding_id"], "attempt_id": evidence["attempt_id"],
-            "request_sha256": evidence["request_sha256"]})
+            "request_sha256": evidence["request_sha256"],
+            "operation_id": evidence["operation_id"], "job_id": evidence["job_id"],
+            "terminal_digest": terminal_digest, "batch_dir": marker["review_dir"],
+            "outbox_sha256": marker["outbox_sha256"]})
         self.assertFalse(self._intent().exists())      # cleared only after that marker was durable
 
     def test_a_schema_rejected_rereview_with_a_stale_marker_is_preserved(self) -> None:
@@ -316,15 +322,24 @@ class CrashWindowTests(_TickBase):
         self.assertTrue(self._intent().exists())
         self.assertEqual(len(self._ops()), 1)
 
-        acceptance = {
+        # The full acceptance of THIS attempt (cycle 5): its operation, job, attempt,
+        # lease binding, request, the released terminal reference, its batch directory
+        # and the outbox bytes it covers.
+        batch_dir = self._intent().parent
+        outbox_sha = hashlib.sha256(cr.OUTBOX.read_bytes()).hexdigest()
+        old_acceptance = {
             "lease_binding_id": binding["lease_binding_id"],
             "attempt_id": binding["attempt_id"],
             "request_sha256": binding["intent_sha256"],
         }
+        acceptance = dict(old_acceptance,
+                          operation_id=binding["operation_id"], job_id=binding["job_id"],
+                          terminal_digest=self._lease(binding["attempt_id"]).terminal_ref,
+                          batch_dir=str(batch_dir), outbox_sha256=outbox_sha)
         # A MATCHING marker without the attempt's artifacts is not an acceptance: the
         # evidence barrier verifies them at every accept point.
         marker_path.write_text(json.dumps({
-            "protocol": cr.REVIEW_PROTOCOL, "batch": self._batch(),
+            "protocol": cr.REVIEW_PROTOCOL, "batch": self._batch(), "outbox_sha256": outbox_sha,
             "status": "advisory-ok", "acceptance": acceptance}) + "\n")
         bare = self._run_real_tick(cfg)
         self.assertEqual(bare.returncode, 2, bare.stdout + bare.stderr)
@@ -333,24 +348,48 @@ class CrashWindowTests(_TickBase):
 
         # Simulate crash before original sync with a MATCHING marker whose attempt
         # artifacts are on disk: recovery syncs & accepts it.
-        batch_dir = self._intent().parent
         art_dir = batch_dir / "private-evidence" / "attempts" / binding["attempt_id"]
         art_dir.mkdir(parents=True, mode=0o700)
         digests = {}
+        # (cycle 5c) the artifacts the VERIFIED evidence implies: the attested output
+        # (the child's sealed stdout capture, checked against the record's digest) and
+        # verdict.json derived from it and the batch snapshot, as the forward path does
+        from . import test_composer_managed_dispatch as dispatch_tests
+        op_dir = self._ops()[0]
+        evidence = json.loads((op_dir / cr._TERMINAL_EVIDENCE).read_text())
+        started = bwa.Journal(op_dir / "journal.jsonl").last("child_started")
+        output = (Path(started["broker_evidence"]) / "stdout").read_bytes()
+        self.assertEqual(hashlib.sha256(output).hexdigest(), evidence["native_stdout_sha256"])
+        route = json.loads((batch_dir / "private-evidence" / cr._route_evidence_name(
+            binding["intent_sha256"])).read_bytes())      # recorded by the tick pre-launch
+        artifacts = dispatch_tests.verified_artifacts(
+            output, (batch_dir / cr.SNAPSHOT_NAME).read_bytes(), outbox_sha, route)
         for name, key in (("verdict.md", "verdict_md_sha256"),
                           ("verdict.json", "verdict_json_sha256")):
-            data = f"invented {name} of the accepted attempt\n".encode()
+            data = artifacts[name]
             (art_dir / name).write_bytes(data)
             digests[key] = hashlib.sha256(data).hexdigest()
-        marker_path.write_text(json.dumps({
-            "protocol": cr.REVIEW_PROTOCOL,
-            "batch": self._batch(),
-            "status": "advisory-ok",
-            "attempt_id": binding["attempt_id"],
-            "review_dir": str(batch_dir),
-            "artifacts": {"attempt_id": binding["attempt_id"], **digests},
-            "acceptance": acceptance,
-        }) + "\n")
+        def full_marker(acc):
+            return json.dumps({
+                "protocol": cr.REVIEW_PROTOCOL,
+                "batch": self._batch(),
+                "status": "advisory-ok",
+                "attempt_id": binding["attempt_id"],
+                "review_dir": str(batch_dir),
+                "outbox_sha256": outbox_sha,
+                # every real marker carries the snapshot digest of its request
+                "snapshot_sha256": json.loads(
+                    (self._ops()[0] / cr._TERMINAL_EVIDENCE).read_text())["snapshot_sha256"],
+                "artifacts": {"attempt_id": binding["attempt_id"], **digests},
+                "acceptance": acc,
+            }) + "\n"
+        # the pre-cycle-5 three-field acceptance names no operation or terminal
+        # reference: even with every artifact present it is not an acceptance
+        marker_path.write_text(full_marker(old_acceptance))
+        old_shape = self._run_real_tick(cfg)
+        self.assertEqual(old_shape.returncode, 2, old_shape.stdout + old_shape.stderr)
+        self.assertTrue(self._intent().exists())
+        marker_path.write_text(full_marker(acceptance))
         accepted = self._run_real_tick(cfg)
         self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
         recovered = [e for e in self._emitted(accepted.stdout) if e.get("review") == "recovered"]

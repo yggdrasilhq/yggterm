@@ -53,6 +53,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import selectors
@@ -1134,6 +1135,7 @@ class Dispatcher:
                             break
                 except Exception:
                     capture_error = True
+            synced_streams = bool(stream_files)
             for name in list(stream_files.keys()):
                 handle = stream_files.pop(name)
                 try:
@@ -1146,6 +1148,13 @@ class Dispatcher:
                         handle.close()
                     except OSError:
                         capture_error = True
+            if synced_streams:
+                # the capture files' directory entries are durable before any seal
+                # over their bytes is journalled
+                try:
+                    storage._syncdir(str(evidence_directory))
+                except OSError:
+                    capture_error = True
         finally:
             if selector is not None:
                 try:
@@ -1461,8 +1470,9 @@ class Dispatcher:
         started = journal.last('child_started')
         identity = started['child']
         if (type(identity) is not dict or type(identity.get('pid')) is not int
-                or identity['pid'] <= 0 or (identity.get('pgid') is not None
-                and (type(identity['pgid']) is not int or identity['pgid'] <= 0))):
+                or not _identity_fields_valid(identity)):
+            # an empty or malformed boot id, start time or group is an identity
+            # ERROR: never "a different boot", never "gone"
             raise Hold('broker_worker_adapter:invalid_child_identity')
         exited = journal.last('child_exited')
         if exited is not None:
@@ -1510,13 +1520,22 @@ class Dispatcher:
                                   None, started['broker_evidence'],
                                   reasons + ('boot_changed',))
         info = _proc_stat(identity['pid'])
+        if info is not None and identity.get('starttime') is None:
+            # a present pid with no recorded start time cannot be told from the child
+            raise Hold('broker_worker_adapter:invalid_child_identity')
+        reused = False
         if info is not None:
             if info[2] != identity['starttime']:
-                if settle_reuse:
-                    # Recovery with no marker: the live holder of the recorded pid is not
-                    # the recorded child (process start time differs). Its exit cannot be
-                    # observed, so the outcome is durably unresolved (lease STARTING is
-                    # retained) and nothing is signalled.
+                if not settle_reuse:
+                    raise Hold('recorded_child_pid_reused', pid=identity['pid'])
+                # Recovery with no marker: the live holder of the recorded pid is not the
+                # recorded child (start time differs). The pid says nothing about the
+                # ORIGINAL group, whose members may still run: settle (durably
+                # unresolved, lease STARTING retained, nothing signalled) only once that
+                # group is gone. A new holder LEADING a group numbered like the recorded
+                # one proves it gone: Linux never reuses a number in use as a pgid.
+                reused = True
+                if info[1] == identity['pid'] == identity.get('pgid'):
                     return self._record_unresolved_outcome(
                         journal, plan,
                         child=dict(identity),
@@ -1525,9 +1544,12 @@ class Dispatcher:
                         reasons=('child_exited_unresolved', 'recorded_child_pid_reused'),
                         broker_cause='child_exited_unresolved',
                     )
-                raise Hold('recorded_child_pid_reused', pid=identity['pid'])
-            if info[1] != identity['pgid']:
+            elif info[1] != identity['pgid']:
                 raise Hold('recorded_child_group_mismatch', pid=identity['pid'])
+        if identity.get('pgid') is None:
+            # without the recorded group a group scan would read as "empty": an
+            # identity error, never a settled exit
+            raise Hold('broker_worker_adapter:invalid_child_identity')
         deadline = time.monotonic() + wait_timeout
         while True:
             # Read-only observation. Unknown visibility is not an empty group.
@@ -1535,6 +1557,15 @@ class Dispatcher:
             if running is None:
                 raise Hold('child_identity_unverifiable', cause='group_unreadable')
             if running is False:
+                if reused:
+                    return self._record_unresolved_outcome(
+                        journal, plan,
+                        child=dict(identity),
+                        exit_code=None,
+                        evidence_directory=str(started['broker_evidence']),
+                        reasons=('child_exited_unresolved', 'recorded_child_pid_reused'),
+                        broker_cause='child_exited_unresolved',
+                    )
                 if managed:
                     return self._record_unresolved_outcome(
                         journal, plan, child=dict(identity, state='gone'), exit_code=None,
@@ -1655,8 +1686,11 @@ class Dispatcher:
                 # settled. It is a durable unresolved outcome (lease STARTING retained),
                 # bound to the child identity the journal recorded at start (pid,
                 # starttime, boot), never to a live process that merely holds the pid.
-                temps = sorted(journal.path.parent.glob(
-                    '.%s.*.tmp' % unresolved_path.name))
+                # strict listing: glob would read a directory error as "no temps"
+                prefix = '.%s.' % unresolved_path.name
+                temps = [journal.path.parent / name
+                         for name in sorted(os.listdir(journal.path.parent))
+                         if name.startswith(prefix) and name.endswith('.tmp')]
                 if temps:
                     recorded_child = started_row.get('child')
                     child = (dict(recorded_child) if isinstance(recorded_child, dict)
@@ -1696,7 +1730,11 @@ class Dispatcher:
                             child['pid'] = meta['broker_pid']
                         if 'process_start_token' in meta:
                             child['starttime'] = meta['process_start_token']
-                    if authority_state is not None and _broker_identity_live(child):
+                        for key in ('boot_id', 'process_group'):
+                            if key in meta:
+                                child[key] = meta[key]
+                    if (authority_state is not None
+                            and _launch_liveness(child) == 'running'):
                         raise Hold('launch_child_live', operation='broker_worker_adapter:redacted_operation')
                     return self._record_unresolved_outcome(
                         journal, plan,
@@ -1736,16 +1774,54 @@ def _present_strict(path):
     return _lookup_strict(path) is not None
 
 
-def _broker_identity_live(child):
-    """True when the broker record's pid still names the SAME process (equal start
-    token): the barrier or the command it executed may still be running."""
+_BOOT_ID_RE = re.compile(r"[A-Za-z0-9-]{1,64}")
+
+
+def _identity_fields_valid(child):
+    """Every recorded identity field that is present has its format: pid and group
+    positive ints, start time a decimal string, boot id a bounded token. An empty or
+    malformed field is never read as "different boot" or "gone": it is invalid."""
+    pid, pgid = child.get('pid'), child.get('pgid', child.get('process_group'))
+    token, boot = child.get('starttime'), child.get('boot_id')
+    return (type(pid) is int and pid > 0
+            and (pgid is None or (type(pgid) is int and pgid > 0))
+            and (token is None or (type(token) is str and token.isdigit()))
+            and (boot is None or (type(boot) is str and _BOOT_ID_RE.fullmatch(boot) is not None)))
+
+
+def _launch_liveness(child):
+    """Classify the ORIGINAL launch recorded in ``broker.json`` before the grant:
+    ``'running'`` or ``'gone'``; unknown visibility raises (never "gone").
+
+    A process is identified by (boot, process group, pid, start time), never by a
+    pid alone. A zombie or a reaped leader performs no work, so the leader counts as
+    running only while it is not a zombie and still carries its start time. The
+    launch is gone once (a) the recorded boot ended, or (b) no non-zombie member of
+    the ORIGINAL group remains. A different process holding the recorded pid as the
+    leader of its own group proves (b): Linux never reuses a number still in use as
+    a process-group id. A legacy record without ``process_group`` falls back to the
+    pid, because the barrier always runs in its own session (pgid == pid)."""
     pid, token = child.get('pid'), child.get('starttime')
-    if type(pid) is not int or pid <= 0 or token is None:
-        return False
-    try:
-        text = (Path('/proc') / str(pid) / 'stat').read_text()
-    except OSError as exc:
-        if exc.errno in (errno.ENOENT, errno.ESRCH):
-            return False                     # confirmed gone
-        raise                                # unknown visibility is not "gone"
-    return str(text.rsplit(')', 1)[1].split()[19]) == str(token)
+    pgid = child.get('process_group', pid)
+    if (not _identity_fields_valid(child) or token is None
+            or type(pgid) is not int or pgid <= 0):
+        # A missing or corrupt pre-start identity proves nothing about the launch:
+        # it is an unresolved HOLD, never "gone".
+        raise Hold('launch_identity_unverifiable')
+    recorded_boot = child.get('boot_id')
+    if recorded_boot is not None:
+        boot = _boot_id()
+        if boot is None:
+            raise Hold('child_identity_unverifiable', cause='boot_id')
+        if boot != recorded_boot:
+            return 'gone'
+    info = _proc_stat(pid)
+    if info is not None and str(info[2]) == str(token):
+        if info[0] not in ('Z', 'X', 'x'):
+            return 'running'                 # the original leader is still executing
+    elif info is not None and info[1] == pid == pgid:
+        return 'gone'                        # pid reused by a NEW group leader
+    running = _group_running(pgid)
+    if running is None:
+        raise Hold('child_identity_unverifiable', cause='group_unreadable')
+    return 'running' if running else 'gone'

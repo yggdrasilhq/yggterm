@@ -71,22 +71,24 @@ BROAD = frozenset({"OSError", "IOError", "EnvironmentError", "Exception",
 #   unknown     - an explicit third value ("unknown visibility", "no fresh evidence")
 #                 that blocks use and is distinct from "absent"
 #   report      - status/diagnostic text only; no decision or deletion follows
+#   process     - /proc lookups treat ESRCH as a confirmed vanished process
 #   best_effort - a fallback after the decision is made; it never removes a record
 #                 whose state it could not read
-CATEGORIES = frozenset({"hold", "verifier", "contain", "unknown", "report", "best_effort"})
+CATEGORIES = frozenset({"hold", "verifier", "contain", "unknown", "report", "best_effort", "process"})
 
 ALLOWLIST = {
     ("auth_run_lease.py", "_verify_opened_identity"): (1, "contain"),
     ("brain_observations.py", "_tail_has_request"): (1, "unknown"),
     ("brain_observations.py", "claude_evidence"): (2, "unknown"),
     ("broker_worker_adapter.py", "_boot_id"): (1, "unknown"),
+    ("broker_worker_adapter.py", "_proc_stat"): (1, "process"),
     ("broker_worker_adapter.py", "_drain_pipe"): (1, "verifier"),
     ("broker_worker_adapter.py", "_group_running"): (2, "unknown"),
     ("broker_worker_adapter.py", "_supervise"): (1, "verifier"),
     ("composer_managed_assembly.py", "_snapshot_identity"): (2, "verifier"),
     ("composer_managed_entry.py", "_executable_identity"): (1, "verifier"),
     ("composer_managed_entry.py", "matches_path"): (1, "verifier"),
-    ("composer_managed_runner.py", "_authorize"): (1, "hold"),
+    ("composer_managed_runner.py", "_authorize"): (2, "verifier"),   # + resolve error refuses the grant
     ("composer_managed_runner.py", "_require_dispatch_bound"): (1, "hold"),
     ("composer_managed_runner.py", "_terminal_evidence_digest"): (1, "verifier"),
     ("composer_managed_runner.py", "run"): (1, "hold"),
@@ -94,11 +96,14 @@ ALLOWLIST = {
     ("composer_review.py", "_dispatch_run"): (5, "hold"),
     ("composer_review.py", "_journal_rows"): (1, "verifier"),
     ("composer_review.py", "_legacy_lock_held"): (1, "contain"),
+    ("composer_review.py", "_managed_presence_check"): (1, "contain"),   # probe-lock open error reads as legacy ACTIVE
     ("composer_review.py", "_legacy_timer_marked"): (1, "contain"),
     ("composer_review.py", "_main"): (2, "hold"),
     ("composer_review.py", "_marker_durable_at"): (1, "verifier"),
     ("composer_review.py", "_marker_published"): (1, "verifier"),
     ("composer_review.py", "_read_capped"): (1, "verifier"),
+    ("composer_review.py", "_read_attempt_artifacts"): (1, "verifier"),   # unresolvable dir refuses
+    ("composer_review.py", "_request_covers"): (1, "verifier"),   # an unresolvable root only drops a candidate
     ("composer_review.py", "_recover_pending_managed_intents"): (1, "hold"),
     ("composer_review.py", "_retract_marker"): (2, "best_effort"),
     ("composer_review.py", "_verify_attempt_evidence_detail"): (2, "verifier"),
@@ -113,10 +118,10 @@ ALLOWLIST = {
     ("composer_review.py", "verify_job_exit_and_captures"): (1, "verifier"),
     ("native_auth_observation.py", "resolve_executable_identity"): (1, "verifier"),
     ("swarmconfig.py", "_committed_hashes"): (1, "contain"),
-    ("swarmconfig.py", "_accept_locked"): (2, "hold"),
+    ("swarmconfig.py", "_accept_locked"): (1, "hold"),
     ("swarmconfig.py", "acks"): (1, "report"),
     ("swarmconfig.py", "deny_list"): (1, "contain"),
-    ("swarmconfig.py", "load"): (1, "contain"),
+    ("swarmconfig.py", "load"): (2, "contain"),   # + release-scan lookup error -> containment
 }
 
 
@@ -148,26 +153,130 @@ def _call_name(call):
     return f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
 
 
-def scan(module):
+def _raises_for_nonabsence(handler, constants, errno_names):
+    """Prove every non-absence branch raises; unknown conditions explore both arms."""
+    def condition(node, err):
+        if not isinstance(node, ast.Compare) or len(node.ops) != 1:
+            return None
+        left, right = node.left, node.comparators[0]
+        if not (isinstance(left, ast.Attribute) and left.attr == "errno"
+                and isinstance(left.value, ast.Name) and left.value.id == handler.name):
+            return None
+        def number(expr):
+            if isinstance(expr, ast.Constant) and type(expr.value) is int:
+                return expr.value
+            if isinstance(expr, ast.Attribute) and isinstance(expr.value, ast.Name) and expr.value.id in errno_names:
+                return getattr(errno, expr.attr, None)
+            return None
+        if isinstance(right, (ast.Tuple, ast.List, ast.Set, ast.Name)):
+            values = (constants.get(right.id) if isinstance(right, ast.Name) else [number(item) for item in right.elts])
+            if values is None:
+                return None
+            if None in values:
+                return None
+            if isinstance(node.ops[0], ast.In):
+                return err in values
+            if isinstance(node.ops[0], ast.NotIn):
+                return err not in values
+        value = number(right)
+        if value is None:
+            return None
+        if isinstance(node.ops[0], (ast.Eq, ast.Is)):
+            return err == value
+        if isinstance(node.ops[0], (ast.NotEq, ast.IsNot)):
+            return err != value
+        return None
+
+    def paths(statements, err):
+        active = {"next"}
+        for stmt in statements:
+            if "next" not in active:
+                break
+            active.remove("next")
+            if isinstance(stmt, ast.Raise):
+                active.add("raise")
+            elif isinstance(stmt, (ast.Return, ast.Break, ast.Continue)):
+                active.add("other")
+            elif isinstance(stmt, ast.If):
+                result = condition(stmt.test, err)
+                if result is not False:
+                    active.update(paths(stmt.body, err))
+                if result is not True:
+                    active.update(paths(stmt.orelse, err))
+            elif isinstance(stmt, ast.Try) and not any(
+                    isinstance(n, (ast.Return, ast.Break, ast.Continue)) for n in ast.walk(stmt)):
+                # A nested cleanup can finish or raise, but cannot return normally.
+                active.update(("next", "raise"))
+            else:
+                # Complex control flow cannot prove propagation.
+                active.add("other" if isinstance(stmt, (ast.Try, ast.For, ast.While, ast.With, ast.Match)) else "next")
+        return active
+
+    # Evaluate every errno the runtime exposes, plus an unknown error number.
+    numbers = {v for k, v in vars(errno).items() if k.startswith("E") and type(v) is int}
+    numbers.update(node.value for node in ast.walk(handler)
+                   if isinstance(node, ast.Constant) and type(node.value) is int)
+    unknown = 1000000
+    while unknown in numbers:
+        unknown += 1
+    numbers.add(unknown)
+    return all(paths(handler.body, n) == {"raise"} for n in numbers - {errno.ENOENT, errno.ENOTDIR})
+
+
+def scan_source(source):
     """``(predicate_calls, swallowing_handlers)`` of one module: predicate calls as
     ``(line, function, name)``; non-raising broad handlers around a lookup as a
     Counter keyed by function."""
-    tree = ast.parse((HERE / module).read_text())
+    tree = ast.parse(source)
     predicates, handlers = [], collections.Counter()
-
+    errno_names = {alias.asname or alias.name for node in ast.walk(tree)
+                   if isinstance(node, ast.Import) for alias in node.names if alias.name == "errno"}
+    constants = {}
+    for node in tree.body:
+        if not isinstance(node, ast.Assign) or len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+            continue
+        value = node.value
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id in ("set", "frozenset") and len(value.args) == 1:
+            value = value.args[0]
+        if isinstance(value, (ast.Set, ast.Tuple, ast.List)):
+            numbers = [getattr(errno, x.attr, None) if isinstance(x, ast.Attribute)
+                       and isinstance(x.value, ast.Name) and x.value.id in errno_names else None for x in value.elts]
+            if None not in numbers:
+                constants[node.targets[0].id] = numbers
+    aliases = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                aliases[alias.asname or alias.name] = alias.name
+    # Resolve simple aliases conservatively, including aliases of aliases.
+    assignments = [n for n in ast.walk(tree) if isinstance(n, (ast.Assign, ast.AnnAssign))]
+    for _ in range(len(assignments) + 1):
+        for node in assignments:
+            value = node.value
+            name = (value.attr if isinstance(value, ast.Attribute) else
+                    aliases.get(value.id, value.id) if isinstance(value, ast.Name) else "")
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name) and name:
+                    aliases[target.id] = name
     def visit(node, function):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             function = node.name
-        if isinstance(node, ast.Call) and _call_name(node) in SWALLOWING_PREDICATES:
-            predicates.append((node.lineno, function, _call_name(node)))
+        if isinstance(node, ast.Call):
+            name = _call_name(node)
+            name = aliases.get(name, name) if isinstance(node.func, ast.Name) else name
+            # scandir can be mishandled during iteration; walk/glob suppress errors.
+            if name in SWALLOWING_PREDICATES | {"scandir", "walk", "glob", "rglob"}:
+                predicates.append((node.lineno, function, name))
         if isinstance(node, ast.Try):
-            looked = {_call_name(c) for stmt in node.body for c in ast.walk(stmt)
+            looked = {(aliases.get(_call_name(c), _call_name(c))
+                       if isinstance(c.func, ast.Name) else _call_name(c))
+                      for stmt in node.body for c in ast.walk(stmt)
                       if isinstance(c, ast.Call)} & LOOKUP_PRIMITIVES
             for handler in node.handlers:
                 if not (_exception_names(handler.type) & BROAD) or not looked:
                     continue
-                if any(isinstance(x, ast.Raise) for stmt in handler.body
-                       for x in ast.walk(stmt)):
+                if _raises_for_nonabsence(handler, constants, errno_names):
                     continue
                 handlers[function] += 1
         for child in ast.iter_child_nodes(node):
@@ -175,6 +284,10 @@ def scan(module):
 
     visit(tree, "<module>")
     return predicates, handlers
+
+
+def scan(module):
+    return scan_source((HERE / module).read_text())
 
 
 class StructuralRule(unittest.TestCase):
@@ -228,12 +341,35 @@ class StructuralRule(unittest.TestCase):
             "        if e.errno != 2:\n"
             "            raise\n"
             "        return None\n")
-        probe = HERE / "__absence_scan_probe__.py"
-        probe.write_text(source)
-        self.addCleanup(probe.unlink)
-        predicates, handlers = scan(probe.name)
+        predicates, handlers = scan_source(source)
         self.assertEqual([(fn, name) for _l, fn, name in predicates], [("f", "exists")])
         self.assertEqual(dict(handlers), {"g": 1})
+
+    def test_scanner_rejects_partial_reraise_aliases_and_suppressing_scans(self):
+        source = """import os
+from pathlib import Path
+from os.path import exists as imported
+p = os.path.exists
+q = p
+r = imported
+def f(path):
+    try:
+        os.stat(path)
+    except OSError as e:
+        if e.errno == 2:
+            raise
+        return None
+def g(path):
+    q(path)
+    r(path)
+    os.scandir(path)
+    os.walk(path, onerror=None)
+    Path(path).glob('*')
+"""
+        predicates, handlers = scan_source(source)
+        self.assertEqual(dict(handlers), {"f": 1})
+        self.assertEqual([name for _, _, name in predicates], ["exists", "exists", "scandir", "walk", "glob"])
+
 
 
 def _eio_on(*targets, func="lstat"):

@@ -8,6 +8,7 @@ import unittest
 from unittest import mock
 
 from . import composer_review as cr
+from . import test_composer_managed_dispatch as dispatch_tests
 from . import m1_composer_adapter as adapter
 
 
@@ -32,7 +33,10 @@ def reviewed_state(base, name):
         'protocol': cr.REVIEW_PROTOCOL, 'status': 'advisory-ok', 'batch': batch_id,
         'review_dir': str(batch_dir), 'attempt_id': 'attempt-1',
         'artifacts': {'verdict_json_sha256': hashlib.sha256(verdict.encode()).hexdigest()}}))
-    return adapter.load_reviewed_batch(state)
+    # (attempt-1's verdict.json above; the accepted-attempt fields are fixture-built)
+    dispatch_tests.fixture_accept_marker(state, attempt_id='attempt-1')
+    with dispatch_tests.fixture_terminal_attempt():
+        return adapter.load_reviewed_batch(state, dispatch_tests.fixture_read_authority())
 
 
 def tree(base):
@@ -45,6 +49,10 @@ class ReviewedBatchGuard(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.base = Path(self.temp.name)
+        # fixture digests: the accepted attempt's terminal half is stubbed, visibly;
+        # every load passes the pinned (fixture) authority
+        self.enterContext(dispatch_tests.fixture_terminal_attempt())
+        self.authority = dispatch_tests.fixture_read_authority()
         self.first = reviewed_state(self.base, 'first')
         self.second = reviewed_state(self.base, 'second')
         self.cwd = self.base / 'cwd'
@@ -52,7 +60,7 @@ class ReviewedBatchGuard(unittest.TestCase):
         self.roots = {name: self.base / 'roots' / name for name in adapter.ROOT_NAMES}
 
     def run_seam(self, batch, batch_id):
-        return adapter.run_reviewed_transport(
+        return adapter.run_reviewed_transport(receipt_authority=self.authority,
             batch=batch, batch_id=batch_id, command=['synthetic'], brief_bytes=b'brief',
             cwd=self.cwd, repo=self.base, request={'paths': []}, roots=self.roots,
             gate=None, policy_refs={}, selection=None, criteria=(), task_id='fixture',
@@ -80,7 +88,7 @@ class ReviewedBatchGuard(unittest.TestCase):
                     del changed['attempt_id']
                 marker_path.write_text(json.dumps(changed))
                 with self.assertRaises(adapter.Hold) as held:
-                    adapter.load_reviewed_batch(state)
+                    adapter.load_reviewed_batch(state, self.authority)
                 self.assertEqual(held.exception.code, 'batch_artifacts_unreadable')
 
     def test_rejects_unknown_inconsistent_and_unverified_before_side_effects(self):

@@ -327,12 +327,12 @@ class Store:
     def _verify(self, dest, manifest):
         _directory(dest)
         expected = {'manifest.json', 'source'}
-        with os.scandir(dest) as entries:
-            found = set()
-            for entry in entries:
-                if entry.name not in expected or entry.name in found:
-                    raise Hold('artifact_layout')
-                found.add(entry.name)
+        # os.listdir, never scandir/glob: a listing error raises (never "empty")
+        found = set()
+        for name in os.listdir(dest):
+            if name not in expected or name in found:
+                raise Hold('artifact_layout')
+            found.add(name)
         if found != expected:
             raise Hold('artifact_layout')
         raw, mode = _read(dest / 'manifest.json', MAX_MANIFEST)
@@ -349,24 +349,25 @@ class Store:
         seen_files, seen_dirs = set(), {''}
         def visit(directory, relative):
             # Bound listing even for a corrupt directory containing many entries.
-            with os.scandir(directory) as entries:
-                for count, entry in enumerate(entries):
-                    if count > MAX_FILES * 1024:
-                        raise Hold('artifact_layout')
-                    name = relative + '/' + entry.name if relative else entry.name
-                    if name in expected_dirs:
-                        _directory(entry.path)
-                        seen_dirs.add(name)
-                        visit(Path(entry.path), name)
-                    elif name in expected_files:
-                        f = expected_files[name]
-                        data, mode = _read(entry.path, min(MAX_BLOB, f['size']))
-                        if (len(data) != f['size'] or _sha(data) != f['sha256']
-                                or mode != (0o500 if f['mode'] == '100755' else 0o400)):
-                            raise Hold('materialization_mismatch')
-                        seen_files.add(name)
-                    else:
-                        raise Hold('artifact_layout')
+            names = os.listdir(directory)
+            if len(names) > MAX_FILES * 1024:
+                raise Hold('artifact_layout')
+            for entry_name in names:
+                entry_path = os.path.join(directory, entry_name)
+                name = relative + '/' + entry_name if relative else entry_name
+                if name in expected_dirs:
+                    _directory(entry_path)
+                    seen_dirs.add(name)
+                    visit(Path(entry_path), name)
+                elif name in expected_files:
+                    f = expected_files[name]
+                    data, mode = _read(entry_path, min(MAX_BLOB, f['size']))
+                    if (len(data) != f['size'] or _sha(data) != f['sha256']
+                            or mode != (0o500 if f['mode'] == '100755' else 0o400)):
+                        raise Hold('materialization_mismatch')
+                    seen_files.add(name)
+                else:
+                    raise Hold('artifact_layout')
             _syncdir(directory)
         visit(source, '')
         if seen_files != set(expected_files) or seen_dirs != expected_dirs:

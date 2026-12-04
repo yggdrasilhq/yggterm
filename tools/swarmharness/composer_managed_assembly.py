@@ -384,6 +384,7 @@ class ClaudePreparation:
                 os.mkdir(self._reviews_root, 0o700)
             except FileExistsError:
                 pass
+            cr._sync_dir_path(self._reviews_root.parent)
             info = os.lstat(self._reviews_root)
             if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
                     or info.st_mode & 0o077):
@@ -400,6 +401,7 @@ class ClaudePreparation:
                 os.mkdir(probe, 0o700)
             except FileExistsError:
                 pass
+            cr._sync_dir_path(probe.parent)
             probe_broker = invocation.Broker(
                 probe, worker_workspace=self._reviews_root, qualified_local=True)
         except (invocation.Hold, OSError, ValueError):
