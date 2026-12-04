@@ -161,6 +161,7 @@ import http.client
 import json
 import os
 import re
+import shlex
 import signal
 import socket
 import stat
@@ -563,37 +564,79 @@ def remember_ssh_dest(dest):
         atomic_write_json(SSH_DESTS_FILE, mem)
 
 
+_VALID_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(@[A-Za-z0-9][A-Za-z0-9._-]*)?$", re.ASCII)
+
+
+def valid_host(h):
+    """True iff h is a safe ssh host or user@host (no leading '-', max 253 chars)."""
+    return isinstance(h, str) and 1 <= len(h) <= 253 and bool(_VALID_HOST_RE.fullmatch(h))
+
+
+def require_valid_host(h, what="host"):
+    if not valid_host(h):
+        raise AuthError(6, f"invalid {what}: {h!r}")
+    return h
+
+
 def ssh_dest_candidates(dest):
+    require_valid_host(dest, "ssh host")
     if "@" in dest:
         return [dest]
     # A learned destination is the only one tried. The bare alias can resolve to a
     # different login (one host's alias reaches root), i.e. a different store.
-    mem = load_ssh_dests().get(dest, [])
+    mem = [c for c in load_ssh_dests().get(dest, []) if valid_host(c)]
     return mem or [dest]
 
 
 def load_fleet_hosts():
     try:
         with open(FLEET_HOSTS_FILE) as f:
-            return [h.strip() for h in f.read().split(",") if h.strip()]
+            hosts = [h.strip() for h in f.read().split(",") if h.strip()]
     except OSError:
         return []
+    for h in hosts:
+        require_valid_host(h, "fleet host")
+    return hosts
 
 
 def save_fleet_hosts(hosts):
+    if _READ_ONLY[0]:
+        return
+    for h in hosts:
+        require_valid_host(h, "fleet host")
     os.makedirs(STORE_ROOT, exist_ok=True)
     with open(FLEET_HOSTS_FILE, "w") as f:
         f.write(",".join(hosts))
 
 
+def remote_command(argv) -> str:
+    """Quote a remote command argv vector into a single POSIX shell string for ssh."""
+    return shlex.join(str(a) for a in argv)
+
+
 def ssh_script(host_dest, argv, script_bytes, timeout=40):
     """Run this script on a remote host via stdin (no remote install needed)."""
+    if not isinstance(host_dest, str) or host_dest.startswith("-") or not valid_host(host_dest):
+        raise AuthError(6, f"invalid ssh destination: {host_dest!r}")
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host_dest,
-           "python3", "-", *argv]
+           remote_command(["python3", "-", *argv])]
     try:
         return subprocess.run(cmd, input=script_bytes, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return None
+
+
+def peer_argv(argv):
+    """Ensure peer invocations carry --read-only when this process is read-only."""
+    out = list(argv)
+    if _READ_ONLY[0] and "--read-only" not in out:
+        out.append("--read-only")
+    return out
+
+
+def peer_script(host_dest, argv, script_bytes, timeout=40):
+    """Invoke this script on a peer host, forwarding --read-only when active."""
+    return ssh_script(host_dest, peer_argv(argv), script_bytes, timeout=timeout)
 
 
 def read_json(path):
@@ -601,7 +644,19 @@ def read_json(path):
         return json.load(f)
 
 
+# A read-only run (display-only verbs, gateway --scope read, --read-only) turns this on for the whole process:
+# every write choke point returns without writing so "it persists nothing" is a property of the process.
+_READ_ONLY = [False]
+READ_ONLY_REFUSED_VERBS = frozenset({
+    "publish", "login", "switch", "rotate", "sync", "forget", "assign",
+    "capture", "reconcile", "fallback", "redeem", "autoswitch", "refresh",
+    "fetch", "import", "adopt", "litellm-switch", "give", "exec",
+})
+
+
 def atomic_write_json(path, record, mode=0o600):
+    if _READ_ONLY[0]:
+        return
     directory = os.path.dirname(path)
     os.makedirs(directory, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-auth-")
@@ -634,14 +689,18 @@ class fleet_lock:
         self.fd = None
 
     def __enter__(self):
+        if _READ_ONLY[0]:
+            return self
         os.makedirs(STORE_ROOT, exist_ok=True)
         self.fd = os.open(LOCK_FILE, os.O_RDWR | os.O_CREAT, 0o600)
         fcntl.flock(self.fd, fcntl.LOCK_EX)
         return self
 
     def __exit__(self, *exc):
-        fcntl.flock(self.fd, fcntl.LOCK_UN)
-        os.close(self.fd)
+        if self.fd is not None:
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            os.close(self.fd)
+            self.fd = None
         return False
 
 
@@ -747,7 +806,7 @@ def cmd_reconcile(args):
                 continue
             proc = None
             for destination in ssh_dest_candidates(host):
-                proc = ssh_script(destination, ['fetch', HOSTNAME, result['reconciled'], '--harness', 'codex', '--json'], script)
+                proc = peer_script(destination, ['fetch', HOSTNAME, result['reconciled'], '--harness', 'codex', '--json'], script)
                 if proc is not None and proc.returncode == 0:
                     remember_ssh_dest(destination)
                     break
@@ -981,6 +1040,8 @@ def stop_codex_daemons(home, grace_seconds=3.0):
 
 def _create_native_if_absent(path, record):
     """Publish complete native bytes without overwriting a concurrent login."""
+    if _READ_ONLY[0]:
+        raise AuthError(2, "native credential write is not allowed in read-only mode")
     directory = os.path.dirname(path)
     os.makedirs(directory, mode=0o700, exist_ok=True)
     descriptor, temporary = tempfile.mkstemp(prefix='.auth-create-', dir=directory)
@@ -1025,6 +1086,8 @@ def _publish_native_preserving_displaced(path, record, expected_record):
     native writer need not honor our flock. Recovery slots remain private
     evidence, including when storage or restoration cannot be reconciled.
     """
+    if _READ_ONLY[0]:
+        raise AuthError(2, "native credential write is not allowed in read-only mode")
     descriptor, slot = tempfile.mkstemp(prefix='.auth-displaced-', dir=os.path.dirname(path))
     with os.fdopen(descriptor, 'w') as output:
         os.fchmod(output.fileno(), 0o600)
@@ -1070,6 +1133,8 @@ def switch(harness, slug, lock_held=False, expected_active_hash=None, expected_a
             return switch(harness, slug, lock_held=True, expected_active_hash=expected_active_hash,
                           expected_absent=expected_absent)
     slug = slug_for(slug)  # accept the raw email; store/lookup use one normalization
+    if _READ_ONLY[0]:
+        raise AuthError(2, "switch is not allowed in read-only mode")
     target = os.path.join(store_dir(harness), f"{slug}.json")
     if not os.path.exists(target):
         known = ", ".join(p["slug"] or "?" for p in stored_profiles(harness)) or "(none stored)"
@@ -1895,6 +1960,8 @@ def device_login(harness, name=None, notify=True, force=False):
         _sign_in_gate(harness, name)
 
     def post_json(url, payload, as_form=False):
+        if _READ_ONLY[0]:
+            raise AuthError(2, "HTTP POST is not allowed in read-only mode")
         if as_form:
             data = urllib.parse.urlencode(payload).encode()
             headers = {"Content-Type": "application/x-www-form-urlencoded"}
@@ -2084,6 +2151,8 @@ def fetch_remote(host, harness, slug, activate=False):
     an access bundle, and this host stores it with the reader sentinel."""
     require_harness(harness)
     slug = slug_for(slug)
+    if _READ_ONLY[0]:
+        raise AuthError(2, "fetch is not allowed in read-only mode")
     script_bytes = _self_bytes()
     writer = host
     ev = _remote_evidence(host, harness, slug, script_bytes)
@@ -2234,6 +2303,8 @@ def _restart_codex_for(harness):
 def _persist_writer(harness, slug, rec, refreshed):
     """Keep this host's writer copy canonical. A refresh also rewrites the live
     file when it IS this lineage, and restarts the daemons that cache it."""
+    if _READ_ONLY[0]:
+        return
     atomic_write_json(_store_path(harness, slug), rec)
     stamp_provenance(harness, slug, record=rec, writer=HOSTNAME, role="writer",
                      source="refresh" if refreshed else "capture", writer_updated_at=time.time(),
@@ -2360,8 +2431,8 @@ def pull_access(harness, slug, writer, script_bytes):
     and never printed; the refresh grant is never requested."""
     last = "no destination tried"
     for dest in ssh_dest_candidates(writer):
-        proc = ssh_script(dest, ["access", "--harness", harness, "--slug", slug, "--for-reader"],
-                          script_bytes, timeout=60)
+        proc = peer_script(dest, ["access", "--harness", harness, "--slug", slug, "--for-reader"],
+                           script_bytes, timeout=60)
         if proc is None:
             last = f"ssh {dest} timed out"
             continue
@@ -2399,8 +2470,8 @@ def local_evidence(harness, slug):
 def _remote_evidence(host, harness, slug, script_bytes):
     last = "no destination tried"
     for dest in ssh_dest_candidates(host):
-        proc = ssh_script(dest, ["evidence", "--harness", harness, "--slug", slug, "--json"],
-                          script_bytes, timeout=30)
+        proc = peer_script(dest, ["evidence", "--harness", harness, "--slug", slug, "--json"],
+                           script_bytes, timeout=30)
         if proc is None:
             last = f"ssh {dest} timed out"
             continue
@@ -2593,6 +2664,8 @@ def forget_local(harness, slug, ts=None, lock_held=False):
     reversible by hand), every sidecar entry is dropped, and a tombstone is recorded so
     discovery does not bring it back. Refuses the live account."""
     slug = slug_for(slug)
+    if _READ_ONLY[0]:
+        raise AuthError(2, "forget is not allowed in read-only mode")
     live = live_record(harness)
     if live is not None and identity_of(live, harness)["slug"] == slug:
         raise AuthError(6, f"{slug} is the live account on this host; switch to another account first")
@@ -2616,7 +2689,7 @@ def forget_local(harness, slug, ts=None, lock_held=False):
 
 def _remote_roster(host, harness, script_bytes):
     for dest in ssh_dest_candidates(host):
-        proc = ssh_script(dest, ["slugs", "--harness", harness, "--json"], script_bytes, timeout=40)
+        proc = peer_script(dest, ["slugs", "--harness", harness, "--json"], script_bytes, timeout=40)
         if proc is None or proc.returncode != 0:
             continue
         try:
@@ -2690,7 +2763,7 @@ def fleet_propagate(harness, slug=None, script_bytes=None, extra=()):
             argv = ["sync", "--harness", harness, "--now", "--json", *extra]
             if slug:
                 argv += ["--slug", slug]
-            proc = ssh_script(dest, argv, script_bytes, timeout=120)
+            proc = peer_script(dest, argv, script_bytes, timeout=120)
             if proc is None:
                 continue
             if proc.returncode != 0:
@@ -2848,10 +2921,15 @@ def usage_view(snap, cached_at=None):
         return {"measured": False}
     ok = bool(snap.get("ok"))
     src = snap if ok else (snap.get("last_known") or {})
+    rc = src.get("reset_credits")
+    banked_resets = (rc["available_count"]
+                     if isinstance(rc, dict) and type(rc.get("available_count")) is int and rc["available_count"] >= 0
+                     else None)
     return {"measured": ok, "observed_at": src.get("observed_at") or cached_at,
             "five_hour": _window_view(src.get("primary")), "seven_day": _window_view(src.get("secondary")),
             "seven_day_opus": _window_view(src.get("seven_day_opus")),
             "seven_day_sonnet": _window_view(src.get("seven_day_sonnet")),
+            "banked_resets": banked_resets,
             "error": None if ok else snap.get("error"), "stale": bool(snap.get("stale"))}
 
 
@@ -3214,6 +3292,10 @@ def _observer_cached(harness, slug, fetch, measure, good=None, bind=_UNBOUND, cu
         prior = hit.get("usage") if isinstance(hit.get("usage"), dict) else None
         return {**prior, "stale": True, "error": usage.get("error")} if prior else usage
     note = {"ok": True, "at": now} if ok else _failure_note(usage.get("error"), now)
+    if _READ_ONLY[0]:
+        if ok:
+            return usage
+        return _serve_entry({"usage": seen.get("usage"), "refresh": note})
     try:
         with _observer_cache_lock(harness):
             if bind is not _UNBOUND:
@@ -4066,7 +4148,7 @@ THIS_HOST_SCOPE = "this-host"
 THIS_HOST_HARNESSES = NO_ROSTER_HARNESSES
 
 
-def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
+def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False, persist=True):
     """Every host's view merged: one row per account with who holds it, who writes it, who has
     it live, and the freshest reading. A host that cannot be reached is listed, not hidden.
     Harnesses in THIS_HOST_HARNESSES are read from this host alone and carry `scope: "this-host"`."""
@@ -4080,7 +4162,7 @@ def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
         hosts[host] = {"reachable": False, "age_s": None}
         for dest in ssh_dest_candidates(host):
             argv = ["accounts", "--json", "--only", ",".join(peer_harnesses)]
-            proc = ssh_script(dest, argv, script_bytes, timeout=60)
+            proc = peer_script(dest, argv, script_bytes, timeout=60)
             if proc is None or proc.returncode != 0:
                 continue
             try:
@@ -4089,7 +4171,8 @@ def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
             except ValueError:
                 continue
             if isinstance(doc, dict) and doc.get("schema") == ACCOUNTS_SCHEMA:
-                remember_ssh_dest(dest)
+                if persist:      # a display-only caller learns nothing it did not already know
+                    remember_ssh_dest(dest)
                 docs[host] = doc
                 hosts[host] = {"reachable": True, "age_s": max(0, int(time.time() - doc.get("generated_at", time.time())))}
                 break
@@ -4103,15 +4186,19 @@ def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
                 "writer": None, "live_on": [], "held_by": {}, "usage": {"measured": False}, "cooling_until": None})
             m["email"] = m["email"] or a.get("email")
             m["plan"] = m["plan"] or a.get("plan")
+            u = a.get("usage") or {}
+            u_has_data = bool(u.get("windows") or u.get("credits") or u.get("counters")
+                              or any(u.get(k) for k in ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")))
             m["held_by"][host] = {"role": a["role"], "live": a["live"], "access_expires_at": a.get("access_expires_at"),
-                                  "refresh_expires_at": a.get("refresh_expires_at"), "auth_health": a.get("auth_health")}
+                                  "refresh_expires_at": a.get("refresh_expires_at"), "auth_health": a.get("auth_health"),
+                                  "reading": {"observed_at": u.get("observed_at"), "measured": bool(u.get("measured")),
+                                              "stale": bool(u.get("stale")), "has_data": u_has_data}}
             if a["live"]:
                 m["live_on"].append(host)
             if a["role"] == "writer" and m["writer"] is None:
                 m["writer"] = host
             if a.get("cooling_until") and a["cooling_until"] > (m["cooling_until"] or 0):
                 m["cooling_until"] = a["cooling_until"]
-            u = a.get("usage") or {}
             cur = m["usage"]
             if (u.get("observed_at") or 0) > (cur.get("observed_at") or 0) or (u.get("measured") and not cur.get("measured")):
                 m["usage"] = {**u, "from_host": host}
@@ -4252,6 +4339,7 @@ def _sign_in_gate(harness, name):
 def cmd_fetch(args):
     if not args.host or not args.slug:
         raise AuthError(6, "fetch needs <host> <slug>")
+    require_valid_host(args.host, "host")
     return fetch_remote(args.host, require_capable(require_harness(args.harness), "fetch", "capture"), args.slug,
                         activate=bool(args.activate))
 
@@ -4334,10 +4422,14 @@ def push_assignments():
     for host in hosts:
         if host == HOSTNAME:
             continue
+        require_valid_host(host, "ssh host")
+        remote_cmd = remote_command([
+            "sh", "-c",
+            'mkdir -p "$1" && cat > "$2.tmp" && mv "$2.tmp" "$2"',
+            "_", STORE_ROOT, ASSIGNMENTS_FILE,
+        ])
         proc = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host,
-             f"mkdir -p {STORE_ROOT} && cat > {ASSIGNMENTS_FILE}.tmp && "
-             f"mv {ASSIGNMENTS_FILE}.tmp {ASSIGNMENTS_FILE}"],
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host, remote_cmd],
             input=(json.dumps(load_assignments(), indent=2) + "\n").encode(),
             capture_output=True, timeout=20)
         (pushed if proc.returncode == 0 else failed).append(host)
@@ -4351,6 +4443,7 @@ def cmd_assign(args):
         require_capable(args.harness, "assign", "capture")   # an observed harness has no home to assign
     if not args.slug or not args.host:
         raise AuthError(6, "assign needs a slug and a host (or --clear with a slug)")
+    require_valid_host(args.host, "host")
     a = load_assignments()
     if args.clear:
         a.pop(slug_for(args.slug), None)
@@ -4386,6 +4479,8 @@ def redeem_gate(slug):
 
 
 def cmd_redeem(args):
+    if _READ_ONLY[0]:
+        raise AuthError(2, "redeem is not allowed in read-only mode")
     redeem_gate(args.slug)
     require_token_harness(require_harness(args.harness), "redeem")
 
@@ -4416,6 +4511,8 @@ def cmd_redeem(args):
     if not credits:
         return {"redeemed": False, "reason": "no available reset credit",
                 "slug": args.slug or "(live)"}
+    if _READ_ONLY[0]:
+        raise AuthError(2, "HTTP POST is not allowed in read-only mode")
     req = urllib.request.Request(
         base + "/codex/rate-limit-reset-credits/consume?client_version=1.2.0",
         data=json.dumps({"redeem_request_id": credits[0]["id"]}).encode(),
@@ -4462,6 +4559,8 @@ def cmd_usage(args):
 def refresh_grant(record):
     """OAuth refresh grant — the same client_id codex itself uses. ROTATES the
     refresh token: the caller MUST persist the returned record immediately."""
+    if _READ_ONLY[0]:
+        raise AuthError(2, "credential refresh is not allowed in read-only mode")
     if is_reader_record(record):
         raise AuthError(6, "reader copy: the refresh grant belongs to this account's writer; run `ygg auth sync`",
                         {"reason": "not_writer"})
@@ -4527,7 +4626,7 @@ def _fleet_host_status(host, script_bytes):
     the caller — this always goes over ssh."""
     last = {"error": f"no destination for {host}"}
     for dest in ssh_dest_candidates(host):
-        proc = ssh_script(dest, ["status", "--json"], script_bytes)
+        proc = peer_script(dest, ["status", "--json"], script_bytes)
         if proc is None:
             last = {"error": f"ssh {dest} timed out"}
             continue
@@ -4545,6 +4644,8 @@ def _fleet_host_status(host, script_bytes):
 
 
 def cmd_fleet(args):
+    if _READ_ONLY[0] and getattr(args, "save", False):
+        raise AuthError(2, "fleet --save is not allowed in read-only mode")
     harness = require_harness(args.harness)
     rows = {}
     if harness in THIS_HOST_HARNESSES:
@@ -4558,6 +4659,8 @@ def cmd_fleet(args):
     else:
         if args.hosts:
             hosts = [h.strip() for h in args.hosts.split(",") if h.strip()]
+            for h in hosts:
+                require_valid_host(h, "host")
             if args.save:
                 save_fleet_hosts(hosts)
         else:
@@ -4594,8 +4697,9 @@ def cmd_doctor(args):
     script_bytes = open(os.path.abspath(__file__), "rb").read()
     remote_prov = {}
     for host in hosts_needed:
+        require_valid_host(host, "peer host")
         for dest in ssh_dest_candidates(host):
-            proc = ssh_script(dest, ["provenance", "--harness", harness, "--json"], script_bytes, timeout=30)
+            proc = peer_script(dest, ["provenance", "--harness", harness, "--json"], script_bytes, timeout=30)
             if proc is not None and proc.returncode == 0:
                 try:
                     remote_prov[host] = json.loads(proc.stdout.decode("utf-8"))
@@ -4654,16 +4758,18 @@ def cmd_provenance(args):
 def _litellm_ssh(cmd_argv, stdin_bytes=None, timeout=30):
     """llmproxy transport: direct `ssh llmproxy` first (the wired path), then
     the hostd jump with lxc-attach for hosts without the direct config."""
+    require_valid_host(LLMPROXY_SSH_HOST, "ssh host")
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", LLMPROXY_SSH_HOST,
-           cmd_argv]
+           remote_command(cmd_argv)]
     try:
         proc = subprocess.run(cmd, input=stdin_bytes, capture_output=True, timeout=timeout)
         if proc.returncode == 0:
             return proc
     except subprocess.TimeoutExpired:
         proc = None
+    require_valid_host(LITELLM_VIA_HOST, "ssh host")
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", LITELLM_VIA_HOST,
-           f"lxc-attach -n {LITELLM_CONTAINER} -- {cmd_argv}"]
+           remote_command(["lxc-attach", "-n", LITELLM_CONTAINER, "--", *cmd_argv])]
     try:
         return subprocess.run(cmd, input=stdin_bytes, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -4674,7 +4780,7 @@ def cmd_adopt(args):
     """Dream ACK-447fefa6b4: adopt what the litellm proxy currently holds.
     Its live auth.json is the only place its lineages stay fresh (rotation)."""
     harness = require_capable(require_harness(args.harness), "adopt", "capture")
-    proc = _litellm_ssh(f"cat {LITELLM_TOKEN_DIR}/auth.json")
+    proc = _litellm_ssh(["cat", f"{LITELLM_TOKEN_DIR}/auth.json"])
     if proc is None:
         raise AuthError(5, f"ssh {LITELLM_VIA_HOST} → {LITELLM_CONTAINER} timed out")
     if proc.returncode != 0:
@@ -4738,24 +4844,26 @@ def cmd_litellm_switch(args):
         "expires_at": (identity_of(nested).get("expires_at") or 0),
     }
     payload = (json.dumps(flat, indent=2) + "\n").encode()
-    writer = _litellm_ssh(f"sh -c 'cat > {LITELLM_TOKEN_DIR}/auth.json.tmp && "
-                          f"mv {LITELLM_TOKEN_DIR}/auth.json.tmp {LITELLM_TOKEN_DIR}/auth.json && "
-                          f"chmod 600 {LITELLM_TOKEN_DIR}/auth.json'",
-                          stdin_bytes=payload, timeout=30)
+    writer = _litellm_ssh([
+        "sh", "-c",
+        'cat > "$1/auth.json.tmp" && mv "$1/auth.json.tmp" "$1/auth.json" && chmod 600 "$1/auth.json"',
+        "_", LITELLM_TOKEN_DIR,
+    ], stdin_bytes=payload, timeout=30)
     if writer is None or writer.returncode != 0:
         err = writer.stderr.decode("utf-8", "replace").strip()[:160] if writer else "timed out"
         raise AuthError(5, f"writing litellm auth.json failed: {err}")
-    snap = _litellm_ssh(f"sh -c 'cp {LITELLM_TOKEN_DIR}/auth.json {LITELLM_TOKEN_DIR}/auth_{slug}.json'")
-    restart = _litellm_ssh(f"systemctl restart {LLMPROXY_SERVICE}", timeout=60)
+    snap = _litellm_ssh(["cp", f"{LITELLM_TOKEN_DIR}/auth.json", f"{LITELLM_TOKEN_DIR}/auth_{slug}.json"])
+    restart = _litellm_ssh(["systemctl", "restart", LLMPROXY_SERVICE], timeout=60)
     if restart is None or restart.returncode != 0:
         raise AuthError(5, "llmproxy auth written but the service restart failed — check "
                            f"{LLMPROXY_SERVICE} on {LLMPROXY_SSH_HOST}")
     healthy = False
     for _ in range(6):
         time.sleep(2)
-        probe = _litellm_ssh("python3 -c \"import urllib.request;print(urllib.request.urlopen("
-                             "'http://127.0.0.1:4000/health',timeout=5).status)\"",
-                             timeout=20)
+        probe = _litellm_ssh([
+            "python3", "-c",
+            "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:4000/health',timeout=5).status)",
+        ], timeout=20)
         if probe is not None and probe.returncode == 0 and b"200" in probe.stdout:
             healthy = True
             break
@@ -4778,6 +4886,7 @@ def cmd_give(args):
         raise AuthError(6, "give would export the refresh grant; claude hosts pull an access-only copy with `sync` instead")
     if not args.host or not args.slug:
         raise AuthError(6, "give needs <host> <slug>")
+    require_valid_host(args.host, "host")
     slug = slug_for(args.slug)
     store_file = os.path.join(store_dir(harness), f"{slug}.json")
     if not os.path.exists(store_file):
@@ -4785,10 +4894,24 @@ def cmd_give(args):
     record = read_json(store_file)
     dest = args.dest or f"~/.yggterm/auth-given/{harness}/{slug}.json"
     payload = (json.dumps(record, indent=2) + "\n").encode()
-    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", args.host,
-           f"mkdir -p ~/.yggterm/auth-given/{harness} && "
-           f"chmod 700 ~/.yggterm/auth-given ~/.yggterm/auth-given/{harness} 2>/dev/null; "
-           f"cat > {dest}.tmp && chmod 600 {dest}.tmp && mv {dest}.tmp {dest}"]
+    if args.dest:
+        remote_cmd = remote_command([
+            "sh", "-c",
+            'mkdir -p "$HOME/.yggterm/auth-given/$1" && '
+            'chmod 700 "$HOME/.yggterm/auth-given" "$HOME/.yggterm/auth-given/$1" 2>/dev/null; '
+            'cat > "$2.tmp" && chmod 600 "$2.tmp" && mv "$2.tmp" "$2"',
+            "_", harness, args.dest,
+        ])
+    else:
+        remote_cmd = remote_command([
+            "sh", "-c",
+            'mkdir -p "$HOME/.yggterm/auth-given/$1" && '
+            'chmod 700 "$HOME/.yggterm/auth-given" "$HOME/.yggterm/auth-given/$1" 2>/dev/null; '
+            'd="$HOME/.yggterm/auth-given/$1/$2.json"; '
+            'cat > "$d.tmp" && chmod 600 "$d.tmp" && mv "$d.tmp" "$d"',
+            "_", harness, slug,
+        ])
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", args.host, remote_cmd]
     proc = subprocess.run(cmd, input=payload, capture_output=True, timeout=30)
     if proc.returncode != 0:
         raise AuthError(5, f"give to {args.host} failed: {proc.stderr.decode('utf-8', 'replace').strip()[:160]}")
@@ -5020,6 +5143,8 @@ def claude_http(method, url, access=None, body=None, timeout=15):
     if body is not None:
         data = json.dumps(body).encode()
         headers["Content-Type"] = "application/json"
+    if _READ_ONLY[0] and (str(method).upper() != "GET" or body is not None):
+        raise AuthError(2, "HTTP POST is not allowed in read-only mode")
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -5132,6 +5257,8 @@ def claude_learn(record, live=None):
     """Teach the sidecar who a record belongs to. Returns (slug, entry) or None.
     Order: the CLI's own oauthAccount block (live record only, no network),
     then one profile call. Never guesses."""
+    if _READ_ONLY[0]:
+        return None      # learning an identity writes the sidecar; a display-only read leaves it unknown
     oauth = _claude_oauth(record)
     live = _is_live_record(record) if live is None else live
     block = claude_json_oauth_account() if live else None
@@ -5185,6 +5312,8 @@ def claude_apply_account(slug):
     """Point ~/.claude.json's oauthAccount at the account now holding the
     credential. Read-modify-write with an mtime guard (the CLI rewrites this
     file often); mode preserved; NEVER chmods the containing directory."""
+    if _READ_ONLY[0]:
+        return {"claude_json": "skipped", "reason": "read-only"}
     entry = claude_accounts().get(slug) or {}
     block = entry.get("oauth_account")
     path = claude_json_path()
@@ -5305,6 +5434,8 @@ def claude_refresh_grant(record):
 
 def claude_refresh_stored(slug):
     """Refresh a STORED, non-live profile this host WRITES, in place. Caller holds the lock."""
+    if _READ_ONLY[0]:
+        raise AuthError(2, "credential refresh is not allowed in read-only mode")
     path = os.path.join(store_dir("claude"), f"{slug}.json")
     record = read_json(path)
     try:
@@ -5327,6 +5458,7 @@ def claude_measure(slug, live_slug, allow_refresh=True, use_cache=True):
     The LIVE account is measured from the live file and is never refreshed from
     here (the CLI owns that grant). A stored profile with a stale access token
     is refreshed first when allowed. A failed measurement keeps `last_known`."""
+    allow_refresh = allow_refresh and not _READ_ONLY[0]
     cache = _claude_usage_cache()
     hit = cache.get(slug) or {}
     snap_hit = hit.get("snap")
@@ -5560,6 +5692,8 @@ def claude_feed_target():
 
 
 def claude_publish(rows):
+    if _READ_ONLY[0]:
+        raise AuthError(2, "HTTP POST is not allowed in read-only mode")
     url, key = claude_feed_target()
     if not url:
         return {"ok": False, "error": "not configured (set LLMPROXY_URL and LLMPROXY_API_KEY, or write "
@@ -5640,6 +5774,8 @@ def claude_login_finish(code, activate=False, propagate=True):
     if profile.get("organization_uuid"):
         oauth["organizationUuid"] = profile["organization_uuid"]
     slug = slug_for(profile["email"])
+    if _READ_ONLY[0]:
+        raise AuthError(2, "login is not allowed in read-only mode")
     with fleet_lock():
         path = os.path.join(store_dir("claude"), f"{slug}.json")
         atomic_write_json(path, record)
@@ -5674,7 +5810,7 @@ def cmd_login_claude(args):
 # words are DATA: tokenised, never passed to a shell; the verb must be on the scope's allowlist;
 # paths and shell punctuation are refused; --json is forced. Grant-bearing verbs (access, give,
 # exec, import, adopt, fetch, refresh) are on no list.
-GATEWAY_READ = frozenset({"accounts", "usage", "status", "list", "slugs", "harnesses", "evidence", "fleet",
+GATEWAY_READ = frozenset({"accounts", "board", "usage", "status", "list", "slugs", "harnesses", "evidence", "fleet",
                           "policy", "doctor", "provenance"})
 GATEWAY_CONTROL = GATEWAY_READ | frozenset({"switch", "rotate", "autoswitch", "sync", "forget", "assign",
                                            "capture", "reconcile", "fallback", "publish", "login"})
@@ -5698,15 +5834,541 @@ def gateway_argv(scope, original):
     for t in toks:
         if t.startswith(("/", "~")) or ".." in t or any(c in t for c in ";|&$`<>\n\r\\"):
             raise AuthError(6, "gateway: paths and shell punctuation are not accepted")
+        if "=" in t and t.split("=", 1)[1].startswith("-"):
+            raise AuthError(6, "gateway: option-shaped values are not accepted")
     i = 0
     while i < len(toks) and toks[i].startswith("-"):
         i += 2 if toks[i] == "--harness" else 1
     verb = toks[i] if i < len(toks) else ""
     if verb not in allowed:
         raise AuthError(6, f"gateway: {verb or '?'} is not allowed in scope {scope}; allowed: " + ", ".join(sorted(allowed)))
+    if verb == "board" and any(t == "--watch" or t.startswith("--watch=") for t in toks):
+        raise AuthError(6, "gateway: --watch is not allowed over gateway")
     if "--json" not in toks:
         toks.append("--json")
     return toks
+
+
+# ── Usage board (YGG-AUTH-BOARD/1) ───────────────────────────────────────────
+# A display of what the account document already holds. It never measures and never writes: the readers it calls
+# are asked for what they already have (`measure=False`, and for the fleet view `persist=False`). Every string it
+# shows is either a member of a closed vocabulary below or is computed here (numbers, ages, host names the local
+# configuration already lists); nothing a peer or a provider wrote as prose is copied, filtered or echoed.
+BOARD_SCHEMA = "YGG-AUTH-BOARD/1"
+BOARD_DEFAULT_HARNESSES = ("claude", "codex")
+BOARD_STALE_S = 300
+BOARD_FUTURE_S = 60          # a reading stamped further ahead than this is not believed to be current
+BOARD_PLANS = ("free", "plus", "pro", "max", "team", "business", "enterprise", "edu", "unknown")
+BOARD_ROLES = ("writer", "reader", "unreconciled", "native", "unknown")
+BOARD_HEALTH = ("ok", "reauthorization_required", "failed", "unknown")
+BOARD_ERRORS = ("unmeasured", "unreachable", "timeout", "auth_required", "unavailable", "malformed", "unknown")
+BOARD_WINDOWS = ("5h", "weekly", "monthly", "other", "weekly opus", "weekly sonnet")
+BOARD_COUNTER_KEYS = frozenset({"calls", "successes", "failures", "input_tokens", "output_tokens"}
+                               | {f"http_{c}" for c in JEV_CLASSES})
+BOARD_READINGS = ("current", "stale", "unavailable")
+BOARD_MODEL_GROUPS = {
+    "claude": "claude",
+    "gemini pro": "gemini-pro",
+    "gemini-pro": "gemini-pro",
+    "gemini flash": "gemini-flash",
+    "gemini-flash": "gemini-flash",
+    "gemini": "gemini",
+    "openai": "openai",
+    "gpt": "gpt",
+}
+_BOARD_EMAIL_RE = re.compile(r"[a-z0-9._+-]{1,64}@[a-z0-9._+-]{1,120}", re.ASCII)
+_BOARD_ERROR_HINTS = (          # (code, substrings of the producer's text); the text itself is never kept
+    ("auth_required", ("auth_failed", "reauth", "unauthor", "forbidden", "http 401", "http 403")),
+    ("timeout", ("timeout", "timed out")),
+    ("unreachable", ("unreachable", "connection", "dns", "network")),
+    ("malformed", ("unexpected", "malformed", "not json", "shape", "invalid")),
+    ("unavailable", ("no usage", "no balance", "unsupported", "unavailable", "not supported", "no endpoint")),
+    ("unmeasured", ("unmeasured", "not measured")),
+)
+
+
+def _board_known_hosts():
+    """The only host names the board will print: this one and the ones the local fleet list names."""
+    return {HOSTNAME, *load_fleet_hosts()}
+
+
+def _board_vocab(val, vocab, default="unknown"):
+    return val if isinstance(val, str) and val in vocab else default
+
+
+def _board_label(a):
+    """Allowlist: email-shaped (local@domain); everything else becomes public_label(harness, slug)."""
+    harness = a.get("harness") if isinstance(a.get("harness"), str) and a.get("harness") else "acct"
+    email = a.get("email")
+    if isinstance(email, str) and _BOARD_EMAIL_RE.fullmatch(email):
+        return email
+    slug = a.get("slug")
+    if isinstance(slug, str) and slug:
+        if _BOARD_EMAIL_RE.fullmatch(slug):
+            return slug
+        return public_label(harness, slug)
+    return "unlabelled"
+
+
+def _board_error_code(err, default="unknown"):
+    if not isinstance(err, str) or not err.strip():
+        return default
+    low = err.lower()
+    for code, needles in _BOARD_ERROR_HINTS:
+        if any(n in low for n in needles):
+            return code
+    return "unknown"
+
+
+def _board_num(val, lo=None):
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        return None
+    return float(val) if lo is None or val > lo else None
+
+
+def _parse_reset_epoch(val):
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        if not math.isfinite(val) or val <= 0:
+            return None
+        return float(val) / 1000.0 if val > 1e12 else float(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s or len(s) > 48:
+            return None
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            return None
+    return None
+
+
+def _board_window_label(minutes, name=None):
+    """The label comes from the window's length; a provider's own wording only ever selects among these."""
+    m = _board_num(minutes, 0)
+    if m is not None:
+        if 240 <= m <= 360:
+            return "5h"
+        if 9000 <= m <= 11000:
+            return "weekly"
+        if 40000 <= m <= 46000:
+            return "monthly"
+        return "other"
+    tail = name.rsplit("·", 1)[-1].strip().lower() if isinstance(name, str) else ""
+    return {"5h": "5h", "weekly": "weekly", "week": "weekly", "7d": "weekly", "monthly": "monthly"}.get(tail, "other")
+
+
+def _board_window_item(label, w, now):
+    if not isinstance(w, dict):
+        return None
+    pct = _board_num(w.get("used_percent"))
+    ep = _parse_reset_epoch(w.get("resets_at") if w.get("resets_at") is not None else w.get("reset_at"))
+    return {"name": label, "used_percent": None if pct is None else max(0.0, min(100.0, pct)),
+            "resets_at": None if ep is None else int(round(ep)),
+            "resets_in_s": None if ep is None else max(0, int(round(ep - now)))}
+
+
+def _board_model_group(raw, seen_unknown):
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    key = raw.strip().lower()
+    if key in BOARD_MODEL_GROUPS:
+        return BOARD_MODEL_GROUPS[key]
+    if key not in seen_unknown:
+        seen_unknown[key] = f"model-group-{len(seen_unknown) + 1}"
+    return seen_unknown[key]
+
+
+def _board_windows(usage, now):
+    if not isinstance(usage, dict):
+        return []
+    out = []
+    if isinstance(usage.get("windows"), list) and usage["windows"]:
+        seen_unknown = {}
+        for w in usage["windows"][:16]:
+            if isinstance(w, dict):
+                base = _board_window_label(w.get("window_minutes"), w.get("name"))
+                raw_group = w.get("group")
+                if not raw_group and isinstance(w.get("name"), str) and "·" in w["name"]:
+                    raw_group = w["name"].split("·", 1)[0]
+                grp = _board_model_group(raw_group, seen_unknown)
+                label = f"{grp} {base}" if grp else base
+                item = _board_window_item(label, w, now)
+                if item is not None:
+                    out.append(item)
+        return out
+    for key, label in (("five_hour", "5h"), ("seven_day", "weekly"),
+                       ("seven_day_opus", "weekly opus"), ("seven_day_sonnet", "weekly sonnet")):
+        item = _board_window_item(label, usage.get(key), now)
+        if item is not None:
+            out.append(item)
+    return out
+
+
+def _board_credits(usage):
+    c = usage.get("credits") if isinstance(usage, dict) else None
+    if not isinstance(c, dict) or c.get("kind") != "balance":
+        return None
+    bal, used = _decimal_text(c.get("balance_text")), _decimal_text(c.get("used_text"))
+    if bal is None or used is None:
+        return None
+    return {"kind": "balance", "balance_text": bal, "used_text": used}
+
+
+def _board_counters(usage):
+    c = usage.get("counters") if isinstance(usage, dict) else None
+    if not isinstance(c, dict):
+        return None
+    vals = c.get("values") if isinstance(c.get("values"), dict) else {}
+    out = {"kind": "counts",
+           "values": {k: v for k, v in vals.items()
+                      if k in BOARD_COUNTER_KEYS and type(v) is int and 0 <= v < 10 ** 15}}
+    est = _decimal_text(c.get("estimated_cost_text"))
+    if est is not None:
+        out["estimated_cost_text"] = est
+    return out
+
+
+def _usage_state(u, now, has_data=None):
+    if not isinstance(u, dict):
+        return None, "unavailable"
+    if has_data is None:
+        has_data = bool(_board_windows(u, now) or _board_credits(u) or _board_counters(u))
+    observed_at = _board_num(u.get("observed_at"), 0)
+    age = None if observed_at is None else now - observed_at
+    current = (u.get("measured") is True and has_data and not u.get("stale") and age is not None
+               and -BOARD_FUTURE_S <= age <= BOARD_STALE_S)
+    state = "current" if current else "stale" if has_data else "unavailable"
+    age_s = max(0, int(round(age))) if age is not None and age >= -BOARD_FUTURE_S else None
+    return age_s, state
+
+
+def _board_account_row(a, host, now, known):
+    u = a.get("usage") if isinstance(a.get("usage"), dict) else {}
+    keep = lambda h: h if isinstance(h, str) and h in known else None
+    if "live_on" in a:        # a fleet row
+        live_on = sorted({keep(h) for h in (a.get("live_on") or []) if keep(h)})
+        held_by = a.get("held_by") if isinstance(a.get("held_by"), dict) else {}
+        mine = held_by.get(host) if isinstance(held_by.get(host), dict) else {}
+        role_raw = mine.get("role")
+    else:
+        live_on = [host] if a.get("live") is True else []
+        role_raw = a.get("role")
+        held_by = None
+    windows, credits, counters = _board_windows(u, now), _board_credits(u), _board_counters(u)
+    has_data = bool(windows or credits or counters)
+    observed_at = _board_num(u.get("observed_at"), 0)
+    age_s, reading = _usage_state(u, now, has_data=has_data)
+    current = reading == "current"
+    if held_by is not None:
+        readings = []
+        for h_name in sorted(held_by, key=str):
+            h_info = held_by[h_name] if isinstance(held_by[h_name], dict) else {}
+            r_info = h_info.get("reading") if isinstance(h_info.get("reading"), dict) else None
+            if r_info is not None:
+                h_age, h_state = _usage_state(r_info, now, has_data=bool(r_info.get("has_data")))
+            elif h_name == u.get("from_host"):
+                h_age, h_state = age_s, reading
+            else:
+                h_age, h_state = None, "unavailable"
+            readings.append({"host": h_name if h_name in known else "?", "age_s": h_age, "state": h_state})
+    else:
+        readings = [{"host": host if host in known else "?", "age_s": age_s, "state": reading}]
+    err = u.get("error")
+    reason = None if current else _board_error_code(err, "unmeasured" if reading == "unavailable" else None)
+    cooling = _board_num(a.get("cooling_until"), 0)
+    br = a.get("banked_resets") if "banked_resets" in a else u.get("banked_resets")
+    return {
+        "label": _board_label(a), "plan": _board_vocab(a.get("plan"), BOARD_PLANS),
+        "live": host in live_on, "live_on": live_on,
+        "role": _board_vocab(role_raw, BOARD_ROLES), "writer": keep(a.get("writer")),
+        "health": _board_vocab(a.get("auth_health"), BOARD_HEALTH), "cooling_until": cooling,
+        "windows": windows, "credits": credits, "counters": counters,
+        "banked_resets": br if type(br) is int and 0 <= br < 10 ** 6 else None,
+        "observed_at": observed_at, "reading": reading, "stale": reading == "stale",
+        "unmeasured_reason": reason, "from_host": keep(u.get("from_host")),
+        "readings": readings,
+    }
+
+
+def _board_hosts(doc, known):
+    """Per-host reachability and freshness, as the document states it. A document that carries no host table is
+    this host alone."""
+    table = doc.get("hosts") if isinstance(doc.get("hosts"), dict) else {HOSTNAME: {"reachable": True, "age_s": 0}}
+    out = []
+    for name in sorted(table, key=str):
+        row = table[name] if isinstance(table[name], dict) else {}
+        age = row.get("age_s")
+        out.append({"host": name if name in known else "?", "reachable": row.get("reachable") is True,
+                    "age_s": age if type(age) is int and age >= 0 else None})
+    return out
+
+
+def _pick_next_with_headroom(harnesses_out, now=None):
+    """The least-used account that could take over: not live here, not cooling, not needing re-login, and with a
+    CURRENT reading under 100%. A stale or unavailable reading is never evidence of headroom."""
+    if now is None:
+        now = time.time()
+    best = None
+    for h_block in harnesses_out:
+        for acct in h_block["accounts"]:
+            if (acct["live"] or acct["reading"] != "current" or acct["health"] in ("reauthorization_required", "failed")
+                    or (acct["cooling_until"] is not None and acct["cooling_until"] > now)):
+                continue
+            pcts = [w["used_percent"] for w in acct["windows"] if w["used_percent"] is not None]
+            if not pcts or max(pcts) >= 100.0:
+                continue
+            if best is None or max(pcts) < best[0]:
+                best = (max(pcts), {"harness": h_block["harness"], "label": acct["label"]})
+    return best[1] if best is not None else None
+
+
+def build_board_doc(accounts_doc, harnesses, now=None):
+    """Build YGG-AUTH-BOARD/1 strictly from an account document (local or fleet)."""
+    now = float(now if now is not None else time.time())
+    doc = accounts_doc if isinstance(accounts_doc, dict) else {}
+    known = _board_known_hosts()
+    fleet = doc.get("schema") == FLEET_SCHEMA
+    hosts = _board_hosts(doc, known)
+    scopes = doc.get("scopes") if isinstance(doc.get("scopes"), dict) else {}
+    gen = _board_num(doc.get("generated_at"), 0)
+    by_harness = {h: [] for h in harnesses}
+    for a in (doc.get("accounts") if isinstance(doc.get("accounts"), list) else []):
+        if isinstance(a, dict) and a.get("harness") in by_harness:
+            by_harness[a["harness"]].append(_board_account_row(a, HOSTNAME, now, known))
+    blocks = [{"harness": h, "scope": "fleet" if fleet and scopes.get(h) != THIS_HOST_SCOPE else "this-host",
+               "accounts": by_harness[h]} for h in harnesses]
+    return {
+        "schema": BOARD_SCHEMA, "host": HOSTNAME, "generated_at": gen if gen is not None else now,
+        "fleet": fleet, "complete": all(h["reachable"] for h in hosts), "hosts": hosts,
+        "harnesses": blocks, "next_with_headroom": _pick_next_with_headroom(blocks, now=now),
+    }
+
+
+def _format_age(age_s):
+    s = max(0, int(round(age_s)))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        return f"{s // 3600}h"
+    return f"{s // 86400}d"
+
+
+def _format_reset(resets_at, resets_in_s, now):
+    ep = _parse_reset_epoch(resets_at)
+    diff = resets_in_s if resets_in_s is not None else (max(0, int(round(ep - now))) if ep is not None else None)
+    if diff is None:
+        return ""
+    if diff <= 0:
+        return "now"
+    if diff < 3600:
+        return f"in {max(1, diff // 60)}m"
+    if diff < 24 * 3600:
+        return f"in {diff // 3600}h {(diff % 3600) // 60:02d}m"
+    if ep is not None:
+        dt = datetime.fromtimestamp(ep)
+        now_dt = datetime.fromtimestamp(now)
+        if (dt.date() - now_dt.date()).days == 1:
+            return f"tomorrow {dt:%H:%M}"
+        return f"{dt:%b %d %H:%M}"
+    return f"in {diff // 3600}h"
+
+
+def _threshold_color(pct, stale=False):
+    if stale or pct is None:
+        return "\x1b[90m"
+    if pct < 60.0:
+        return "\x1b[32m"
+    if pct <= 85.0:
+        return "\x1b[33m"
+    return "\x1b[31m"
+
+
+def _paint(text, ansi, color):
+    return f"{ansi}{text}\x1b[0m" if color and ansi else text
+
+
+def _board_none_line(block, hosts):
+    down = [h["host"] for h in hosts if not h["reachable"]]
+    if block.get("scope") == "this-host":
+        return "(none on this host)"
+    if down:
+        return "(none seen; unreachable: " + ", ".join(down) + ")"
+    return "(no accounts)"
+
+
+def render_board(board, width=None, color=None, now=None):
+    """Render YGG-AUTH-BOARD/1 for terminal display (honours NO_COLOR, non-tty, and width)."""
+    import shutil
+    if now is None:
+        now = float(board.get("generated_at") or time.time())
+    if width is None:
+        width = shutil.get_terminal_size((80, 24)).columns
+    if color is None:
+        color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+    compact = width < 60
+    fill_ch, empty_ch = ("█", "░") if color else ("#", "-")
+    hosts = board.get("hosts") or []
+    grey = "\x1b[90m"
+    lines = []
+    for h_block in board.get("harnesses", []):
+        lines.append(_paint(h_block["harness"].upper(), "\x1b[1m", color))
+        accts = h_block.get("accounts") or []
+        if not accts:
+            lines.append(_paint("  " + _board_none_line(h_block, hosts), grey, color))
+            lines.append("")
+            continue
+        for acct in accts:
+            current = acct.get("reading") == "current"
+            marker = "●" if acct.get("live_on") else "○"
+            badges = []
+            if acct.get("cooling_until") and acct["cooling_until"] > now:
+                badges.append(f"walled until {datetime.fromtimestamp(acct['cooling_until']):%H:%M}")
+            elif current:
+                for w in acct.get("windows", []):
+                    if w.get("used_percent") is not None and w["used_percent"] >= 100.0:
+                        ep = _parse_reset_epoch(w.get("resets_at"))
+                        badges.append(f"walled until {datetime.fromtimestamp(ep):%H:%M}" if ep else "walled")
+                        break
+            if acct.get("health") == "reauthorization_required":
+                badges.append("reauth needed")
+            if acct.get("banked_resets"):
+                n = acct["banked_resets"]
+                badges.append(f"banked: {n} reset" + ("" if n == 1 else "s"))
+            if acct.get("reading") == "stale":
+                badges.append("stale (" + (_format_age(now - acct["observed_at"]) if acct.get("observed_at") is not None
+                                           else "age unknown") + ")")
+            elif acct.get("reading") == "unavailable":
+                badges.append("unavailable")
+            if board.get("fleet") and h_block.get("scope") == "fleet":
+                if acct.get("live_on"):
+                    badges.append("live: " + ",".join(acct["live_on"]))
+                if acct.get("writer"):
+                    badges.append("writer: " + acct["writer"])
+                if acct.get("from_host"):
+                    badges.append("from " + acct["from_host"])
+
+            if compact:
+                w_lim = max(20, width)
+                state_tag = ("[stale]" if acct.get("reading") == "stale"
+                             else "[unavailable]" if acct.get("reading") == "unavailable"
+                             else "[walled]" if any(b.startswith("walled") for b in badges)
+                             else "[reauth]" if "reauth needed" in badges
+                             else "")
+                if acct.get("windows"):
+                    w_bits = [f"{w['name']} {int(round(w['used_percent']))}%"
+                              for w in acct["windows"] if w.get("used_percent") is not None]
+                    num_part = " ".join(w_bits)
+                elif acct.get("credits"):
+                    num_part = f"${acct['credits']['balance_text']} left"
+                elif acct.get("counters"):
+                    num_part = f"calls {(acct['counters'].get('values') or {}).get('calls', 0)}"
+                else:
+                    num_part = f"— {acct.get('unmeasured_reason') or 'unmeasured'}"
+                head = f"  {marker} {acct['label']}"
+                if state_tag:
+                    full = f"{head} {state_tag} {num_part}".strip() if num_part else f"{head} {state_tag}"
+                    if len(full) <= w_lim:
+                        line = full
+                    else:
+                        no_num = f"{head} {state_tag}"
+                        if len(no_num) <= w_lim:
+                            line = no_num
+                        else:
+                            avail = w_lim - len(f"  {marker}  {state_tag}")
+                            if avail >= 1:
+                                line = f"  {marker} {acct['label'][:avail]} {state_tag}"
+                            else:
+                                line = f"{marker} {state_tag}"[:w_lim]
+                else:
+                    full = f"{head} {num_part}".strip() if num_part else head
+                    line = full[:w_lim]
+                lines.append(line)
+                continue
+
+            plan_s = f" ({acct['plan']})" if acct.get("plan") and acct["plan"] != "unknown" else ""
+            badge_s = ("  " + " · ".join(badges)) if badges else ""
+            lines.append(f"  {marker} {acct['label']}{plan_s}{badge_s}")
+            if acct.get("windows"):
+                for w in acct["windows"]:
+                    pct = w.get("used_percent")
+                    if pct is None:
+                        bar, pct_s, ansi = empty_ch * 20, "  —%", grey
+                    else:
+                        filled = max(0, min(20, int(round((pct / 100.0) * 20))))
+                        bar = fill_ch * filled + empty_ch * (20 - filled)
+                        pct_s = f"{int(round(pct)):3d}%"
+                        ansi = _threshold_color(pct, stale=not current)
+                    reset_s = _format_reset(w.get("resets_at"), w.get("resets_in_s"), now)
+                    lines.append(f"    {w['name']:<12} {_paint(bar, ansi, color)} {_paint(pct_s, ansi, color)}  {reset_s}".rstrip())
+            elif acct.get("credits"):
+                c = acct["credits"]
+                txt = f"credits ${float(c['balance_text']):.2f} left · ${float(c['used_text']):.2f} spent"
+                lines.append("    " + _paint(txt, "" if current else grey, color))
+            elif acct.get("counters"):
+                c = acct["counters"]
+                vals = c.get("values") or {}
+                txt = f"calls {vals.get('calls', 0)} ({vals.get('successes', 0)} ok, {vals.get('failures', 0)} fail)"
+                if c.get("estimated_cost_text"):
+                    txt += f" · est ${c['estimated_cost_text']}"
+                lines.append("    " + _paint(txt, "" if current else grey, color))
+            else:
+                lines.append("    " + _paint(f"— {acct.get('unmeasured_reason') or 'unmeasured'}", grey, color))
+        lines.append("")
+
+    if board.get("fleet") and hosts:
+        bits = [f"{h['host']} " + ("ok" + (f" ({_format_age(h['age_s'])})" if h.get("age_s") else "") if h["reachable"]
+                                    else "unreachable") for h in hosts]
+        lines.append("hosts: " + " · ".join(bits))
+        if not board.get("complete"):
+            lines.append(_paint("incomplete: unreachable hosts may hold accounts or live sessions not shown above", grey, color))
+    if board.get("next_with_headroom"):
+        nwh = board["next_with_headroom"]
+        lines.append(f"next with headroom: {nwh['harness']}/{nwh['label']}")
+    host = board.get("host") or HOSTNAME
+    lines.append(_paint(f"{host} · {datetime.fromtimestamp(now).strftime('%H:%M:%S')} · last known readings; "
+                        "the board never measures (`accounts --measure` refreshes)", grey, color))
+    return "\n".join(lines)
+
+
+def _resolve_board_harnesses(args):
+    if getattr(args, "all", False):
+        return ACCOUNT_HARNESSES
+    raw = getattr(args, "harness", None)
+    if raw is None:
+        return BOARD_DEFAULT_HARNESSES
+    if raw.strip() == "all":
+        return ACCOUNT_HARNESSES
+    names = tuple(dict.fromkeys(h.strip() for h in raw.split(",") if h.strip()))
+    if not names:
+        raise AuthError(2, f"no harness specified; available: {', '.join(ACCOUNT_HARNESSES)}")
+    for h in names:
+        if h not in ACCOUNT_HARNESSES:
+            raise AuthError(2, f"unknown harness {h!r}; available: {', '.join(ACCOUNT_HARNESSES)}")
+    return names
+
+
+def cmd_board(args):
+    if getattr(args, "watch", None) is not None:
+        if args.json:
+            raise AuthError(2, "--json and --watch cannot be combined")
+        if not sys.stdout.isatty():
+            raise AuthError(2, "--watch requires a tty on stdout")
+    harnesses = _resolve_board_harnesses(args)
+    # the board displays; it neither measures nor persists (no usage cache, no learned ssh destination)
+    prev_ro = _READ_ONLY[0]
+    _READ_ONLY[0] = True
+    try:
+        doc = fleet_accounts(harnesses, persist=False) if args.fleet else local_accounts(harnesses)
+    finally:
+        _READ_ONLY[0] = prev_ro
+    return build_board_doc(doc, harnesses)
 
 
 def gateway_main(rest):
@@ -5721,25 +6383,42 @@ def gateway_main(rest):
     except AuthError as exc:
         print(json.dumps({"outcome": "error", "error": {"code": exc.code, "message": str(exc)}}))
         return exc.code
-    return main(argv)
+    prev = _READ_ONLY[0]
+    if scope == "read":
+        _READ_ONLY[0] = True
+    try:
+        return main(argv)
+    finally:
+        _READ_ONLY[0] = prev
+
+
+class _StrictParser(argparse.ArgumentParser):
+    """Every option is spelled in full. An abbreviation would reach a gated option (`--meas`, `--sav`) by a
+    spelling the gateway's allowlist never saw, on every verb."""
+    def __init__(self, *a, **kw):
+        kw["allow_abbrev"] = False
+        super().__init__(*a, **kw)
 
 
 def main(argv=None):
     raw = sys.argv[1:] if argv is None else list(argv)
     if raw[:1] == ["gateway"]:
         return gateway_main(raw[1:])
-    parser = argparse.ArgumentParser(
+    parser = _StrictParser(
         prog="ygg-auth.py",
         description="Fleet auth-rotation plane: fast multi-account switching for harness CLIs.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="Refresh grants never leave their writer host; readers hold access tokens only. Output never prints tokens.")
-    parser.add_argument("--harness", default="codex", help="target harness (default codex)")
+    parser.add_argument("--harness", default=None, help="target harness (default codex)")
+    parser.add_argument("--read-only", action="store_true",
+                        help="read-only mode: never persist anything to disk")
     # Subparsers re-declare --harness with a SUPPRESS default so it may sit on
     # either side of the verb (`--harness claude capture` AND `capture --harness
     # claude`) without the sub-default clobbering the top-level value.
     sub_parent = argparse.ArgumentParser(add_help=False)
     sub_parent.add_argument("--harness", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    sub = parser.add_subparsers(dest="verb", required=True)
+    sub_parent.add_argument("--read-only", action="store_true", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    sub = parser.add_subparsers(dest="verb", required=True, parser_class=_StrictParser)
 
     p = sub.add_parser("sync", parents=[sub_parent],
                        help="keep this host's lineages alive: readers pull access, writers refresh when due")
@@ -5764,6 +6443,15 @@ def main(argv=None):
     p.add_argument("--measure", action="store_true", help="take fresh usage readings (network) instead of serving the cache")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_accounts)
+
+    p = sub.add_parser("board", parents=[sub_parent],
+                       help="usage board for agents and humans: last known readings of claude,codex by default; never measures")
+    p.add_argument("--all", action="store_true", help="include all supported harnesses")
+    p.add_argument("--fleet", action="store_true", help="include per-host liveness and writer from the fleet")
+    p.add_argument("--watch", nargs="?", const=30, type=int, default=None,
+                   help="refresh in place on a tty every N seconds (default 30, min 10)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_board)
 
     p = sub.add_parser("slugs", parents=[sub_parent], help="machine verb: the account names this host holds")
     p.add_argument("--json", action="store_true")
@@ -5957,12 +6645,23 @@ def main(argv=None):
     p.set_defaults(func=cmd_harnesses)
 
     args = parser.parse_args(argv)
+    if args.verb != "board" and args.harness is None:
+        args.harness = "codex"
     os.umask(0o077)  # consult 2026-09-20: nothing this tool writes is ever group/other-readable
-    if getattr(args, "harness", None) in ("claude", "all") and args.verb in ("status", "list", "capture", "switch", "rotate", "fleet"):
+    args.json = getattr(args, "json", False)
+    prev_ro = _READ_ONLY[0]
+    if getattr(args, "read_only", False):
+        _READ_ONLY[0] = True
+    if not _READ_ONLY[0] and getattr(args, "harness", None) in ("claude", "all") and args.verb in ("status", "list", "capture", "switch", "rotate", "fleet"):
         global _CLAUDE_NET_LEARN
         _CLAUDE_NET_LEARN = True   # one profile call per UNKNOWN credential, then cached in the sidecar
-    args.json = getattr(args, "json", False)
     try:
+        if _READ_ONLY[0] and (
+            args.verb in READ_ONLY_REFUSED_VERBS
+            or (args.verb in ("policy", "router-policy") and getattr(args, "action", None) == "set")
+            or (args.verb == "fleet" and getattr(args, "save", False))
+        ):
+            raise AuthError(2, f"{args.verb} is not allowed in read-only mode")
         out = args.func(args)
     except AuthError as exc:
         if args.json:
@@ -5971,6 +6670,8 @@ def main(argv=None):
         else:
             print(f"⛔ {exc}", file=sys.stderr)
         return exc.code
+    finally:
+        _READ_ONLY[0] = prev_ro
     if args.json:
         print(json.dumps(out, indent=2))
     else:
@@ -6127,6 +6828,19 @@ def main(argv=None):
         elif args.verb == "litellm-switch":
             health = "healthy" if out["healthy"] else "⚠ health check did not clear — check the container"
             print(f"🛰  litellm now runs {out['litellm_switched']} ({health}); lineage lives in litellm — re-adopt after its refreshes")
+        elif args.verb == "board":
+            if args.watch is not None:
+                interval = max(10, args.watch)
+                try:
+                    while True:
+                        sys.stdout.write("\x1b[2J\x1b[H" + render_board(out) + "\n")
+                        sys.stdout.flush()
+                        time.sleep(interval)
+                        out = cmd_board(args)
+                except KeyboardInterrupt:
+                    pass
+            else:
+                print(render_board(out))
         else:
             print("Auth " + args.verb.replace("_", " "))
             print("\n".join(render_fields(out)))
