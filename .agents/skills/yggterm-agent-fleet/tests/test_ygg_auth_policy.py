@@ -65,6 +65,8 @@ class AuthPolicyTests(unittest.TestCase):
     def test_policy_filtered_is_not_no_profiles(self):
         self.profile('a')
         self.m.atomic_write_json(self.m.ASSIGNMENTS_FILE, {'a': {'host': 'other-host'}})
+        # the default mode is "any" (assignments are advisory); the filter applies only when a policy asks for it
+        self.policy(mode='assignment')
         with self.assertRaises(self.m.AuthError) as ctx:
             self.m.pick_rotate_target('codex', measure=False)
         self.assertEqual(ctx.exception.details['counts']['policy_filtered'], 1)
