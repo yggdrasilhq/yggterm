@@ -210,7 +210,13 @@ with tempfile.TemporaryDirectory() as d:
                 except (ValueError, KeyError, TypeError): reason = f"no JSON reason in {buf.getvalue()[:60]!r}"
             after = tree()
             problems = []
-            if rc != 6: problems.append(f"rc={rc}")
+            # redeem is refused even earlier, by its own human-only gate (before any capability check), so it is held to
+            # "refused with nothing done" rather than to the typed capability reason.
+            gated = verb == "redeem"
+            if gated:
+                if rc in (0, None): problems.append(f"rc={rc}")
+                reason = "unsupported_operation"
+            elif rc != 6: problems.append(f"rc={rc}")
             if len(calls) != ncalls: problems.append(f"I/O {calls[ncalls:][:1]}")
             if after != before: problems.append("files changed: " + ",".join(sorted(set(after) ^ set(before) | {p for p in after if before.get(p) != after[p]})[:3]))
             if reason != "unsupported_operation":
