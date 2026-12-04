@@ -1430,6 +1430,160 @@ one allowlisted sentence: the client's words are data (tokenised, never shell-ev
 and shell punctuation are refused, `--json` is forced, and grant-bearing verbs (`access`, `give`,
 `exec`, `import`, `adopt`, `fetch`, `refresh`) are on no list.
 
+### Observed harnesses: vercel, opencode, jev
+
+Beside the OAuth/plan harnesses, `accounts` also reports harnesses that ygg auth only *observes*
+(`capabilities()` says so, and every verb that would activate, capture, export or hand over a
+record — `switch`, `rotate`, `capture`, `fallback`, `exec`, `give`, `access`, `fetch`, `adopt`,
+`litellm-switch`, `assign` — refuses them with a typed `unsupported_operation` error before it
+touches any file, process or network; the same entry guard covers `agy`). Each is one function in
+`OBSERVERS` and returns rows already in the account-document shape, with `role: "native"`.
+Behaviour is not identical, so it is stated per kind:
+
+- **HTTP observers (`agy`, `zcode`, `vercel`, `opencode`)** serve a cached reading unless
+  `--measure` is given and the reading is older than 5 minutes. Only a *good* fetch is cached
+  (vercel: a measured balance; opencode: a parsed, non-empty model catalogue), and a failure of any
+  kind — unreachable, truncated or malformed body, HTTP 4xx/5xx, a refused redirect, or a reply of
+  the wrong shape — leaves the stored figures intact. For `vercel` and `opencode` that includes a
+  2xx that holds no usable figure (a number that is not finite, is out of range, or is too large to
+  be a reading; for `opencode` any status but the router's own 200): such a reply is not a reading
+  and replaces nothing. `agy` and `zcode` keep their older acceptance rule: a reply with a window
+  and no error is a measured reading even when a window carries no figure (`agy` stores it as
+  `used_percent: null`, `zcode` as 0), and it is cached as such. **Persisting the outcome
+  of a failed refresh is opt-in per observer, and only `vercel` and `opencode` opt in.** They store the
+  outcome beside the figures as `{ok, reason, http, at}`: a code from one fixed table and a numeric HTTP
+  status, never the provider's words or any other text, and the sentence a reader sees is rebuilt from
+  that table. A later passive read therefore still reports the figures as `stale: true` with the
+  failure in `error`, never as fresh, and every row that made a refresh attempt which failed carries
+  `refresh_failed: true` (a row that made no request, such as an uncached passive read, does not).
+  `agy` and `zcode` persist no failure at all: a failed refresh returns the last good figures flagged
+  stale for that call only and writes nothing. Every cache entry carries a format version; an
+  entry without the current one is discarded before it is served, for every observer.
+  **Binding differs by harness.** `vercel` and
+  `opencode` readings are bound to the credential that produced them (a salted digest kept in the
+  cache file's private field): replacing a key under the same label discards the old reading, a
+  refresh that was still on the network when the key changed cannot overwrite the newer key's
+  reading, and a record with no key is reported unmeasured instead of inheriting a cached one. A
+  refresh commits only if, under the lock, the credential stored in the record at that moment still
+  equals the one the fetch used (compared as values, not as times), so the newer key's reading
+  survives whichever refresh finishes first.
+  `agy` is *not* credential-bound: its token rotates on every run of the CLI and its identity is
+  the account e-mail, so binding would defeat the cache; `zcode` is not bound either. The `agy` and
+  `zcode` readings are hardened separately, and their windows keep the shared helper's meaning (a
+  reading with any window and no error is measured); the guarantees below about labels, record shape,
+  failure persistence and remote text are stated for `vercel`, `opencode` and `jev` only. The per-harness cache is updated under an
+  advisory lock, so concurrent measures keep each other's readings.
+- **One shared transport.** `observer_http` never follows a redirect, reads at most 1 MiB,
+  rejects malformed `Content-Length` framing, returns a body **only for a 2xx reply** (any other
+  status is its number and nothing else), and reports a transport fault as the fixed
+  `unreachable`. The `vercel` and `opencode` observers build error strings from fixed text and the
+  numeric status only, and render no free text from a response: a balance is decimal text, a catalogue
+  is a count.
+- **`jev` is a local read, not a cache.** There is no network and no last-good fallback: the feed
+  file is re-read and re-validated on every call, and a feed that fails validation is a row with a
+  named `error` and no figures, never the previous reading. Validation checks what the producer
+  wrote before applying any default: every object field must be an object, every enum list element
+  a string from its closed set, calendar dates must exist, amounts are plain non-negative decimal
+  text, and the call triple (`calls`, `successes`, `failures`) must be present and coherent — a
+  feed with empty totals is refused (`feed_totals_incomplete`), never shown as measured nulls. Every field
+  is checked against the schema's type before anything is rendered: `coverage.complete` must be a
+  boolean (and is never rendered as complete), `balance.state` one of a closed set of strings (a field that
+  is present is validated, an explicit `null` included; only an absent one is accepted), and every
+  counter a non-negative integer within a fixed bound (a string, a boolean, a float, a negative or a
+  huge number is refused with a named reason).
+
+`vercel`, `opencode` and `jev` never put a key in a row, an error string or a cache file. `agy` and `zcode` are hardened
+separately: the `zcode` parser still relays the provider's own message from a 200 failure response, so that guarantee
+is not claimed for them.
+
+| harness | records | what it can honestly say |
+|---|---|---|
+| `vercel` | `<store>/vercel/<label>.json` = `{"key": "..."}` | the AI-gateway credit **balance** (`GET /v1/credits`); no percent window, no reset date, never summed across keys |
+| `opencode` | `<store>/opencode/<tier>-<label>.json` = `{"tier": "free\|go", "key": "..."}` (the tier must match the file name prefix; a record that does not is a named unmeasured row) | **no quota exists** to measure: identity plus a reachability probe, the router's own request — `GET <free base>/models`, a public catalogue, sent **without any credential** and expected to return `{"data": [{"id": ...}]}`, one request per call whatever the label count. `usage.measured` stays false and `error` always says why. `auth_health` is never `ok`: it is `reauthorization_required` for a local record that is invalid (unreadable, no valid tier, a tier that does not match its file name, or no usable key), and `unknown` for a valid record, because the public list never checks a key |
+| `jev` | feed `$YGG_JEV_USAGE_VIEW` (default `~/.ygg/jev/usage-view.json`), schema `JEV-USAGE-VIEW/1` | whitelisted **counts** for a recorded period, read locally with no network; a stale, future, oversize, symlinked or malformed feed is a row with a named `error` and no figures; no feed file means no row |
+
+Open assumptions (staged fixtures under `tests/fixtures/` carry the detail): the provider documents no
+quota API for `opencode`, so `measured=false` is honest only while that stays true; the two `opencode`
+base URLs (free and go tiers) and the public catalogue path are taken from the consuming router's own
+configuration and are not re-derivable from the provider's documentation; the `jev` validation rules
+(closed enums, the call triple, calendar dates) are a re-statement of its producer's whitelist, not a copy
+of it; and `jev` is stricter than that producer on purpose (it refuses a feed with a null call triple and
+checks calendar dates), so a producer emitting those shapes is shown as refused here.
+
+Bounds: a harness named twice in one call is read once. At most 8 credential records are *opened* per
+`accounts` call, ONE budget shared by every credential-store observer (`vercel`, `opencode`), and
+each is read through its opened descriptor, at most 16 KiB + 1 byte, whatever its stat said. After a
+reread (taken to confirm a key did not change while a refresh was on the network) the path is stat'ed again
+and must still be the file the descriptor holds (same device, inode and modification time); otherwise the
+reading is discarded. Every admitted label (file name `[A-Za-z0-9._-]{1,64}.json` for the key stores, up to
+256, every one named) is still *listed*, the
+ones past the read bound without being read (`usage.measured=false, error="not fetched: over the
+per-call bound"`), and labels past 256 are summarised in one row (`slug: "+overflow"`, `error:
+"label overflow: N more"`). A record over 16 KB is unread, a key must be printable ASCII, and the jev
+feed is capped at 64 KB.
+
+**Labels never carry a credential.** For the credential-store harnesses (`vercel`, `opencode`) the
+public label in EVERY verb is `<harness>-` plus the first 8 hex digits of sha256(storage file-name stem):
+no exceptions and no judgement about what a name looks like. It is built where the account name is
+produced, from the name alone, so it resolves without opening a record (`slugs` reports each record's
+modification time by resolving the label through that catalogue and stat-ing the file, never opening it),
+and neither the storage name nor
+a storage path appears in any output (`accounts`, `status`, `list`, `slugs`, `evidence`, `fleet`, an error
+message, or the result of any other verb; a verb that refuses an observed harness does so with a fixed
+reason code). There is no output filter that rewrites arbitrary keys or values, so a record named like a
+schema key (`usage`, `accounts`) cannot change a document's shape. A verb that takes a slug accepts the
+label and resolves it through one catalogue function that lists the store directory and opens nothing; a
+storage name does not resolve. `agy` has no store file: its identity is the account e-mail. **`vercel`, `opencode` and `jev` have no live
+file at all:** `auth_file` is `null` in `status`, in the `harnesses` registry and in the `fleet` row (`list`
+carries no path field at all), and no placeholder path is looked up, stat-ed, read or printed by any of them.
+`vercel` and `opencode` are key stores, not OAuth rosters: `slugs` reports an empty `forgotten` table, `provenance`
+an empty one, and no `.forgotten.json` or `.provenance.json` sidecar is read or written there.
+
+**Records and readings are validated, not trusted.** A wrong-typed `vercel` or `opencode` record is an
+unmeasured row, never an exception. A balance is accepted only as ASCII-digit decimal text matched
+whole (no whitespace, no trailing newline, no exponent, no other script's digits), and a reading whose text
+equals or contains the stored key is refused, with the previous reading kept; the same test is applied to a
+stored balance before it is served or carried forward, so a cache file edited to hold the key is not a way to
+print it. The cache file carries a format version per entry; an entry of another version is dropped when the
+file is read, so a refresh never copies it into the rewritten file. A stored reading of a key store is
+REBUILT from its declared members by ONE entry sanitizer, on every read and again before every write: a
+timestamp or count that is not a bounded JSON number (a boolean, text, a list, a non-finite value, anything
+beyond 10^15 in magnitude, an integer too large to be a float) discards the entry, only a key that is one of
+the harness's own public labels survives in the file, and nothing undeclared (in the entry, the reading, the
+probe, the balance or the failure note) reaches a reader or a rewritten file. A cached `opencode` probe is
+kept only if every field is exactly what a live probe writes (HTTP 200, an integer model count of at least
+1, `reachable: true`, a numeric timestamp); anything else discards the probe rather than substituting a
+value. A cache file that cannot be READ under the refresh lock (anything but being absent) is left exactly
+as it is, and the row shows the pre-refresh reading flagged stale. `fleet --harness <h>` for these
+harnesses never reads or writes the shared roster, and refuses `--save`.
+
+**The usage object consumers render, with no per-harness special cases.** Every field is optional
+except `measured`, and a consumer draws whichever are present:
+
+- `windows` — `[{name, used_percent, resets_at, window_minutes, ...}]`, percent windows (plus the
+  convenience `five_hour` / `seven_day` pickers);
+- `credits` — `{kind: "balance", balance_text, used_text}`: a balance, as the provider's own decimal text, never a float;
+- `counters` — `{kind: "counts", values: {calls, successes, failures, input_tokens, output_tokens, http_2xx, ...},
+  period: {since, until, scope}, latency_ms: {count, p95, scope}, estimated_cost_text, rate_usd_per_1m_input_text,
+  rate_as_of, complete: false, partial_reasons: [...]}`: counts over a period, `null` for what the feed did not state;
+- `probe` — `{reachable, http, models, observed_at, key_checked: false}`: reachability only, no reading.
+
+**Scope: this host only.** Key stores are not replicated: each key lives on the host that holds it, and that host measures it.
+For `vercel`, `opencode` and `jev`, `accounts --fleet` and `fleet --harness <h>` therefore contain THIS HOST'S rows
+only. No peer is asked about them, and nothing a peer says about them is parsed, merged, cached or echoed (a request that
+mixes them with other harnesses asks peers about the others alone, and a row a peer sends for a key store anyway is
+dropped). The fleet document says so in one fixed field per harness: `scopes: {"vercel": "this-host", ...}` at the top,
+`scope: "this-host"` on each such account row, and `scope` on a `fleet --harness` result. A typed fleet view of key stores
+is future work. `agy`, `zcode`, `claude` and `codex` merge across hosts as before. Observed harnesses own no roster and no rotation policy: `vercel`, `opencode` and `jev` skip every OAuth
+sidecar (policy, forgotten, provenance, cooldown: `status` and `list` never open a `.cooldown.json` there), so `status` reports `selection.policy: null` and the `policy` verb reports
+`policy: null` whatever a stray sidecar holds. `jev` has an explicit no-profile path: its store is never listed as
+profiles, so a feed kept under it is read only through the validated observer. A passive `opencode` row after a failed probe keeps
+the status and still says that no quota endpoint exists. When a harness's usage cache cannot be locked or
+written (a full disk, a read-only store), `accounts` still returns the document: a good reading is shown as
+itself, a failed refresh degrades to the newest reading of the same credential seen under the lock (the snapshot taken
+before the fetch only when the lock could not be acquired), flagged `stale` beside the fixed failure text, and
+nothing on disk changes.
+
 ### One home: `~/.ygg` (`ygg-home-migrate.py`)
 
 `~/.ygg` is the real fleet home. `~/.yggterm` survives only as a compatibility
