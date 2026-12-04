@@ -77,11 +77,6 @@ VERBS:
                                    copy, and (claude) accounts held elsewhere are
                                    installed here. --now compares with the fleet
                                    immediately instead of when a token runs down
-  autoswitch --harness claude [--dry-run] [--force] [--publish]
-                                   the rate-limit reflex: when the live account's
-                                   5h/7d window is at/over 98% and another stored
-                                   account has headroom, switch to it (hold 10 min,
-                                   vacated account cools until its window resets)
   publish --harness claude [--dry-run]
                                    POST this host's measured per-account usage to
                                    the dashboard feed (destination from env or the
@@ -259,8 +254,8 @@ HARNESSES = {
                  "`login --code <code>` stores the account WITHOUT touching the live one",
         "live_note": "one WRITER host per account holds the refresh grant and refreshes it; every other host holds a "
                      "READER copy (access token only) pulled by `sync`; a re-login anywhere is pushed to all hosts; "
-                     "identity from the CLI account block / profile endpoint; quota from oauth/usage; `autoswitch` is "
-                     "the rate-limit reflex; switching also repoints ~/.claude.json oauthAccount",
+                     "identity from the CLI account block / profile endpoint; quota from oauth/usage; "
+                     "switching also repoints ~/.claude.json oauthAccount",
     },
     # Plan harnesses (zcode-tui 2.0.0): the official apps are the SSOTs and
     # login is a per-host, owner-performed step inside them; ygg-auth
@@ -649,7 +644,7 @@ def read_json(path):
 _READ_ONLY = [False]
 READ_ONLY_REFUSED_VERBS = frozenset({
     "publish", "login", "switch", "rotate", "sync", "forget", "assign",
-    "capture", "reconcile", "fallback", "redeem", "autoswitch", "refresh",
+    "capture", "reconcile", "fallback", "redeem", "refresh",
     "fetch", "import", "adopt", "litellm-switch", "give", "exec",
 })
 
@@ -5100,9 +5095,6 @@ CLAUDE_ACCESS_LIFETIME_S = 8 * 3600     # an access token lives 8h, so issue tim
 CLAUDE_REFRESH_AHEAD_S = 3 * 3600       # the writer refreshes once less than this is left
 CLAUDE_PULL_AHEAD_S = 3 * 3600          # a reader pulls once less than this is left
 CLAUDE_DISCOVERY_EVERY_S = 1800         # how often hosts compare rosters and writers
-CLAUDE_AUTOSWITCH_THRESHOLD = 98.0     # a window at/over this % counts as exhausted
-CLAUDE_AUTOSWITCH_MIN_HEADROOM = 5.0   # target must be at least this far below the threshold
-CLAUDE_AUTOSWITCH_HOLD_S = 600         # never flip twice inside this window
 # Where `publish` sends the usage feed. Nothing about the destination lives in this file:
 # it comes from the environment (LLMPROXY_URL / LLMPROXY_API_KEY) or from a per-host
 # 0600 file <store root>/llmproxy.json  {"url": "...", "key": "..."}.
@@ -5509,7 +5501,7 @@ def claude_expired_refresh(record):
 
 def claude_rows(allow_refresh=True, use_cache=True):
     """One row per stored profile (+ the live account if unstored): the single
-    view `usage`, `autoswitch`, `publish` all read."""
+    view `usage` and `publish` both read."""
     live_rec = live_record("claude")
     live_ident = claude_identity(live_rec) if live_rec else None
     live_slug = active_slug("claude", live_rec) if live_rec else None
@@ -5547,111 +5539,6 @@ def claude_rows(allow_refresh=True, use_cache=True):
     return rows
 
 
-def _claude_exhausted(snap, threshold):
-    if not snap.get("ok"):
-        return None
-    walls = [w for w in (snap.get("primary"), snap.get("secondary")) if w]
-    if not walls:
-        return None
-    return any(w["used_percent"] >= threshold for w in walls)
-
-
-CLAUDE_CANDIDATE_RECENT_S = 30 * 60   # a throttled meter may lean on a reading this fresh when CHOOSING a target
-
-
-def _claude_candidate_view(usage, now=None):
-    """The reading used to judge a switch TARGET. A throttled meter (HTTP 429) must not
-    veto the only account with headroom: a window's usage only grows until it resets, so a
-    recent last-known reading whose windows have not reset is sound evidence of headroom.
-    Returns a usage-shaped dict (flagged `from_last_known`) or the input unchanged."""
-    if usage.get("ok"):
-        return usage
-    lk = usage.get("last_known") or {}
-    now = time.time() if now is None else now
-    observed = lk.get("observed_at")
-    walls = [w for w in (lk.get("primary"), lk.get("secondary")) if w]
-    if not walls or observed is None or now - observed > CLAUDE_CANDIDATE_RECENT_S:
-        return usage
-    if any((w.get("reset_at") or 0) <= now for w in walls):
-        return usage
-    return {"ok": True, "primary": lk.get("primary"), "secondary": lk.get("secondary"), "observed_at": observed,
-            "from_last_known": True}
-
-
-def _claude_peak(snap):
-    walls = [w["used_percent"] for w in (snap.get("primary"), snap.get("secondary")) if w]
-    return max(walls) if walls else None
-
-
-def cmd_autoswitch(args):
-    """The rate-limit reflex: when the LIVE claude account is exhausted and
-    another stored one has headroom, switch. Idempotent; safe on a timer."""
-    global _CLAUDE_NET_LEARN
-    _CLAUDE_NET_LEARN = True
-    harness = require_harness(args.harness)
-    require_token_harness(harness, "autoswitch", allow=("claude",))
-    threshold = args.threshold
-    state_path = os.path.join(store_dir("claude"), ".autoswitch.json")
-    try:
-        state = read_json(state_path)
-    except (OSError, ValueError):
-        state = {}
-    result = {"schema_version": SCHEMA_VERSION, "harness": harness, "host": HOSTNAME, "threshold": threshold,
-              "dry_run": bool(args.dry_run), "action": "none"}
-    with fleet_lock():
-        rows = claude_rows(allow_refresh=True)
-        live = next((r for r in rows if r["live"]), None)
-        result["live"] = live["slug"] if live else None
-        if live is None:
-            result["reason"] = "no live claude account"
-        else:
-            exhausted = _claude_exhausted(live["usage"], threshold)
-            result["live_peak_percent"] = _claude_peak(live["usage"])
-            if exhausted is None:
-                result["reason"] = "live account not measurable; leaving it alone"
-            elif not exhausted:
-                result["reason"] = "live account has headroom"
-            else:
-                since = time.time() - state.get("last_switch_at", 0)
-                candidates = []
-                for r in rows:
-                    if r["live"] or r["auth_health"] == "reauthorization_required" or r["cooling_until"]:
-                        continue
-                    view = _claude_candidate_view(r["usage"])
-                    peak, ex = _claude_peak(view), _claude_exhausted(view, threshold)
-                    if ex is False and peak is not None and peak <= threshold - args.min_headroom:
-                        candidates.append((peak, r["slug"], r))
-                if since < args.hold_seconds and not args.force:
-                    result["reason"] = f"flipped {int(since)}s ago; holding for {args.hold_seconds}s"
-                elif not candidates:
-                    soonest = min((w["reset_at"] for r in rows for w in
-                                   [(r["usage"].get("primary") or {})] if w.get("reset_at")), default=None)
-                    result.update(reason="live account exhausted and no stored account has headroom",
-                                  soonest_reset_at=soonest)
-                else:
-                    candidates.sort(key=lambda c: (c[0], c[1]))
-                    target = candidates[0][2]
-                    result.update(action="would_switch" if args.dry_run else "switched", to=target["slug"],
-                                  to_peak_percent=candidates[0][0])
-                    if not args.dry_run:
-                        sw = switch("claude", target["slug"], lock_held=True)
-                        resets = [w["reset_at"] for w in ((live["usage"].get("primary") or {}),
-                                  (live["usage"].get("secondary") or {})) if w.get("reset_at")
-                                  and w.get("used_percent", 0) >= threshold]
-                        until = max(resets) if resets else time.time() + 3600
-                        mark_cooldown("claude", live["slug"], max(1, round((until - time.time()) / 60)))
-                        state.update(last_switch_at=time.time(), last_from=live["slug"], last_to=target["slug"])
-                        atomic_write_json(state_path, state)
-                        result.update(from_account=live["slug"], claude_json=sw.get("claude_json"),
-                                      session_action="new sessions use the new account at once; a running session "
-                                                     "re-reads credentials on its next token use — retry the turn")
-        result["accounts"] = [{k: r[k] for k in ("slug", "live", "auth_health")} | {
-            "peak_percent": _claude_peak(_claude_candidate_view(r["usage"]))} for r in rows]
-        if args.publish:
-            result["published"] = claude_publish(rows)
-    return result
-
-
 # -- feed to the llmproxy dashboard ------------------------------------------
 def claude_feed_payload(rows):
     def win(w):
@@ -5670,12 +5557,6 @@ def claude_feed_payload(rows):
             "seven_day_opus": win(u.get("seven_day_opus")), "seven_day_sonnet": win(u.get("seven_day_sonnet")),
             "extra_usage_enabled": u.get("extra_usage_enabled")})
     payload = {"schema": "CLAUDE-ACCOUNTS/1", "host": HOSTNAME, "generated_at": time.time(), "accounts": accounts}
-    try:
-        st = read_json(os.path.join(store_dir("claude"), ".autoswitch.json"))
-        if st.get("last_switch_at"):
-            payload["last_switch"] = {"at": st["last_switch_at"], "from": st.get("last_from"), "to": st.get("last_to")}
-    except (OSError, ValueError, AttributeError):
-        pass
     return payload
 
 
@@ -5812,7 +5693,7 @@ def cmd_login_claude(args):
 # exec, import, adopt, fetch, refresh) are on no list.
 GATEWAY_READ = frozenset({"accounts", "board", "usage", "status", "list", "slugs", "harnesses", "evidence", "fleet",
                           "policy", "doctor", "provenance"})
-GATEWAY_CONTROL = GATEWAY_READ | frozenset({"switch", "rotate", "autoswitch", "sync", "forget", "assign",
+GATEWAY_CONTROL = GATEWAY_READ | frozenset({"switch", "rotate", "sync", "forget", "assign",
                                            "capture", "reconcile", "fallback", "publish", "login"})
 GATEWAY_NAMES = ("ygg-auth", "ygg-auth.py", "ygg", "auth")
 
@@ -6613,20 +6494,6 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_assign)
 
-    p = sub.add_parser("autoswitch", parents=[sub_parent],
-                       help="claude rate-limit reflex: switch off the live account when it is exhausted and another has headroom (timer-safe)")
-    p.add_argument("--threshold", type=float, default=CLAUDE_AUTOSWITCH_THRESHOLD,
-                   help=f"a window at/over this %% counts as exhausted (default {CLAUDE_AUTOSWITCH_THRESHOLD:g})")
-    p.add_argument("--min-headroom", type=float, default=CLAUDE_AUTOSWITCH_MIN_HEADROOM,
-                   help="the target must sit this many points under the threshold")
-    p.add_argument("--hold-seconds", type=int, default=CLAUDE_AUTOSWITCH_HOLD_S,
-                   help="never flip twice inside this window")
-    p.add_argument("--force", action="store_true", help="ignore the hold window")
-    p.add_argument("--dry-run", action="store_true", help="decide and report; switch nothing")
-    p.add_argument("--publish", action="store_true", help="also push the account view to the llmproxy dashboard")
-    p.add_argument("--json", action="store_true")
-    p.set_defaults(func=cmd_autoswitch)
-
     p = sub.add_parser("publish", parents=[sub_parent],
                        help="push this host's claude account usage to the llmproxy dashboard feed")
     p.add_argument("--dry-run", action="store_true", help="print the payload instead of sending")
@@ -6734,19 +6601,6 @@ def main(argv=None):
                 print("  no lineages on this host")
         elif args.verb == "evidence":
             print(json.dumps(out, indent=2))
-        elif args.verb == "autoswitch":
-            act = out["action"]
-            if act in ("switched", "would_switch"):
-                print(f"{'🔄 switched' if act == 'switched' else '… would switch'} {out.get('from_account') or out.get('live')} → {out['to']} "
-                      f"(target at {out['to_peak_percent']:.0f}%)")
-                if out.get("session_action"):
-                    print("   " + out["session_action"])
-            else:
-                live = out.get("live") or "(none)"
-                peak = out.get("live_peak_percent")
-                print(f"· no switch — live {live}" + (f" at {peak:.0f}%" if peak is not None else "") + f": {out.get('reason')}")
-            if out.get("published"):
-                print(f"   feed: {'ok' if out['published'].get('ok') else 'FAILED'}")
         elif args.verb == "publish":
             if out.get("dry_run"):
                 print(json.dumps(out["payload"], indent=2))
