@@ -159,5 +159,44 @@ with tempfile.TemporaryDirectory() as d:
     check("peer hand-off: a reader shows the writer's credits with no network call",
           shown["banked_reset_credits"] == 2 and shown["measured"] is True, str(shown))
 
+    # 5. a reply is accepted only with quota evidence; vendor text and plan labels are bounded
+    cache_path = m._usage_cache_file("codex")
+    payload = {"error": {"message": "SECRET-UPSTREAM-TEXT", "code": "x"}}
+    bad = m.usage_snapshot(rec)
+    check("evidence: a 200 error object is not a measurement", bad.get("ok") is False and "SECRET-UPSTREAM-TEXT" not in json.dumps(bad), str(bad))
+    payload = {"plan_type": "plus", "rate_limit": {"allowed": True, "primary_window": {"used_percent": "lots"}}}
+    check("evidence: a window without a numeric percent is not a measurement", m.usage_snapshot(rec).get("ok") is False)
+    payload = {"plan_type": "plus", "rate_limit": "yes"}
+    check("evidence: a rate_limit that is not an object is not a measurement", m.usage_snapshot(rec).get("ok") is False)
+    payload = {"plan_type": "plus"}
+    check("evidence: no rate_limit at all is not a measurement", m.usage_snapshot(rec).get("ok") is False)
+
+    # a failing refresh leaves the last good reading (and its persisted cache) alone
+    payload = usage_payload(credits={"available_count": 2})
+    json.dump({slug: {"at": 1.0, "snap": m.usage_snapshot(rec)}}, open(cache_path, "w"))   # old enough to be re-measured
+    payload = {"error": {"message": "SECRET-UPSTREAM-TEXT"}}
+    row = m.local_accounts(("codex",), measure=True)["accounts"][0]
+    cached = json.load(open(cache_path))[slug]
+    check("evidence: the persisted good reading survives an error object", cached["at"] == 1.0 and cached["snap"]["ok"] is True
+          and cached["snap"]["banked_reset_credits"] == 2, str(cached)[:200])
+    check("evidence: the document keeps the last credits, flagged unmeasured, and no upstream text",
+          row["usage"]["measured"] is False and row["usage"]["banked_reset_credits"] == 2
+          and "SECRET-UPSTREAM-TEXT" not in json.dumps(row), str(row["usage"]))
+
+    for label in ("free", "plus", "pro", "team", "business", "enterprise", "edu", "unknown"):
+        payload = usage_payload(plan=label)
+        check(f"plan: {label} passes through", m.usage_snapshot(rec)["plan_type"] == label)
+    payload = usage_payload(plan="SECRET-PLAN-LABEL")
+    snap = m.usage_snapshot(rec)
+    check("plan: an unlisted label becomes unknown in the snapshot", snap["plan_type"] == "unknown", str(snap["plan_type"]))
+    check("plan: and in the view", m.usage_view(snap, with_banked=True)["plan_type"] == "unknown")
+    legacy = {"ok": True, "plan_type": "SECRET-PLAN-LABEL", "secondary": {"used_percent": 1}, "reset_credits": {"available_count": 1}}
+    check("plan: an older cached snapshot is bounded on the way out", m.usage_view(legacy, with_banked=True)["plan_type"] == "unknown")
+    check("plan: unknown is never redeemable", m.usage_view({**legacy, "plan_type": "unknown"}, with_banked=True)["redeemable"] is False)
+    payload = usage_payload(credits={"available_count": 2, "secret": "SECRET-EXTRA", "nested": {"a": 1}})
+    snap = m.usage_snapshot(rec)
+    check("credits: only the count is kept from the provider's credits object",
+          snap["reset_credits"] == {"available_count": 2} and "SECRET-EXTRA" not in json.dumps(snap), str(snap["reset_credits"]))
+
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)
