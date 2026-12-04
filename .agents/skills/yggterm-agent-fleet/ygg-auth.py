@@ -3169,6 +3169,20 @@ def _window_view(w):
 # full a window is. The usage endpoint reports it beside the rate-limit windows; a snapshot keeps
 # the count and the weekly headroom as plain numbers so a reader of the account document (or of a
 # peer's cached reading) can decide whether `redeem` is worth calling without re-deriving either.
+CODEX_NO_EVIDENCE = "reply carried no quota evidence"
+PLAN_LABELS = frozenset(("free", "plus", "pro", "team", "business", "enterprise", "edu", "unknown"))
+
+
+def _plan_label(v):
+    """A provider plan name passes only from a fixed vocabulary; anything else is "unknown"."""
+    v = v.strip().lower() if isinstance(v, str) else v
+    return v if isinstance(v, str) and v in PLAN_LABELS else "unknown"
+
+
+def _numeric_percent(v):
+    return type(v) in (int, float) and math.isfinite(v) and 0 <= v <= 100
+
+
 def _credit_count(credits):
     """The redeemable count out of a provider credits object: a whole number >= 0, else 0."""
     n = credits.get("available_count") if isinstance(credits, dict) else None
@@ -3194,9 +3208,9 @@ def _banked_view(src):
     """The credit fields a codex usage view adds: count, weekly headroom, the plan, and whether
     a redeem is worth attempting (a paid plan with at least one credit)."""
     fields = _banked_fields(src)
-    plan = src.get("plan_type") if isinstance(src, dict) else None
+    plan = _plan_label(src.get("plan_type")) if isinstance(src, dict) else "unknown"
     return {**fields, "plan_type": plan,
-            "redeemable": fields["banked_reset_credits"] > 0 and plan not in (None, "", "free")}
+            "redeemable": fields["banked_reset_credits"] > 0 and plan not in ("unknown", "free")}
 
 
 def usage_view(snap, cached_at=None, with_banked=False):
@@ -4382,17 +4396,28 @@ def usage_snapshot(record):
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return {"ok": False, "error": type(exc).__name__}
 
-    rl = payload.get("rate_limit") or {}
+    # HTTP success is not quota evidence: a 200 error object must never read as a measurement (and so must
+    # never replace a good reading). The reply is accepted only when it carries a rate_limit object with at
+    # least one numeric window; nothing else the provider said is repeated.
+    rl = payload.get("rate_limit") if isinstance(payload, dict) else None
+    if not isinstance(rl, dict):
+        return {"ok": False, "error": CODEX_NO_EVIDENCE}
+
+    def number(v, default=0):
+        return v if type(v) in (int, float) and math.isfinite(v) else default
 
     def window(w):
         if not isinstance(w, dict):
             return None
         return {"used_percent": w.get("used_percent"),
-                "window_minutes": round(w.get("limit_window_seconds", 0) / 60),
+                "window_minutes": round(number(w.get("limit_window_seconds")) / 60),
                 "reset_at": w.get("reset_at"),
-                "reset_in_minutes": round(w.get("reset_after_seconds", 0) / 60)}
+                "reset_in_minutes": round(number(w.get("reset_after_seconds")) / 60)}
 
     pw, sw = window(rl.get("primary_window")), window(rl.get("secondary_window"))
+    if not any(w is not None and _numeric_percent(w.get("used_percent")) for w in (pw, sw)):
+        return {"ok": False, "error": CODEX_NO_EVIDENCE}
+    plan_type = _plan_label(payload.get("plan_type"))
     # BANKED = OpenAI granted a rate-limit-reset credit that is still available
     # (owner 2026-09-30: it is the credit, not window fullness — windows are
     # the windows). Paid plans only; free accounts have no reset credits.
@@ -4400,10 +4425,10 @@ def usage_snapshot(record):
     if not isinstance(credits, dict):
         credits = payload.get("rate_limit_reset_credits")   # the field's earlier name
     gift = _credit_count(credits)
-    banked = gift > 0 and (payload.get("plan_type") or "") not in ("", "free")
+    banked = gift > 0 and plan_type not in ("unknown", "free")
     quota = {"ok": True,
             "email": payload.get("email"),
-            "plan_type": payload.get("plan_type"),
+            "plan_type": plan_type,
             "limit_reached": rl.get("limit_reached") if type(rl.get("limit_reached")) is bool else None,
             "allowed": rl.get("allowed") if type(rl.get("allowed")) is bool else None,
             "primary": pw,
@@ -4412,7 +4437,7 @@ def usage_snapshot(record):
             "banked_weekly_left": (round(max(0, 100 - sw["used_percent"]))
                                    if sw and type(sw.get("used_percent")) in (int, float) else None),
             "banked_reset_credits": gift,
-            "reset_credits": credits}
+            "reset_credits": {"available_count": gift}}
     quota["evidence"] = "quota" if _quota_evidence(quota) else "none"
     return quota
 
