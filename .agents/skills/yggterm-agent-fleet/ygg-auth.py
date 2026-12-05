@@ -2256,6 +2256,17 @@ def _store_is_reader(harness, slug):
         return False
 
 
+def _require_same_codex_account(harness, first, second):
+    """Refuse ambiguous or colliding Codex lineages before mutation."""
+    if harness != "codex" or first is None or second is None:
+        return
+    a = identity_of(first, harness).get("account_id")
+    b = identity_of(second, harness).get("account_id")
+    if not a or not b or a == "none" or b == "none" or a != b:
+        raise AuthError(5, "account identity collision or missing account id; sync held",
+                        {"reason": "identity_collision"})
+
+
 def local_lineage(harness, slug):
     """The newest copy of one account on THIS host: (source, record), or (None, None).
     Codex rewrites the live file in place, so live is often newer than the store;
@@ -2269,6 +2280,8 @@ def local_lineage(harness, slug):
         found.append(("store", read_json(path)))
     if not found:
         return None, None
+    if len(found) > 1:
+        _require_same_codex_account(harness, found[0][1], found[1][1])
     return max(found, key=lambda c: ((_native_epoch(c[1]) or 0), c[0] == "live"))
 
 
@@ -2284,6 +2297,9 @@ def _persist_writer(harness, slug, rec, refreshed):
     file when it IS this lineage, and restarts the daemons that cache it."""
     if _READ_ONLY[0]:
         return
+    live = live_record(harness)
+    if live is not None and identity_of(live, harness)["slug"] == slug:
+        _require_same_codex_account(harness, live, rec)
     atomic_write_json(_store_path(harness, slug), rec)
     stamp_provenance(harness, slug, record=rec, writer=HOSTNAME, role="writer",
                      source="refresh" if refreshed else "capture", writer_updated_at=time.time(),
@@ -2382,6 +2398,9 @@ def apply_reader_bundle(harness, slug, bundle, writer, lock_held=False, supersed
     _src, local = local_lineage(harness, slug)
     live = live_record(harness)
     live_here = live is not None and identity_of(live, harness)["slug"] == slug
+    _require_same_codex_account(harness, local, rec)
+    if live_here:
+        _require_same_codex_account(harness, live, rec)
     if not supersede:
         if local is not None and not is_reader_record(local) and (_native_epoch(local) or 0) >= new_epoch:
             raise AuthError(5, f"this host holds a writer grant for {slug} at least as new as {writer}'s; "

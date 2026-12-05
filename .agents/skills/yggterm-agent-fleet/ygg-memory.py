@@ -4997,7 +4997,7 @@ def _resolve_codex_bin(explicit: str | None) -> str:
 # The 200k-context ceiling is a STEER law (harness/opencode.md): composer
 # briefs must stay within it — the dream budget (default 160KB) already does.
 OPENCODE_LIMIT_MARKERS = (
-    "rate limit", "usage limit", "limit reached", "quota", "429",
+    "rate limit", "ratelimit", "usage limit", "limit reached", "quota", "429",
     "402", "payment required", "exceeded", "daily limit", "free tier",
     "insufficient", "unauthorized", "please sign in", "credit",
 )
@@ -5063,7 +5063,7 @@ def _composer_health_save(root: Path, health: dict) -> None:
 
 def _composer_error_class(msg: str) -> str:
     lowered = (msg or "").lower()
-    if any(m in lowered for m in ("unauthorized", "please sign in", "401", "api key")):
+    if any(m in lowered for m in ("unauthorized", "please sign in", "401", "api key", "authentication failed", "token expired")):
         return "auth"
     if _opencode_limit_failure(msg):
         return "limit"
@@ -5595,12 +5595,15 @@ def _dream_pending_summary(root: Path, ns: str, *, view=None) -> dict:
     }
 
 
-def _dream_auto_backoff(root: Path, reason: str) -> None:
+def _dream_auto_backoff(root: Path, reason: str, ns: str | None = None) -> None:
     stamp_dir = root / "dream"
     stamp_dir.mkdir(parents=True, exist_ok=True)
-    (stamp_dir / "auto-backoff.json").write_text(
-        json.dumps({"ts": time.time(), "reason": reason[:300]}), encoding="utf-8"
-    )
+    stamp = {"ts": time.time(), "reason": reason[:300]}
+    pending = stamp_dir / ns / "pending" if ns else None
+    if pending and (pending / "MANIFEST.json").is_file():
+        stamp["ns"] = ns
+        stamp["pending_files"] = {p.name: file_sha256(p) for p in pending.iterdir() if p.is_file()}
+    (stamp_dir / "auto-backoff.json").write_text(json.dumps(stamp), encoding="utf-8")
 
 
 def _dreamers_load() -> list:
@@ -5641,6 +5644,7 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
     sleep (round-4 Q3: never stage briefs across a long cap window — the
     read-version fence would refuse them anyway)."""
     backoff = root / "dream" / "auto-backoff.json"
+    stamp = {}
     if backoff.is_file():
         try:
             stamp = json.loads(backoff.read_text(encoding="utf-8"))
@@ -5689,8 +5693,15 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
                     pass
             if dream_quiescence_violation(root, ns, view=view):
                 continue
-            if (ns_dir / "pending" / "MANIFEST.json").is_file():
-                continue
+            pending = ns_dir / "pending"
+            if (pending / "MANIFEST.json").is_file():
+                expected = stamp.get("pending_files") if stamp.get("ns") == ns else None
+                actual = {p.name: file_sha256(p) for p in pending.iterdir() if p.is_file()}
+                if not expected or actual != expected or any(not p.is_file() for p in pending.iterdir()):
+                    continue
+                # Preserve the failed attempt; an unrelated or changed staging is never touched.
+                archive = ns_dir / ("failed-" + str(time.time_ns()))
+                pending.rename(archive)
             consumed = watermark.get("last_seq", 0)
             summary = view.pending(ns, consumed)
             delta = summary["pending"]
@@ -5762,13 +5773,13 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
             env=child_env,
         )
     except subprocess.TimeoutExpired:
-        _dream_auto_backoff(root, "composer timeout")
+        _dream_auto_backoff(root, "composer timeout", ns)
         _dream_receipt(root, "failed", "composer timeout", ns)
         return "auto-dream: composer timed out; 1h backoff stamped"
     if run_.returncode != 0:
         detail = (run_.stderr or run_.stdout or "").strip().splitlines()
         reason = detail[-1] if detail else "composer failed"
-        _dream_auto_backoff(root, reason)
+        _dream_auto_backoff(root, reason, ns)
         _dream_receipt(root, "failed", reason, ns)
         return "auto-dream: composer failed; 1h backoff stamped"
     if "clean tick" in (run_.stdout or ""):

@@ -1,0 +1,98 @@
+import importlib.util
+import json
+import subprocess
+import tempfile
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / (name + '.py'))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+class RegressionTests(unittest.TestCase):
+    def setUp(self):
+        scratch = Path.home() / '.yggterm/scratchpad/no-switch-tests'
+        scratch.mkdir(parents=True, exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=scratch)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_failure_classes_count(self):
+        m = load('ygg-memory')
+        for msg, expected in [('authentication failed', 'auth'), ('token expired', 'auth'), ('ratelimit', 'limit')]:
+            with self.subTest(msg=msg):
+                entry = m._composer_record_failure(self.root, 'codex', msg, msg)
+                self.assertEqual(entry['last_error_class'], expected)
+                self.assertEqual(entry['consecutive'], 1)
+
+    def test_tick_retries_its_failed_pending_after_backoff(self):
+        m = load('ygg-memory')
+        ns = '-fixture'
+        pending = self.root / 'dream' / ns / 'pending'
+        pending.mkdir(parents=True)
+        (pending / 'MANIFEST.json').write_text('{}')
+        (self.root / 'journal.jsonl').write_text(json.dumps({'seq': 1, 'ts': time.time()-5000, 'ns': ns, 'file': 'door.md', 'origin': 'fixture'}) + '\n')
+        m._dream_auto_backoff(self.root, 'quota', ns)
+        stamp = self.root / 'dream/auto-backoff.json'
+        data = json.loads(stamp.read_text()); data['ts'] -= 3700; stamp.write_text(json.dumps(data))
+        with patch.object(m.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'ok', '')) as run:
+            m._dream_auto(self.root, '', types.SimpleNamespace())
+        self.assertEqual(run.call_count, 1)
+        self.assertTrue(any((self.root / 'dream' / ns).glob('failed-*/*MANIFEST.json')))
+
+    def test_changed_pending_is_never_replaced(self):
+        m = load('ygg-memory')
+        ns = '-fixture'
+        pending = self.root / 'dream' / ns / 'pending'
+        pending.mkdir(parents=True)
+        manifest = pending / 'MANIFEST.json'
+        manifest.write_text('{}')
+        (self.root / 'journal.jsonl').write_text(json.dumps({'seq': 1, 'ts': time.time()-5000, 'ns': ns, 'file': 'door.md', 'origin': 'fixture'}) + '\n')
+        m._dream_auto_backoff(self.root, 'quota', ns)
+        stamp = self.root / 'dream/auto-backoff.json'
+        data = json.loads(stamp.read_text()); data['ts'] -= 3700; stamp.write_text(json.dumps(data))
+        manifest.write_text('{"changed": true}')
+        with patch.object(m.subprocess, 'run') as run:
+            m._dream_auto(self.root, '', types.SimpleNamespace())
+        run.assert_not_called()
+        self.assertEqual(manifest.read_text(), '{"changed": true}')
+
+    def test_timer_sync_reports_colliding_live_and_stored_ids(self):
+        m = load('ygg-auth')
+        m.STORE_ROOT = str(self.root / 'vault')
+        m.HARNESSES = {k: dict(v, auth_file=lambda h: str(self.root / (h + '.json'))) for k, v in m.HARNESSES.items()}
+        live = {'tokens': {'account_id': 'id-a'}}
+        stored = {'tokens': {'account_id': 'id-b'}}
+        m.atomic_write_json(m.HARNESSES['codex']['auth_file']('codex'), live)
+        m.atomic_write_json(m._store_path('codex', 'same'), stored)
+        def identity(rec, harness): return {'slug': 'same', 'account_id': rec['tokens']['account_id']}
+        args = types.SimpleNamespace(harness='codex', now=False, slug=None, discover_only=False)
+        with patch.object(m, 'identity_of', side_effect=identity), patch.object(m, '_self_bytes', return_value=b''), \
+             patch.object(m, 'discover_accounts', return_value=[]), patch.object(m, 'atomic_write_json') as write:
+            result = m.cmd_sync(args)
+        self.assertEqual(result['lineages'][0]['reason'], 'identity_collision')
+        self.assertEqual(m.live_record('codex'), live)
+        write.assert_not_called()
+
+    def test_collision_refused_before_any_write(self):
+        m = load('ygg-auth')
+        live = {'tokens': {'account_id': 'id-a'}}
+        incoming = {'tokens': {'account_id': 'id-b'}}
+        bundle = {'access_token': 'x', 'id_token': 'x', 'account_id': 'id-b', 'last_refresh': '2026-01-01T00:00:00Z'}
+        def identity(rec, harness): return {'slug': 'same', 'account_id': rec['tokens']['account_id']}
+        with patch.object(m, 'reader_record', return_value=incoming), patch.object(m, 'identity_of', side_effect=identity), \
+             patch.object(m, 'live_record', return_value=live), patch.object(m, 'local_lineage', return_value=('live', live)), \
+             patch.object(m, 'atomic_write_json') as write:
+            with self.assertRaises(m.AuthError) as exc:
+                m.apply_reader_bundle('codex', 'same', bundle, 'fixture', lock_held=True)
+        self.assertEqual(exc.exception.details['reason'], 'identity_collision')
+        write.assert_not_called()
+
+if __name__ == '__main__': unittest.main()
