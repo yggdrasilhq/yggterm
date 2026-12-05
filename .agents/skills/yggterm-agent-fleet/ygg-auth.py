@@ -2300,6 +2300,10 @@ def _persist_writer(harness, slug, rec, refreshed):
     live = live_record(harness)
     if live is not None and identity_of(live, harness)["slug"] == slug:
         _require_same_codex_account(harness, live, rec)
+    if refreshed:
+        live = live_record(harness)
+        if live is not None and identity_of(live, harness)["slug"] == slug:
+            _require_same_codex_account(harness, live, rec)
     atomic_write_json(_store_path(harness, slug), rec)
     stamp_provenance(harness, slug, record=rec, writer=HOSTNAME, role="writer",
                      source="refresh" if refreshed else "capture", writer_updated_at=time.time(),
@@ -2309,7 +2313,6 @@ def _persist_writer(harness, slug, rec, refreshed):
         if os.path.exists(recovery):
             os.unlink(recovery)
     if refreshed:
-        live = live_record(harness)
         if live is not None and identity_of(live, harness)["slug"] == slug:
             atomic_write_json(HARNESSES[harness]["auth_file"](harness), rec)
             _restart_codex_for(harness)

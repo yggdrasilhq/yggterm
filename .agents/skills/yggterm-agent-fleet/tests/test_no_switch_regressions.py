@@ -41,11 +41,12 @@ class RegressionTests(unittest.TestCase):
         (self.root / 'journal.jsonl').write_text(json.dumps({'seq': 1, 'ts': time.time()-5000, 'ns': ns, 'file': 'door.md', 'origin': 'fixture'}) + '\n')
         m._dream_auto_backoff(self.root, 'quota', ns)
         stamp = self.root / 'dream/auto-backoff.json'
-        data = json.loads(stamp.read_text()); data['ts'] -= 3700; stamp.write_text(json.dumps(data))
+        data = json.loads(stamp.read_text()); data['ts'] -= 3700; stamp.write_text(json.dumps(data)); (self.root / 'dream' / ns / 'auto-backoff.json').write_text(json.dumps(data))
         with patch.object(m.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'ok', '')) as run:
             m._dream_auto(self.root, '', types.SimpleNamespace())
         self.assertEqual(run.call_count, 1)
-        self.assertTrue(any((self.root / 'dream' / ns).glob('failed-*/*MANIFEST.json')))
+        self.assertTrue((pending / 'MANIFEST.json').is_file())
+        self.assertIn('--retry-pending', run.call_args.args[0])
 
     def test_changed_pending_is_never_replaced(self):
         m = load('ygg-memory')
@@ -57,7 +58,7 @@ class RegressionTests(unittest.TestCase):
         (self.root / 'journal.jsonl').write_text(json.dumps({'seq': 1, 'ts': time.time()-5000, 'ns': ns, 'file': 'door.md', 'origin': 'fixture'}) + '\n')
         m._dream_auto_backoff(self.root, 'quota', ns)
         stamp = self.root / 'dream/auto-backoff.json'
-        data = json.loads(stamp.read_text()); data['ts'] -= 3700; stamp.write_text(json.dumps(data))
+        data = json.loads(stamp.read_text()); data['ts'] -= 3700; stamp.write_text(json.dumps(data)); (self.root / 'dream' / ns / 'auto-backoff.json').write_text(json.dumps(data))
         manifest.write_text('{"changed": true}')
         with patch.object(m.subprocess, 'run') as run:
             m._dream_auto(self.root, '', types.SimpleNamespace())
@@ -94,5 +95,69 @@ class RegressionTests(unittest.TestCase):
                 m.apply_reader_bundle('codex', 'same', bundle, 'fixture', lock_held=True)
         self.assertEqual(exc.exception.details['reason'], 'identity_collision')
         write.assert_not_called()
+
+
+class ReviewRegressionTests(RegressionTests):
+    def pending(self, ns, attempt=None):
+        p = self.root / 'dream' / ns / 'pending'
+        p.mkdir(parents=True)
+        (p / 'MANIFEST.json').write_text(json.dumps({'attempt_id': attempt} if attempt else {}))
+        (p / 'BRIEF.md').write_text('original input')
+        with (self.root / 'journal.jsonl').open('a') as f:
+            f.write(json.dumps({'seq': len((self.root / 'journal.jsonl').read_text().splitlines()) + 1, 'ts': time.time()-5000, 'ns': ns, 'file': 'door.md', 'origin': 'fixture'}) + '\n')
+        return p
+
+    def test_legacy_expired_stamp_retries_pending(self):
+        m = load('ygg-memory')
+        self.pending('-legacy')
+        (self.root / 'dream/auto-backoff.json').write_text(json.dumps({'ts': time.time()-4000, 'reason': 'quota'}))
+        with patch.object(m.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'ok', '')) as run:
+            m._dream_auto(self.root, '', types.SimpleNamespace())
+        self.assertEqual(run.call_count, 1)
+        self.assertIn('--retry-pending', run.call_args.args[0])
+
+    def test_namespace_attempts_remain_independent(self):
+        m = load('ygg-memory')
+        for ns in ('-alpha', '-beta'):
+            self.pending(ns, ns)
+            m._dream_auto_backoff(self.root, 'quota', ns, ns)
+        for ns in ('-alpha', '-beta'):
+            p = self.root / 'dream' / ns / 'auto-backoff.json'
+            data = json.loads(p.read_text()); data['ts'] -= 4000; p.write_text(json.dumps(data))
+        p = self.root / 'dream/auto-backoff.json'
+        data = json.loads(p.read_text()); data['ts'] -= 4000; p.write_text(json.dumps(data))
+        with patch.object(m.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'ok', '')) as run:
+            for ns in ('-alpha', '-beta'):
+                m._dream_auto(self.root, ns, types.SimpleNamespace())
+        self.assertEqual(run.call_count, 2)
+
+    def test_manual_brief_not_claimed_by_failed_attempt(self):
+        m = load('ygg-memory')
+        p = self.pending('-manual', 'manual')
+        m._dream_auto_backoff(self.root, 'quota', '-manual', 'other')
+        for stamp in (self.root / 'dream/auto-backoff.json', self.root / 'dream/-manual/auto-backoff.json'):
+            data = json.loads(stamp.read_text()); data['ts'] -= 4000; stamp.write_text(json.dumps(data))
+        with patch.object(m.subprocess, 'run') as run:
+            m._dream_auto(self.root, '', types.SimpleNamespace())
+        run.assert_not_called()
+        self.assertEqual((p / 'BRIEF.md').read_text(), 'original input')
+
+    def test_opencode_bare_ratelimit_holds(self):
+        m = load('ygg-memory')
+        with patch.object(m, '_composer_chain', return_value=[('opencode', 'example'), ('codex', '')]), patch.object(m, '_opencode_exec', side_effect=SystemExit('RateLimit')), patch.object(m, '_codex_exec') as codex:
+            with self.assertRaises(SystemExit):
+                m._composer_exec('input', 'low', 'codex', 'example', root=self.root)
+        codex.assert_not_called()
+
+    def test_writer_second_read_collision_precedes_store_write(self):
+        m = load('ygg-auth')
+        a = {'tokens': {'account_id': 'a'}}
+        b = {'tokens': {'account_id': 'b'}}
+        def identity(rec, harness): return {'slug': 'same', 'account_id': rec['tokens']['account_id']}
+        with patch.object(m, 'identity_of', side_effect=identity), patch.object(m, 'live_record', side_effect=[a, b]), patch.object(m, 'atomic_write_json') as write, patch.object(m, 'stamp_provenance') as stamp, patch.object(m, '_restart_codex_for'):
+            with self.assertRaises(m.AuthError):
+                m._persist_writer('codex', 'same', a, refreshed=True)
+        write.assert_not_called()
+        stamp.assert_not_called()
 
 if __name__ == '__main__': unittest.main()

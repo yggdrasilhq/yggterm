@@ -4315,6 +4315,7 @@ def prepare_dream(
 
     manifest = {
         "ns": ns,
+        "attempt_id": os.environ.get("YGG_DREAM_ATTEMPT_ID"),
         "phase": phase,
         "prepared_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "watermark_seq": watermark["last_seq"],
@@ -4990,10 +4991,8 @@ def _resolve_codex_bin(explicit: str | None) -> str:
 # dream, use and exhaust the free quota of opencode GLM-5.3-Flash and DeepSeek
 # 4.1 Flash — up to 200k context free on opencode with a hidden daily limit;
 # use them before even touching codex on dreaming and small tasks"] The chain
-# runs the FREE opencode transports first and falls to codex only when the
-# free quota is exhausted for the day. Failures
-# classified as limit/auth (the opencode free tier's hidden daily cap, 402/429
-# wording, quota/limit language) advance the chain; ordinary failures raise.
+# selects the first configured transport. Quota or authentication failures hold
+# the job until the same transport can be retried.
 # The 200k-context ceiling is a STEER law (harness/opencode.md): composer
 # briefs must stay within it — the dream budget (default 160KB) already does.
 OPENCODE_LIMIT_MARKERS = (
@@ -5161,9 +5160,8 @@ def _composer_exec(prompt: str, effort: str, codex_bin: str, codex_model: str,
                    timeout: int = 900, root: Path | None = None) -> str:
     """Run the composer prompt through the free-first transport chain.
 
-    Returns (output, transport_description). Each limit/auth-classified
-    failure advances to the next transport; a codex failure is recorded
-    and stops the job. YGG_DREAM_COMPOSERS=codex restores the codex-only chain.
+    Returns (output, transport_description). Failures hold the job on its
+    chosen transport. YGG_DREAM_COMPOSERS=codex selects the codex transport.
 
     [model-limit monitor] With a root, outcomes are accounted in
     dream/composer-health.json: consecutive limit/auth failures trip a skip
@@ -5175,9 +5173,7 @@ def _composer_exec(prompt: str, effort: str, codex_bin: str, codex_model: str,
     all_skipped = True
     for kind, model in _composer_chain():
         if root is not None and _composer_unhealthy(root, kind, model):
-            print(f"dream: composer {kind}:{model} inside limit-failure skip "
-                  "window — skipping", file=sys.stderr)
-            continue
+            raise SystemExit(f"dream: composer {kind}:{model} is held during its limit-failure window")
         all_skipped = False
         try:
             if kind == "opencode":
@@ -5208,12 +5204,10 @@ def _composer_exec(prompt: str, effort: str, codex_bin: str, codex_model: str,
                         _composer_health_save(root, _composer_health_load(root))
                     note = (f" ({entry['consecutive']} consecutive)"
                             if entry.get("consecutive") else "")
-                    print(f"dream: opencode free quota hit{note} ({model}); "
-                          "falling to the next composer", file=sys.stderr)
+                    print(f"dream: opencode free quota hit{note} ({model}); holding the job", file=sys.stderr)
                 else:
-                    print(f"dream: opencode free quota hit ({model}); "
-                          "falling to the next composer", file=sys.stderr)
-                continue
+                    print(f"dream: opencode free quota hit ({model}); holding the job", file=sys.stderr)
+                raise
             raise
     if all_skipped and last_error is None:
         raise SystemExit(
@@ -5595,14 +5589,19 @@ def _dream_pending_summary(root: Path, ns: str, *, view=None) -> dict:
     }
 
 
-def _dream_auto_backoff(root: Path, reason: str, ns: str | None = None) -> None:
+def _dream_auto_backoff(root: Path, reason: str, ns: str | None = None, attempt_id: str | None = None) -> None:
     stamp_dir = root / "dream"
     stamp_dir.mkdir(parents=True, exist_ok=True)
     stamp = {"ts": time.time(), "reason": reason[:300]}
     pending = stamp_dir / ns / "pending" if ns else None
-    if pending and (pending / "MANIFEST.json").is_file():
+    if ns:
         stamp["ns"] = ns
-        stamp["pending_files"] = {p.name: file_sha256(p) for p in pending.iterdir() if p.is_file()}
+        if attempt_id:
+            stamp["attempt_id"] = attempt_id
+        elif pending and (pending / "MANIFEST.json").is_file():
+            stamp["pending_files"] = {p.name: file_sha256(p) for p in pending.iterdir() if p.is_file()}
+        (stamp_dir / ns / "auto-backoff.json").parent.mkdir(parents=True, exist_ok=True)
+        (stamp_dir / ns / "auto-backoff.json").write_text(json.dumps(stamp), encoding="utf-8")
     (stamp_dir / "auto-backoff.json").write_text(json.dumps(stamp), encoding="utf-8")
 
 
@@ -5694,14 +5693,32 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
             if dream_quiescence_violation(root, ns, view=view):
                 continue
             pending = ns_dir / "pending"
+            retry_pending = False
             if (pending / "MANIFEST.json").is_file():
-                expected = stamp.get("pending_files") if stamp.get("ns") == ns else None
-                actual = {p.name: file_sha256(p) for p in pending.iterdir() if p.is_file()}
-                if not expected or actual != expected or any(not p.is_file() for p in pending.iterdir()):
+                local_stamp = ns_dir / "auto-backoff.json"
+                try:
+                    prior = json.loads(local_stamp.read_text()) if local_stamp.is_file() else stamp
+                    if time.time() - float(prior.get("ts", 0)) < DREAM_AUTO_BACKOFF_S:
+                        continue
+                    manifest = json.loads((pending / "MANIFEST.json").read_text())
+                except (OSError, ValueError, TypeError):
                     continue
-                # Preserve the failed attempt; an unrelated or changed staging is never touched.
-                archive = ns_dir / ("failed-" + str(time.time_ns()))
-                pending.rename(archive)
+                attempt = prior.get("attempt_id")
+                if attempt:
+                    if manifest.get("attempt_id") != attempt:
+                        continue
+                    retry_pending = True
+                elif prior.get("pending_files"):
+                    actual = {p.name: file_sha256(p) for p in pending.iterdir() if p.is_file()}
+                    if prior.get("ns") != ns or actual != prior["pending_files"] or any(not p.is_file() for p in pending.iterdir()):
+                        continue
+                    retry_pending = True
+                elif prior and not prior.get("ns") and not manifest.get("attempt_id"):
+                    # Older stamps did not identify the staging. Retry its exact
+                    # bytes rather than discard or reconstruct its inputs.
+                    retry_pending = True
+                else:
+                    continue
             consumed = watermark.get("last_seq", 0)
             summary = view.pending(ns, consumed)
             delta = summary["pending"]
@@ -5715,7 +5732,7 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
             # small namespace (old pending, few deltas) can outrank a churny
             # big one; the pure-delta sort starved smaller namespaces.
             age_hours = summary["oldest_pending_s"] / 3600.0
-            candidates.append((delta * (1.0 + min(age_hours, 24.0) / 6.0), delta, ns, summary))
+            candidates.append((delta * (1.0 + min(age_hours, 24.0) / 6.0), delta, ns, summary, retry_pending))
     if not candidates:
         _dream_receipt(root, "idle", "no candidate (clean tick)")
         return "auto-dream: no candidate (clean tick)"
@@ -5723,12 +5740,12 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
     # quiescence/cooldown/pending filters above already ran; a boost cannot
     # resurrect a blocked namespace (focus reorders, it does not grant).
     ranked = []
-    for score, delta_count, ns_name, summary in candidates:
+    for score, delta_count, ns_name, summary, retry_pending in candidates:
         focus = focus_view(root, ns_name)
         if focus["exclusive"] and not focus["matched"]:
             continue  # exclusive mode: all DISCRETIONARY work goes to the scope
         ranked.append(
-            (score * focus["weight"], delta_count, ns_name, summary, focus["weight"])
+            (score * focus["weight"], delta_count, ns_name, summary, focus["weight"], retry_pending)
         )
     if not ranked:
         _dream_receipt(root, "deferred", "all candidates excluded by an exclusive focus")
@@ -5745,7 +5762,7 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
         key=lambda r: -r[3]["oldest_pending_s"],
     )
     chosen = overdue[0] if overdue else max(ranked, key=lambda r: r[0])
-    _, _, ns, _, weight = chosen
+    _, _, ns, _, weight, retry_pending = chosen
     # ⛔ `--ns <ns>` breaks when ns starts with a dash (every namespace does):
     # argparse reads the value as another option ("expected one argument").
     # The `=` form is the documented convention — the auto-dreamer died on
@@ -5756,12 +5773,17 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
     child_env = dict(os.environ)
     if dreamer and dreamer.get("composers"):
         child_env["YGG_DREAM_COMPOSERS"] = str(dreamer["composers"])
+    attempt_id = uuid.uuid4().hex
+    child_env["YGG_DREAM_ATTEMPT_ID"] = attempt_id
+    if retry_pending:
+        attempt_id = json.loads((root / "dream" / ns / "pending" / "MANIFEST.json").read_text()).get("attempt_id") or attempt_id
+        child_env["YGG_DREAM_ATTEMPT_ID"] = attempt_id
     try:
         run_ = subprocess.run(
             base
             + [
                 "dream",
-                "--run",
+                "--retry-pending" if retry_pending else "--run",
                 "--model",
                 child_model,
                 "--effort",
@@ -5773,13 +5795,13 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
             env=child_env,
         )
     except subprocess.TimeoutExpired:
-        _dream_auto_backoff(root, "composer timeout", ns)
+        _dream_auto_backoff(root, "composer timeout", ns, attempt_id)
         _dream_receipt(root, "failed", "composer timeout", ns)
         return "auto-dream: composer timed out; 1h backoff stamped"
     if run_.returncode != 0:
         detail = (run_.stderr or run_.stdout or "").strip().splitlines()
         reason = detail[-1] if detail else "composer failed"
-        _dream_auto_backoff(root, reason, ns)
+        _dream_auto_backoff(root, reason, ns, attempt_id)
         _dream_receipt(root, "failed", reason, ns)
         return "auto-dream: composer failed; 1h backoff stamped"
     if "clean tick" in (run_.stdout or ""):
@@ -8110,7 +8132,9 @@ def cmd_dream(args):
             print(json.dumps(state, indent=2))
         return
 
-    if args.prepare or args.run:
+    if getattr(args, "retry_pending", False):
+        args.run = True
+    if args.prepare or (args.run and not getattr(args, "retry_pending", False)):
         if not getattr(args, "force", False):
             violation = dream_quiescence_violation(root, ns)
             if violation:
@@ -8137,6 +8161,13 @@ def cmd_dream(args):
     if args.run:
         pending = get_dream_dir(root, ns) / "pending"
         brief = (pending / "BRIEF.md").read_text(encoding="utf-8")
+        if getattr(args, "retry_pending", False):
+            manifest_path = pending / "MANIFEST.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            attempt_id = os.environ.get("YGG_DREAM_ATTEMPT_ID")
+            if attempt_id and not manifest.get("attempt_id"):
+                manifest["attempt_id"] = attempt_id
+                manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         # [slice 1] BUDGET ADMISSION before any composer call — no compose
         # without a fleet-wide atomic reserve. Refusal is the designed
         # quota-cap sleep (round-3 sol Q-D: the red canary exposes it; the
@@ -8900,6 +8931,7 @@ def main():
     dream_actions = p_dream.add_mutually_exclusive_group(required=True)
     dream_actions.add_argument("--prepare", action="store_true", help="stage pending/BRIEF.md + MANIFEST.json from journal deltas (clean tick if nothing new)")
     dream_actions.add_argument("--apply", action="store_true", help="validate + land pending/RESPONSE.md (+CRITIC.md) through the journaled publish path")
+    dream_actions.add_argument("--retry-pending", action="store_true", help="retry the existing staged brief without replacing its inputs")
     dream_actions.add_argument("--run", action="store_true", help="prepare + compose via codex (sol) + critic + apply in one shot")
     dream_actions.add_argument("--status", action="store_true", help="dream watermark, pending state, recent dreams")
     dream_actions.add_argument("--auto", action="store_true", help="the auto-dreamer: pick the hungriest eligible namespace (delta-sorted, cooldown + quiescence filtered) and run prepare->compose->critic->apply; never raises (tick-safe)")
