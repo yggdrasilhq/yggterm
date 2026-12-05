@@ -9,8 +9,8 @@ and destructive collection remain separately gated work.
 The machine-readable source is
 [the location contract](../.agents/skills/yggterm-agent-fleet/ygg-fs-locations.json).
 Its owner is [ygg-fs.py](../.agents/skills/yggterm-agent-fleet/ygg-fs.py).
-The [role contract](swarmharness2-roles.md) separates swarm responsibilities
-from optional graphical clients. A filesystem release never implicitly
+The swarm role contract, which is kept outside this repository, separates swarm
+responsibilities from optional graphical clients. A filesystem release never implicitly
 changes a swarm configuration revision or grants a runtime role.
 
 ## Location identity and ownership

@@ -35,7 +35,7 @@ These terms appear throughout the `ygg` commands and the specifications.
 | Execution row | An addressable place where work runs, or a terminal address owned by the background service. A row in the desktop sidebar is a view of that address, not the agent tool's own conversation ID. |
 | Native harness session | The agent tool's own conversation: its identity, context and history. It is joined to rows and attempts explicitly, using the machine and the tool's identity. |
 | Dream orchestrator, or sub-orchestrator | The part that coordinates, admits, allocates and supervises work within a stated policy and scope. |
-| Relay | Handing the same work and its history on to a new agent context, so the work continues where it left off. An ordinary retry is a different thing. |
+| Handoff | Handing the same work and its history on to a new agent context, so the work continues where it left off. An ordinary retry is a different thing. |
 | Composer | The part that mines past runs for evidence, edits candidate improvements, tests them, combines the useful ones and turns them into reusable experience. |
 | Independent acceptance reviewer | A separate check, configured outside the worker, of the exact current result against the criteria. The deployed configuration still calls this role `roles.editor`. |
 | Experience library | Versioned procedures and their variants, tied to the evidence for them and to how they turned out later. A memory summary alone does not count as a proven improvement. |
@@ -51,7 +51,7 @@ reviewer stays separate from the worker and from the Composer's own functions, s
 approve itself.
 
 Rows and conversations are not one to one either. Several addresses can show the same
-conversation, and a run can reconnect to an existing conversation or start a new one. A relay
+conversation, and a run can reconnect to an existing conversation or start a new one. A handoff
 continues the context while keeping the work's history; an ordinary retry does not imply that. These
 are rules about identity in the architecture; the ledgers that implement them are being qualified
 separately.
