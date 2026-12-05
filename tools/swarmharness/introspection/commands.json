@@ -1149,6 +1149,29 @@
     },
     {
       "path": [
+        "fleet",
+        "setup"
+      ],
+      "summary": "Prepare this host to receive ygg ask callers: a dry run by default; --apply as root.",
+      "effect": "legacy",
+      "handler": "legacy",
+      "options": [],
+      "examples": [
+        {
+          "title": "Show what receiving ygg ask callers would change on this host",
+          "command": "ygg fleet setup",
+          "tags": "delegate setup sshd"
+        }
+      ],
+      "legacy": [
+        "ygg-ask.py",
+        "fleet-setup"
+      ],
+      "strict": false,
+      "component": "ask"
+    },
+    {
+      "path": [
         "board"
       ],
       "summary": "Read topic boards, or access the existing row-board view.",
@@ -3243,7 +3266,7 @@
       ],
       "interpreter": "python3",
       "owns": [
-        "per-caller delegation grants, the forced-command key lines it installs, and the ask request spool and results"
+        "per-caller delegation grants and their generations, the managed caller key file, the ask request spool and results, and the receiving account's sshd drop-in"
       ]
     }
   }
