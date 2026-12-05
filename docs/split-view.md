@@ -1,108 +1,133 @@
-# Split view
+# Showing two sessions side by side with split view
 
-Two (MVP) sessions sharing the viewport as one surface — side by side or stacked —
-with the sidebar row acting as a miniature map of that geometry. Shipped 2.10.7.
-Campaign record: `[[campaign-split-view-groups]]`.
+Split view puts two live sessions in the main area at once, either side by side or one above the
+other, and shows the pair as a single compound row in the sidebar that mirrors the layout. The two
+sessions can even run on different machines, which tmux cannot do. The first half of this page
+explains how to use it; the second half describes how it is built, for people working on the
+code. Split view shipped in version 2.10.7.
 
-## The single source of truth
+## Creating a split
 
-A split is a **GUI-level** object, not a daemon one. `yggterm_core::SplitGroup`:
+Select two live terminal rows in the sidebar, right-click, and choose **Split side by side** or
+**Split stacked**. Grouping sessions marks every member Keep Alive, because a layout you built on
+purpose should survive closing the app; yggterm remembers each member's previous Keep Alive setting
+so it can restore it later.
+
+## Working in a split
+
+Click a pane in the main area, or a cell in the compound sidebar row, to focus it. Both panes are
+already loaded, so switching focus is instant. The focused pane receives your typing and shows a
+focus ring; the other has a thin border.
+
+Drag the divider between the panes to change their sizes. The split ratio is limited to between
+0.15 and 0.85 and is saved.
+
+In the sidebar, the group appears under Live Sessions as one compound row. Side-by-side panes are
+shown as cells separated by `|`, and stacked panes as two lines. Hovering a cell shows the full
+title. The row's status dot is always green, since grouping means Keep Alive. The row has no close
+button: all structural actions are in its right-click menu, so a workspace you have built is hard
+to lose by accident. In the tree of working directories, the member sessions still appear as
+ordinary rows.
+
+## Undoing a split
+
+From the compound row's right-click menu:
+
+- **Ungroup** turns the group back into separate rows and restores each member's earlier Keep Alive
+  setting.
+- **Close pane** closes one session, and **Close all panes** closes all of them.
+
+A group with fewer than two members present in Live Sessions is shown as plain rows again.
+
+Splits are saved in the settings file and restored when the app starts, so a workspace reopens the
+way you arranged it.
+
+## Driving a split from the command line
+
+Split view can be driven and checked without touching the window:
+
+- `server app split create [--axis side-by-side|stacked] <path> <path>`
+- `server app split focus <session_path>`
+- `server app split ratio <group_id> <0.15..0.85>`
+- `server app split ungroup <group_id>`
+- `server app state` reports the current splits under `data.split_view` as
+  `{active_group_id, groups[]}`.
+
+`server app screenshot` captures every visible pane, so a screenshot shows the whole split rather
+than only the focused pane.
+
+## Not included yet
+
+A 2 by 2 grid made by dropping a session onto a cell, nesting more than one split, layout handled
+by the background service, and any change to how agent transcripts are handed over were all left
+out of this first version on purpose.
+
+## How it is built
+
+A split is an object in the desktop app, not in the background service. It is described by
+`yggterm_core::SplitGroup`:
 
 ```rust
 SplitGroup { group_id, axis: SplitAxis, ratio: f32, members: Vec<String>,
              active_pane: usize, prior_keep_alive: BTreeMap<String, bool> }
 ```
 
-`ShellState::split_groups: Vec<SplitGroup>` is the SSOT. The compound sidebar row,
-the viewport pane layout, keep-alive, and persistence all DERIVE from it — there is
-no per-session split flag anywhere. Members keep their own daemon-owned PTYs
-(possibly on different machines: cross-host split is the differentiator tmux cannot
-match); only the GUI composes them.
+`ShellState::split_groups: Vec<SplitGroup>` is the single source of truth. The compound sidebar
+row, the pane layout, Keep Alive and saving are all derived from it, and there is no per-session
+split flag anywhere. Each member keeps its own terminal in the background service, possibly on a
+different machine; only the app composes them. Groups are saved in `AppSettings::split_groups`.
+`active_pane` remembers which pane had focus; it tracks `active_session_path` while the group is on
+screen and only differs from it while the group is in the background.
 
-Persisted in `AppSettings::split_groups` (settings file), restored on launch so a
-built workspace reopens as the intentional artifact the user shaped. `active_pane`
-is remembered-focus state — kept in sync with `active_session_path` while the group
-is the active surface, genuinely distinct only while it is backgrounded.
+### Keeping the meaning of the active session
 
-## `active_session_path` keeps its exact meaning
+`active_session_path` still names exactly one focused pane, the one that receives input, so all
+the delicate rendering logic built around a single active session stays as it was. A group only
+declares which other sessions are visible with it. Two checks are widened to include those
+siblings, and nothing else changes:
 
-The whole delicate single-active-session render machinery stays intact because
-`active_session_path` still names the ONE focused pane (the input target). A group
-only declares which sessions are co-visible with it. Two predicates widen to cover
-the co-visible siblings; nothing else changes:
+- `terminal_active_visible_for_session` is true for the focused pane or any member of the active
+  split group. It decides reads, recovery and reveal, so a visible pane is treated as a foreground
+  surface, never as a background one. Treating it as background would bring back a known blinking
+  bug, so every visible pane counts as foreground for painting.
+- The terminal layer of the main area (`MainSurface`) lays each member into its own rectangle
+  (`split_pane_rect_css`) when `active_split_group` is set, and shows them all. Other retained
+  terminals stay hidden as before.
 
-- `terminal_active_visible_for_session` — true for the focused pane OR any member of
-  the active split group. This is the gate for reads, recovery, and reveal, so a
-  co-visible pane reads and recovers as a FOREGROUND surface (never a background
-  host — that is what would reintroduce the killed blink class). Decision c of the
-  campaign: visible panes are ALL foreground for paint.
-- The viewport's terminal layer (`MainSurface`) — when `active_split_group` is
-  `Some`, each member is laid into a pane rect (`split_pane_rect_css`) and all are
-  visible; the focused pane gets input + the focus ring, the sibling gets a hairline
-  border. Non-member retained hosts stay hidden exactly as before.
+Each pane's `ResizeObserver` fires on its half-width or half-height rectangle, so the background
+service reflows each terminal (roughly half the columns side by side, half the rows stacked)
+without any new resize code.
 
-The panes' `ResizeObserver` fires on the half-width/half-height rect, so the daemon
-reflows each pane's grid (side-by-side ≈ half cols, stacked ≈ half rows) with no new
-resize plumbing.
+### The compound row
 
-## The compound sidebar row
+`collapse_live_sessions_into_split_rows` merges a group's member rows into one row, limited to the
+Live Sessions region, and `SplitGroupRow` draws it. Member rows in the working-directory tree are
+left alone and are meant to carry a split badge.
 
-Within Live Sessions, a group's member rows collapse into ONE compound row
-(`collapse_live_sessions_into_split_rows`, bounded to the live region) rendered by
-`SplitGroupRow`:
+### Dragging the divider and cleaning up
 
-- side-by-side → cells separated by `|`; stacked → two stacked lines.
-- click a cell → focus that pane; hover → full title.
-- an always-green traffic dot (grouping IS the keep-alive declaration).
-- **NO ×.** All structural ops live behind the right-click menu (ungroup, close a
-  pane, close all) so a built workspace is hard to lose by accident.
+The divider is dragged in JavaScript for smooth visuals, and the ratio is sent to Rust once when
+you let go, so there is no re-render or disk write per frame. After a session is closed,
+`prune_split_groups_against_live` reconciles the groups on the next snapshot from the background
+service. It counts a session as known if it is live, retained, cached or active, so a brief gap in
+a snapshot never removes a live member by mistake.
 
-The cwd-tree member rows (dual presence) are untouched and would carry a split-glyph
-badge. A group with fewer than two members present in Live Sessions does not compound
-(degrades to plain rows).
+### Faithful screenshots
 
-## Lifecycle ops
+`eval_active_terminal_canvas_composite` draws every visible terminal pane over the
+`[data-yggterm-main-surface-body]` frame. Before split view, the composite captured only the active
+terminal.
 
-- **Create:** multi-select two live-terminal rows → context menu *Split side by
-  side* / *Split stacked*. Grouping forces keep-alive on every member and remembers
-  each one's prior setting.
-- **Focus a pane:** click a compound-row cell or a viewport pane. Both panes are
-  already mounted, so this is a cheap reveal/focus flip, not a remount.
-- **Divider:** a draggable strip re-balances the panes; the ratio is clamped to
-  `[0.15, 0.85]` and persisted. JS drives the drag visually and commits the ratio
-  to Rust once on release (no per-frame re-render / disk write).
-- **Ungroup:** dissolves to individual rows, restoring each member's pre-group
-  keep-alive. **Close a pane / close all:** closes the session(s); the group SSOT is
-  reconciled by `prune_split_groups_against_live` on the next daemon snapshot (the
-  "known" set is live + retained + cached-hot + active, so a transient snapshot gap
-  never false-prunes a live member).
+### Repairing garbled panes after a resize
 
-## Faithful screenshot (per-pane composite)
+Splitting resizes both members at once. The pane that is not the active render target can redraw
+its characters from an out-of-date GPU glyph cache and come back garbled or staircased (see
+[xterm-bugs.md](xterm-bugs.md), which records the xterm.js rendering workarounds). `spawn_heal_split_panes` sends a
+`redrawTerminal` (clear the glyph cache, refit, refresh) to every member over a short widening
+window after a split is created, restored or resized. Focusing a pane always redraws it cleanly as
+well.
 
-`eval_active_terminal_canvas_composite` composites EVERY visible terminal pane over
-the `[data-yggterm-main-surface-body]` frame, so `server app screenshot` shows the
-whole split, not just the focused pane. The pre-split composite grabbed only the
-active host.
+## See also
 
-## The stale-atlas heal
-
-Splitting resizes BOTH members to half at once. The pane that is not the active
-render host repaints its glyphs from a stale GPU atlas and comes back garbled/
-staircased (`docs/xterm-bugs.md#webgl-stale-atlas-garble`). `spawn_heal_split_panes`
-issues a `redrawTerminal` (clearTextureAtlas + refit + refresh) per member over a
-widening window after a create / restore / ratio change; focusing a pane always
-re-renders it crisp regardless.
-
-## Headless drive + verify
-
-- `server app split create [--axis side-by-side|stacked] <path> <path>`
-- `server app split focus <session_path>`
-- `server app split ratio <group_id> <0.15..0.85>`
-- `server app split ungroup <group_id>`
-- `server app state` → `data.split_view` = `{active_group_id, groups[]}`.
-
-## Out of scope (MVP)
-
-2×2 via drop-onto-cell, nesting beyond a single split, daemon-side layout, and any
-JSONL/agent-handoff changes are all deliberately excluded (see the campaign's
-Non-goals).
+- [workspace-guide.md](workspace-guide.md): the sidebar and Keep Alive.
+- [xterm.md](xterm.md): how the terminal view is built.

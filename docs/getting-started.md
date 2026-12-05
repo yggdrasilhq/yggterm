@@ -1,47 +1,84 @@
-# Installing and operating yggterm
+# Installing and updating yggterm
 
-This page holds the install, command-line and daemon-control material that used to live in the
-README. Desktop usage is in [workspace-guide.md](workspace-guide.md); building and packaging
-are in [building.md](building.md).
+This page covers getting yggterm onto a machine and keeping it current. yggterm comes in two
+parts that install separately: the desktop app, which most people want first, and `ygg`, the
+command line for running and watching AI coding agents. After reading it you will be able to
+install either one, know how updates reach you, and run your first `ygg` commands. Using the
+desktop app is covered in [workspace-guide.md](workspace-guide.md), and building from source in
+[building.md](building.md).
 
-## Overview
+## Installing the desktop app
 
-yggterm is the operating layer for agent swarms across conventional operating
-systems. `ygg` is its primary command-line porcelain. The yggterm desktop is
-an optional client of that system, alongside other GUI, web and mobile clients.
-The architecture separates durable state, supervised execution and policy from
-the interface used to inspect them.
+The install scripts download the latest release from GitHub for your operating system and
+processor, check it against its published checksum, and install it in your home directory. No
+administrator rights are needed, and nothing is written outside your user account.
 
-The 4.0 transition is in progress. The Python operator components and bounded
-observation readers are published; the portable native CLI seed, complete
-correction loop and Windows GUI have remaining qualification gates. Source
-acceptance, installation and observed behavior are tracked separately. See
-[the system boundary](ygg-system.md) and
-[current component status](operating-python-status.md).
+On Linux and macOS:
 
-## Start with a sentence
-
-```sh
-ygg                         # next words and examples
-ygg dream                   # dream inspection sentences
-ygg help examples --search "unused quota"
-ygg dream ls --all           # human-readable dream ledger
-ygg service ps --host all
-ygg swarm heartbeat --layers
-ygg swarm pressure --by plan --explain
-ygg schedule ls
+```bash
+curl -fsSL https://raw.githubusercontent.com/yggdrasilhq/yggterm/main/scripts/install.sh | sh
 ```
 
-Use `--json` for structured inspection output. Read source coverage alongside
-the rows: exit 3 can retain useful partial records while reporting unavailable,
-stale or unknown evidence. `--host all` selects hosts represented by the captured
-frame; it does not certify complete fleet enrollment. Exact session attachment,
-native quota calibration and conditional-plan execution have separate gates.
-Owned compatibility commands retain their component's validation and format.
+On Windows, in PowerShell:
 
-## Current source installation of the operator components
+```powershell
+irm https://raw.githubusercontent.com/yggdrasilhq/yggterm/main/scripts/install.ps1 | iex
+```
 
-For a POSIX host with Python 3 and Git, from a checkout:
+The Linux and macOS script supports x86-64 and ARM64. It installs each version into its own
+folder under a managed install root, `~/.local/share/yggterm/direct` on Linux and
+`~/Library/Application Support/yggterm/direct` on macOS, and puts launchers in `~/.local/bin`.
+The Windows script installs into `%LOCALAPPDATA%\Yggterm`. On every platform, set
+`YGGTERM_INSTALL_ROOT` before running the script to choose a different root. The script also sets
+up desktop integration (menu entry and icon) and refreshes it when those assets change.
+
+Four programs arrive together:
+
+- `yggterm`, the desktop app and its command line.
+- `yggterm-headless`, a command for diagnosing sessions over SSH, described in
+  [troubleshooting.md](troubleshooting.md).
+- `ynpm` and `ynpx`, the package tool that installs updates. They are one program under two
+  names.
+
+## How updates reach you
+
+The install script is only used once. Running it again on a machine that already has yggterm
+simply hands over to `ynpm self-update`, because after the first install `ynpm` owns every
+update and keeps the history needed to roll one back.
+
+`ynpm self-update` checks for a newer release and installs `yggterm`, `yggterm-headless`, `ynpm`
+and `ynpx` together as one unit, so you never end up with a mix of versions. When the app starts
+it asks `ynpm` to do the same check, then shows a notification and restarts the background
+service without dropping your sessions.
+
+That last promise matters more than the version number. An update is meant to keep every
+running terminal alive; when the new background service cannot safely take over the sessions of
+the old one, the update waits rather than closing them. Losing a session counts as a failed
+update. How the handover works is explained in [background-service.md](background-service.md).
+
+Developer builds can be installed with `ynpm dev` and copied to other machines. A release build
+replaces a developer build only when it is newer, or the same version with release polish.
+
+### Installs made by a package manager
+
+If yggterm came from a `.deb`, Homebrew, Winget, Scoop, Flatpak or Snap, it detects that and
+switches to notify-only mode. It tells you an update exists and asks you to install it with the
+same package manager, rather than changing files that the package manager owns. The direct
+install moves fast; a packaged install stays under the platform's own control.
+
+## A note for Linux desktops
+
+On Linux, yggterm sets `NO_AT_BRIDGE=1` unless you set `YGGTERM_ENABLE_ACCESSIBILITY=1`. Some KDE
+and Wayland setups crash inside the accessibility bridge (`libatk-bridge`) used by WebKitGTK
+before the window appears, and turning the bridge off avoids that. If you rely on a screen reader
+and your desktop does not have the problem, set `YGGTERM_ENABLE_ACCESSIBILITY=1` to turn it back
+on.
+
+## Installing the ygg command line
+
+`ygg` is how you inspect and run AI agents spread across several machines. In the 4.0 series it
+is published as Python components and is installed from a checkout of this repository, not by the
+desktop install script. You need Python 3 and Git on a Linux or macOS machine.
 
 ```sh
 git clone https://github.com/yggdrasilhq/yggterm.git
@@ -51,102 +88,69 @@ export PATH="$HOME/.local/bin:$PATH"
 ygg help examples --search "unused quota"
 ```
 
-This installs the compatibility command payload. Memory initialization,
-observation-kernel packaging and service onboarding have their own owners;
-this step does not arm autonomous work or establish node readiness. A source
-checkout can select its observation reader explicitly with
-`YGG_KERNEL_DIR="$PWD/tools" ygg dream ls --all`. Read the
-[onboarding skill](../.agents/skills/yggterm-onboarding/SKILL.md) for the installed
-components and their configuration.
+This installs the commands and nothing more. It does not start any agent work, set up shared
+memory, package the observation readers, register background services, or declare the machine
+ready to take work; each of those has its own setup step. The onboarding guide at
+[.agents/skills/yggterm-onboarding/SKILL.md](../.agents/skills/yggterm-onboarding/SKILL.md) lists
+the installed components and how to configure them.
 
-The native 4.0 release will make the CLI seed the curl/PowerShell install unit,
-with the desktop installed separately through
-`ygg ynpm install https://github.com/yggdrasilhq/yggterm`. That release path is
-not yet qualified; it must not be inferred from the compatibility installer.
+When you run from a source checkout, you can point `ygg` at the observation readers in that
+checkout explicitly:
 
-## Existing desktop bootstrap
-
-The following existing bootstrap commands target desktop release artifacts.
-They are separate from qualification of the native 4.0 CLI seed.
-
-Linux and macOS:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/yggdrasilhq/yggterm/main/scripts/install.sh | sh
+```sh
+YGG_KERNEL_DIR="$PWD/tools" ygg dream ls --all
 ```
 
-Windows PowerShell:
+## Your first ygg commands
 
-```powershell
-irm https://raw.githubusercontent.com/yggdrasilhq/yggterm/main/scripts/install.ps1 | iex
+`ygg` teaches itself. Typing a word with nothing after it prints the words that can follow, with
+examples, and help never contacts another machine.
+
+```sh
+ygg                                      # the next words, with examples
+ygg dream                                # commands for inspecting agent work
+ygg help examples --search "unused quota"
+ygg dream ls --all                       # every piece of agent work, readable
+ygg service ps --host all
+ygg swarm heartbeat --layers
+ygg swarm pressure --by plan --explain
+ygg schedule ls
 ```
 
-Yggterm installs into a managed user-space location, wires up desktop
-integration, and ships `ynpm`/`ynpx` beside the GUI. `ynpm` owns release
-updates, package generations, and fleet distribution.
+In `ygg`, a *dream* is a piece of work an AI agent carries out on its own, and the *swarm* is
+the set of agents and machines doing that work. Add `--json` to any inspection command for
+output a script can read.
 
-With the operator CLI installed, run `ygg ynpm self-update` for an explicit
-package update, or `ygg ynpm sync-fleet --hosts machine-a,machine-b --integrated`
-to distribute verified generations. Desktop-only installations retain the
-`ynpm` and `ynpx` plumbing entrypoints during the transition.
+Two habits will save you from misreading the output. First, read the coverage lines next to the
+results: a command can exit with status 3 when a source was unavailable, stale or unknown, and
+still print useful partial records. An empty list with unknown coverage does not mean there is
+nothing there. Second, `--host all` means every machine present in the snapshot that was read; it
+does not prove that every machine you own was reached. Attaching to an exact live session,
+calibrating usage limits, and running conditional plans are still being qualified. Commands that
+wrap older tools keep those tools' own validation and output format.
 
-Hot update is a session-preservation contract. When an updated client finds a running daemon that still owns live PTYs, the new daemon should come up without killing those runtimes; the old daemon remains a preserved terminal owner and the updated daemon routes terminal I/O through it until the session naturally ends or can be moved safely. If that fault-tolerant handoff cannot be proven, update completion is deferred. Losing the PTY session is a failed update, not a hot update.
+The full tour is in [swarm-introspection.md](swarm-introspection.md), and what is finished and
+what is not is in [operating-python-status.md](operating-python-status.md).
 
-Direct installs also expose `yggterm-headless`, the panic-management CLI for terminal incidents. Use it from SSH when a session is hung, slow, missing after restore, drawing incorrectly, or connected to a stale daemon; it gathers a structured picture of daemon reachability, session presence, latency, and restart/update state without depending on the full desktop shell.
+## What changes with the native 4.0 release
 
-Useful daemon-control scenarios:
+The plan for 4.0 is a native `ygg` installed by the same one-line curl or PowerShell command, with
+the desktop app then added through `ygg` itself:
 
-```bash
-yggterm-headless server monitor --scenario panic-report --expect-path "live::<session>" --jsonl-out ~/.yggterm/scratchpad/yggterm-incident.jsonl
-yggterm-headless server monitor --scenario panic-report --iterations 30 --interval-ms 1000 --jsonl-out ~/.yggterm/scratchpad/yggterm-watch.jsonl
-yggterm-headless server monitor --scenario server-list
-yggterm-headless server monitor --scenario hot-restart --all --timeout-ms 30000
-yggterm-headless server monitor --scenario wait-session --expect-path "live::<session>" --timeout-ms 30000
-yggterm-headless server monitor --scenario latency-check --all
-yggterm-headless server monitor --scenario managed-cli-refresh --foreground
+```sh
+ygg ynpm install https://github.com/yggdrasilhq/yggterm
 ```
 
-Yggterm also ships an always-on event trace so sluggish sessions can be debugged after the fact or while the app is still running:
+That path is not released or qualified yet, so do not assume it from the Python installer above.
+Until then, desktop-only installs keep `ynpm` and `ynpx` as their update commands. Once `ygg` is
+installed you can also drive updates through it: `ygg ynpm self-update` updates this machine, and
+`ygg ynpm sync-fleet --hosts machine-a,machine-b --integrated` copies verified versions to other
+machines.
 
-```bash
-yggterm server app state --timeout-ms 5000
-yggterm server app rows --timeout-ms 5000
-yggterm server app focus --timeout-ms 5000
-yggterm server app open "remote-session://buildbox/<session-id>" --view terminal --timeout-ms 8000
-yggterm server app screenshot ~/.yggterm/scratchpad/yggterm-shot.png --timeout-ms 10000
-yggterm server app screenrecord ~/.yggterm/scratchpad/yggterm-shot.mov --duration-sec 12 --timeout-ms 25000
-yggterm server screenshot app ~/.yggterm/scratchpad/yggterm-shot.png
-yggterm-headless server trace tail 200
-yggterm-headless server trace follow 200 500
-yggterm-headless server trace bundle 200 --screenshot > yggterm-trace.json
-```
+## See also
 
-`server app ...` is the SSH-reachable YggUI control plane. `state` returns the live shell/window snapshot, `rows` dumps the merged visible sidebar tree exactly as the running app sees it, `open` queues a specific visible row into preview or terminal mode, `focus` raises the running window, `screenshot` asks the app to capture itself, and `screenrecord` captures a timed recording of the live app window through the native app backend. On Linux, app screenshots come from the embedded WebKitGTK surface instead of `spectacle`, `import`, or DOM-to-canvas hacks. On macOS, app screenshots and recordings are routed through the native `screencapture` window path tied to the live NSWindow. `server screenshot app ...` remains as a compatibility alias, and `trace bundle --screenshot` now includes the live app-state snapshot before falling back to external desktop tools when there is no app response. The trace lives at `~/.yggterm/event-trace.jsonl` and is designed to stay on during dogfooding, with lightweight rotation once it gets large.
-
-## Demo And Release Evidence
-
-Yggterm is also the first consumer of a broader `yggui` product pipeline for AI-first desktop apps:
-
-- deterministic app-control macros
-- always-on UI and daemon traces
-- proof bundles with screenshots, recordings, and state dumps
-- curated changelog entries backed by those proof bundles
-- release pages and marketing material generated from the same evidence
-
-The in-repo structure for that work lives here:
-
-- [docs/demos/ARCHITECTURE.md](demos/ARCHITECTURE.md)
-- [docs/demos/FORMAT.md](demos/FORMAT.md)
-- [docs/demos/STYLE.md](demos/STYLE.md)
-- [artifacts/demos/unreleased/README.md](../artifacts/demos/unreleased/README.md)
-- [.agents/skills/yggui-changelog-demo/SKILL.md](../.agents/skills/yggui-changelog-demo/SKILL.md)
-
-The intent is to keep release notes, QA evidence, and demo capture as one pipeline rather than three disconnected chores. `yggterm` is the first proving ground; later `yggui` apps should be able to reuse the same manifest format, macros, proof bundle structure, and release-page generation flow.
-
-For apps built on `yggui`, keep one canonical SVG icon in-repo and regenerate the runtime PNG from it instead of hand-editing both assets. This repo uses:
-
-```bash
-./scripts/render-icon-assets.sh
-```
-
-That keeps the window icon, direct-install desktop assets, and packaged integrations on the same artwork.
+- [workspace-guide.md](workspace-guide.md): using the desktop app.
+- [troubleshooting.md](troubleshooting.md): diagnosing a hung, slow or missing session.
+- [background-service.md](background-service.md): how sessions survive closing views and updates.
+- [ynpm.md](ynpm.md): the package tool in full.
+- [ygg-system.md](ygg-system.md): how the agent side is designed.
