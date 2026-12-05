@@ -1362,10 +1362,9 @@ yggdrasil, ...). Exit 0 = even/landed/found; 1 = behind/diverged/not-found;
 
 ## 3f. ygg-auth — the fleet auth-rotation plane (base)
 
-The owner keeps multiple paid subscriptions per harness so the fleet can
-rotate; `ygg-auth.py` makes rotation a verb instead of a human hand-editing
-`~/.codex/auth.json`. THE rate-limit remedy: when a harness walls you on
-usage, rotate to another account and keep working.
+The owner keeps multiple subscriptions per harness. On an auth or usage
+limit failure, stop or defer the job; see **Account placement** below. A human
+or coordinator checks for running sessions and places accounts between jobs.
 **Any host, any account.** Every host may switch to any stored account, and every host may run the same account at the same time.
 The thing that used to kill accounts (rotating refresh tokens plus ad-hoc cross-host use, grants invalidated under each other)
 is prevented by the lineage law, not by pinning accounts to hosts: one host (the writer) holds an account's refresh grant, every
@@ -1378,7 +1377,7 @@ mode is `any` (filters nothing by home); `assignment` mode remains available as 
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py status                  # live identity + every profile
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py capture                 # snapshot the live account
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py switch <email>          # move to a stored account
-python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py rotate                  # next fresh account (the rate-limit verb)
+python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py rotate                  # explicit coordinator placement between jobs
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py usage                   # MEASURED limits per profile (5h + 7d windows)
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py router-policy [set --mode M --pin S --disable S]   # the codex routing policy (see account API)
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py login                   # device-code OAuth for a NEW account (owner's browser)
@@ -1404,7 +1403,7 @@ both **claude** and **codex**:
   holds the refresh grant). A login (`ygg auth login`, either harness) tells every host at once
   (`sync --now`, which also installs an account a host has never held); a host that was offline
   or missed it catches up on its next discovery pass (every 30 min, run by
-  `yggterm-claude-autoswitch.timer`, and `sync --discover-only` does only that).
+  `yggterm-auth-refresh.timer`, and `sync --discover-only` does only that).
 - **Remove.** `ygg auth forget <slug> --harness H` removes an account from the whole fleet
   (`--local` for this host only). The stored file is moved to `<store>/H/.forgotten/`, never
   deleted; the live account is refused. Removal is a tombstone `{slug: time}` that peers adopt on
@@ -1738,8 +1737,8 @@ The same verbs (`status`, `capture`, `switch`, `rotate`, `usage`, `list`) work o
   where the refresh token was) and pulls a fresh one over ssh when under 3h is left.
   Refresh grants never cross hosts. `sync` also installs any account another host
   holds, so a new account signed in anywhere appears on every host within one
-  discovery interval (30 min, or at once with `sync --now`), and each host's
-  `autoswitch` can then use it. Accounts live in `~/.ygg/auth/claude/<slug>.json`,
+  discovery interval (30 min, or at once with `sync --now`), and any host can
+  then switch to it between jobs. Accounts live in `~/.ygg/auth/claude/<slug>.json`,
   like every other harness.
 - **Re-authentication refreshes everything.** If an account must be signed in again
   (`ygg auth login --harness claude`, open the URL in a browser signed in as that
@@ -1759,12 +1758,16 @@ The same verbs (`status`, `capture`, `switch`, `rotate`, `usage`, `list`) work o
   measured until the writer's next sync delivers a fresh one; the live account is
   refreshed only by the writer's `sync` (or by the CLI itself). A profile whose refresh is rejected is marked
   `reauthorization_required` and excluded from rotation.
-- **`autoswitch` is the reflex**, run every few minutes by
-  `systemd/yggterm-claude-autoswitch.timer` (it runs `sync`, then the reflex; user units; enable with
-  `systemctl --user enable --now yggterm-claude-autoswitch.timer`, and make sure
-  linger is on). It switches only when the live account is exhausted and another
-  stored account has headroom, holds against flip-flopping, and `--dry-run` shows
-  the decision. `--publish` additionally pushes this host's readings to the
+- **Account placement (no automatic switching).** Automatic account switching
+  is removed for every harness: switching under a running session costs its
+  prompt cache, and a background timer cannot know what is running. Accounts are
+  placed deliberately by a coordinating agent using
+  `ygg-auth --harness <h> switch <slug>`: check what runs on the host before
+  switching, switch between jobs, any host may use any account, owner pins are
+  respected, and never spend a banked reset. `systemd/yggterm-auth-refresh.timer`
+  runs `sync`, `accounts --measure --json`, and `publish` only (user units;
+  enable with `systemctl --user enable --now yggterm-auth-refresh.timer`, and
+  make sure linger is on). `publish` pushes this host's readings to the
   dashboard feed configured in `<store root>/llmproxy.json`
   (`{"url": ..., "key": ...}`, mode 0600) or `LLMPROXY_URL`/`LLMPROXY_API_KEY`.
 - A running `claude` session keeps the credential it loaded; a switch applies to
@@ -1781,7 +1784,7 @@ Mechanics an agent must know before relying on it:
   to change, 0 to disable) so rotation cannot cycle straight back into the
   quota-locked account it just fled. `status` shows the cooldown.
 - **Applies to NEW invocations.** A running codex/claude session keeps the
-  tokens it loaded at start; rotate, then start fresh rows.
+  tokens it loaded at start; check running sessions and place accounts between jobs.
 - **Refresh grants never leave their writer host; access tokens move only by
   pull.** The store is `~/.yggterm/auth/<harness>/` — never in
   `~/.yggterm/memory`, never posted to a board, never synced. A reader receives

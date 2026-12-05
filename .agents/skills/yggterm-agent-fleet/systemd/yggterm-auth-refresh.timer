@@ -1,5 +1,5 @@
 [Unit]
-Description=yggterm claude accounts timer (every 3 minutes)
+Description=yggterm auth refresh timer (every 3 minutes)
 
 [Timer]
 OnBootSec=2min

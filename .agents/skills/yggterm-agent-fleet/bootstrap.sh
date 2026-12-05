@@ -150,6 +150,18 @@ if [ -f "$SCRIPT_DIR/ygg-memory" ]; then
   if [ -d "$SCRIPT_DIR/systemd" ] && command -v systemctl >/dev/null 2>&1; then
     mkdir -p "$HOME/.config/systemd/user"
     units_refreshed=0
+    for old_unit in yggterm-claude-autoswitch.timer yggterm-claude-autoswitch.service; do
+      if [ -d "$HOME/.config/systemd/user/$old_unit.d" ]; then
+        rm -rf "$HOME/.config/systemd/user/$old_unit.d"
+        units_refreshed=1
+      fi
+      if [ -f "$HOME/.config/systemd/user/$old_unit" ] || systemctl --user is-enabled "$old_unit" >/dev/null 2>&1 || systemctl --user is-active "$old_unit" >/dev/null 2>&1; then
+        systemctl --user stop "$old_unit" >/dev/null 2>&1 || true
+        systemctl --user disable "$old_unit" >/dev/null 2>&1 || true
+        rm -f "$HOME/.config/systemd/user/$old_unit"
+        units_refreshed=1
+      fi
+    done
     for unit in "$SCRIPT_DIR/systemd"/*; do
       name="$(basename "$unit")"
       # ⛔ Refresh skill-homed units when the checkout copy changed — unit
@@ -172,6 +184,9 @@ if [ -f "$SCRIPT_DIR/ygg-memory" ]; then
     fi
     systemctl --user daemon-reload >/dev/null 2>&1 || true
     systemctl --user enable --now ygg-memory-sync.timer >/dev/null 2>&1 || true
+    if [ -f "$HOME/.config/systemd/user/yggterm-auth-refresh.timer" ]; then
+      systemctl --user enable --now yggterm-auth-refresh.timer >/dev/null 2>&1 || true
+    fi
   fi
   note "installed/refreshed ygg-memory + tick to ~/.local/bin"
 fi

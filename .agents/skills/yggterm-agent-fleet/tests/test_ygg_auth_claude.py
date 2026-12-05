@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ygg-auth claude adapter: identity, switch, measured rotation, autoswitch.
+"""ygg-auth claude adapter: identity, switch, measured rotation.
 
     python3 tests/test_ygg_auth_claude.py [--script <path to ygg-auth.py>]
 
@@ -17,9 +17,6 @@ naive implementation it names:
     one captured earlier.
   • Blind rotation. `rotate` ranks by MEASURED headroom, skips exhausted and
     dead (refresh-rejected) profiles.
-  • Reflex discipline. `autoswitch` switches only when the live account is
-    exhausted AND another has headroom, holds against flip-flopping, honours
-    --dry-run, and cools the vacated account.
   • No grant export. `give` refuses for claude; hosts pull access-only copies (see the fleet test).
   • Redaction. No verb output contains a token.
 """
@@ -150,19 +147,10 @@ def main():
         check("usage never refreshes the live account",
               json.load(open(live_path))["claudeAiOauth"]["refreshToken"] == "rt-alpha-2")
 
-        # --- autoswitch: live has headroom -> nothing
-        rc, out = run("--harness", "claude", "autoswitch")
-        check("autoswitch leaves a healthy live account alone", "no switch" in out and rc == 0, out)
-
-        # --- exhausted live -> dry-run reports, real run switches
-        prov.usage["alpha2"] = (100.0, 40.0)
-        m._claude_usage_cache = lambda: {}
-        rc, out = run("--harness", "claude", "autoswitch", "--dry-run")
-        check("dry-run decides but switches nothing",
-              "would switch" in out and json.load(open(live_path))["claudeAiOauth"]["accessToken"] == "alpha2", out)
-        rc, out = run("--harness", "claude", "autoswitch")
+        # --- explicit switch: repoints oauthAccount and captures rotated live record
+        rc, out = run("--harness", "claude", "switch", "beta_example.test")
         live_now = json.load(open(live_path))["claudeAiOauth"]
-        check("exhausted live + headroom elsewhere -> switched", "switched" in out and live_now["accessToken"] == "beta", out)
+        check("explicit switch activates target", rc == 0 and live_now["accessToken"] == "beta", out)
         cj = json.load(open(cj_path))
         check("switch repoints oauthAccount and keeps the rest of ~/.claude.json",
               cj["oauthAccount"]["emailAddress"] == "beta@example.test" and cj["numStartups"] == 7)
@@ -170,42 +158,34 @@ def main():
               stat.S_IMODE(os.stat(home).st_mode) == 0o755)
         stored_a = json.load(open(os.path.join(m.store_dir("claude"), "alpha_example.test.json")))["claudeAiOauth"]
         check("capture-on-leave stored the ROTATED live record", stored_a["refreshToken"] == "rt-alpha-2")
-        check("vacated account is cooling", m.cooling_until("claude", "alpha_example.test") is not None)
 
-        # --- hold: B now exhausted, A cooling -> no flip
-        prov.usage["beta"] = (100.0, 50.0)
-        m._claude_usage_cache = lambda: {}
-        rc, out = run("--harness", "claude", "autoswitch")
-        check("hold window / cooling prevents flip-flop", "switched" not in out, out)
-
-        # --- dead profile excluded from rotation
-        m.mark_cooldown("claude", "alpha_example.test", 0)
-        d = os.path.join(m.store_dir("claude"), ".cooldown.json")
-        if os.path.exists(d):
-            os.unlink(d)
+        # --- dead profile marked for re-login
         prov.refresh_ok.pop("rt-alpha-2", None)
         m.atomic_write_json(os.path.join(m.store_dir("claude"), "alpha_example.test.json"),
                             cred("alpha-old", "rt-alpha-2", exp_in_h=-5))
-        rc, out = run("--harness", "claude", "autoswitch", "--force")
-        check("a profile whose refresh is rejected is marked for re-login and not chosen",
-              "switched" not in out, out)
+        rc, out = run("--harness", "claude", "usage")
+        check("usage runs cleanly with dead stored profile", rc == 0, out)
         rc, out = run("--harness", "claude", "status")
         check("status shows re-authorization need", "health reauthorization_required" in out, out)
 
-        # --- a throttled meter must not veto the only target that has headroom
-        now = time.time()
-        lk = {"observed_at": now - 300, "primary": {"used_percent": 30.0, "reset_at": now + 7200},
-              "secondary": {"used_percent": 5.0, "reset_at": now + 86400}}
-        view = m._claude_candidate_view({"ok": False, "http_status": 429, "last_known": lk})
-        check("a recent last-known reading stands in for a throttled meter when choosing a target",
-              view.get("ok") and view["primary"]["used_percent"] == 30.0, str(view))
-        old = dict(lk, observed_at=now - 4000)
-        check("an old reading is not trusted", not m._claude_candidate_view({"ok": False, "last_known": old}).get("ok"))
-        gone = dict(lk, primary={"used_percent": 99.0, "reset_at": now - 5})
-        check("a reading whose window has reset is not trusted",
-              not m._claude_candidate_view({"ok": False, "last_known": gone}).get("ok"))
-        check("a failed meter with no history stays unmeasured",
-              not m._claude_candidate_view({"ok": False, "http_status": 429}).get("ok"))
+        # --- autoswitch removed: not a verb, not in gateway scope, unit has no switch step
+        try:
+            rc = m.main(["--harness", "claude", "autoswitch"])
+        except SystemExit as exc:
+            rc = exc.code
+        check("autoswitch is not a verb", rc != 0, str(rc))
+        check("autoswitch is not in any gateway scope",
+              "autoswitch" not in m.GATEWAY_READ and "autoswitch" not in m.GATEWAY_CONTROL)
+        systemd_dir = os.path.join(os.path.dirname(script), "systemd")
+        refresh_unit = os.path.join(systemd_dir, "yggterm-auth-refresh.service")
+        old_unit = os.path.join(systemd_dir, "yggterm-claude-autoswitch.service")
+        check("old autoswitch unit is removed", not os.path.exists(old_unit))
+        unit_text = open(refresh_unit, encoding="utf-8").read()
+        exec_lines = [ln for ln in unit_text.splitlines() if ln.strip().startswith("ExecStart=")]
+        check("yggterm-auth-refresh.service contains no switching step",
+              bool(exec_lines) and not any(
+                  w in ln.split() for ln in exec_lines for w in ("autoswitch", "switch", "rotate", "fallback")
+              ), "\n".join(exec_lines))
 
         # --- grant export is refused
         rc, out = run("--harness", "claude", "give", "somewhere", "alpha_example.test")
@@ -213,7 +193,7 @@ def main():
 
         # --- redaction
         allout = ""
-        for argv in (("status",), ("usage",), ("list",), ("autoswitch", "--dry-run"), ("publish", "--dry-run")):
+        for argv in (("status",), ("usage",), ("list",), ("publish", "--dry-run")):
             _, o = run("--harness", "claude", *argv)
             allout += o
         secrets = ["rt-alpha", "rt-beta", "alpha-old", "\"beta\"", "AT-"]

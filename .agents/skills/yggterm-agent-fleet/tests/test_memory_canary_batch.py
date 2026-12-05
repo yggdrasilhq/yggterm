@@ -186,7 +186,14 @@ class BatchTests(unittest.TestCase):
         self.watermark("-new")
         self.write([event(1, "-old"), event(2, "-new", NOW - 2000)])
         view = m._DreamJournalView(self.root)
-        with patch.object(m.subprocess, "run", return_value=SimpleNamespace(
+        def stage(root, ns, phase, extras, budget, pending_dir=None, attempt_id=None):
+            # The tick stages the brief itself before it launches the child.
+            pending_dir.mkdir(parents=True)
+            (pending_dir / "BRIEF.md").write_text("brief")
+            (pending_dir / "MANIFEST.json").write_text(json.dumps({"ns": ns, "attempt_id": attempt_id}))
+            return pending_dir / "BRIEF.md", {}
+        with patch.object(m, "prepare_dream", side_effect=stage), \
+                patch.object(m.subprocess, "run", return_value=SimpleNamespace(
                 returncode=0, stdout="clean tick", stderr="")) as child:
             result = m._dream_auto(self.root, "", SimpleNamespace())
             self.assertIn("[-old]", result)
