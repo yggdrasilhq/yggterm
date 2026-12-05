@@ -1,9 +1,21 @@
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
-# Swarm inspection CLI
+# Exploring and reading the ygg inspection commands
 
-`ygg`, `ygg dream`, `ygg service`, `ygg schedule` and `ygg swarm` teach the
-next word with examples. Help is local: even `ygg dream topup --help` cannot
-invoke a backend, discover hosts, authenticate or dispatch work.
+The `ygg` inspection commands let you look at agent work, background services, schedules and the
+overall health of a group of machines running AI agents. This page shows how to discover the
+commands, how to read their output without being misled by missing data, how they relate to older
+tools, and how they are tested. It assumes `ygg` is installed as described in
+[getting-started.md](getting-started.md).
+
+## Discovering commands
+
+`ygg`, `ygg dream`, `ygg service`, `ygg schedule` and `ygg swarm` each print the words that can
+follow them, with examples. Typing a command family with nothing after it now shows help; for the
+views those bare commands used to print, type `ygg dream status` or `ygg agents ps` explicitly.
+(A search of the repository found no tools that relied on the old bare forms.)
+
+Help is entirely local. Even `ygg dream topup --help` cannot call a backend, look for machines,
+sign in anywhere or start work, so it is always safe to ask.
 
 ```sh
 ygg dream
@@ -13,106 +25,114 @@ ygg complete -- dream ls --state f
 ygg completion bash
 ```
 
-Source the output of `ygg completion bash` to enable completion in a Bash
-session. Completion uses the local command catalog; it does not probe hosts.
+To turn on tab completion in Bash, source the output of `ygg completion bash`. Completion reads
+the local command catalog and never contacts other machines.
 
-The portable command tree in `tools/swarmharness/introspection/commands.py`
-owns inspection argument parsing, local help, task examples and completion.
-The fleet skill's `ygg_command_tree.py` is a source alias to that module;
-dispersal installs standalone regular-file bytes, so no checkout is needed
-on a target host. The `tier_data` shipment carries importable modules without
-adding misleading executables to PATH.
+## Reading the output
 
-## Availability and compatibility
+By default each command prints a readable view. Add `--json` for the exact result as JSON, which
+is the format to use in scripts: it is printed directly from the query result, so changes to the
+readable view never alter it.
 
-This first increment implements the command contract. Source inspection
-adapters are added separately. Until an adapter is wired, a query exits 3
-and reports `adapter_not_implemented` and unknown coverage. An empty array
-with unavailable coverage is not proof of zero dreams or healthy services.
-The CLI does not authorize spending, repairs, resume or schedule execution.
+The readable view is the same result laid out for scanning. Each logical row is on one line, so
+`grep`, `awk` and `sed` keep working on it. Cells are fixed-width `key=value` pairs, with no colour
+or decorative status text. The view follows a handful of rules that are there to stop you from
+mistaking missing data for good news:
 
-Existing `dream status/topup/supervise`, `fleet pressure`, `agents ps`,
-`memory`, `auth`, `ci`, `init`, `doctor` and row tools retain their owned
-handlers and declared arguments. New inspection leaves reject unknown or
-abbreviated options before source access. Compatibility tools with existing
-parsers retain those validators. The older ad-hoc dream/fleet tools recognized
-only `--json` and silently ignored other arguments; both noun and direct-script
-spellings now reject unsupported arguments locally. This intentional tightening
-prevents a mistyped preview flag from executing an operational command.
-Help for both kinds is intercepted locally. Known direct-script spellings
-remain supported; arbitrary filesystem paths are not executable commands.
+- **Coverage is shown for every source**, with how fresh it is. `verified` sources are printed
+  quietly; `STALE`, `UNAVAILABLE`, `CONFLICTING` and `UNKNOWN` stand out. Each line gives the
+  observed age (`age=`, measured by the source's own clock, or `never-observed` when the source
+  gave no time), its time-to-live, and the exact reason it was marked down.
+- **Freshness comes only from coverage.** A recorded value is shown as it was recorded, but if its
+  source is not verified and fresh the view says so, for example
+  `composer state=ok freshness=STALE age=9d00h` followed by a note that the last reported value
+  does not show current health. A stale "ok" is never shown as healthy.
+- **Missing is not zero.** A value that was never observed appears as `-` or as a word such as
+  `not-collected`, `unreported` or `serve unobserved`, never as 0. If a capture failed safely, the
+  view says so, and its rows are not observations.
+- **Scope is stated.** A standing local collection is labelled as not a complete view of every
+  machine. Queue counts carry a reminder that `running=0` does not mean there are no agents. An
+  empty but verified scope is described as not proof that everything is idle, and `swarm check`
+  prints a legend in which `unknown` never counts as a pass.
+- **Units are kept, never invented.** Usage allowances and limit windows are shown with the
+  provider's own fields and units (`grant_units=125000`); a missing unit stays `-`. Windows are
+  printed field by field (`window[0] remaining=... usage=...`), and extra windows are summarised
+  (`windows[4..] (N more; see --json)`).
+- **Cells are safe to print.** Control characters, terminal escape codes and embedded newlines are
+  removed, text that looks like a credential is redacted, and cut-off values end in `...` (the full
+  value is in `--json`). The snapshot header shows a short ID and says that it is shortened.
+- **Unfamiliar rows are flattened, not dumped.** Row shapes the view does not recognise get a
+  bounded, predictable `key=value` layout instead of raw JSON, which stays available through
+  `--json`.
 
-Noun-only invocations now show help. Use explicit `ygg dream status` or
-`ygg agents ps` for the former default views. The repository caller audit
-found no runtime users of the former noun-only forms in the inspected tools.
+A few limits are deliberate. Long values are cut and marked rather than wrapped. A flattened
+unfamiliar row shows about twelve fields at most and declares the rest. Provider limit windows list
+remaining, usage, number and next reset time first, then any other fields in alphabetical order.
+Ages over a day are written as `NdHHh`, and `age=?` marks an observation whose time could not be
+read or whose clock disagrees, rather than guessing.
 
-`ygg board read/list/summary/post/answer/graduate` addresses topic boards via
-`msgboard` with that tool's arguments (`read` emits JSON Lines and takes no
-`--json` option). `ygg board scan --json` derives open dreams from answer
-reference edges; malformed/skipped source records report unknown coverage.
-`ygg board rows` exposes the existing row-board tool; its old
-flag form such as `ygg board --json` remains a compatibility alias. Board
-mutation verbs retain their ordinary authority/privacy obligations.
+## When a command reports unknown
 
-## Output contract: human default, `--json` machine
+The command structure was built first and the data sources are being connected one by one. Until a
+source is connected, a query exits with status 3 and reports `adapter_not_implemented` with
+unknown coverage. An empty list with unavailable coverage is not proof that there are no dreams
+(agent tasks) or that services are healthy. Nothing in these commands authorises spending money,
+running repairs, resuming work or carrying out schedules.
 
-`--json` prints `json.dumps` of the query result verbatim — the machine
-contract. It is byte-stable across formatting changes; the human projection
-below never feeds it.
+## How it relates to the older tools
 
-The default human output is a scan-friendly projection of the same result:
-one logical row per line (piped `grep`/`awk`/`sed` stay stable), fixed-width
-key=value cells, no color or status noise. Rules:
+The existing commands keep their own handlers and arguments: `dream status`, `dream topup` and
+`dream supervise`, `fleet pressure`, `agents ps`, `memory`, `auth`, `ci`, `init`, `doctor`, and
+the tools that manage terminal rows. Help for all of them is answered locally. The direct script
+names they used to be called by still work, but an arbitrary file path is not accepted as a
+command.
 
-- **Coverage table** shows each source with its effective freshness
-  (`verified` stays quiet; `STALE`/`UNAVAILABLE`/`CONFLICTING`/`UNKNOWN` are
-  loud), observed age (`age=` from the source's own clock, `never-observed`
-  when the source carried no time), ttl, and the exact demotion reason.
-- **Freshness is computed from coverage only.** A recorded state value is
-  shown verbatim, but when its source is not verified-fresh the view says so:
-  `composer state=ok freshness=STALE age=9d00h` plus "last reported value …
-  does not assert current health". Stale ok is never rendered as healthy.
-- **Missing ≠ zero.** Values the capture never observed render as `-` or an
-  explicit word (`not-collected`, `unreported`, `serve unobserved`), never as
-  0. A fail-closed capture says so; its rows are not observations.
-- **Scope honesty.** Standing mode is labeled "standing local collection;
-  NOT a complete fleet view". Queue tallies carry "running=0 is not zero
-  agents". An empty verified scope is "not proof the fleet is idle"; `swarm
-  check` prints a legend where `unknown` is not a pass.
-- **Units are kept, never invented.** Funding grants/windows render the
-  provider's native fields and unit values (`grant_units=125000`); a missing
-  unit stays `-`. Windows flatten field by field (`window[0] remaining=…
-  usage=…`), overflow is declared (`windows[4..] (N more; see --json)`).
-- **Cells are safe.** C0/C1/ANSI bytes and embedded newlines are stripped;
-  credential-like text is redacted; truncation is marked with an explicit
-  `...` suffix (the full value stays in `--json`); the snapshot header shows
-  a short id and says so.
-- **Unknown row shapes** (composer cursor/state rows, future summary keys,
-  unrecognized pressure rows) get a bounded deterministic key=value
-  flattening — never a raw JSON dump, which remains available via `--json`.
+The new inspection commands reject unknown or abbreviated options before reading any source, and
+older tools keep their own validation. The earlier ad hoc dream and fleet tools understood only
+`--json` and silently ignored everything else; both the `ygg` spelling and the direct script
+spelling now refuse unsupported arguments. That tightening is on purpose, so a mistyped preview
+flag cannot end up running a real operation.
 
-Residual cases (known, deliberate): values longer than a column are marked
-truncated rather than wrapped; flattened unknown rows show at most ~12
-fields with a declared remainder; the flattened ordering of provider windows
-prefers remaining/usage/number/nextResetTime and sorts any other provider
-fields alphabetically; ages beyond a day render as `NdHHh`; `age=?` marks an
-untimeable or clock-skewed observation instead of guessing.
+The board commands reach topic boards (shared message boards between agents):
+`ygg board read`, `list`, `summary`, `post`, `answer` and `graduate` pass through to `msgboard`
+with that tool's arguments. `read` prints JSON Lines and has no `--json` option.
+`ygg board scan --json` lists open feature ideas by following answer links, and reports unknown
+coverage for records it could not read or skipped. `ygg board rows` opens the existing row-board
+tool, and its old form `ygg board --json` still works. Commands that write to a board keep their
+usual permission and privacy obligations.
 
-## Falsification and packaging
+## Where the code lives and how it is packaged
 
-`tests/test_introspection_cli.py` in the fleet skill runs the shipped router
-against isolated recording backends, exercises help at every catalog prefix,
-checks invalid operands/flags, parses examples, tests completion, verifies
-argument-preserving compatibility routes and extracts a standalone shipment.
-The help falsifier fails against the previous router because help invokes
-backends or cannot discover the command groups. The existing dispersal suite
-checks manifests, drift, PATH links and preservation of owner-managed files.
+`tools/swarmharness/introspection/commands.py` owns argument parsing, local help, task examples and
+completion for the inspection commands. The copy at
+`.agents/skills/yggterm-agent-fleet/ygg_command_tree.py` is an alias of it in the source tree. The
+installer writes standalone regular files, so a target machine needs no checkout, and the
+`tier_data` part of the install carries modules that other code imports without adding misleading
+executables to `PATH`.
 
-Python tests use disk-backed scratch through `TMPDIR`. The human projection
-is falsified by `tools/swarmharness/introspection/test_human_output.py`: it
-drives the real formatter with typed fixtures (stale-ok contradiction,
-missing quota units, nested windows, unknown rows, unicode/control bytes,
-zero/empty/partial coverage), captures stdout, pins parser/help to no I/O,
-and compares `--json` bytes against the pristine module copy. Runtime source
-coverage and owner-visible session attachment require separate adapter tests;
-local command conformance does not establish a complete inspection release.
+## How it is tested
+
+`.agents/skills/yggterm-agent-fleet/tests/test_introspection_cli.py` runs the shipped command
+router against isolated recording backends. It exercises help at every prefix in the catalog,
+checks invalid operands and flags, parses the examples, tests completion, confirms that
+compatibility routes pass their arguments through unchanged, and extracts a standalone install. The
+help test fails against the previous router, which called backends for help or could not find the
+command groups. The existing installer tests check manifests, drift, `PATH` links and that files
+owned by other components are left alone.
+
+`tools/swarmharness/introspection/test_human_output.py` tests the readable view. It drives the real
+formatter with typed examples (a stale "ok", missing units, nested windows, unfamiliar rows, Unicode
+and control characters, and zero, empty and partial coverage), captures the output, checks that
+parsing and help do no input or output, and compares the `--json` bytes against an untouched copy
+of the module. Python tests use disk-backed scratch space through `TMPDIR`.
+
+Passing these tests shows that the commands behave as specified locally. Coverage of real data
+sources and attaching to the session the operator sees need their own adapter tests, so these do
+not amount to a complete inspection release.
+
+## See also
+
+- [getting-started.md](getting-started.md): installing `ygg` and first commands.
+- [operating-python-status.md](operating-python-status.md): what is finished.
+- [ygg-system.md](ygg-system.md): the words these commands use.
+- [spec-ygg-verb-dispersal.md](spec-ygg-verb-dispersal.md): how commands are installed.

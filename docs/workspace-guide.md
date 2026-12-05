@@ -1,285 +1,153 @@
-# The yggterm desktop workspace
+# Using the yggterm desktop workspace
 
-This page holds the product description and desktop usage guide that used to live in the
-README.
+This page is a guide to the desktop app: what it is for, the kinds of items it holds, and how to
+work with the sidebar tree, SSH connections, agent sessions and papers. Read it after installing
+([getting-started.md](getting-started.md)) when you want to know what you can do in the window.
+The service that keeps your terminals running behind the window has its own page,
+[background-service.md](background-service.md).
 
-## What yggterm is
+## What the workspace is for
 
-Yggdrasil Terminal (`yggterm`) is a remote-first terminal workspace built in Rust.
+yggterm (Yggdrasil Terminal) is a terminal workspace written in Rust in which the terminal is the
+centre and everything else helps you find, restore, explain and organise terminal work. It is not
+an editor with a terminal panel. The shortest description is a Zen Browser for AI terminal work,
+with sessions kept alive by a background service.
 
-The short version is:
+Terminal work tends to be scattered across shell history, tmux panes, GNU Screen sessions,
+half-remembered commands, AI transcripts, scratch files and SSH tabs. Losing a process is bad;
+losing the map in your head is worse: what is running, on which machine, for which project, why
+the session exists, and what its last meaningful conclusion was. The workspace keeps those things
+close together: the live terminal, a preview of a recovered Codex or other agent session, papers,
+and the metadata and restore state for each session. The sidebar tree is the workspace's memory,
+not only a launcher. Browsers like Zen and Arc made a hundred and twenty open tabs manageable, and
+yggterm aims to do the same for a hundred and twenty terminal contexts. The longer argument is in
+[PRODUCT_THESIS.md](../PRODUCT_THESIS.md).
 
-**Zen Browser for AI terminal work, with server-owned session persistence.**
+The app's mark is Yggi, a small Yggdrasil sprout growing out of a warm prompt.
 
-The product target is not “an editor with a terminal panel.” The terminal is the center. Everything else exists to help you find, restore, explain, automate, and organize terminal work without losing momentum.
+## The kinds of items in the tree
 
-The app mark is `Yggi`: a small Yggdrasil sprout growing from a warm prompt. The brand should feel like a trustworthy workspace with a little character, not a generic terminal emulator icon.
+The tree describes work, not folders on disk. Each item is one of a small set of kinds:
 
-This project comes from a very specific pain. Modern terminal work is not one shell doing one thing. It is many long-lived sessions, many machines, many half-finished threads of thought, AI transcripts, SSH reconnects, and a constant risk that a laptop sleep or crash will erase the mental desktop that told you what was happening. Yggterm is trying to turn that mess into a workspace you can trust.
+- **Session**: an AI agent conversation. Today that usually means Codex, where Codex and Codex
+  LiteLLM are two modes of the same session.
+- **Terminal**: a plain shell or other process run by the background service. Plain shells, SSH
+  terminals and simple automation live here.
+- **Paper**: a writing surface for planning and notes that sits next to the terminals it explains.
+- **Folder**: a virtual grouping in the tree, often tied to a project or working directory.
+- **Separator**: a visual divider for splitting the tree into sections.
 
-That means:
+An item can also stand for an SSH machine. Keeping the list of kinds small is deliberate: the aim
+is a calm place where sessions, terminals, papers and folders stay near each other and stay
+understandable, not a collection of documents, recipes and tabs.
 
-- one desktop shell for sessions, terminals, papers, folders, separators, and metadata
-- a daemon-owned PTY runtime so terminals survive view switches cleanly
-- a virtual tree of work surfaces, not a raw filesystem browser
-- first-class support for agent sessions, generic terminals, SSH sessions, papers, and virtual folders
-- fast startup from local metadata under `~/.yggterm`
+Folders, separators, papers and generated labels are stored in `~/.yggterm/workspace.db`, so the
+tree loads quickly and does not depend on scanning a large folder on disk before the window is
+usable.
 
-## Why use it
+## Working in the sidebar tree
 
-Yggterm is trying to solve a specific problem: terminal work is usually scattered across shell history, tmux panes, GNU Screen sessions, half-remembered commands, AI transcripts, scratch files, and SSH tabs. That fragmentation kills flow.
+The sidebar is meant to be worked in, so that organising the tree also creates the right place to
+do the next piece of work. The **New Session** and **New Terminal** buttons in the title bar create
+items directly. Right-clicking gives you more:
 
-The worst part is not just losing a process. It is losing the map in your head:
+- On a folder: **Add Folder**, **New Terminal** (started in that folder), **Open Session** (pick
+  which agent tool to start there), **Open App** when apps are available, and **Add Separator**.
+- On a session: **Regenerate Titles**, **Regenerate Summaries** and **Edit Summary**; on a live
+  one also **Keep Alive**, **Restart Session** and **Redraw Terminal**.
 
-- what is running
-- on which machine
-- for which project
-- why that session exists
-- what the last meaningful conclusion was
+A terminal created from a folder starts in that folder's directory and appears under Live
+Sessions. It does not become a permanent part of the workspace. If you want it back after closing
+and reopening the app, mark it **Keep Alive**; otherwise it is closed when the last window
+closes, as described in [background-service.md](background-service.md). Stored transcripts and
+workspace items stay unless you choose a hard delete.
 
-That is the job.
+Two live terminals can share the view side by side or stacked; see [split-view.md](split-view.md).
 
-Yggterm is for people doing real multi-machine work, especially AI-heavy terminal work, who are tired of rebuilding that map by hand every time life interrupts them.
+## Connecting over SSH
 
-Yggterm keeps those things nearby:
+The SSH connect field is guided on purpose, so you do not have to remember a command line:
 
-- the live terminal
-- the recovered Codex session or other session preview
-- papers and future structured canvases
-- session metadata and restore state
+- Type `user@ip`, `user@host`, or a host alias from your `~/.ssh/config`, such as `buildbox`.
+- Optionally add a remote prefix if the session should start inside `machinectl`, `tmux` or
+  another wrapper on the remote side.
+- Connecting to a target you already have open focuses that live session instead of opening a
+  duplicate.
 
-The left tree is not just a launcher. It is the workspace memory.
+## Switching an agent session's mode
 
-The bigger bet is that terminal work deserves the same level of UX ambition browsers got when tabs became too important to manage casually. If Zen Browser and Arc helped people survive the chaos of 120 tabs, Yggterm should do the same for 120 terminal contexts.
+The mode of an agent session is switched from the terminal header, not from global settings. A
+live Codex session can be switched into Codex LiteLLM mode in place: yggterm asks the background
+service to stop that session cleanly and relaunch it in the new mode. If the terminal still looks
+busy, the switch is refused and you get a notification, because switching mid-output could leave
+the session corrupted.
 
-If that resonates, read the product thesis in [PRODUCT_THESIS.md](../PRODUCT_THESIS.md).
+## Papers, and writing them from the command line
 
-## Core nouns
-
-Yggterm is converging on a small set of user-facing concepts:
-
-- `Session`: an agent-oriented context. Today that usually means Codex, with `Codex` and `Codex LiteLLM` treated as two modes of the same session model.
-- `Terminal`: a generic daemon-owned shell/process context. This is where plain shells, SSH terminals, and future low-friction automation live.
-- `Paper`: a canvas surface for thinking, planning, and organizing work near the terminal. Over time it can grow beyond plain text into richer surfaces like kanban, calendar, and spreadsheet-like modes.
-- `Folder`: a virtual organizational node in the tree, often tied to a cwd or project context.
-- `Separator`: a visual divider for compartmentalization in the tree.
-
-This vocabulary matters. Yggterm is not trying to become “documents plus recipes plus tabs.” It is trying to become a calm workspace where sessions, terminals, papers, and folders stay near each other and stay understandable.
-
-## Install and update model
-
-The direct install path above is the mainline channel right now.
-
-What it does:
-
-- detects your OS and architecture
-- downloads the latest matching GitHub Release artifact
-- installs it into a managed user-space root
-- creates desktop integration for direct installs
-- refreshes integration when assets change
-- `ynpm self-update` checks the direct release channel and installs the complete
-  `yggterm`/`yggterm-headless`/`ynpm`/`ynpx` generation atomically
-- startup delegates the update transaction to ynpm, then shows the notification
-  and performs the session-preserving restart
-- dev builds may be installed with `ynpm dev` and distributed to the fleet;
-  production takes over only when it is newer or has same-version release polish
-
-Package-managed installs behave differently on purpose:
-
-- `.deb`, Homebrew, Winget, Scoop, Flatpak, and Snap installs are detected
-- those installs switch to notify-only update mode
-- Yggterm tells the user to update with the matching package manager instead of mutating the install behind its back
-
-This split keeps the fast-moving direct channel frictionless while respecting native platform ownership when the app was installed by a package manager.
-
-On Linux, Yggterm now defaults to `NO_AT_BRIDGE=1` unless you explicitly opt back in with `YGGTERM_ENABLE_ACCESSIBILITY=1`. That workaround exists because some KDE/Wayland + WebKitGTK setups crash in `libatk-bridge` before the app window becomes visible.
-
-## Current product shape
-
-Today the active stack is:
-
-- Dioxus desktop shell for the app surface
-- xterm.js embedded in the main viewport for terminal mode
-- `yggterm-server` as the daemon-owned PTY/runtime layer
-- SQLite-backed local metadata for papers, folders, separators, and generated labels
-
-That means the current app already supports:
-
-- embedded terminal mode in the main canvas
-- rendered preview mode for stored sessions and documents
-- daemon-owned live sessions that survive switching between items
-- local shell sessions, SSH-backed sessions, and Codex-style agent sessions
-- an in-terminal Codex/Codex LiteLLM mode switch with server-side guardrails
-- lightweight papers stored in `~/.yggterm/workspace.db`
-- executable terminal recipes as an intermediate step toward richer terminal automation
-- generated session titles through a configured LiteLLM endpoint
-- direct install with ynpm-owned self-update and package-manager-aware mode
-- SSH-side Yggterm commands for remote session scanning, generated-copy persistence, and clipboard image staging
-
-## Separately Tracked Embeddable Surfaces
-
-Some Yggterm workspace surfaces are now intended to mature in their own repositories while still embedding into the Yggterm shell.
-
-The current expected family is:
-
-- `ztlkasten`: the roam/obsidian-replacement usage layer, which took over the
-  brain-organization role once sketched as `paper`
-- `cellulose`: an AI-first spreadsheet and analytical workspace (planned; the
-  name is reserved and the repo is not yet cut)
-- Excalidraw integration: likely maintained as a fork or patch stack over the Obsidian Excalidraw plugin rather than reimplemented from zero
-
-The intent is:
-
-- each surface can stand on its own as an app
-- Yggterm can still host them as first-class item types in the virtual workspace tree
-- shared `yggui` automation, observability, and changelog-demo systems can travel across all of them
-
-## Remote command surface
-
-For SSH machines, Yggterm now prefers a Yggterm-owned remote command surface over ad hoc remote helper scripts.
-
-That means the desktop app can ask a remote host to:
-
-- report its Yggterm remote protocol version
-- scan Codex sessions
-- persist generated `title` / `summary`
-- stage clipboard images into that machine's `~/.yggterm/clipboard/`
-
-When the SSH target does not already have a compatible `yggterm` binary on `PATH`, Yggterm bootstraps a matching binary into:
-
-```text
-~/.yggterm/bin/yggterm
-```
-
-and then reuses that binary for later remote commands on the same host. This is the current foundation for a fuller VS Code-style remote server model.
-
-## The workspace model
-
-`YGGTERM_HOME` defaults to `~/.yggterm`.
-
-The long-term model is metadata-first. The tree should describe work, not just folders on disk. A path in Yggterm is allowed to mean:
-
-- a Session
-- a Terminal
-- a Paper
-- a Folder
-- a Separator
-- an SSH target or machine context
-- a future automation surface
-
-Papers are first-class workspace items, not a bolted-on notes tab. They live in `~/.yggterm/workspace.db` and appear in the same tree as sessions and terminals.
-
-This is the direction:
-
-- terminals stay alive in the daemon while you switch views
-- preview and terminal are two lenses on the same workspace item
-- papers live beside the sessions and terminals they explain
-- generic terminals should gradually absorb low-friction automation behavior instead of making users “manage scripts”
-- local shells, agent sessions, and SSH terminals share one runtime model
-- fast local metadata keeps startup cheap even when the tree gets large
-
-## Tree workflow
-
-The sidebar is now an active workspace surface.
-
-Examples of what you can do:
-
-- use `+Session`, `+Terminal`, and `+Paper` as the primary quick-create actions
-- right-click a folder and create a new session there
-- right-click a folder and create a new terminal there
-- right-click a folder and create a nearby paper
-- right-click a folder and add another folder for compartmentalization
-- right-click a folder and add a separator for visual grouping
-- right-click a stored session and create a paper beside it
-- right-click a stored session and create an executable terminal recipe derived from it
-- regenerate generated titles for a session when needed
-
-The intent is simple: organizing the tree should naturally create the right place to work next.
-
-Virtual folders and separators are stored under `~/.yggterm/workspace.db`, so they load quickly and do not depend on walking a large on-disk workspace before the UI becomes useful.
-
-Live terminals are runtime attachments, not automatic workspace clutter. Creating a terminal from a folder starts it in that folder and shows it under `Live Sessions`; it becomes restart-restored after a normal app close only when you explicitly mark it `Keep Alive`. A normal final app close asks the daemon to close non-Keep-Alive live sessions gracefully and force-cleans them after one hour, while stored transcripts and workspace items remain unless you choose a hard delete action.
-
-The SSH connect rail is guided on purpose:
-
-- type `user@ip`, `user@host`, or a shortcut from your `~/.ssh/config` such as `buildbox`
-- optionally add a remote prefix if you want the session to start inside `machinectl`, `tmux`, or another remote wrapper
-- reconnecting to the same SSH target focuses the existing live session instead of spawning a duplicate
-
-Agent mode switching is handled inside the terminal header, not in global settings:
-
-- a live Codex session can be switched into Codex LiteLLM mode in place
-- Yggterm asks the daemon to stop and relaunch that same session cleanly
-- if the terminal still looks active, the switch is refused and the user gets a notification instead of a corrupted session
-
-## Papers and automation
-
-Yggterm already has a CLI path for lightweight paper content, so notes can be created or updated outside the UI while the richer paper surface keeps evolving.
-
-List documents:
+Papers open in preview view for editing. You can also create and read them from a shell, which is
+handy for scripts and for notes written on another machine:
 
 ```bash
 yggterm doc list
 ```
-
-Write a document from stdin:
 
 ```bash
 printf 'check deploy order\ncapture rollback notes\n' | \
   yggterm doc write /home/user/gh/yggterm/notes/release-plan "Release Plan"
 ```
 
-Read a document back:
-
 ```bash
 yggterm doc cat /home/user/gh/yggterm/notes/release-plan
 ```
 
-The path is virtual. It controls where the item appears in the Yggterm tree; it is not a requirement to mirror files on disk.
+The path is virtual. It decides where the paper appears in the tree; no file is created at that
+location on disk.
 
-Inside the desktop shell:
+Papers can also hold runnable command recipes, an early step toward making terminal automation
+feel natural rather than something you manage as scripts:
 
-- papers open in preview mode for editing
-- the long-term direction for paper is a richer canvas surface, not just a note blob
-- paper-oriented tools should eventually live in a ribbon-like strip beneath the titlebar, closer to Office-style task organization than a markdown toolbar
-- the current executable “recipe” layer is an intermediate step toward a more natural terminal automation model
-- `Run Here` saves the current automation content and reuses the current document-backed terminal view
-- `Run In New Session` saves it and starts a fresh daemon-owned shell session from the saved cwd and commands
+- **Run Here** saves the recipe and runs it in the current terminal view that belongs to the
+  paper.
+- **Run In New Session** saves it and starts a fresh shell in the background service, using the
+  saved working directory and commands.
 
-That is the beginning of a bigger idea: a workspace can hold the terminal, the explanation, the planning surface, and the repeatable command flow together.
+The plan is for papers to grow into a richer canvas, with modes such as kanban, calendar and
+spreadsheet, and with paper tools in a ribbon beneath the title bar, closer to an office suite
+than a Markdown toolbar. Today they are plain text with the recipe layer on top.
 
-## Daemon lifecycle
+## What runs underneath
 
-The desktop app talks to a long-lived `yggterm server daemon`.
+The window is a Dioxus desktop app. Terminal views use xterm.js embedded in the main area. The
+background service, `yggterm-server`, owns the terminals. Local metadata such as papers, folders,
+separators and generated labels lives in SQLite. Generated session titles come from a
+LiteLLM endpoint that you configure.
 
-That daemon owns:
+With that, the app today supports a terminal view in the main area, a rendered preview of stored
+sessions and documents, live sessions that survive switching between items, local shells, SSH
+sessions and Codex-style agent sessions, the in-terminal Codex and Codex LiteLLM switch with
+safety checks in the service, papers, terminal recipes, generated titles, direct installs that
+update themselves through `ynpm` (and only notify when a package manager installed them), and
+remote commands over SSH for listing sessions, saving generated text and staging clipboard images.
 
-- PTYs
-- session restore state
-- live-session lifecycle
-- terminal attachment
-- graceful shutdown behavior
+## Surfaces developed in their own repositories
 
-This matters because terminals should not disappear just because the UI changed view or focused a different item.
+Some workspace surfaces are meant to grow in their own repositories and still appear inside
+yggterm as first-class items in the tree:
 
-Current lifecycle behavior:
+- **ztlkasten**, a note-linking tool in the style of Roam or Obsidian, which took over the
+  knowledge-organising role first sketched for papers.
+- **cellulose**, a planned AI-first spreadsheet and analysis workspace. The name is reserved; the
+  repository does not exist yet.
+- **Excalidraw** drawing, probably kept as a fork or patch set over the Obsidian Excalidraw plugin
+  rather than written from scratch.
 
-- live PTYs remain available while you switch between preview and terminal
-- the UI asks the daemon to close non-Keep-Alive live sessions on normal final-client exit
-- Codex-flavored sessions receive `/quit`, with force cleanup scheduled after one hour
-- plain shells receive `exit`
-- the PTY manager escalates only if the graceful stop path fails
+Each of these should work as an app on its own, appear in the yggterm tree, and share the same
+automation, tracing and changelog tooling as yggterm.
 
-For development, there is also a smoke command:
+## See also
 
-```bash
-yggterm server smoke
-```
-
-That boots a temporary daemon home, starts a local shell session, and shuts it back down cleanly.
-
-You can stop the daemon explicitly too:
-
-```bash
-yggterm server shutdown
-```
+- [getting-started.md](getting-started.md): installing and updating.
+- [background-service.md](background-service.md): what keeps sessions running.
+- [split-view.md](split-view.md): two sessions in one view.
+- [alt-keytips.md](alt-keytips.md): keyboard shortcuts shown when you hold Alt.
+- [troubleshooting.md](troubleshooting.md): when a session misbehaves.
