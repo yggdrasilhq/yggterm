@@ -13,21 +13,30 @@ etc.) to:
   - Support harness-scoped steering (`target_harness`) to avoid cross-harness conflation
   - Bidirectionally sync with harness-native memory stores
   - Mesh sync with peer hosts over SSH (roster resolved by `resolve_fleet_mesh`)
+
+The mirror and object store are owner-controlled local data. Descriptor walks
+reject symlinks, but do not defend against a local process actively moving an
+opened directory or swapping paths during a sync pass: an open descriptor can
+continue to address a moved directory, and named-path validation can race a
+swap. Such hostile concurrent local mutation is outside this mirror's scope.
 """
 
 import argparse
 import bisect
 import contextlib
 import datetime
+import errno
 import fcntl
 import hashlib
 import json
 import math
 import os
 import re
+import secrets
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1593,9 +1602,374 @@ class CodexMemoryAdapter(HarnessMemoryAdapter):
         return len(namespaces), ingested + inc, delivered + outc, deleted + delc
 
 
-def get_harness_adapter(harness: str, home: Path | None = None, cwd: Path | None = None) -> HarnessMemoryAdapter:
-    """Return an explicit native backend; never infer one from a path pattern."""
-    normalized = normalize_harness_name(harness)
+BUILTIN_CLOUD_HARNESSES = frozenset({"dots"})
+
+KNOWN_NATIVE_HARNESSES = (
+    "antigravity",
+    "autoclaw",
+    "claude",
+    "codex",
+    "gemini",
+    "grok",
+    "kimi",
+    "muse",
+    "opencode",
+    "pi",
+    "qwen",
+    "zcode",
+)
+
+
+_CLOUD_HARNESS_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+
+
+def get_cloud_harnesses(root: Path | None = None) -> set[str]:
+    """Return built-in cloud harnesses plus valid names in <root>/config/cloud-harnesses."""
+    harnesses = set(BUILTIN_CLOUD_HARNESSES)
+    base = Path(root) if root is not None else DEFAULT_MEMORY_ROOT
+    config_file = base / "config" / "cloud-harnesses"
+    if config_file.is_file():
+        for raw_line in config_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.split("#", 1)[0].strip().lower()
+            if not line:
+                continue
+            if not _CLOUD_HARNESS_RE.match(line):
+                print(
+                    f"WARNING: ignoring invalid cloud harness name {line!r} in {config_file}",
+                    file=sys.stderr,
+                )
+                continue
+            harnesses.add(line)
+    return harnesses
+
+
+def _open_dir_nofollow(path: Path) -> int:
+    """Open an existing directory without following a symlink at the final component."""
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def _open_or_mkdir_nofollow(parent_fd: int, component: str, mode: int = 0o700, *, chmod_existing: bool = True) -> int:
+    """Open or create a child directory relative to parent_fd, never following symlinks."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    try:
+        fd = os.open(component, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        os.mkdir(component, mode, dir_fd=parent_fd)
+        fd = os.open(component, flags, dir_fd=parent_fd)
+        os.fchmod(fd, mode)
+        os.fsync(parent_fd)
+        return fd
+    if chmod_existing:
+        os.fchmod(fd, mode)
+    return fd
+
+
+def _walk_dir_chain_nofollow(
+    base_fd: int,
+    parts: tuple[str, ...],
+    *,
+    create: bool = False,
+    mode: int = 0o700,
+    chmod_existing: bool = True,
+) -> int:
+    """Walk component-by-component from base_fd without following symlinks; caller owns returned fd."""
+    # An already-open directory may be moved during the pass; see module limit.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    cur_fd = os.dup(base_fd)
+    try:
+        for part in parts:
+            if not part or part in (".", ".."):
+                raise ValueError(f"Unsafe path component: {part!r}")
+            if create:
+                nxt_fd = _open_or_mkdir_nofollow(cur_fd, part, mode=mode, chmod_existing=chmod_existing)
+            else:
+                nxt_fd = os.open(part, flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _open_mirror_namespace_fd(root: Path, harness: str, namespace: str) -> int:
+    """Open <root>/mirrors/<harness>/<namespace> component-by-component with O_NOFOLLOW and mode 0700."""
+    if not root.exists() and not root.is_symlink():
+        root.mkdir(parents=True, exist_ok=True)
+    root_fd = _open_dir_nofollow(root)
+    try:
+        return _walk_dir_chain_nofollow(
+            root_fd, ("mirrors", harness, namespace), create=True, mode=0o700
+        )
+    finally:
+        os.close(root_fd)
+
+
+def _list_mirror_md_names(mirror_fd: int, prefix: str = "") -> set[str]:
+    """List relative .md paths under mirror_fd without following symlinks."""
+    names: set[str] = set()
+    for entry in os.listdir(mirror_fd):
+        st = os.stat(entry, dir_fd=mirror_fd, follow_symlinks=False)
+        rel = f"{prefix}/{entry}" if prefix else entry
+        if stat.S_ISDIR(st.st_mode):
+            sub_fd = os.open(entry, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=mirror_fd)
+            try:
+                names.update(_list_mirror_md_names(sub_fd, rel))
+            finally:
+                os.close(sub_fd)
+        elif entry.endswith(".md"):
+            names.add(rel)
+    return names
+
+
+def _read_source_door_nofollow(ns_dir_fd: int, fname: str, ns: str) -> tuple[bytes, str] | None:
+    """Read a hub door relative to ns_dir_fd with O_NOFOLLOW; skip and warn on symlinks."""
+    parts = PurePosixPath(fname).parts
+    if not parts:
+        return None
+    parent_fd = None
+    src_fd = None
+    try:
+        parent_fd = _walk_dir_chain_nofollow(ns_dir_fd, parts[:-1], create=False)
+        src_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        st = os.fstat(src_fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with os.fdopen(src_fd, "rb", closefd=True) as f:
+            src_fd = None
+            raw_bytes = f.read()
+        return raw_bytes, hashlib.sha256(raw_bytes).hexdigest()
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            print(f"WARNING: skipping symlinked source door {ns}/{fname}", file=sys.stderr)
+            return None
+        if exc.errno == errno.ENOENT:
+            return None
+        raise
+    finally:
+        if src_fd is not None:
+            os.close(src_fd)
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
+def _read_mirror_digest_nofollow(parent_fd: int, leaf: str) -> tuple[str | None, int | None]:
+    """Return (sha256_hex, mode) of an existing regular mirror file, or (None, None)."""
+    fd = None
+    try:
+        fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, None
+        h = hashlib.sha256()
+        while chunk := os.read(fd, 65536):
+            h.update(chunk)
+        return h.hexdigest(), stat.S_IMODE(st.st_mode)
+    except OSError:
+        return None, None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _write_mirror_file_nofollow(
+    mirror_fd: int, fname: str, raw_bytes: bytes, hub_digest: str, *, mode: int = 0o400
+) -> bool:
+    """Atomically write a mirror file with 0400 perms via dir_fd + O_CREAT|O_EXCL|O_NOFOLLOW."""
+    parts = PurePosixPath(fname).parts
+    dest_dir_fd = _walk_dir_chain_nofollow(mirror_fd, parts[:-1], create=True, mode=0o700)
+    leaf = parts[-1]
+    try:
+        existing_digest, existing_mode = _read_mirror_digest_nofollow(dest_dir_fd, leaf)
+        if existing_digest == hub_digest:
+            if existing_mode != mode:
+                fd = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dest_dir_fd)
+                try:
+                    os.fchmod(fd, mode)
+                finally:
+                    os.close(fd)
+            return False
+
+        tmp_name = f".{leaf}.{secrets.token_hex(8)}.tmp"
+        tmp_fd = os.open(
+            tmp_name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            mode,
+            dir_fd=dest_dir_fd,
+        )
+        try:
+            view = memoryview(raw_bytes)
+            written = 0
+            while written < len(raw_bytes):
+                written += os.write(tmp_fd, view[written:])
+            os.fchmod(tmp_fd, mode)
+            os.fsync(tmp_fd)
+        except Exception:
+            os.close(tmp_fd)
+            try:
+                os.unlink(tmp_name, dir_fd=dest_dir_fd)
+            except OSError:
+                pass
+            raise
+        os.close(tmp_fd)
+        try:
+            os.replace(tmp_name, leaf, src_dir_fd=dest_dir_fd, dst_dir_fd=dest_dir_fd)
+        except Exception:
+            try:
+                os.unlink(tmp_name, dir_fd=dest_dir_fd)
+            except OSError:
+                pass
+            raise
+        os.fsync(dest_dir_fd)
+        return True
+    finally:
+        os.close(dest_dir_fd)
+
+
+def _unlink_mirror_file_nofollow(mirror_fd: int, fname: str) -> bool:
+    """Remove a stale mirror entry relative to mirror_fd without following symlinks."""
+    parts = PurePosixPath(fname).parts
+    parent_fd = None
+    try:
+        parent_fd = _walk_dir_chain_nofollow(mirror_fd, parts[:-1], create=False)
+        os.unlink(parts[-1], dir_fd=parent_fd)
+        os.fsync(parent_fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
+class CloudHarnessAdapter(HarnessMemoryAdapter):
+    """Read-only mirror adapter for cloud harnesses with no local native store."""
+
+    def __init__(self, name: str):
+        self.name = normalize_harness_name(name)
+        self.last_removal_errors: dict[str, list[str]] = {}
+
+    def _discover_namespaces(self, root: Path, harness: str, records=None) -> list[str]:
+        h = normalize_harness_name(harness, root=root)
+        namespaces: set[str] = set()
+        ns_root = root / "namespaces"
+        if not ns_root.is_symlink() and ns_root.is_dir():
+            for directory in ns_root.glob("*"):
+                if not directory.is_symlink() and directory.is_dir():
+                    namespaces.add(directory.name)
+        mirror_root = root / "mirrors" / h
+        if not mirror_root.is_symlink() and mirror_root.is_dir():
+            for directory in mirror_root.glob("*"):
+                if not directory.is_symlink() and directory.is_dir():
+                    namespaces.add(directory.name)
+        for record in records if records is not None else read_journal_entries(root):
+            namespace = record.get("ns")
+            try:
+                namespace = validate_namespace(namespace)
+                if not (ns_root / namespace).is_symlink():
+                    namespaces.add(namespace)
+            except ValueError:
+                continue
+        return sorted(namespaces)
+
+    def sync_namespace(self, root: Path, harness: str, namespace: str, records=None) -> tuple[int, int, int]:
+        h = normalize_harness_name(harness, root=root)
+        ns = validate_namespace(namespace)
+        ns_dir = get_namespace_dir(root, ns, create=False)
+
+        mirror_fd = _open_mirror_namespace_fd(root, h, ns)
+        ns_dir_fd = None
+        try:
+            if ns_dir.exists() or ns_dir.is_symlink():
+                ns_dir_fd = _open_dir_nofollow(ns_dir)
+
+            watermark = load_watermark(root, h)
+            sync_state = watermark.setdefault("sync_state", {}).setdefault(ns, {})
+            version_state = watermark.setdefault("sync_versions", {}).setdefault(ns, {})
+
+            hub_names = _relative_md_names(ns_dir) if ns_dir_fd is not None else set()
+            mirror_names = _list_mirror_md_names(mirror_fd)
+            active_names: set[str] = set()
+            out_count = 0
+            del_count = 0
+
+            for fname in sorted(hub_names):
+                if ns_dir_fd is None:
+                    continue
+                door = _read_source_door_nofollow(ns_dir_fd, fname, ns)
+                if door is None:
+                    continue
+                raw_bytes, hub_digest = door
+                content = raw_bytes.decode("utf-8")
+                _, _, target = extract_metadata_and_summary(content, fname)
+                matching = []
+                if records is not None:
+                    heads = cloud_door_heads(root, ns, fname, records)
+                    matching = [r for r in heads if r.get("digest") == hub_digest]
+                    if heads:
+                        target = None
+                        if not cloud_heads_target_harness(heads, h):
+                            continue
+                    matching.sort(key=lambda r: (r.get("seq", 0), record_event_id(r)))
+                if target is not None and not matches_target_harness(target, h):
+                    continue
+                active_names.add(fname)
+                if _write_mirror_file_nofollow(mirror_fd, fname, raw_bytes, hub_digest):
+                    out_count += 1
+                if sync_state.get(fname) != hub_digest or not version_state.get(fname):
+                    version_state[fname] = (matching[-1].get("version_id") if matching else None) if records is not None else version_for_digest(root, ns, fname, hub_digest)
+                sync_state[fname] = hub_digest
+
+            failed_removals: list[str] = []
+            for fname in sorted(mirror_names - active_names):
+                if _unlink_mirror_file_nofollow(mirror_fd, fname):
+                    del_count += 1
+                    sync_state.pop(fname, None)
+                    version_state.pop(fname, None)
+                else:
+                    failed_removals.append(fname)
+                    print(
+                        f"ERROR: failed to remove stale mirror file {ns}/{fname} for {h}",
+                        file=sys.stderr,
+                    )
+
+            failed_set = set(failed_removals)
+            for fname in list(sync_state):
+                if fname not in active_names and fname not in failed_set:
+                    sync_state.pop(fname, None)
+                    version_state.pop(fname, None)
+
+            if failed_removals:
+                self.last_removal_errors[ns] = failed_removals
+            else:
+                self.last_removal_errors.pop(ns, None)
+
+            save_watermark(root, watermark)
+            return 0, out_count, del_count
+        finally:
+            if ns_dir_fd is not None:
+                os.close(ns_dir_fd)
+            os.close(mirror_fd)
+
+    def sync_all(self, root: Path, harness: str) -> tuple[int, int, int, int]:
+        h = normalize_harness_name(harness, root=root)
+        namespaces = self._discover_namespaces(root, h)
+        delivered = deleted = 0
+        for namespace in namespaces:
+            _, outc, delc = self.sync_namespace(root, h, namespace)
+            delivered += outc
+            deleted += delc
+        return len(namespaces), 0, delivered, deleted
+
+
+def get_harness_adapter(
+    harness: str,
+    home: Path | None = None,
+    cwd: Path | None = None,
+    root: Path | None = None,
+) -> HarnessMemoryAdapter:
+    """Return an explicit native or cloud backend; never infer one from a path pattern."""
+    normalized = normalize_harness_name(harness, root=root)
     home = (home or Path.home()).resolve()
     cwd = (cwd or Path.cwd()).resolve()
     if normalized == "codex":
@@ -1622,32 +1996,91 @@ def get_harness_adapter(harness: str, home: Path | None = None, cwd: Path | None
         return ZcodeMemoryAdapter(home)
     if normalized == "autoclaw":
         return AutoclawMemoryAdapter(home)
+    if normalized in get_cloud_harnesses(root):
+        return CloudHarnessAdapter(normalized)
     raise ValueError(f"Unsupported harness memory backend: {normalized}")
 
 
-def _flock_open(lock_path: Path, timeout_seconds: float = 10):
+_WRITER_LOCK_NOTICE = "waiting for the memory lock held by a sync"
+
+
+def _writer_lock_timeout() -> float:
+    raw = os.environ.get("YGG_MEMORY_WRITER_LOCK_WAIT", "").strip()
+    if not raw:
+        return 180.0
+    try:
+        value = float(raw)
+    except ValueError:
+        return 180.0
+    if not math.isfinite(value):
+        raise ValueError("YGG_MEMORY_WRITER_LOCK_WAIT must be finite")
+    return max(0.0, value)
+
+
+def _flock_open(lock_path: Path, timeout_seconds: float = 10, wait_notice: str | None = None, *, writer: bool = False):
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     f = open(lock_path, "a+")
+    start = time.monotonic()
+    deadline = start + max(0.0, timeout_seconds)
+    noticed = False
     try:
-        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        # Native startup waits briefly; fleet import/migration can explicitly
-        # wait longer for a native all-pass without holding any network lock.
-        attempts = max(1, int(timeout_seconds / 0.5))
-        for _ in range(attempts):
-            time.sleep(0.5)
+        while True:
             try:
-                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
+                guard = None
+                try:
+                    if lock_path.name == ".ygg-memory.lock" and not writer:
+                        guard = _flock_open(lock_path.parent / ".ygg-memory-queue.lock", timeout_seconds=max(0, deadline - time.monotonic()))
+                        queue = lock_path.parent / ".ygg-memory-writers"
+                        if queue.exists():
+                            for ticket in queue.iterdir():
+                                with open(ticket, "a+") as pending:
+                                    try:
+                                        fcntl.flock(pending, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                                    except BlockingIOError:
+                                        raise BlockingIOError("writer waiting")
+                                    ticket.unlink(missing_ok=True)
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                finally:
+                    _flock_close(guard)
+                return f
             except BlockingIOError:
-                pass
-        else:
-            raise RuntimeError(
-                f"Lock held by another process: {lock_path} "
-                f"(waited {timeout_seconds:.0f}s — another ygg-memory verb is "
-                "mid-run; retry shortly, or let the catch-up tick cover it)"
-            )
-    return f
+                now = time.monotonic()
+                if now >= deadline:
+                    raise RuntimeError(
+                        f"Lock held by another process: {lock_path} "
+                        f"(waited {timeout_seconds:.0f}s — another ygg-memory verb is "
+                        "mid-run; retry shortly, or let the catch-up tick cover it)"
+                    )
+                if wait_notice and not noticed and now - start >= 5.0:
+                    print(wait_notice, file=sys.stderr, flush=True)
+                    noticed = True
+                time.sleep(min(0.05, deadline - now))
+    except BaseException:
+        f.close()
+        raise
+
+
+def _flock_open_writer(root: Path):
+    timeout = _writer_lock_timeout()
+    start = time.monotonic()
+    guard = _flock_open(root / ".ygg-memory-queue.lock", timeout_seconds=timeout)
+    ticket = None
+    try:
+        queue = root / ".ygg-memory-writers"
+        queue.mkdir(mode=0o700, exist_ok=True)
+        ticket = tempfile.NamedTemporaryFile(mode="w+", dir=queue, delete=False)
+        fcntl.flock(ticket, fcntl.LOCK_EX)
+    finally:
+        _flock_close(guard)
+    try:
+        return _flock_open(root / ".ygg-memory.lock", timeout_seconds=max(0, timeout - (time.monotonic() - start)), wait_notice=_WRITER_LOCK_NOTICE, writer=True)
+    finally:
+        guard = _flock_open(root / ".ygg-memory-queue.lock", timeout_seconds=timeout)
+        try:
+            Path(ticket.name).unlink(missing_ok=True)
+            ticket.close()
+        finally:
+            _flock_close(guard)
 
 
 def _flock_close(f):
@@ -1659,7 +2092,7 @@ def _flock_close(f):
             pass
 
 
-def normalize_harness_name(name: str) -> str:
+def normalize_harness_name(name: str, root: Path | None = None) -> str:
     if not name:
         return "unknown"
     n = name.strip().lower()
@@ -1687,6 +2120,8 @@ def normalize_harness_name(name: str) -> str:
         return "zcode"
     if n in ("autoclaw", "autoclaw-cli", "autoclaw_cli", "autoclaw-desktop"):
         return "autoclaw"
+    if n in get_cloud_harnesses(root):
+        return n
     return n
 
 
@@ -2314,7 +2749,7 @@ def _get_latest_seq_naive(root: Path) -> int:
 def unseen_journal_entries(root: Path, watermark: dict, namespace: str, harness: str) -> list:
     seen = set(watermark.get("seen_event_ids", []))
     vector = watermark.get("seen_origin_seq", {}).get(namespace, {})
-    legacy_seq = watermark.get("last_seq", 0)
+    legacy_seq = watermark.get("seen_legacy_seq", {}).get(namespace, watermark.get("last_seq", 0))
     result = []
     for record in read_journal_entries(root, after_seq=0, namespace=namespace, target_harness=harness):
         event_id = record.get("event_id")
@@ -2486,7 +2921,45 @@ def causal_heads_for(
     return list(semantic.values())
 
 
-def materialize_store(root: Path, namespaces: set[str] | None = None) -> dict:
+def cloud_door_heads(root: Path, namespace: str, filename: str, records: list[dict]) -> list[dict]:
+    """Resolve a door's causal heads, or its latest legacy event if unversioned."""
+    heads = causal_heads_for(root, namespace, filename, records, coalesce=False)
+    if heads:
+        return heads
+    legacy = [r for r in records if r.get("file") == filename and not r.get("version_id")]
+    return [max(legacy, key=lambda r: (r.get("seq", 0), record_event_id(r)))] if legacy else []
+
+
+def cloud_heads_target_harness(heads: list[dict], harness: str) -> bool:
+    """Union live concurrent heads' targets so no publisher's audience is dropped."""
+    return any(r.get("action") != "delete" and matches_target_harness(r.get("target_harness", "all"), harness) for r in heads)
+
+
+def _read_content_object(root_fd: int, digest: str) -> bytes | None:
+    """Read a verified object without following any store path component."""
+    object_path(Path("."), digest)  # Validate before using digest as a component.
+    parent_fd = fd = None
+    try:
+        parent_fd = _walk_dir_chain_nofollow(root_fd, ("objects", digest[:2]))
+        fd = os.open(digest, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("content object is not a regular file")
+        with os.fdopen(fd, "rb") as stream:
+            fd = None
+            data = stream.read()
+        if hashlib.sha256(data).hexdigest() != digest.lower():
+            raise ValueError("content object digest mismatch")
+        return data
+    except FileNotFoundError:
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if parent_fd is not None:
+            os.close(parent_fd)
+
+
+def materialize_store(root: Path, namespaces: set[str] | None = None, records=None) -> dict:
     """Materialize content-addressed event heads without hiding divergence.
 
     A causal successor names ``base_version`` and supersedes that version. Two
@@ -2495,7 +2968,7 @@ def materialize_store(root: Path, namespaces: set[str] | None = None) -> dict:
     non-zero conflict count makes the condition observable to timers/onboarding.
     """
     groups = {}
-    for record in read_journal_entries(root):
+    for record in records if records is not None else read_journal_entries(root):
         if not record.get("version_id"):
             continue
         key = (record.get("ns", ""), record.get("file", ""))
@@ -2520,51 +2993,68 @@ def materialize_store(root: Path, namespaces: set[str] | None = None) -> dict:
         if not heads:
             continue
 
-        live = get_namespace_dir(root, namespace) / filename
-        conflict_dir = root / "conflicts" / namespace / filename.replace("/", "__")
-        if conflict_dir.exists():
-            shutil.rmtree(conflict_dir)
+        validate_namespace(namespace)
+        validate_door_filename(filename)
+        root_fd = _open_dir_nofollow(root)
+        live_fd = conflict_parent_fd = None
+        try:
+            parts = PurePosixPath(filename).parts
+            live_fd = _walk_dir_chain_nofollow(root_fd, ("namespaces", namespace, *parts[:-1]), create=True, chmod_existing=False)
+            conflict_parent_fd = _walk_dir_chain_nofollow(root_fd, ("conflicts", namespace), create=True, chmod_existing=False)
+            conflict_name = filename.replace("/", "__")
+            try:
+                st = os.stat(conflict_name, dir_fd=conflict_parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISDIR(st.st_mode):
+                    raise ValueError("conflict directory is not a directory")
+                shutil.rmtree(conflict_name, dir_fd=conflict_parent_fd)
 
-        if len(heads) > 1:
-            conflicts += 1
-            conflict_dir.mkdir(parents=True, exist_ok=True)
-            for head in heads:
-                event_id = record_event_id(head)
-                digest = head.get("digest")
-                if digest and object_path(root, digest).is_file():
-                    shutil.copyfile(object_path(root, digest), conflict_dir / f"{event_id}.md")
-                else:
-                    (conflict_dir / f"{event_id}.delete.md").write_text(
-                        json.dumps(head, indent=2) + "\n", encoding="utf-8"
-                    )
+            if len(heads) > 1:
+                conflicts += 1
+                conflict_fd = _walk_dir_chain_nofollow(conflict_parent_fd, (conflict_name,), create=True)
+                try:
+                    for head in heads:
+                        event_id = record_event_id(head)
+                        if not re.fullmatch(r"[a-zA-Z0-9_-]+", event_id):
+                            raise ValueError("invalid conflict event id")
+                        digest = head.get("digest")
+                        data = _read_content_object(root_fd, digest) if digest else None
+                        if data is not None:
+                            name = f"{event_id}.md"
+                        else:
+                            data = (json.dumps(head, indent=2) + "\n").encode()
+                            name = f"{event_id}.delete.md"
+                        _write_mirror_file_nofollow(conflict_fd, name, data, hashlib.sha256(data).hexdigest(), mode=0o600)
+                finally:
+                    os.close(conflict_fd)
 
-        current_digest = file_sha256(live) if live.is_file() else None
-        chosen = next((head for head in heads if head.get("digest") == current_digest), None)
-        if chosen is None:
-            chosen = max(
-                heads,
-                key=lambda record: (
-                    record.get("ts", 0),
-                    record.get("origin", ""),
-                    record_event_id(record),
-                ),
-            )
-        digest = chosen.get("digest")
-        if not digest:
-            if live.exists():
-                live.unlink()
-                deleted += 1
-            continue
-        source = object_path(root, digest)
-        if not source.is_file():
-            missing_objects += 1
-            continue
-        if current_digest != digest:
-            live.parent.mkdir(parents=True, exist_ok=True)
-            temp = live.with_suffix(live.suffix + ".tmp")
-            shutil.copyfile(source, temp)
-            temp.replace(live)
-            written += 1
+            current_digest, _ = _read_mirror_digest_nofollow(live_fd, parts[-1])
+            chosen = next((head for head in heads if head.get("digest") == current_digest), None)
+            if chosen is None:
+                chosen = max(heads, key=lambda record: (record.get("ts", 0), record.get("origin", ""), record_event_id(record)))
+            digest = chosen.get("digest")
+            if not digest:
+                try:
+                    os.unlink(parts[-1], dir_fd=live_fd)
+                    deleted += 1
+                except FileNotFoundError:
+                    pass
+                continue
+            data = _read_content_object(root_fd, digest)
+            if data is None:
+                missing_objects += 1
+                continue
+            if current_digest != digest:
+                _write_mirror_file_nofollow(live_fd, parts[-1], data, digest, mode=0o600)
+                written += 1
+        finally:
+            if live_fd is not None:
+                os.close(live_fd)
+            if conflict_parent_fd is not None:
+                os.close(conflict_parent_fd)
+            os.close(root_fd)
     return {
         "written": written,
         "deleted": deleted,
@@ -2746,14 +3236,21 @@ def cmd_ack(args):
     root = Path(args.root)
     harness = detect_harness(args.harness)
     ns = detect_namespace(override=args.ns)
-    lock = _flock_open(root / ".ygg-memory.lock")
+    lock = _flock_open_writer(root)
     try:
         watermark = load_watermark(root, harness)
         latest_seq = get_latest_seq(root)
         ns_map = watermark.setdefault("namespaces", {}).setdefault(ns, {})
 
         if args.all:
+            legacy_floor = watermark.get("last_seq", 0)
             mark_events_seen(root, watermark, ns, harness)
+            legacy = read_journal_entries(root, target_harness=harness)
+            vectors = watermark.setdefault("seen_legacy_seq", {})
+            for record in legacy:
+                if not record.get("event_id"):
+                    vectors.setdefault(record.get("ns", ""), legacy_floor)
+            vectors[ns] = max([vectors.get(ns, legacy_floor)] + [r.get("seq", 0) for r in legacy if r.get("ns") == ns and not r.get("event_id")])
             watermark["last_sync_ts"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
             # Record current hashes of all doors in ns matching this harness
             ns_dir = get_namespace_dir(root, ns)
@@ -2807,7 +3304,7 @@ def cmd_publish(args):
         print(f"Error: Source file '{args.file}' does not exist.", file=sys.stderr)
         sys.exit(1)
 
-    lock = _flock_open(root / ".ygg-memory.lock")
+    lock = _flock_open_writer(root)
     try:
         ns_dir = get_namespace_dir(root, ns)
         # The door name is the source basename unless --dest names a
@@ -2940,7 +3437,7 @@ def cmd_delete(args):
     harness = detect_harness(args.harness)
     ns = detect_namespace(override=args.ns)
     filename = validate_door_filename(args.file)
-    lock = _flock_open(root / ".ygg-memory.lock")
+    lock = _flock_open_writer(root)
     try:
         ns_dir = get_namespace_dir(root, ns)
         target = ns_dir / filename
@@ -3010,7 +3507,7 @@ def cmd_resolve(args):
     source = Path(args.using).resolve()
     if not source.is_file():
         raise SystemExit(f"ygg-memory: resolution source does not exist: {source}")
-    lock = _flock_open(root / ".ygg-memory.lock")
+    lock = _flock_open_writer(root)
     try:
         heads = causal_heads_for(root, namespace, filename)
         raw_heads = causal_heads_for(root, namespace, filename, coalesce=False)
@@ -3196,6 +3693,113 @@ def _sync_project_memory_namespace(root: Path, harness: str, ns: str, local_dir:
     return in_count, out_count, del_count
 
 
+def _sync_cloud_harness(
+    root: Path,
+    harness: str,
+    namespaces=None,
+) -> dict:
+    """Materialize, mirror, and selectively acknowledge namespaces for a cloud harness."""
+    h = normalize_harness_name(harness, root=root)
+    adapter = CloudHarnessAdapter(h)
+    records = read_journal_entries(root)
+    by_namespace = {}
+    for record in records:
+        by_namespace.setdefault(record.get("ns"), []).append(record)
+    target_namespaces = (
+        adapter._discover_namespaces(root, h, records)
+        if namespaces is None
+        else sorted({validate_namespace(ns) for ns in namespaces})
+    )
+
+    total_in = total_out = total_del = 0
+    total_written = total_conflicts = total_missing = 0
+    total_failed_removals = 0
+    failed_namespaces: dict[str, list[str]] = {}
+    acked_namespaces: list[str] = []
+
+    for ns in target_namespaces:
+        if (root / "namespaces").is_symlink() or (root / "namespaces" / ns).is_symlink():
+            failed_namespaces[ns] = ["namespace is a symlink"]
+            continue
+        ns_records = by_namespace.get(ns, [])
+        mat = materialize_store(root, namespaces={ns}, records=ns_records)
+        total_written += mat["written"]
+        total_conflicts += mat["conflicts"]
+        total_missing += mat["missing_objects"]
+
+        ingested, delivered, deleted = adapter.sync_namespace(root, h, ns, ns_records)
+        total_in += ingested
+        total_out += delivered
+        total_del += deleted
+
+        removal_errors = adapter.last_removal_errors.get(ns, [])
+        total_failed_removals += len(removal_errors)
+
+        reasons: list[str] = []
+        if mat["conflicts"]:
+            reasons.append(f"{mat['conflicts']} conflict(s)")
+        if mat["missing_objects"]:
+            reasons.append(f"{mat['missing_objects']} missing object(s)")
+        if removal_errors:
+            reasons.append(
+                f"{len(removal_errors)} failed removal(s): {', '.join(removal_errors)}"
+            )
+
+        grouped = {}
+        for record in ns_records:
+            grouped.setdefault(record.get("file"), []).append(record)
+        mirror_dir = root / "mirrors" / h / ns
+        for fname, door_records in grouped.items():
+            heads = cloud_door_heads(root, ns, fname, door_records)
+            if not cloud_heads_target_harness(heads, h):
+                continue
+            for record in heads:
+                if fname and record.get("action") != "delete" and matches_target_harness(record.get("target_harness", "all"), h):
+                    # Named-path checks do not fence an active local directory swap; see module limit.
+                    mirror = mirror_dir / fname
+                    digest = record.get("digest")
+                    if fname == "MEMORY.md" or fname.endswith("/MEMORY.md"):
+                        source = root / "namespaces" / ns / fname
+                        if source.is_file():
+                            digest = file_sha256(source)
+                    if not mirror.is_file() or (digest and file_sha256(mirror) != digest):
+                        reasons.append(f"door not mirrored: {fname}")
+
+        if reasons:
+            failed_namespaces[ns] = reasons
+        else:
+            acked_namespaces.append(ns)
+
+    if acked_namespaces:
+        watermark = load_watermark(root, h)
+        for ns in acked_namespaces:
+            legacy_floor = watermark.get("last_seq", 0)
+            watermark.update(_ack_from_records(by_namespace.get(ns, []), watermark, ns, h))
+            watermark["last_seq"] = legacy_floor
+            legacy_events = [r for r in by_namespace.get(ns, []) if matches_target_harness(r.get("target_harness", "all"), h)]
+            legacy_vectors = watermark.setdefault("seen_legacy_seq", {})
+            legacy_vectors[ns] = max(
+                [legacy_vectors.get(ns, legacy_floor)]
+                + [record.get("seq", 0) for record in legacy_events if not record.get("event_id")]
+            )
+        watermark["last_sync_ts"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        save_watermark(root, watermark)
+
+    return {
+        "status": "error" if failed_namespaces else "ok",
+        "harness": h,
+        "namespaces": len(target_namespaces),
+        "pulled_in": total_in,
+        "pushed_out": total_out,
+        "deleted": total_del,
+        "written": total_written,
+        "conflicts": total_conflicts,
+        "missing_objects": total_missing,
+        "failed_removals": total_failed_removals,
+        "failed_namespaces": failed_namespaces,
+    }
+
+
 def _sync_harness_namespace(
     root: Path,
     harness: str,
@@ -3203,7 +3807,7 @@ def _sync_harness_namespace(
     local_dir: str | None = None,
 ) -> dict:
     """Synchronize one native area and return its convergence report."""
-    adapter = get_harness_adapter(harness)
+    adapter = get_harness_adapter(harness, root=root)
     # An optimized all-native pass can still outlast the 10s helper default.
     # Match the bulk writer's bounded wait instead of failing healthy gates
     # mid-pass; expiration remains a failure, never a freshness exemption.
@@ -3216,12 +3820,16 @@ def _sync_harness_namespace(
             ingested, delivered, deleted = _sync_project_memory_namespace(
                 root, harness, namespace, Path(local_dir)
             )
+            materialized = materialize_store(root, namespaces={namespace, GLOBAL_NAMESPACE})
+        elif isinstance(adapter, CloudHarnessAdapter):
+            cloud_res = _sync_cloud_harness(root, harness, [namespace])
+            cloud_res["namespace"] = namespace
+            return cloud_res
         else:
             ingested, delivered, deleted = adapter.sync_namespace(root, harness, namespace)
-
-        # The area gate must report a broken causal store instead of silently
-        # handing the caller a partially materialized door.
-        materialized = materialize_store(root, namespaces={namespace, GLOBAL_NAMESPACE})
+            # The area gate must report a broken causal store instead of silently
+            # handing the caller a partially materialized door.
+            materialized = materialize_store(root, namespaces={namespace, GLOBAL_NAMESPACE})
         watermark = load_watermark(root, harness)
         if not materialized["conflicts"] and not materialized["missing_objects"]:
             mark_events_seen(root, watermark, namespace, harness)
@@ -3248,16 +3856,22 @@ def cmd_sync_harness(args):
         # F5 fix 2026-10-22: env-only detection from a plain shell (cron,
         # ssh, a seat's exec) yields "unknown" and died as a cryptic
         # "Unsupported harness memory backend" ValueError. Say what to do.
+        known = sorted(set(KNOWN_NATIVE_HARNESSES) | get_cloud_harnesses(root))
         raise SystemExit(
             "sync-harness: cannot detect a harness from this shell's env — "
-            "pass --harness <name> (known: antigravity, autoclaw, claude, "
-            "gemini, grok, kimi, muse, opencode, pi, qwen, zcode)"
+            f"pass --harness <name> (known: {', '.join(known)})"
         )
-    adapter = get_harness_adapter(harness)
+    adapter = get_harness_adapter(harness, root=root)
 
     if not getattr(args, "all", False):
         ns = detect_namespace(override=args.ns)
         result = _sync_harness_namespace(root, harness, ns, getattr(args, "local_dir", None))
+        if isinstance(adapter, CloudHarnessAdapter) and result.get("failed_namespaces"):
+            details = "; ".join(
+                f"{fns}: {', '.join(rs)}" for fns, rs in result["failed_namespaces"].items()
+            )
+            print(f"ygg-memory: sync-harness failed for {details}", file=sys.stderr)
+            raise SystemExit(2)
         if args.json:
             print(json.dumps(result))
         else:
@@ -3273,6 +3887,24 @@ def cmd_sync_harness(args):
 
     try:
         migrate_legacy_store(root)
+        if isinstance(adapter, CloudHarnessAdapter):
+            cloud_res = _sync_cloud_harness(root, harness, None)
+            if cloud_res["failed_namespaces"]:
+                details = "; ".join(
+                    f"{fns}: {', '.join(rs)}"
+                    for fns, rs in cloud_res["failed_namespaces"].items()
+                )
+                print(f"ygg-memory: sync-harness --all failed for {details}", file=sys.stderr)
+                raise SystemExit(2)
+            if args.json:
+                print(json.dumps({
+                    k: v
+                    for k, v in cloud_res.items()
+                    if k not in ("failed_removals", "failed_namespaces")
+                }))
+            else:
+                print(f"Harness sync completed ({harness} all {cloud_res['namespaces']} ns): {cloud_res['pulled_in']} ingested, {cloud_res['pushed_out']} propagated, {cloud_res['deleted']} deleted.")
+            return
         namespace_count, total_in, total_out, total_del = adapter.sync_all(root, harness)
         materialized = materialize_store(root)
         watermark = load_watermark(root, harness)
@@ -3300,10 +3932,11 @@ def cmd_sync(args):
         fleet_report = _run_fleet_sync(root, resolve_fleet_mesh(getattr(args, "mesh", None)), quick=getattr(args, "quick", False))
 
     result = _sync_harness_namespace(root, harness, ns, getattr(args, "local_dir", None))
-    if result["conflicts"] or result["missing_objects"]:
+    if result["conflicts"] or result["missing_objects"] or result.get("failed_removals"):
+        extra = f", {result['failed_removals']} failed removal(s)" if result.get("failed_removals") else ""
         print(
             f"ygg-memory: area sync did not converge for {ns}: "
-            f"{result['conflicts']} conflict(s), {result['missing_objects']} missing object(s)",
+            f"{result['conflicts']} conflict(s), {result['missing_objects']} missing object(s){extra}",
             file=sys.stderr,
         )
         raise SystemExit(2)
@@ -8809,10 +9442,24 @@ def cmd_pin_runners(args):
 
 
 def _sync_adapter_once(root: Path, harness: str) -> tuple[int, int, int, int]:
-    adapter = get_harness_adapter(harness, cwd=Path.cwd())
+    adapter = get_harness_adapter(harness, cwd=Path.cwd(), root=root)
     lock = _flock_open(root / ".ygg-memory.lock")
     try:
         migrate_legacy_store(root)
+        if isinstance(adapter, CloudHarnessAdapter):
+            cloud_res = _sync_cloud_harness(root, harness, None)
+            if cloud_res["failed_namespaces"]:
+                details = "; ".join(
+                    f"{fns}: {', '.join(rs)}"
+                    for fns, rs in cloud_res["failed_namespaces"].items()
+                )
+                raise RuntimeError(f"cloud sync failed for {details}")
+            return (
+                cloud_res["namespaces"],
+                cloud_res["pulled_in"],
+                cloud_res["pushed_out"],
+                cloud_res["deleted"],
+            )
         result = adapter.sync_all(root, harness)
         watermark = load_watermark(root, harness)
         mark_events_seen(root, watermark, None, harness)
