@@ -153,11 +153,16 @@ class ReviewRegressionTests(RegressionTests):
         m = load('ygg-auth')
         a = {'tokens': {'account_id': 'a'}}
         b = {'tokens': {'account_id': 'b'}}
+        m.STORE_ROOT = str(self.root / 'vault')
+        store = Path(m._store_path('codex', 'same'))
+        store.parent.mkdir(parents=True)
+        store.write_bytes(b'original store bytes')
         def identity(rec, harness): return {'slug': 'same', 'account_id': rec['tokens']['account_id']}
         with patch.object(m, 'identity_of', side_effect=identity), patch.object(m, 'live_record', side_effect=[a, b]), patch.object(m, 'atomic_write_json') as write, patch.object(m, 'stamp_provenance') as stamp, patch.object(m, '_restart_codex_for'):
             with self.assertRaises(m.AuthError):
                 m._persist_writer('codex', 'same', a, refreshed=True)
         write.assert_not_called()
         stamp.assert_not_called()
+        self.assertEqual(store.read_bytes(), b'original store bytes')
 
 if __name__ == '__main__': unittest.main()
