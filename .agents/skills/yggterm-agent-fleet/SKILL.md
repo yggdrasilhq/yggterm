@@ -1906,38 +1906,42 @@ Tests: `tests/test_ygg_disperse.py`.
 
 A caller on one host asks a named harness (claude or codex) on another host to do
 a bounded task without getting a shell there. Identity is the caller's SSH key;
-isolation is the operating system's, not the harness's flags.
+isolation is the operating system's; no provider credential enters the sandbox.
 
-- **Once per target host (root):** `ygg fleet setup` prints the plan and the sshd
-  Match block (dry run, changes nothing). `--apply`, run as root, creates the
-  receiving account (`yggask`), the spool under `/var/lib/ygg-ask`, the managed key
-  file in a root-owned directory, a root-owned copy of the tool, a sudoers rule for
-  exactly `keys-sync`, and the Match block: ForceCommand, `ExposeAuthInfo yes`, no
-  tty, no forwarding, no user rc, publickey only. It refuses when `sshd -T` for that
-  account shows anything weaker (including an AcceptEnv beyond locale variables).
-- **Grants (owner):** `ygg fleet grant helper-agent --harness claude,codex --class
-  read,repo-check --scope ~/src/project:ro --expires 30d --key helper-agent.pub`.
-  Each grant carries a generation (bumped by every grant and revoke), a principal id
-  (new after a revoke), and the pinned device and inode of every scope. One lifecycle
-  lock serialises grant, revoke, key edits, admission and launch. Key edits keep
-  unmanaged lines byte for byte, recognise managed lines only by the full record and
-  a valid key, refuse symlinks, and back up the exact pre-edit bytes.
-- **Gateway:** accepts exactly `submit` or `result <32 hex>`; anything else gets one
-  fixed refusal. The caller is the grant whose key authenticated the session, checked
-  on every call, so a revoked key on an open connection can do nothing. Admission is
-  lexical and synchronous; results are visible only to the same principal.
-- **Watcher:** `ygg ask serve --once` (user timer, shipped not enabled) re-checks the
-  generation under the lock, opens the scope by a no-follow descriptor walk against
-  its pinned identity, and runs the harness in bubblewrap: the scope at `/work` by
-  descriptor, a tmpfs home, the harness binary and its auth file read-only, nothing
-  else of the owner's home or the spool. claude gets `--tools Read,Grep,Glob`, an empty
-  strict MCP config and user-only settings; codex gets a temporary CODEX_HOME.
-- **Caller:** `ygg ask buildbox:codex --task-file t.md --scope ~/src/project --key K`
-  writes a per-host ssh config (that key only, `IdentitiesOnly`, `ControlPath none`,
-  the enrolled pin, which is required when the host is enrolled) and prints a
-  receipt; `ygg ask --result buildbox <receipt>`; `ygg ask shortcuts --pairs ...`.
-- **Limits:** network egress is open (the harness needs its provider); claude has no
-  shell, so repo-check through claude cannot run tests.
+- **Once per target host (root):** `ygg fleet setup` is a dry run that prints the
+  plan and the sshd Match block. `--apply` is one transaction (every change is undone
+  on failure, and a rerun changes nothing): it verifies or creates the `yggask`
+  account, refuses any root-controlled path with a writable or linked ancestor, lays
+  out the spool (the inbox belongs to the account's own group, never the owner's),
+  installs a root-owned copy of the tool and a keys-sync wrapper that sudoers pins by
+  sha256 with no arguments, and publishes the Match block only after `sshd -T` passes
+  a strict check in a dozen address, port and host contexts (forced command, key
+  sources including CA keys and principals, every forwarding control, AcceptEnv
+  limited to locale variables, keywords compared case-insensitively).
+- **Offered harnesses:** each needs a provider API key the broker can hold
+  (`~/.ygg/ask/credentials/anthropic.key` for claude, `openai.key` for codex, mode
+  0600). Subscription sign-ins are not offered: their backends are not documented
+  base-URL targets. `ygg fleet grants` says what is offered.
+- **Grants (owner):** generations bumped by every grant and revoke; a principal id
+  that changes on revoke, on a lapsed grant, and on an explicit `--replace-key`;
+  pinned scope identity; one lifecycle lock (in a root-owned directory, opened
+  read-only) over grant, revoke, key edits, admission, result lookup and launch.
+- **Gateway:** exactly `submit` or `result <32 hex>`; the caller is the grant whose
+  key authenticated the session, re-read under the lock on every call.
+- **Watcher and broker:** `ygg ask serve --once` checks the generation under the lock,
+  opens the scope by a no-follow walk, refuses scopes holding nested mounts, sockets
+  or devices, and runs the harness in bubblewrap with its own network namespace and
+  size-limited tmpfs mounts. A per-job broker on the host holds the API key and
+  forwards only that job's requests (fixed upstream, endpoint allowlist, per-job
+  token, request and byte budgets, closed at job end); a forwarder inside the sandbox
+  exposes it on the sandbox's own loopback, and the harness is pointed at it with
+  `ANTHROPIC_BASE_URL` or a codex `model_providers` entry. Tools follow the class:
+  `read` only reads; `repo-check` may run commands, and edits only on an rw scope.
+- **Caller:** each call writes a private, per-call ssh config (that key only,
+  `IdentitiesOnly`, `ControlPath none`, a private copy of the host's pin) and removes
+  it afterwards. An enrolled host must have its pin; any other host needs an explicit
+  `--known-hosts FILE`; trust never falls back to the user's own files. Replies are
+  read under a cap, and every printed field is escaped.
 
 ## 4. Correspondence — any session can reach any other
 
