@@ -1,0 +1,5 @@
+{
+  "note": "Invented stand-in for a private denylist. Every term here is made up; the test proves the scanner uses a denylist, not that these words exist anywhere.",
+  "terms": ["zz-lab-gateway", "qq-vault-alpha", "ww-ledger-house"],
+  "patterns": ["\\bzz-[a-z]+-host-[0-9]+\\b", "\\bqq-[a-z]+graph\\b"]
+}
