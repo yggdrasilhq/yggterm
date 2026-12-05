@@ -39,7 +39,9 @@ class CommandContract(unittest.TestCase):
         self.calls = self.root / "calls.jsonl"
         self.env = dict(os.environ, YGG_BIN_DIR=str(self.bin), YGG_TEST_CALLS=str(self.calls),
                         PYTHONDONTWRITEBYTECODE="1", PATH=str(self.bin) + os.pathsep + os.environ["PATH"])
-        for name in ("ygg-inspect.py", "ygg_command_tree.py"):
+        # The catalog travels with the router; without it every route fails
+        # as "catalog unavailable" and nothing below is really exercised.
+        for name in ("ygg-inspect.py", "ygg_command_tree.py", "commands.json"):
             shutil.copy2(SKILL / name, self.bin / name)
         shutil.copy2(Path(os.environ.get("YGG_TEST_ROUTER", str(SKILL / "ygg"))), self.bin / "ygg")
         for target in {n.legacy[0] for n in commands.TREE.values() if n.legacy} | {"msgboard", "ssh", "zcode-tui"}:
@@ -108,6 +110,12 @@ class CommandContract(unittest.TestCase):
                  (("board", "read", "infra/example"), "msgboard", ["read", "infra/example"]),
                  (("board", "rows", "--json"), "ygg-board.py", ["--json"])]
         cases.append((("board", "--json"), "ygg-board.py", ["--json"]))
+        cases += [(("ask", "buildbox:codex", "--task-file", "t.md"), "ygg-ask.py", ["buildbox:codex", "--task-file", "t.md"]),
+                  (("ask", "--result", "buildbox", "0" * 32), "ygg-ask.py", ["--result", "buildbox", "0" * 32]),
+                  (("fleet", "grant", "helper-agent", "--json"), "ygg-ask.py", ["fleet-grant", "helper-agent", "--json"]),
+                  (("fleet", "revoke", "helper-agent"), "ygg-ask.py", ["fleet-revoke", "helper-agent"]),
+                  (("fleet", "grants", "--json"), "ygg-ask.py", ["fleet-grants", "--json"]),
+                  (("fleet", "setup"), "ygg-ask.py", ["fleet-setup"])]
         for args, tool, expected in cases:
             with self.subTest(args=args):
                 self.calls.unlink(missing_ok=True)

@@ -1902,34 +1902,42 @@ Acceptance (owner, ACK-a0bd107330): on ANY fleet host, `~/.yggterm` carries
 the ygg verbs and `ygg-auth.py status` works without hand-staging.
 Tests: `tests/test_ygg_disperse.py`.
 
-## 3h. ygg ask — hand a bounded task to another host's harness (v0)
+## 3h. ygg ask — hand a bounded task to another host's harness
 
-A caller on one host asks a named harness on another host to do a bounded task
-(read a repository, check it) without getting a shell there. The caller is
-identified by a dedicated SSH key, never by anything it types.
+A caller on one host asks a named harness (claude or codex) on another host to do
+a bounded task without getting a shell there. Identity is the caller's SSH key;
+isolation is the operating system's, not the harness's flags.
 
-- **Target host (owner runs):** `ygg fleet grant helper-agent --harness claude,codex
-  --class read,repo-check --scope ~/src/project:ro --expires 30d --key helper-agent.pub`
-  stores `~/.ygg/fleet/grants/<caller>.json` (0600) plus an append-only ledger, and
-  installs one `command="ygg ask gateway --caller helper-agent",...,restrict` line in
-  `authorized_keys` (backed up first; other lines untouched; idempotent). `ygg fleet
-  revoke helper-agent` removes both at once. `ygg fleet grants` lists them.
-  Never grantable: mail or messages, spending, filings, credential export, account switching.
-- **Gateway (the forced command):** accepts exactly `submit` (JSON on stdin, bounded)
-  and `result <receipt>`. A request outside the grant is refused synchronously and
-  nothing is spooled; a receipt belonging to another caller answers like a missing one.
-- **Watcher:** `ygg ask serve --once` (shipped as `systemd/ygg-ask-serve.{service,timer}`,
-  not enabled) re-checks the grant, runs the harness headless in the scope (codex:
-  `--sandbox read-only|workspace-write`; claude: Read/Grep/Glob, no shell, no web) and
-  stores `done|declined|blocked|refused-by-grant` under `~/.ygg/ask/done/`. `--board B`
-  mirrors one audit line, best effort; the board is never read as authority.
+- **Once per target host (root):** `ygg fleet setup` prints the plan and the sshd
+  Match block (dry run, changes nothing). `--apply`, run as root, creates the
+  receiving account (`yggask`), the spool under `/var/lib/ygg-ask`, the managed key
+  file in a root-owned directory, a root-owned copy of the tool, a sudoers rule for
+  exactly `keys-sync`, and the Match block: ForceCommand, `ExposeAuthInfo yes`, no
+  tty, no forwarding, no user rc, publickey only. It refuses when `sshd -T` for that
+  account shows anything weaker (including an AcceptEnv beyond locale variables).
+- **Grants (owner):** `ygg fleet grant helper-agent --harness claude,codex --class
+  read,repo-check --scope ~/src/project:ro --expires 30d --key helper-agent.pub`.
+  Each grant carries a generation (bumped by every grant and revoke), a principal id
+  (new after a revoke), and the pinned device and inode of every scope. One lifecycle
+  lock serialises grant, revoke, key edits, admission and launch. Key edits keep
+  unmanaged lines byte for byte, recognise managed lines only by the full record and
+  a valid key, refuse symlinks, and back up the exact pre-edit bytes.
+- **Gateway:** accepts exactly `submit` or `result <32 hex>`; anything else gets one
+  fixed refusal. The caller is the grant whose key authenticated the session, checked
+  on every call, so a revoked key on an open connection can do nothing. Admission is
+  lexical and synchronous; results are visible only to the same principal.
+- **Watcher:** `ygg ask serve --once` (user timer, shipped not enabled) re-checks the
+  generation under the lock, opens the scope by a no-follow descriptor walk against
+  its pinned identity, and runs the harness in bubblewrap: the scope at `/work` by
+  descriptor, a tmpfs home, the harness binary and its auth file read-only, nothing
+  else of the owner's home or the spool. claude gets `--tools Read,Grep,Glob`, an empty
+  strict MCP config and user-only settings; codex gets a temporary CODEX_HOME.
 - **Caller:** `ygg ask buildbox:codex --task-file t.md --scope ~/src/project --key K`
-  prints a receipt; `ygg ask --result buildbox <receipt>` reads it. `ygg ask shortcuts
-  --pairs buildbox:claude,buildbox:codex` writes `claude-buildbox`-style wrappers into
-  `~/.ygg/dots` and prunes the ones no longer listed. Enrolled hosts (`ygg join`) use the
-  pinned transport; others use strict ssh with the caller's known_hosts.
-- **Limit, stated:** admission constrains which harness, class and directory; what the
-  task text makes the harness do is bounded only by that harness's own sandbox.
+  writes a per-host ssh config (that key only, `IdentitiesOnly`, `ControlPath none`,
+  the enrolled pin, which is required when the host is enrolled) and prints a
+  receipt; `ygg ask --result buildbox <receipt>`; `ygg ask shortcuts --pairs ...`.
+- **Limits:** network egress is open (the harness needs its provider); claude has no
+  shell, so repo-check through claude cannot run tests.
 
 ## 4. Correspondence — any session can reach any other
 

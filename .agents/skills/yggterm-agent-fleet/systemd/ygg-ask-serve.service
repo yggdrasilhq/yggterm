@@ -6,7 +6,7 @@ Description=ygg ask: serve queued delegated requests once
 [Service]
 Type=oneshot
 Environment=PATH=%h/.local/bin:%h/.ygg/ynpm/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/bin/python3 -I %h/.ygg/bin/ygg/ygg-ask.py serve --once
+ExecStart=/usr/bin/python3 -I %h/.yggterm/bin/ygg/ygg-ask.py serve --once
 TimeoutStartSec=3700
 Nice=10
 NoNewPrivileges=yes
