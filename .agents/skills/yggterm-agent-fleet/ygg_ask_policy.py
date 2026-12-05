@@ -13,6 +13,7 @@ Two checks happen at different times and with different powers:
 """
 import os
 import re
+import stat
 import time
 from pathlib import Path
 
@@ -188,3 +189,45 @@ def open_scope(scope, rel):
     except BaseException:
         os.close(fd)
         raise
+
+
+def _unescape_mount(path):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), path)
+
+
+def scope_hazards(fd, limit=1000000, mountinfo=None):
+    """Return a reason the opened scope must not be served, or None.
+
+    bubblewrap binds recursively, so a mount nested anywhere under the scope
+    would come along into /work; refuse instead. A socket or device node in
+    the scope would let a job reach a service or a device even through a
+    read-only bind; refuse those too. The walk never follows links and stops
+    with a refusal beyond `limit` entries rather than guessing."""
+    real = os.readlink("/proc/self/fd/%d" % fd)
+    if mountinfo is None:
+        with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as fh:
+            mountinfo = fh.read()
+    for line in mountinfo.splitlines():
+        fields = line.split()
+        if len(fields) > 4:
+            point = _unescape_mount(fields[4])
+            if point.startswith(real.rstrip("/") + "/"):
+                return "a mount is nested inside the scope at " + point
+    root_dev = os.fstat(fd).st_dev
+    seen = 0
+    for _dirpath, dirnames, filenames, dfd in os.fwalk(".", dir_fd=fd, follow_symlinks=False):
+        for name in dirnames + filenames:
+            seen += 1
+            if seen > limit:
+                return "the scope has more than %d entries; too large to verify" % limit
+            try:
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISSOCK(st.st_mode):
+                return "the scope contains a socket (%s)" % name
+            if stat.S_ISCHR(st.st_mode) or stat.S_ISBLK(st.st_mode):
+                return "the scope contains a device node (%s)" % name
+            if stat.S_ISDIR(st.st_mode) and st.st_dev != root_dev:
+                return "a different filesystem is mounted inside the scope (%s)" % name
+    return None
