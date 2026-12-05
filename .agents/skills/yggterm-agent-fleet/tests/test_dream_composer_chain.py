@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """[free-first composer chain 2026-10-17] opencode free transports precede codex;
-per-transport limit classification advances the chain; codex keeps rotation.
+per-transport limit classification advances the chain; codex failures stop the job.
 
 Run: python3 tests/test_dream_composer_chain.py [path-to-ygg-memory.py]
 """

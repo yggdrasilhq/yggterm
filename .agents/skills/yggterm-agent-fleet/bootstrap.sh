@@ -151,6 +151,10 @@ if [ -f "$SCRIPT_DIR/ygg-memory" ]; then
     mkdir -p "$HOME/.config/systemd/user"
     units_refreshed=0
     for old_unit in yggterm-claude-autoswitch.timer yggterm-claude-autoswitch.service; do
+      if [ -d "$HOME/.config/systemd/user/$old_unit.d" ]; then
+        rm -rf "$HOME/.config/systemd/user/$old_unit.d"
+        units_refreshed=1
+      fi
       if [ -f "$HOME/.config/systemd/user/$old_unit" ] || systemctl --user is-enabled "$old_unit" >/dev/null 2>&1 || systemctl --user is-active "$old_unit" >/dev/null 2>&1; then
         systemctl --user stop "$old_unit" >/dev/null 2>&1 || true
         systemctl --user disable "$old_unit" >/dev/null 2>&1 || true

@@ -1362,10 +1362,9 @@ yggdrasil, ...). Exit 0 = even/landed/found; 1 = behind/diverged/not-found;
 
 ## 3f. ygg-auth — the fleet auth-rotation plane (base)
 
-The owner keeps multiple paid subscriptions per harness so the fleet can
-rotate; `ygg-auth.py` makes rotation a verb instead of a human hand-editing
-`~/.codex/auth.json`. THE rate-limit remedy: when a harness walls you on
-usage, rotate to another account and keep working.
+The owner keeps multiple subscriptions per harness. On an auth or usage
+limit failure, stop or defer the job; see **Account placement** below. A human
+or coordinator checks for running sessions and places accounts between jobs.
 **Any host, any account.** Every host may switch to any stored account, and every host may run the same account at the same time.
 The thing that used to kill accounts (rotating refresh tokens plus ad-hoc cross-host use, grants invalidated under each other)
 is prevented by the lineage law, not by pinning accounts to hosts: one host (the writer) holds an account's refresh grant, every
@@ -1378,7 +1377,7 @@ mode is `any` (filters nothing by home); `assignment` mode remains available as 
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py status                  # live identity + every profile
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py capture                 # snapshot the live account
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py switch <email>          # move to a stored account
-python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py rotate                  # next fresh account (the rate-limit verb)
+python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py rotate                  # explicit coordinator placement between jobs
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py usage                   # MEASURED limits per profile (5h + 7d windows)
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py login                   # device-code OAuth for a NEW account (owner's browser)
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py import <flat.json>     # seed from a litellm-prototype record
@@ -1747,7 +1746,7 @@ Mechanics an agent must know before relying on it:
   to change, 0 to disable) so rotation cannot cycle straight back into the
   quota-locked account it just fled. `status` shows the cooldown.
 - **Applies to NEW invocations.** A running codex/claude session keeps the
-  tokens it loaded at start; rotate, then start fresh rows.
+  tokens it loaded at start; check running sessions and place accounts between jobs.
 - **Refresh grants never leave their writer host; access tokens move only by
   pull.** The store is `~/.yggterm/auth/<harness>/` — never in
   `~/.yggterm/memory`, never posted to a board, never synced. A reader receives

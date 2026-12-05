@@ -22,11 +22,11 @@ SHAPE:
   because the harness refreshes tokens in place while running. Switching is
   therefore lossless in both directions.
 
-  Agents rotate themselves: on a usage-limit wall, `ygg-auth.py rotate`
-  moves the active cache to the next eligible local profile. Existing runs
-  may need restart/resume. `fallback` accepts only typed consumer errors under
-  an explicit host-local policy; it never replays a request. Login requires
-  the owner's browser; usage and refresh also touch provider endpoints.
+  On usage or authentication failure, stop and report it. A human or
+  coordinator checks for running sessions and places accounts between jobs.
+  An explicit `fallback` command accepts typed errors under a host-local
+  policy and never replays a request. Login requires the owner's browser;
+  usage and refresh also touch provider endpoints.
 
 LAWS THIS TOOL LIVES UNDER:
   - Harness Isolation Law (SKILL.md §5): private harness stores are private.
@@ -46,8 +46,8 @@ VERBS:
   capture [--harness H] [--name S] snapshot the live record into the store
   switch  <slug> [--harness H] [--json]  capture-on-leave, then atomic swap
   rotate  [--harness H] [--fast] [--cooldown-minutes N] [--json]
-                                   rotate off the current profile (rate-limit
-                                   verb); ranks candidates by MEASURED headroom
+                                   explicitly place another profile between jobs; ranks
+                                   candidates by MEASURED headroom
                                    from the usage endpoint, clock heuristic when
                                    --fast or the API is down; the vacated account
                                    goes on cooldown (default 30 min)
@@ -118,7 +118,7 @@ VERBS:
                                    receipt and spawns nothing. An expired but
                                    refreshable grant takes ONE canonical
                                    refresh; a typed adapter-observed failure
-                                   takes ONE policy-authorized fallback.
+                                   is reported without switching or launching.
   fleet   [--hosts a,b,c] [--save]
                                    accounts × hosts matrix over ssh — who is live
                                    on what, per host (dream ACK-68ce18afa6)
@@ -1828,26 +1828,12 @@ def cmd_exec(args):
     if bool(args.typed_failure) != bool(args.event_id) or \
             (args.typed_failure and not args.observed_active_hash):
         raise AuthError(6, "--typed-failure needs --event-id and --observed-active-hash together")
-    if args.preflight_only and args.typed_failure:
-        # fresh-P1: a typed fallback is a mutating activation — it switches the
-        # binding, cools or fails the old profile, captures, and journals an
-        # event. Preflight-only is a read-only receipt, so the mutating
-        # combination is rejected BEFORE any effect can happen.
-        raise AuthError(6, "--preflight-only is read-only and cannot execute a typed "
-                           "fallback; run the fallback without it",
-                        {"reason": "preflight_read_only"})
-    # fresh-P2: policy and every required metadata file are validated BEFORE
-    # any refresh, activation, metering or state write — an invalid policy
-    # must have zero side effects.
-    policy = rotation_policy(harness)
-    fallback_result = None
     if args.typed_failure:
-        # ONE policy-authorized fallback for the adapter's typed pre-turn
-        # failure. The canonical verb enforces the policy gate, event dedup,
-        # the observed-hash CAS and never replays the failed request.
-        fallback_result = cmd_fallback(argparse.Namespace(
-            harness=harness, error_code=args.typed_failure, event_id=args.event_id,
-            expected_active_hash=args.observed_active_hash, json=False))
+        raise AuthError(5, "typed consumer failure; account placement requires an explicit command",
+                        {"reason": args.typed_failure, "event_id": args.event_id,
+                         "observed_active_hash": args.observed_active_hash})
+    # Validate metadata before any refresh or state write.
+    policy = rotation_policy(harness)
     with fleet_lock():
         # A metadata writer can finish while this caller waits for the lock.
         # Validate the policy for the serialized decision, before any effect.
@@ -1877,7 +1863,8 @@ def cmd_exec(args):
                           "health_state": gate["health_state"]},
         "activation": {"performed": action == "refresh_once",
                        "kind": action or "none_required",
-                       "fallback": bool(fallback_result)},        "policy": {"mode": policy["mode"], "automatic_fallback": policy["automatic_fallback"],
+                       "fallback": False},
+        "policy": {"mode": policy["mode"], "automatic_fallback": policy["automatic_fallback"],
                    "source_authority": policy["source_authority"]},
         "meter": meter,
         "native_health": "unknown",
@@ -1889,9 +1876,6 @@ def cmd_exec(args):
         # Truthful receipt (fresh-P1/fresh-P3): report whether the minted
         # grant was actually persisted, or preserved-as-lineage after a race.
         receipt["activation"]["minted_grant_persisted"] = bool(gate.get("refresh_persisted"))
-    if fallback_result:
-        receipt["fallback_event_id"] = args.event_id
-        receipt["fallback_switched_to"] = fallback_result.get("switched_to")
     if args.preflight_only:
         return receipt
     if args.json:
@@ -6375,7 +6359,7 @@ def main(argv=None):
                    help="override the deterministic home assignment (owner)")
     p.set_defaults(func=cmd_switch)
 
-    p = sub.add_parser("rotate", parents=[sub_parent], help="switch to the freshest profile — the rate-limit verb")
+    p = sub.add_parser("rotate", parents=[sub_parent], help="explicitly switch to the freshest profile between jobs")
     p.add_argument("--fast", action="store_true",
                    help="skip usage measurement; rank by slug order + cooldowns only")
     p.add_argument("--cooldown-minutes", type=int, default=DEFAULT_COOLDOWN_MINUTES,
@@ -6402,11 +6386,11 @@ def main(argv=None):
     p.add_argument("--measure", action="store_true",
                    help="opt-in quota measurement for the receipt (codex only; one usage read)")
     p.add_argument("--typed-failure", choices=TYPED_FAILURES, default=None,
-                   help="adapter-observed typed pre-turn failure; triggers ONE policy-authorized fallback")
+                   help="report an adapter-observed typed failure without switching or launching")
     p.add_argument("--event-id", default=None,
-                   help="bounded event id for --typed-failure (dedup/no-replay)")
+                   help="bounded event id for the reported failure")
     p.add_argument("--observed-active-hash", default=None,
-                   help="the active record digest the adapter observed failing (CAS)")
+                   help="the active record digest the adapter observed failing")
     p.add_argument("native_argv", nargs=argparse.REMAINDER,
                    help="native argv after `--` (kept verbatim: spaces, quotes, flags)")
     p.add_argument("--json", action="store_true")
