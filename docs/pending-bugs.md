@@ -36,7 +36,7 @@ campaign's living map, maintained by the zcode+sol loop (consult node
   content arming, reset seeding) is never synthesized → blank-forever
   terminal called ready. MEMBERS: [11.178]'s residual stall (its "phantom
   eval" framing is dead; the "vanish" was this shed window), the [11.217]
-  half-handshake site, the [11.229](c) blank shape, the first-spawn-blank
+  half-handshake site, the 11.229 (c) blank shape, the first-spawn-blank
   readings beside [11.226]. ((a) left this family 2026-10-07 — measured
   as the [11.228] grid-divergence reuse arm, closed in F3.) THE WARM-GATE
   VANISH INTERMITTENT — ROOT-CAUSED + FIXED 2026-10-15 (s50,
@@ -221,7 +221,7 @@ campaign's living map, maintained by the zcode+sol loop (consult node
   synth_output_fence_seed_unapplied with reason/wrote_seed/pending
   seq); the seed is runtime-qualified by the daemon's CAPTURE-TIME
   runtime id — already on the wire as
-  TerminalSnapshotAnswer::runtime_spawn_id ([11.229](b)), no protocol
+  TerminalSnapshotAnswer::runtime_spawn_id (11.229 (b)), no protocol
   change: a KNOWN capture id that no longer matches the client's
   current knowledge is discarded live
   (synth_seed_discarded_stale_runtime), and the commit additionally

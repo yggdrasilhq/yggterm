@@ -2,7 +2,7 @@
 # Legacy steering import: plan, bind, stage (read-only)
 
 Status: proposal-only importer increment over the accepted private-source
-compiler (`ygg-steer-compiler.py`, see spec-ygg-steer-private-source.md). It
+compiler (`ygg-steer-compiler.py`, its specification is not published here). It
 plans and stages; it never activates policy, stamps a target, syncs a host,
 deletes a file, or claims the legacy checkout is fully retired. There is no
 new top-level command: a parent transaction wires `ygg steer import-legacy`

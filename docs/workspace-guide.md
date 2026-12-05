@@ -93,11 +93,11 @@ yggterm doc list
 
 ```bash
 printf 'check deploy order\ncapture rollback notes\n' | \
-  yggterm doc write /home/user/gh/yggterm/notes/release-plan "Release Plan"
+  yggterm doc write /projects/notes/release-plan "Release Plan"
 ```
 
 ```bash
-yggterm doc cat /home/user/gh/yggterm/notes/release-plan
+yggterm doc cat /projects/notes/release-plan
 ```
 
 The path is virtual. It decides where the paper appears in the tree; no file is created at that

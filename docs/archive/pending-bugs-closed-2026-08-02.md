@@ -561,7 +561,7 @@ WebKit 26.0% -> 16.1%, GUI 10.7% -> 4.8%.
 repairing is on screen at all.** A repair loop on a parked host is invisible
 except as heat. Full write-up, the
 trace signature that dates past occurrences, and the open questions:
-[`docs/xterm-bugs.md#detached-term-element-blank-viewport`](xterm-bugs.md#detached-term-element-blank-viewport).
+[`docs/xterm-bugs.md#detached-term-element-blank-viewport`](../xterm-bugs.md#detached-term-element-blank-viewport).
 Recovery with no restart: re-append `term.element` and drop the husk via
 `server app dom-eval`.
 **★ THE REPAIR HALF IS NOW FIXED (`7247eb7`, live-proven 2026-07-22).** The

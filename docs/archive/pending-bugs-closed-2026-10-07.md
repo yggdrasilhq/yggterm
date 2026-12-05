@@ -4,7 +4,7 @@
 
 
 Filed 2026-10-06 ~23:0x IST by the campaign seat (board interim
-ACK-486d8f30ff). The [11.229](b) lane's full-workspace-suite gate surfaced
+ACK-486d8f30ff). The 11.229 (b) lane's full-workspace-suite gate surfaced
 the privacy test RED on unfixed main — and fixing it peeled layer after
 layer: scripts/check-privacy.sh prints at most 6 hits per private term
 (12 for home paths), so each run "finds" only the next batch and the

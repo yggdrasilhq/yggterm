@@ -17,7 +17,7 @@ public seed upgrades cannot overwrite it or silently acquire new authority.
 
 The first generator implements a common private suffix in
 `steer/overlays/policy.json` and known local target plans. The separately qualified
-[private-source compiler](spec-ygg-steer-private-source.md) can render sealed
+private-source compiler (its specification is not published here) can render sealed
 per-harness literal/guarded source graphs as read-only proposals. Legacy
 import, shared publication authority, fleet push and repository deletion
 remain later migration operations, not implicit effects of the local seed
