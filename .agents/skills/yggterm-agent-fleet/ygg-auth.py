@@ -22,11 +22,11 @@ SHAPE:
   because the harness refreshes tokens in place while running. Switching is
   therefore lossless in both directions.
 
-  Agents rotate themselves: on a usage-limit wall, `ygg-auth.py rotate`
-  moves the active cache to the next eligible local profile. Existing runs
-  may need restart/resume. `fallback` accepts only typed consumer errors under
-  an explicit host-local policy; it never replays a request. Login requires
-  the owner's browser; usage and refresh also touch provider endpoints.
+  On usage or authentication failure, stop and report it. A human or
+  coordinator checks for running sessions and places accounts between jobs.
+  An explicit `fallback` command accepts typed errors under a host-local
+  policy and never replays a request. Login requires the owner's browser;
+  usage and refresh also touch provider endpoints.
 
 LAWS THIS TOOL LIVES UNDER:
   - Harness Isolation Law (SKILL.md §5): private harness stores are private.
@@ -46,8 +46,8 @@ VERBS:
   capture [--harness H] [--name S] snapshot the live record into the store
   switch  <slug> [--harness H] [--json]  capture-on-leave, then atomic swap
   rotate  [--harness H] [--fast] [--cooldown-minutes N] [--json]
-                                   rotate off the current profile (rate-limit
-                                   verb); ranks candidates by MEASURED headroom
+                                   explicitly place another profile between jobs; ranks
+                                   candidates by MEASURED headroom
                                    from the usage endpoint, clock heuristic when
                                    --fast or the API is down; the vacated account
                                    goes on cooldown (default 30 min)
@@ -83,11 +83,6 @@ VERBS:
                                    copy, and (claude) accounts held elsewhere are
                                    installed here. --now compares with the fleet
                                    immediately instead of when a token runs down
-  autoswitch --harness claude [--dry-run] [--force] [--publish]
-                                   the rate-limit reflex: when the live account's
-                                   5h/7d window is at/over 98% and another stored
-                                   account has headroom, switch to it (hold 10 min,
-                                   vacated account cools until its window resets)
   publish --harness claude [--dry-run]
                                    POST this host's measured per-account usage to
                                    the dashboard feed (destination from env or the
@@ -129,7 +124,7 @@ VERBS:
                                    receipt and spawns nothing. An expired but
                                    refreshable grant takes ONE canonical
                                    refresh; a typed adapter-observed failure
-                                   takes ONE policy-authorized fallback.
+                                   is reported without switching or launching.
   fleet   [--hosts a,b,c] [--save]
                                    accounts × hosts matrix over ssh — who is live
                                    on what, per host (dream ACK-68ce18afa6)
@@ -265,8 +260,8 @@ HARNESSES = {
                  "`login --code <code>` stores the account WITHOUT touching the live one",
         "live_note": "one WRITER host per account holds the refresh grant and refreshes it; every other host holds a "
                      "READER copy (access token only) pulled by `sync`; a re-login anywhere is pushed to all hosts; "
-                     "identity from the CLI account block / profile endpoint; quota from oauth/usage; `autoswitch` is "
-                     "the rate-limit reflex; switching also repoints ~/.claude.json oauthAccount",
+                     "identity from the CLI account block / profile endpoint; quota from oauth/usage; "
+                     "switching also repoints ~/.claude.json oauthAccount",
     },
     # Plan harnesses (zcode-tui 2.0.0): the official apps are the SSOTs and
     # login is a per-host, owner-performed step inside them; ygg-auth
@@ -655,7 +650,7 @@ def read_json(path):
 _READ_ONLY = [False]
 READ_ONLY_REFUSED_VERBS = frozenset({
     "publish", "login", "switch", "rotate", "sync", "forget", "assign",
-    "capture", "reconcile", "fallback", "redeem", "autoswitch", "refresh",
+    "capture", "reconcile", "fallback", "redeem", "refresh",
     "fetch", "import", "adopt", "litellm-switch", "give", "exec",
 })
 
@@ -1000,6 +995,250 @@ def codex_daemon_pids(home):
             continue
         pids.append(pid)
     return sorted(pids)
+
+
+# Native CLIs that rewrite their own live auth file without a lock we can
+# share. Only codex is listed: its refresh rewrites auth.json in place.
+NATIVE_CLI_NAMES = {"codex": ("codex",)}
+NATIVE_CLI_PREFIXES = {"codex": ("codex-code-mode-host",)}
+
+
+def _native_home_from_env(harness, env):
+    if harness == "codex":
+        if env.get("CODEX_HOME"):
+            return env["CODEX_HOME"]
+        if env.get("HOME"):
+            return os.path.join(env["HOME"], ".codex")
+    return None
+
+
+PROC_ROOT = "/proc"
+
+
+class _ProcUnreadable(Exception):
+    """A process that could write the auth file could not be inspected."""
+
+
+# The three reads the detector makes, as seams a test can replace.
+def _proc_uid(base):
+    return os.stat(base).st_uid
+
+
+def _proc_readlink(path):
+    return os.readlink(path)
+
+
+def _proc_read(path):
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def _proc_gone_or_zombie(base):
+    """True when the process has exited (or is a zombie): it cannot write."""
+    try:
+        return _proc_read(os.path.join(base, "stat")).decode("utf-8", "replace").rsplit(")", 1)[1].split()[0] == "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+    except (OSError, IndexError):
+        return False
+
+
+def native_cli_pids(harness, home, proc_root=None):
+    """PIDs of native CLI processes (any subcommand: daemon, TUI, exec) whose
+    auth home is `home`, or None when the process table cannot be read.
+
+    Only a process running as the auth home's owner can write its owner-only
+    auth file, and the owner can read that process's /proc entries; processes
+    of other uids are skipped. For a same-uid process that is alive and not a
+    zombie, anything that cannot be read raises _ProcUnreadable and the caller
+    fails CLOSED rather than guess. The one exception is a non-dumpable
+    process, whose exe and environ the kernel guards even from its owner: it
+    is identified by cmdline and comm (always readable), and holds when those
+    look like the CLI or cannot be read either.
+
+    Identity is the resolved executable (/proc/<pid>/exe): its basename must
+    be the CLI's, so a process merely CALLED codex is not one, and a wrapper
+    that execs codex under another name still is. A node launcher counts when
+    its script is the CLI's. The home comes only from the process
+    environment (CODEX_HOME, else HOME/.codex); a same-uid CLI whose home
+    cannot be resolved holds as well."""
+    names = NATIVE_CLI_NAMES.get(harness)
+    if not names:
+        return []
+    prefixes = NATIVE_CLI_PREFIXES.get(harness, ())
+    proc_root = proc_root or PROC_ROOT
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return None
+    if not any(e.isdigit() for e in entries):
+        return None   # a mount with no processes in it is not a process table
+    try:
+        owner = os.stat(home).st_uid
+    except OSError:
+        owner = os.getuid()
+
+    def is_cli(name):
+        return bool(name) and (name in names or name.startswith(prefixes))
+
+    def read(base, what, reader):
+        try:
+            return reader(os.path.join(base, what))
+        except OSError:
+            if _proc_gone_or_zombie(base):
+                return None
+            raise _ProcUnreadable(f"{os.path.basename(base)}: {what} unreadable")
+
+    target = os.path.realpath(home)
+    pids = []
+    for entry in entries:
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        base = os.path.join(proc_root, entry)
+        try:
+            if _proc_uid(base) != owner:
+                continue   # another uid cannot open this owner-only home
+        except FileNotFoundError:
+            continue       # exited during the scan
+        except OSError:
+            raise _ProcUnreadable(f"{entry}: owner unreadable")
+        try:
+            link = _proc_readlink(os.path.join(base, "exe"))
+        except OSError:
+            if _proc_gone_or_zombie(base):
+                continue
+            # A non-dumpable same-uid process (measured: systemd --user,
+            # sshd-session, ssh-agent, gpg-agent) guards exe and environ even
+            # from its owner, but not cmdline or comm. Holding on every such
+            # process would hold forever on any real host, so its identity
+            # comes from those two: anything codex-like, or anything whose
+            # cmdline and comm are unreadable too, holds.
+            raw = read(base, "cmdline", _proc_read)
+            comm = read(base, "comm", _proc_read)
+            if raw is None or comm is None:
+                continue
+            argv = [os.path.basename(t.decode("utf-8", "replace")).removesuffix(".js")
+                    for t in raw.split(b"\0") if t][:2]
+            comm = comm.decode("utf-8", "replace").strip()
+            if (not argv and not comm) or is_cli(comm) or any(is_cli(a) for a in argv):
+                raise _ProcUnreadable(f"{entry}: exe unreadable for a process that may be the CLI")
+            continue
+        exe = os.path.basename(link.removesuffix(" (deleted)"))
+        if not (is_cli(exe) or exe.startswith("node")):
+            continue   # one readlink rules out nearly every process on a busy host
+        if not is_cli(exe):
+            raw = read(base, "cmdline", _proc_read)
+            if raw is None:
+                continue
+            argv = [t.decode("utf-8", "replace") for t in raw.split(b"\0") if t]
+            if not (len(argv) > 1 and is_cli(os.path.basename(argv[1]).removesuffix(".js"))):
+                continue
+        raw = read(base, "environ", _proc_read)
+        if raw is None:
+            continue
+        env = {}
+        for chunk in raw.split(b"\0"):
+            k, sep, v = chunk.partition(b"=")
+            if sep:
+                env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+        resolved = _native_home_from_env(harness, env)
+        if not resolved:
+            raise _ProcUnreadable(f"{entry}: auth home unresolvable")
+        if os.path.realpath(resolved) == target:
+            pids.append(int(entry))
+    return sorted(pids)
+
+
+def native_writer_hold(harness):
+    """Refuse (named hold, nothing written) while a native CLI for this
+    harness's auth home is running: it may rewrite the file at any moment.
+    Fails closed: a process table, or a same-uid process, that cannot be
+    read is a hold too."""
+    path = HARNESSES[harness]["auth_file"](harness)
+    if not path:
+        return
+    try:
+        pids = native_cli_pids(harness, os.path.dirname(path))
+    except _ProcUnreadable as exc:
+        raise AuthError(5, f"cannot rule out a running native {harness} CLI ({exc}); "
+                           "live auth not replaced",
+                        {"reason": "native_cli_unverifiable", "detail": str(exc)})
+    if pids is None:
+        raise AuthError(5, f"cannot read the process table to rule out a running native "
+                           f"{harness} CLI; live auth not replaced",
+                        {"reason": "native_cli_unverifiable"})
+    if pids:
+        raise AuthError(5, f"a native {harness} CLI is running for this auth home (pid "
+                           f"{', '.join(map(str, pids))}); live auth not replaced",
+                        {"reason": "native_cli_running", "pids": pids})
+
+
+def _live_snapshot(path):
+    """(bytes, inode) of the live auth file, or None when it is absent."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return None
+    try:
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks), os.fstat(fd).st_ino
+    finally:
+        os.close(fd)
+
+
+def _validated_snapshot(harness, validated):
+    """Snapshot the live file and require it to be the record just validated."""
+    snap = _live_snapshot(HARNESSES[harness]["auth_file"](harness))
+    try:
+        same = snap is not None and json.loads(snap[0].decode("utf-8")) == validated
+    except (UnicodeDecodeError, ValueError):
+        same = False
+    if not same:
+        raise AuthError(5, "live auth changed during sync; write held", {"reason": "live_changed"})
+    return snap
+
+
+def _replace_native_auth(harness, rec, snapshot):
+    """Replace the live auth file only if it still holds the validated bytes
+    and inode, and no native CLI for its home is running."""
+    if _READ_ONLY[0]:
+        return
+    path = HARNESSES[harness]["auth_file"](harness)
+    native_writer_hold(harness)
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-auth-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(rec, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        # Final compare, immediately before the rename. DOCUMENTED LIMIT: a
+        # native writer that takes no shared lock can still rewrite the file
+        # between this re-read and os.replace; no compare-and-replace can be
+        # atomic against it. The process hold above makes that writer absent
+        # in the ordinary case; this window is the accepted residue.
+        if _live_snapshot(path) != snapshot:
+            raise AuthError(5, "live auth changed after validation; replacement refused",
+                            {"reason": "live_changed"})
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
 
 
 def stop_codex_daemons(home, grace_seconds=3.0):
@@ -1770,6 +2009,11 @@ def _exec_gate(harness, allow_refresh):
     if not refreshable:
         raise AuthError(5, "access grant is expired and this adapter has no refresher",
                         {"reason": "reauthorization_required", **gate})
+    # D18: a running native CLI may rewrite the live file at any moment, so
+    # hold before the provider sees the grant (nothing rotated or written),
+    # and pin the bytes and inode this gate validated.
+    native_writer_hold(harness)
+    snapshot = _validated_snapshot(harness, record)
     # ONE bounded refresh through the canonical adapter. refresh_profile
     # records refresh_invalid on a typed rejection; there is no retry loop.
     fresh = refresh_profile(harness, slug, record)
@@ -1796,10 +2040,15 @@ def _exec_gate(harness, allow_refresh):
                          writer_updated_at=time.time())
         record = current_native
     else:
-        atomic_write_json(HARNESSES[harness]["auth_file"](harness), fresh)
+        # The store first: the rotated grant must survive a hold below.
         atomic_write_json(os.path.join(store_dir(harness), slug + ".json"), fresh)
         stamp_provenance(harness, slug, record=fresh, source="exec-preflight-refresh",
                          writer_updated_at=time.time())
+        try:
+            _replace_native_auth(harness, fresh, snapshot)
+        except AuthError as exc:
+            exc.details = {**gate, **exc.details, "refresh_persisted": "store"}
+            raise
         record = fresh
     gate.update(record_hash=record_hash(record), refreshed_once=True,
                 health_state="unknown", refresh_persisted=not raced)
@@ -1845,26 +2094,12 @@ def cmd_exec(args):
     if bool(args.typed_failure) != bool(args.event_id) or \
             (args.typed_failure and not args.observed_active_hash):
         raise AuthError(6, "--typed-failure needs --event-id and --observed-active-hash together")
-    if args.preflight_only and args.typed_failure:
-        # fresh-P1: a typed fallback is a mutating activation — it switches the
-        # binding, cools or fails the old profile, captures, and journals an
-        # event. Preflight-only is a read-only receipt, so the mutating
-        # combination is rejected BEFORE any effect can happen.
-        raise AuthError(6, "--preflight-only is read-only and cannot execute a typed "
-                           "fallback; run the fallback without it",
-                        {"reason": "preflight_read_only"})
-    # fresh-P2: policy and every required metadata file are validated BEFORE
-    # any refresh, activation, metering or state write — an invalid policy
-    # must have zero side effects.
-    policy = rotation_policy(harness)
-    fallback_result = None
     if args.typed_failure:
-        # ONE policy-authorized fallback for the adapter's typed pre-turn
-        # failure. The canonical verb enforces the policy gate, event dedup,
-        # the observed-hash CAS and never replays the failed request.
-        fallback_result = cmd_fallback(argparse.Namespace(
-            harness=harness, error_code=args.typed_failure, event_id=args.event_id,
-            expected_active_hash=args.observed_active_hash, json=False))
+        raise AuthError(5, "typed consumer failure; account placement requires an explicit command",
+                        {"reason": args.typed_failure, "event_id": args.event_id,
+                         "observed_active_hash": args.observed_active_hash})
+    # Validate metadata before any refresh or state write.
+    policy = rotation_policy(harness)
     with fleet_lock():
         # A metadata writer can finish while this caller waits for the lock.
         # Validate the policy for the serialized decision, before any effect.
@@ -1894,7 +2129,8 @@ def cmd_exec(args):
                           "health_state": gate["health_state"]},
         "activation": {"performed": action == "refresh_once",
                        "kind": action or "none_required",
-                       "fallback": bool(fallback_result)},        "policy": {"mode": policy["mode"], "automatic_fallback": policy["automatic_fallback"],
+                       "fallback": False},
+        "policy": {"mode": policy["mode"], "automatic_fallback": policy["automatic_fallback"],
                    "source_authority": policy["source_authority"]},
         "meter": meter,
         "native_health": "unknown",
@@ -1906,9 +2142,6 @@ def cmd_exec(args):
         # Truthful receipt (fresh-P1/fresh-P3): report whether the minted
         # grant was actually persisted, or preserved-as-lineage after a race.
         receipt["activation"]["minted_grant_persisted"] = bool(gate.get("refresh_persisted"))
-    if fallback_result:
-        receipt["fallback_event_id"] = args.event_id
-        receipt["fallback_switched_to"] = fallback_result.get("switched_to")
     if args.preflight_only:
         return receipt
     if args.json:
@@ -2497,6 +2730,17 @@ def _store_is_reader(harness, slug):
         return False
 
 
+def _require_same_codex_account(harness, first, second):
+    """Refuse ambiguous or colliding Codex lineages before mutation."""
+    if harness != "codex" or first is None or second is None:
+        return
+    a = identity_of(first, harness).get("account_id")
+    b = identity_of(second, harness).get("account_id")
+    if not a or not b or a == "none" or b == "none" or a != b:
+        raise AuthError(5, "account identity collision or missing account id; sync held",
+                        {"reason": "identity_collision"})
+
+
 def local_lineage(harness, slug):
     """The newest copy of one account on THIS host: (source, record), or (None, None).
     Codex rewrites the live file in place, so live is often newer than the store;
@@ -2510,6 +2754,8 @@ def local_lineage(harness, slug):
         found.append(("store", read_json(path)))
     if not found:
         return None, None
+    if len(found) > 1:
+        _require_same_codex_account(harness, found[0][1], found[1][1])
     return max(found, key=lambda c: ((_native_epoch(c[1]) or 0), c[0] == "live"))
 
 
@@ -2525,6 +2771,17 @@ def _persist_writer(harness, slug, rec, refreshed):
     file when it IS this lineage, and restarts the daemons that cache it."""
     if _READ_ONLY[0]:
         return
+    live = live_record(harness)
+    if live is not None and identity_of(live, harness)["slug"] == slug:
+        _require_same_codex_account(harness, live, rec)
+    snapshot = None
+    if refreshed:
+        live = live_record(harness)
+        if live is not None and identity_of(live, harness)["slug"] == slug:
+            _require_same_codex_account(harness, live, rec)
+            # The bytes and inode this validation saw; replacement compares
+            # against them immediately before the rename.
+            snapshot = _validated_snapshot(harness, live)
     atomic_write_json(_store_path(harness, slug), rec)
     stamp_provenance(harness, slug, record=rec, writer=HOSTNAME, role="writer",
                      source="refresh" if refreshed else "capture", writer_updated_at=time.time(),
@@ -2533,11 +2790,11 @@ def _persist_writer(harness, slug, rec, refreshed):
         recovery = os.path.join(store_dir("claude"), ".recovery", record_hash(rec) + ".json")
         if os.path.exists(recovery):
             os.unlink(recovery)
-    if refreshed:
-        live = live_record(harness)
-        if live is not None and identity_of(live, harness)["slug"] == slug:
-            atomic_write_json(HARNESSES[harness]["auth_file"](harness), rec)
-            _restart_codex_for(harness)
+    if refreshed and snapshot is not None:
+        # The fresh grant is already in the store, so a hold here loses no
+        # rotated grant; the live file is left to its native owner.
+        _replace_native_auth(harness, rec, snapshot)
+        _restart_codex_for(harness)
 
 
 def _writer_access(harness, slug):
@@ -2567,6 +2824,11 @@ def _writer_access(harness, slug):
                             strict=harness != "claude")
         if why:
             raise AuthError(5, f"refresh held for {slug}: {why}", {"reason": "held_unproven"})
+        live = live_record(harness)
+        if live is not None and identity_of(live, harness)["slug"] == slug:
+            # A refresh here would end in replacing native auth. Hold before
+            # the provider sees the grant, so nothing is rotated or written.
+            native_writer_hold(harness)
         fresh = refresh_profile(harness, slug, rec)   # raises refresh_invalid on a dead grant
         _persist_writer(harness, slug, fresh, refreshed=True)
         return access_bundle(fresh, harness, slug), True
@@ -2623,6 +2885,9 @@ def apply_reader_bundle(harness, slug, bundle, writer, lock_held=False, supersed
     _src, local = local_lineage(harness, slug)
     live = live_record(harness)
     live_here = live is not None and identity_of(live, harness)["slug"] == slug
+    _require_same_codex_account(harness, local, rec)
+    if live_here:
+        _require_same_codex_account(harness, live, rec)
     if not supersede:
         if local is not None and not is_reader_record(local) and (_native_epoch(local) or 0) >= new_epoch:
             raise AuthError(5, f"this host holds a writer grant for {slug} at least as new as {writer}'s; "
@@ -2630,14 +2895,19 @@ def apply_reader_bundle(harness, slug, bundle, writer, lock_held=False, supersed
         if live_here and not is_reader_record(live) and (_native_epoch(live) or 0) >= new_epoch:
             raise AuthError(5, f"the live {slug} login here is a writer at least as new as {writer}'s; "
                                "not demoting it", {"reason": "live_writer_newer"})
+    replace_live = live_here and record_hash(live) != record_hash(rec)
+    snapshot = None
+    if replace_live:
+        native_writer_hold(harness)    # held before any write
+        snapshot = _validated_snapshot(harness, live)
     atomic_write_json(_store_path(harness, slug), rec)
     stamp_provenance(harness, slug, record=rec, writer=writer, role="reader",
                      source="sync", writer_updated_at=time.time())
     # Rewrite the live file and restart the daemons that cache it ONLY when the record
     # actually changed. A reader pulls every run; restarting on an unchanged record would
     # interrupt running codex work every few hours for nothing.
-    if live_here and record_hash(live) != record_hash(rec):
-        atomic_write_json(HARNESSES[harness]["auth_file"](harness), rec)
+    if replace_live:
+        _replace_native_auth(harness, rec, snapshot)
         _restart_codex_for(harness)
         if is_claude:
             claude_apply_account(slug)
@@ -5752,9 +6022,6 @@ CLAUDE_ACCESS_LIFETIME_S = 8 * 3600     # an access token lives 8h, so issue tim
 CLAUDE_REFRESH_AHEAD_S = 3 * 3600       # the writer refreshes once less than this is left
 CLAUDE_PULL_AHEAD_S = 3 * 3600          # a reader pulls once less than this is left
 CLAUDE_DISCOVERY_EVERY_S = 1800         # how often hosts compare rosters and writers
-CLAUDE_AUTOSWITCH_THRESHOLD = 98.0     # a window at/over this % counts as exhausted
-CLAUDE_AUTOSWITCH_MIN_HEADROOM = 5.0   # target must be at least this far below the threshold
-CLAUDE_AUTOSWITCH_HOLD_S = 600         # never flip twice inside this window
 # Where `publish` sends the usage feed. Nothing about the destination lives in this file:
 # it comes from the environment (LLMPROXY_URL / LLMPROXY_API_KEY) or from a per-host
 # 0600 file <store root>/llmproxy.json  {"url": "...", "key": "..."}.
@@ -6158,7 +6425,7 @@ def claude_expired_refresh(record):
 
 def claude_rows(allow_refresh=True, use_cache=True):
     """One row per stored profile (+ the live account if unstored): the single
-    view `usage`, `autoswitch`, `publish` all read."""
+    view `usage` and `publish` both read."""
     live_rec = live_record("claude")
     live_ident = claude_identity(live_rec) if live_rec else None
     live_slug = active_slug("claude", live_rec) if live_rec else None
@@ -6196,111 +6463,6 @@ def claude_rows(allow_refresh=True, use_cache=True):
     return rows
 
 
-def _claude_exhausted(snap, threshold):
-    if not snap.get("ok"):
-        return None
-    walls = [w for w in (snap.get("primary"), snap.get("secondary")) if w]
-    if not walls:
-        return None
-    return any(w["used_percent"] >= threshold for w in walls)
-
-
-CLAUDE_CANDIDATE_RECENT_S = 30 * 60   # a throttled meter may lean on a reading this fresh when CHOOSING a target
-
-
-def _claude_candidate_view(usage, now=None):
-    """The reading used to judge a switch TARGET. A throttled meter (HTTP 429) must not
-    veto the only account with headroom: a window's usage only grows until it resets, so a
-    recent last-known reading whose windows have not reset is sound evidence of headroom.
-    Returns a usage-shaped dict (flagged `from_last_known`) or the input unchanged."""
-    if usage.get("ok"):
-        return usage
-    lk = usage.get("last_known") or {}
-    now = time.time() if now is None else now
-    observed = lk.get("observed_at")
-    walls = [w for w in (lk.get("primary"), lk.get("secondary")) if w]
-    if not walls or observed is None or now - observed > CLAUDE_CANDIDATE_RECENT_S:
-        return usage
-    if any((w.get("reset_at") or 0) <= now for w in walls):
-        return usage
-    return {"ok": True, "primary": lk.get("primary"), "secondary": lk.get("secondary"), "observed_at": observed,
-            "from_last_known": True}
-
-
-def _claude_peak(snap):
-    walls = [w["used_percent"] for w in (snap.get("primary"), snap.get("secondary")) if w]
-    return max(walls) if walls else None
-
-
-def cmd_autoswitch(args):
-    """The rate-limit reflex: when the LIVE claude account is exhausted and
-    another stored one has headroom, switch. Idempotent; safe on a timer."""
-    global _CLAUDE_NET_LEARN
-    _CLAUDE_NET_LEARN = True
-    harness = require_harness(args.harness)
-    require_token_harness(harness, "autoswitch", allow=("claude",))
-    threshold = args.threshold
-    state_path = os.path.join(store_dir("claude"), ".autoswitch.json")
-    try:
-        state = read_json(state_path)
-    except (OSError, ValueError):
-        state = {}
-    result = {"schema_version": SCHEMA_VERSION, "harness": harness, "host": HOSTNAME, "threshold": threshold,
-              "dry_run": bool(args.dry_run), "action": "none"}
-    with fleet_lock():
-        rows = claude_rows(allow_refresh=True)
-        live = next((r for r in rows if r["live"]), None)
-        result["live"] = live["slug"] if live else None
-        if live is None:
-            result["reason"] = "no live claude account"
-        else:
-            exhausted = _claude_exhausted(live["usage"], threshold)
-            result["live_peak_percent"] = _claude_peak(live["usage"])
-            if exhausted is None:
-                result["reason"] = "live account not measurable; leaving it alone"
-            elif not exhausted:
-                result["reason"] = "live account has headroom"
-            else:
-                since = time.time() - state.get("last_switch_at", 0)
-                candidates = []
-                for r in rows:
-                    if r["live"] or r["auth_health"] == "reauthorization_required" or r["cooling_until"]:
-                        continue
-                    view = _claude_candidate_view(r["usage"])
-                    peak, ex = _claude_peak(view), _claude_exhausted(view, threshold)
-                    if ex is False and peak is not None and peak <= threshold - args.min_headroom:
-                        candidates.append((peak, r["slug"], r))
-                if since < args.hold_seconds and not args.force:
-                    result["reason"] = f"flipped {int(since)}s ago; holding for {args.hold_seconds}s"
-                elif not candidates:
-                    soonest = min((w["reset_at"] for r in rows for w in
-                                   [(r["usage"].get("primary") or {})] if w.get("reset_at")), default=None)
-                    result.update(reason="live account exhausted and no stored account has headroom",
-                                  soonest_reset_at=soonest)
-                else:
-                    candidates.sort(key=lambda c: (c[0], c[1]))
-                    target = candidates[0][2]
-                    result.update(action="would_switch" if args.dry_run else "switched", to=target["slug"],
-                                  to_peak_percent=candidates[0][0])
-                    if not args.dry_run:
-                        sw = switch("claude", target["slug"], lock_held=True)
-                        resets = [w["reset_at"] for w in ((live["usage"].get("primary") or {}),
-                                  (live["usage"].get("secondary") or {})) if w.get("reset_at")
-                                  and w.get("used_percent", 0) >= threshold]
-                        until = max(resets) if resets else time.time() + 3600
-                        mark_cooldown("claude", live["slug"], max(1, round((until - time.time()) / 60)))
-                        state.update(last_switch_at=time.time(), last_from=live["slug"], last_to=target["slug"])
-                        atomic_write_json(state_path, state)
-                        result.update(from_account=live["slug"], claude_json=sw.get("claude_json"),
-                                      session_action="new sessions use the new account at once; a running session "
-                                                     "re-reads credentials on its next token use — retry the turn")
-        result["accounts"] = [{k: r[k] for k in ("slug", "live", "auth_health")} | {
-            "peak_percent": _claude_peak(_claude_candidate_view(r["usage"]))} for r in rows]
-        if args.publish:
-            result["published"] = claude_publish(rows)
-    return result
-
-
 # -- feed to the llmproxy dashboard ------------------------------------------
 def claude_feed_payload(rows):
     def win(w):
@@ -6319,12 +6481,6 @@ def claude_feed_payload(rows):
             "seven_day_opus": win(u.get("seven_day_opus")), "seven_day_sonnet": win(u.get("seven_day_sonnet")),
             "extra_usage_enabled": u.get("extra_usage_enabled")})
     payload = {"schema": "CLAUDE-ACCOUNTS/1", "host": HOSTNAME, "generated_at": time.time(), "accounts": accounts}
-    try:
-        st = read_json(os.path.join(store_dir("claude"), ".autoswitch.json"))
-        if st.get("last_switch_at"):
-            payload["last_switch"] = {"at": st["last_switch_at"], "from": st.get("last_from"), "to": st.get("last_to")}
-    except (OSError, ValueError, AttributeError):
-        pass
     return payload
 
 
@@ -6461,7 +6617,7 @@ def cmd_login_claude(args):
 # exec, import, adopt, fetch, refresh) are on no list.
 GATEWAY_READ = frozenset({"accounts", "board", "usage", "status", "list", "slugs", "harnesses", "evidence", "fleet",
                           "policy", "doctor", "provenance", "router-policy"})
-GATEWAY_CONTROL = GATEWAY_READ | frozenset({"switch", "rotate", "autoswitch", "sync", "forget", "assign",
+GATEWAY_CONTROL = GATEWAY_READ | frozenset({"switch", "rotate", "sync", "forget", "assign",
                                            "capture", "reconcile", "fallback", "publish", "login"})
 GATEWAY_NAMES = ("ygg-auth", "ygg-auth.py", "ygg", "auth")
 
@@ -7200,7 +7356,7 @@ def main(argv=None):
                    help="override the deterministic home assignment (owner)")
     p.set_defaults(func=cmd_switch)
 
-    p = sub.add_parser("rotate", parents=[sub_parent], help="switch to the freshest profile — the rate-limit verb")
+    p = sub.add_parser("rotate", parents=[sub_parent], help="explicitly switch to the freshest profile between jobs")
     p.add_argument("--fast", action="store_true",
                    help="skip usage measurement; rank by slug order + cooldowns only")
     p.add_argument("--cooldown-minutes", type=int, default=DEFAULT_COOLDOWN_MINUTES,
@@ -7239,11 +7395,11 @@ def main(argv=None):
     p.add_argument("--measure", action="store_true",
                    help="opt-in quota measurement for the receipt (codex only; one usage read)")
     p.add_argument("--typed-failure", choices=TYPED_FAILURES, default=None,
-                   help="adapter-observed typed pre-turn failure; triggers ONE policy-authorized fallback")
+                   help="report an adapter-observed typed failure without switching or launching")
     p.add_argument("--event-id", default=None,
-                   help="bounded event id for --typed-failure (dedup/no-replay)")
+                   help="bounded event id for the reported failure")
     p.add_argument("--observed-active-hash", default=None,
-                   help="the active record digest the adapter observed failing (CAS)")
+                   help="the active record digest the adapter observed failing")
     p.add_argument("native_argv", nargs=argparse.REMAINDER,
                    help="native argv after `--` (kept verbatim: spaces, quotes, flags)")
     p.add_argument("--json", action="store_true")
@@ -7334,20 +7490,6 @@ def main(argv=None):
     p.add_argument("--clear", action="store_true")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_assign)
-
-    p = sub.add_parser("autoswitch", parents=[sub_parent],
-                       help="claude rate-limit reflex: switch off the live account when it is exhausted and another has headroom (timer-safe)")
-    p.add_argument("--threshold", type=float, default=CLAUDE_AUTOSWITCH_THRESHOLD,
-                   help=f"a window at/over this %% counts as exhausted (default {CLAUDE_AUTOSWITCH_THRESHOLD:g})")
-    p.add_argument("--min-headroom", type=float, default=CLAUDE_AUTOSWITCH_MIN_HEADROOM,
-                   help="the target must sit this many points under the threshold")
-    p.add_argument("--hold-seconds", type=int, default=CLAUDE_AUTOSWITCH_HOLD_S,
-                   help="never flip twice inside this window")
-    p.add_argument("--force", action="store_true", help="ignore the hold window")
-    p.add_argument("--dry-run", action="store_true", help="decide and report; switch nothing")
-    p.add_argument("--publish", action="store_true", help="also push the account view to the llmproxy dashboard")
-    p.add_argument("--json", action="store_true")
-    p.set_defaults(func=cmd_autoswitch)
 
     p = sub.add_parser("publish", parents=[sub_parent],
                        help="push this host's claude account usage to the llmproxy dashboard feed")
@@ -7471,19 +7613,6 @@ def main(argv=None):
                 print("  no lineages on this host")
         elif args.verb == "evidence":
             print(json.dumps(out, indent=2))
-        elif args.verb == "autoswitch":
-            act = out["action"]
-            if act in ("switched", "would_switch"):
-                print(f"{'🔄 switched' if act == 'switched' else '… would switch'} {out.get('from_account') or out.get('live')} → {out['to']} "
-                      f"(target at {out['to_peak_percent']:.0f}%)")
-                if out.get("session_action"):
-                    print("   " + out["session_action"])
-            else:
-                live = out.get("live") or "(none)"
-                peak = out.get("live_peak_percent")
-                print(f"· no switch — live {live}" + (f" at {peak:.0f}%" if peak is not None else "") + f": {out.get('reason')}")
-            if out.get("published"):
-                print(f"   feed: {'ok' if out['published'].get('ok') else 'FAILED'}")
         elif args.verb == "publish":
             if out.get("dry_run"):
                 print(json.dumps(out["payload"], indent=2))

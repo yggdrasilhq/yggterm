@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """[free-first composer chain 2026-10-17] opencode free transports precede codex;
-per-transport limit classification advances the chain; codex keeps rotation.
+quota and authentication failures hold the job on its chosen transport.
 
 Run: python3 tests/test_dream_composer_chain.py [path-to-ygg-memory.py]
 """
@@ -51,7 +51,7 @@ def main() -> int:
     check(not module._opencode_limit_failure("panic: real bug"),
           "ordinary opencode failure NOT classified")
 
-    print("[2] free quota exhausted mid-chain falls through to codex")
+    print("[2] quota exhaustion holds the job")
     calls = []
 
     def fake_opencode(model, prompt, timeout=900):
@@ -66,11 +66,12 @@ def main() -> int:
     real_oc, real_codex = module._opencode_exec, module._codex_exec
     module._opencode_exec = fake_opencode
     module._codex_exec = fake_codex
-    out, used = module._composer_exec("prompt", "high", "codex", "gpt-6.1-sol")
-    check(used == "codex/gpt-6.1-sol" and str(out).endswith("via codex"),
-          "falls to codex when both free transports are limited")
-    check([c[0] for c in calls] == ["opencode", "opencode", "codex"],
-          "tried glm, then deepseek, then codex")
+    try:
+        module._composer_exec("prompt", "high", "codex", "gpt-6.1-sol")
+        check(False, "quota failure must hold")
+    except SystemExit:
+        check([c[0] for c in calls] == ["opencode"],
+              "quota failure does not try another transport")
 
     print("[3] first free transport healthy = codex never touched")
     calls.clear()

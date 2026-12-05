@@ -35,6 +35,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import sqlite3
 import stat
 import subprocess
@@ -4655,6 +4656,7 @@ def load_dream_watermark(root: Path, ns: str, *, view=None) -> dict:
         pass
     floor = view.floors.get(ns, 0) if view is not None else 0
     if view is None:
+        floor_state: dict = {}
         jpath = get_journal_path(root)
         if jpath.exists():
             with open(jpath, "r", encoding="utf-8") as f:
@@ -4675,14 +4677,37 @@ def load_dream_watermark(root: Path, ns: str, *, view=None) -> dict:
                         # consumed its deltas; the EXACT consumed floor rides the
                         # summary marker so nothing is skipped and nothing is
                         # re-collected beyond the dream's own watermark.
-                        marker = re.search(
-                            r"\[consumed seq (\d+)\]", str(rec.get("summary", ""))
-                        )
-                        if marker:
-                            floor = max(floor, int(marker.group(1)))
+                        _dream_floor_fold(floor_state, str(rec.get("summary", "")))
+        floor = _dream_floor_of(floor_state)
     if floor > watermark.get("last_seq", 0):
         watermark["last_seq"] = floor
     return watermark
+
+
+def _dream_floor_fold(state: dict, summary: str) -> None:
+    """Fold one NOW publication summary into the consumed-floor state. A
+    rolled-back apply publishes a compensating NOW record carrying
+    "[rolled back seq N]", which cancels one "[consumed seq N]"."""
+    for m in re.finditer(r"\[consumed seq (\d+)\]", summary):
+        state[int(m.group(1))] = state.get(int(m.group(1)), 0) + 1
+    # Counted, not matched: hosts deliver rows out of order, so a rollback
+    # may arrive before the consumed record it cancels. The net count is the
+    # same in any order; the floor only uses seqs whose net count is positive.
+    for m in re.finditer(r"\[rolled back seq (\d+)\]", summary):
+        state[int(m.group(1))] = state.get(int(m.group(1)), 0) - 1
+
+
+def _dream_floor_of(state: dict) -> int:
+    return max((seq for seq, count in state.items() if count > 0), default=0)
+
+
+def _dream_consumed_net(root: Path, ns: str, seq: int) -> int:
+    """Net count of NOW publications that consumed `seq` for ns."""
+    state: dict = {}
+    for rec in read_journal_entries(root, namespace=ns, after_seq=float("-inf")):
+        if rec.get("file") == "NOW.md" and rec.get("origin") == DREAM_ORIGIN:
+            _dream_floor_fold(state, str(rec.get("summary", "")))
+    return state.get(seq, 0)
 
 
 def save_dream_watermark(root: Path, ns: str, watermark: dict) -> None:
@@ -4812,8 +4837,14 @@ def prepare_dream(
     phase: str,
     extra_inputs: list[str],
     budget: int,
+    pending_dir: Path | None = None,
+    attempt_id: str | None = None,
 ) -> tuple[Path, dict] | None:
-    """Stage pending/BRIEF.md + MANIFEST.json. None on a clean tick."""
+    """Stage pending/BRIEF.md + MANIFEST.json. None on a clean tick.
+
+    With `pending_dir` the brief is staged into that fresh directory (which
+    must not exist) and nothing already staged is removed; the auto-dreamer
+    stages this way and moves the result into place itself."""
     watermark = load_dream_watermark(root, ns)
     deltas, captured = collect_dream_deltas(root, ns, watermark["last_seq"])
     extras = []
@@ -4848,10 +4879,14 @@ def prepare_dream(
     # never revive through its inputs what the owner dismissed on its outputs.
     current_now = apply_owner_filters(root, current_now)
 
-    pending = get_dream_dir(root, ns) / "pending"
-    if pending.exists():
-        shutil.rmtree(pending)
-    pending.mkdir(parents=True)
+    if pending_dir is not None:
+        pending = pending_dir
+        pending.mkdir(parents=True)
+    else:
+        pending = get_dream_dir(root, ns) / "pending"
+        if pending.exists():
+            shutil.rmtree(pending)
+        pending.mkdir(parents=True)
 
     # [slice 4] COVERAGE MANIFEST: every delta accounted for — represented,
     # deferred (budget), or excluded (why). An acknowledged event need not
@@ -4948,6 +4983,7 @@ def prepare_dream(
 
     manifest = {
         "ns": ns,
+        "attempt_id": attempt_id or os.environ.get("YGG_DREAM_ATTEMPT_ID"),
         "phase": phase,
         "prepared_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "watermark_seq": watermark["last_seq"],
@@ -5599,6 +5635,10 @@ def _dream_append_section(door_path: Path, section: str, entry: str) -> None:
         if stripped.startswith("#") or (stripped.startswith("§") and section not in stripped):
             next_idx = i
             break
+    block = entry.splitlines() or [entry]
+    section_lines = lines[header_idx + 1:next_idx]
+    if any(section_lines[i:i + len(block)] == block for i in range(len(section_lines) - len(block) + 1)):
+        return   # the whole entry is already there (a re-apply after a rolled-back crash)
     insert_at = next_idx
     while insert_at > header_idx + 1 and not lines[insert_at - 1].strip():
         insert_at -= 1
@@ -5619,41 +5659,16 @@ def _resolve_codex_bin(explicit: str | None) -> str:
     raise SystemExit("dream: no codex binary found (pass --codex-bin)")
 
 
-# [auth rotation 2026-10-17, owner law: "codex dreaming must be fault-tolerant
-# of auth and limits — rotate between the three codex accounts when limits are
-# hit; when all limits are hit there is nothing to do but wait"] The composer
-# transport classifies auth/limit failures and rotates the active codex
-# account via the fleet auth plane (ygg-auth rotate = switch to the freshest
-# profile), retrying ONCE. A failure that persists after rotation means all
-# accounts are limited — the caller's designed backoff IS the wait, and the
-# next tick's rotate lands on whichever account reset first. Kill switch:
-# YGG_DREAM_AUTH_ROTATE=0 restores the raw single-account behavior (tests,
-# deliberate single-account runs). YGG_AUTH_RUNNER overrides the runner path.
-CODEX_LIMIT_AUTH_MARKERS = (
-    "rate limit", "usage limit", "ratelimit", "429", "quota",
-    "hit your", "you've reached", "you have reached", "session expired",
-    "token expired", "unauthorized", "forbidden", "authentication",
-    "auth.json", "please log in", "please sign in", "walled",
-)
-
-
-def _codex_limit_auth_failure(text: str) -> bool:
-    lowered = (text or "").lower()
-    return any(marker in lowered for marker in CODEX_LIMIT_AUTH_MARKERS)
-
-
 # [free-first composer chain 2026-10-17, owner law: "before allowing codex to
 # dream, use and exhaust the free quota of opencode GLM-5.3-Flash and DeepSeek
 # 4.1 Flash — up to 200k context free on opencode with a hidden daily limit;
 # use them before even touching codex on dreaming and small tasks"] The chain
-# runs the FREE opencode transports first and falls to codex (with its account
-# rotation) only when the free quota is exhausted for the day. Failures
-# classified as limit/auth (the opencode free tier's hidden daily cap, 402/429
-# wording, quota/limit language) advance the chain; ordinary failures raise.
+# selects the first configured transport. Quota or authentication failures hold
+# the job until the same transport can be retried.
 # The 200k-context ceiling is a STEER law (harness/opencode.md): composer
 # briefs must stay within it — the dream budget (default 160KB) already does.
 OPENCODE_LIMIT_MARKERS = (
-    "rate limit", "usage limit", "limit reached", "quota", "429",
+    "rate limit", "ratelimit", "usage limit", "limit reached", "quota", "429",
     "402", "payment required", "exceeded", "daily limit", "free tier",
     "insufficient", "unauthorized", "please sign in", "credit",
 )
@@ -5719,7 +5734,7 @@ def _composer_health_save(root: Path, health: dict) -> None:
 
 def _composer_error_class(msg: str) -> str:
     lowered = (msg or "").lower()
-    if any(m in lowered for m in ("unauthorized", "please sign in", "401", "api key")):
+    if any(m in lowered for m in ("unauthorized", "please sign in", "401", "api key", "authentication failed", "token expired")):
         return "auth"
     if _opencode_limit_failure(msg):
         return "limit"
@@ -5788,6 +5803,20 @@ def _opencode_bin() -> str:
     raise SystemExit("dream: no opencode binary found (pass YGG_OPENCODE_BIN)")
 
 
+def _dream_lock_fds() -> tuple:
+    """The inherited attempt-lock descriptor, for every composer subprocess.
+    A composer that outlives the dream child (and its parent) keeps the lock,
+    so an orphan retry cannot start the same attempt beside it."""
+    raw = os.environ.get("YGG_DREAM_LOCK_FD", "")
+    if not raw.isdigit():
+        return ()
+    try:
+        os.fstat(int(raw))
+    except OSError:
+        return ()
+    return (int(raw),)
+
+
 def _opencode_exec(model: str, prompt: str, timeout: int = 900) -> str:
     # Owner law 2026-10-17: dream agents run with FULL permissions — opencode
     # gets `--auto` (approve every permission not explicitly denied), the
@@ -5799,7 +5828,8 @@ def _opencode_exec(model: str, prompt: str, timeout: int = 900) -> str:
     cmd += ["-m", model, prompt]
     try:
         result = subprocess.run(
-            cmd, capture_output=True, text=True, timeout=timeout, cwd="/tmp"
+            cmd, capture_output=True, text=True, timeout=timeout, cwd="/tmp",
+            pass_fds=_dream_lock_fds(),
         )
     except subprocess.TimeoutExpired:
         raise SystemExit(f"dream: opencode composer timed out after {timeout}s")
@@ -5817,9 +5847,8 @@ def _composer_exec(prompt: str, effort: str, codex_bin: str, codex_model: str,
                    timeout: int = 900, root: Path | None = None) -> str:
     """Run the composer prompt through the free-first transport chain.
 
-    Returns (output, transport_description). Each limit/auth-classified
-    failure advances to the next transport; codex (last) keeps its account
-    rotation. YGG_DREAM_COMPOSERS=codex restores the codex-only chain.
+    Returns (output, transport_description). Failures hold the job on its
+    chosen transport. YGG_DREAM_COMPOSERS=codex selects the codex transport.
 
     [model-limit monitor] With a root, outcomes are accounted in
     dream/composer-health.json: consecutive limit/auth failures trip a skip
@@ -5831,9 +5860,7 @@ def _composer_exec(prompt: str, effort: str, codex_bin: str, codex_model: str,
     all_skipped = True
     for kind, model in _composer_chain():
         if root is not None and _composer_unhealthy(root, kind, model):
-            print(f"dream: composer {kind}:{model} inside limit-failure skip "
-                  "window — skipping", file=sys.stderr)
-            continue
+            raise SystemExit(f"dream: composer {kind}:{model} is held during its limit-failure window")
         all_skipped = False
         try:
             if kind == "opencode":
@@ -5848,6 +5875,13 @@ def _composer_exec(prompt: str, effort: str, codex_bin: str, codex_model: str,
             return out
         except SystemExit as err:
             msg = str(err)
+            auth_markers = ("authentication", "token expired", "session expired",
+                            "auth.json", "forbidden", "please log in", "ratelimit",
+                            "hit your", "you've reached", "you have reached", "walled")
+            if (kind == "codex" and root is not None and
+                    (_opencode_limit_failure(msg) or
+                     any(marker in msg.lower() for marker in auth_markers))):
+                _composer_record_failure(root, kind, model, msg)
             if kind == "opencode" and _opencode_limit_failure(msg):
                 last_error = msg
                 if root is not None:
@@ -5857,12 +5891,10 @@ def _composer_exec(prompt: str, effort: str, codex_bin: str, codex_model: str,
                         _composer_health_save(root, _composer_health_load(root))
                     note = (f" ({entry['consecutive']} consecutive)"
                             if entry.get("consecutive") else "")
-                    print(f"dream: opencode free quota hit{note} ({model}); "
-                          "falling to the next composer", file=sys.stderr)
+                    print(f"dream: opencode free quota hit{note} ({model}); holding the job", file=sys.stderr)
                 else:
-                    print(f"dream: opencode free quota hit ({model}); "
-                          "falling to the next composer", file=sys.stderr)
-                continue
+                    print(f"dream: opencode free quota hit ({model}); holding the job", file=sys.stderr)
+                raise
             raise
     if all_skipped and last_error is None:
         raise SystemExit(
@@ -5877,23 +5909,6 @@ def _composer_exec(prompt: str, effort: str, codex_bin: str, codex_model: str,
     )
 
 
-def _ygg_auth_runner() -> str | None:
-    override = os.environ.get("YGG_AUTH_RUNNER")
-    if override:
-        return override
-    candidates = (
-        shutil.which("ygg-auth"),
-        os.path.expanduser("~/.local/bin/ygg-auth"),
-        str(Path(__file__).resolve().parent / "ygg-auth.py"),
-        os.path.expanduser(
-            "~/gh/yggterm/.agents/skills/yggterm-agent-fleet/ygg-auth.py"),
-    )
-    for candidate in candidates:
-        if candidate and os.path.exists(candidate):
-            return candidate
-    return None
-
-
 def _codex_exec(codex_bin: str, model: str, effort: str, prompt: str, timeout: int = 900) -> str:
     cmd = [
         codex_bin, "exec", "--skip-git-repo-check",
@@ -5904,7 +5919,8 @@ def _codex_exec(codex_bin: str, model: str, effort: str, prompt: str, timeout: i
     def run_once():
         try:
             return subprocess.run(
-                cmd, capture_output=True, text=True, timeout=timeout, cwd="/tmp"
+                cmd, capture_output=True, text=True, timeout=timeout, cwd="/tmp",
+                pass_fds=_dream_lock_fds(),
             ), None
         except subprocess.TimeoutExpired:
             return None, f"dream: composer timed out after {timeout}s"
@@ -5914,40 +5930,6 @@ def _codex_exec(codex_bin: str, model: str, effort: str, prompt: str, timeout: i
         raise SystemExit(timed_out)
     if result.returncode != 0:
         tail = (result.stdout or "")[-400:] + (result.stderr or "")[-400:]
-        rotation_enabled = (
-            _codex_limit_auth_failure(tail)
-            and os.environ.get("YGG_DREAM_AUTH_ROTATE", "1") != "0"
-        )
-        if rotation_enabled:
-            runner = _ygg_auth_runner()
-            if runner:
-                rotate_cmd = (
-                    [sys.executable, runner, "rotate"]
-                    if runner.endswith(".py") else [runner, "rotate"]
-                )
-                try:
-                    rot = subprocess.run(
-                        rotate_cmd, capture_output=True, text=True, timeout=120
-                    )
-                    rot_lines = (rot.stdout or rot.stderr or "").strip().splitlines()
-                    rot_note = rot_lines[-1] if rot_lines else "rotate ran"
-                except (subprocess.TimeoutExpired, OSError) as rot_err:
-                    rot_note = f"rotate unavailable ({rot_err})"
-                print(
-                    f"dream: composer auth/limit failure; ygg-auth rotate → {rot_note}",
-                    file=sys.stderr,
-                )
-                retried, timed_out2 = run_once()
-                if timed_out2:
-                    raise SystemExit(timed_out2)
-                if retried.returncode == 0:
-                    return retried.stdout or ""
-                tail2 = (retried.stdout or "")[-400:] + (retried.stderr or "")[-400:]
-                raise SystemExit(
-                    f"dream: composer limit/auth failure PERSISTED after account "
-                    f"rotation ({rot_note}) — all codex accounts likely limited; "
-                    f"the designed backoff is the wait. exited {retried.returncode}: …{tail2}"
-                )
         raise SystemExit(f"dream: composer exited {result.returncode}: …{tail}")
     return result.stdout or ""
 
@@ -6062,6 +6044,7 @@ class _DreamJournalView:
 
     def __init__(self, root: Path):
         self.floors = {}
+        floor_states: dict = {}
         self.activity = {}
         self.latest = {}
         # Floors historically inspect every publish, including seq zero;
@@ -6069,9 +6052,8 @@ class _DreamJournalView:
         for rec in read_journal_entries(root, after_seq=float("-inf")):
             ns = rec.get("ns")
             if rec.get("file") == "NOW.md" and rec.get("origin") == DREAM_ORIGIN:
-                marker = re.search(r"\[consumed seq (\d+)\]", str(rec.get("summary", "")))
-                if marker:
-                    self.floors[ns] = max(self.floors.get(ns, 0), int(marker.group(1)))
+                _dream_floor_fold(floor_states.setdefault(ns, {}), str(rec.get("summary", "")))
+                self.floors[ns] = _dream_floor_of(floor_states[ns])
             if rec.get("seq", 0) <= 0 or str(rec.get("summary", "")).startswith(DREAM_SUMMARY_PREFIXES):
                 continue
             value = rec.get("ts", 0)
@@ -6295,12 +6277,397 @@ def _dream_pending_summary(root: Path, ns: str, *, view=None) -> dict:
     }
 
 
-def _dream_auto_backoff(root: Path, reason: str) -> None:
+def _dream_pending_files(pending: Path) -> dict:
+    files = {}
+    for path in pending.rglob('*'):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValueError('unsupported pending entry')
+        if path.is_file():
+            files[str(path.relative_to(pending))] = file_sha256(path)
+    return files
+
+
+def _dream_auto_backoff(root: Path, reason: str, ns: str | None = None, attempt_id: str | None = None) -> None:
     stamp_dir = root / "dream"
     stamp_dir.mkdir(parents=True, exist_ok=True)
-    (stamp_dir / "auto-backoff.json").write_text(
-        json.dumps({"ts": time.time(), "reason": reason[:300]}), encoding="utf-8"
-    )
+    stamp = {"ts": time.time(), "reason": reason[:300]}
+    if ns:
+        stamp["ns"] = ns
+        if attempt_id:
+            # Names the attempt only; what it may retry is the pre-dispatch
+            # record written before launch (_dream_record_attempt).
+            stamp["attempt_id"] = attempt_id
+        (stamp_dir / ns / "auto-backoff.json").parent.mkdir(parents=True, exist_ok=True)
+        (stamp_dir / ns / "auto-backoff.json").write_text(json.dumps(stamp), encoding="utf-8")
+    (stamp_dir / "auto-backoff.json").write_text(json.dumps(stamp), encoding="utf-8")
+
+
+# The pre-dispatch record. Before the auto-dreamer launches a child it writes,
+# under the namespace's attempt lock, the exact pending set it dispatches:
+# every staged file's digest plus the manifest. A retry dispatches only that
+# set. The child's own writes during the run (its outputs and the runner keys
+# it adds to the manifest) are not compared; anything else that differs was
+# made by someone else and is held for a human, never retried or deleted.
+DREAM_RUNNER_MANIFEST_KEYS = frozenset({
+    "attempt_id", "budget_reservation", "composer_model", "critic_model",
+    "critic_effort", "critic_policy", "composer_transport", "critic_transport",
+    "moe_routes", "cross_layer_claims",
+})
+DREAM_CHILD_OUTPUTS = frozenset({"RESPONSE.md", "CRITIC.md"})
+
+
+def _dream_attempt_path(root: Path, ns: str) -> Path:
+    return root / "dream" / ns / "attempt.json"
+
+
+def _dream_input_set(pending: Path) -> tuple[dict, dict]:
+    """(file digests without manifest or child outputs, manifest without runner keys)."""
+    files = _dream_pending_files(pending)
+    manifest = json.loads((pending / "MANIFEST.json").read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest is not an object")
+    inputs = {k: v for k, v in files.items() if k != "MANIFEST.json" and k not in DREAM_CHILD_OUTPUTS}
+    return inputs, {k: v for k, v in manifest.items() if k not in DREAM_RUNNER_MANIFEST_KEYS}
+
+
+def _dream_record_attempt(root: Path, ns: str, attempt_id: str, pending: Path) -> dict:
+    """Durably record the pre-dispatch set (fsync file and directory)."""
+    files, manifest = _dream_input_set(pending)
+    record = {"attempt_id": attempt_id, "ns": ns, "recorded_at": time.time(),
+              "files": files, "manifest": manifest}
+    _dream_durable_json(_dream_attempt_path(root, ns), record)
+    return record
+
+
+def _dream_durable_json(path: Path, data: dict) -> None:
+    """Write JSON so it survives a crash: temp file, fsync, rename, fsync dir."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".attempt-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+# The apply journal. Apply is journal-first: before it publishes or moves
+# anything it durably writes apply-journal.json (the done directory and the
+# file list). Only after the publications, the watermark write and every move
+# have succeeded does it rewrite the journal with "committed": true. Recovery
+# (under the attempt lock) trusts nothing but that marker. With it, the apply
+# happened and only cleanup remains. Without it, the moves are undone, the
+# journal is dropped, and pending is again an ordinary retriable attempt. The
+# watermark is never evidence: its floor is derived from the NOW publication,
+# which happens before the apply is complete. Re-applying after a rollback is
+# safe because NOW.md is replaced and section appends are idempotent.
+DREAM_APPLY_FILES = ("BRIEF.md", "MANIFEST.json", "RESPONSE.md", "CRITIC.md")
+
+
+def _dream_apply_journal_path(root: Path, ns: str) -> Path:
+    return root / "dream" / ns / "apply-journal.json"
+
+
+def _dream_move_noclobber(src: Path, dst_dir: Path, name: str, uniquify: bool = True):
+    """Move src to dst_dir/name without ever replacing an existing entry, a
+    dangling symlink included. If an interrupted earlier move left the same
+    inode at both places, finish it. On a name clash, use a unique suffix,
+    or return None when uniquify is off. Returns the destination."""
+    target = dst_dir / name
+    if os.path.lexists(target):
+        try:
+            a, b = os.lstat(src), os.lstat(target)
+            if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino) and not stat.S_ISDIR(a.st_mode):
+                os.unlink(src)   # an earlier link-then-unlink stopped half way
+                return target
+        except OSError:
+            pass
+        if not uniquify:
+            return None
+        target = dst_dir / f"{name}.{uuid.uuid4().hex[:8]}"
+    if src.is_dir() and not src.is_symlink():
+        while os.path.lexists(target):
+            target = dst_dir / f"{name}.{uuid.uuid4().hex[:8]}"
+        os.rename(src, target)
+        return target
+    while True:
+        try:
+            os.link(src, target, follow_symlinks=False)
+            break
+        except FileExistsError:
+            if not uniquify:
+                return None
+            target = dst_dir / f"{name}.{uuid.uuid4().hex[:8]}"
+    os.unlink(src)
+    return target
+
+
+def _dream_apply_moves(root: Path, ns: str, journal: dict) -> None:
+    """Move the journal's dream files from pending to done. Idempotent."""
+    ns_dir = root / "dream" / ns
+    done = ns_dir / journal["done"]
+    done.mkdir(parents=True, exist_ok=True)
+    for name in journal["files"]:
+        source = ns_dir / "pending" / name
+        if os.path.lexists(source):
+            _dream_move_noclobber(source, done, name)
+
+
+def _dream_fsync(path: Path) -> None:
+    """fsync a file (not through a symlink) or a directory."""
+    if path.is_symlink():
+        return   # the link itself is made durable by fsyncing its directory
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _dream_apply_side(root: Path, ns: str, name: str) -> Path:
+    return root / "dream" / ns / name
+
+
+def _dream_apply_capture(root: Path, ns: str, targets: list) -> list:
+    """Save the pre-apply bytes of every publication target (durably) so an
+    uncommitted apply can be undone. targets: (kind, door ns, filename, path)."""
+    pre_dir = _dream_apply_side(root, ns, "apply-pre")
+    if pre_dir.exists():
+        shutil.rmtree(pre_dir)   # no journal refers to it: this runs before the journal
+    pre_dir.mkdir(parents=True)
+    entries, seen = [], set()
+    for kind, door_ns, filename, path in targets:
+        rel = str(path.relative_to(root))
+        if rel in seen:
+            continue
+        seen.add(rel)
+        entry = {"kind": kind, "ns": door_ns, "file": filename, "path": rel, "existed": path.is_file()}
+        if entry["existed"]:
+            saved = pre_dir / str(len(entries))
+            saved.write_bytes(path.read_bytes())
+            _dream_fsync(saved)
+            entry["sha256"] = file_sha256(saved)
+            entry["saved"] = f"apply-pre/{saved.name}"
+        entries.append(entry)
+    _dream_fsync(pre_dir)
+    return entries
+
+
+def _dream_apply_post(root: Path, ns: str, path: Path) -> None:
+    """Record the digest apply itself wrote to a target, so rollback can tell
+    our write from a later one by someone else (which it then leaves alone)."""
+    log = _dream_apply_side(root, ns, "apply-post.jsonl")
+    with open(log, "a", encoding="utf-8") as f:
+        f.write(json.dumps({"path": str(path.relative_to(root)),
+                            "sha256": file_sha256(path) if path.is_file() else None}) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def _dream_apply_make_durable(root: Path, ns: str, journal: dict) -> None:
+    """Before the commit marker: fsync every moved file, the source and
+    destination directories, every publication target and its directory,
+    and the journal file the publications were appended to."""
+    ns_dir = root / "dream" / ns
+    done = ns_dir / journal["done"]
+    for name in journal["files"]:
+        if os.path.lexists(done / name):
+            _dream_fsync(done / name)
+    for d in (done, done.parent, ns_dir / "pending", ns_dir):
+        if d.is_dir():
+            _dream_fsync(d)
+    dirs = []
+    for entry in journal.get("targets", []):
+        path = root / entry["path"]
+        if path.is_file():
+            _dream_fsync(path)
+        if path.parent not in dirs and path.parent.is_dir():
+            dirs.append(path.parent)
+    for d in dirs:
+        _dream_fsync(d)
+    if get_journal_path(root).is_file():
+        _dream_fsync(get_journal_path(root))
+
+
+def _dream_apply_side_cleanup(root: Path, ns: str) -> None:
+    shutil.rmtree(_dream_apply_side(root, ns, "apply-pre"), ignore_errors=True)
+    for name in ("apply-post.jsonl",):
+        with contextlib.suppress(FileNotFoundError):
+            _dream_apply_side(root, ns, name).unlink()
+
+
+def _dream_apply_cleanup(root: Path, ns: str, journal: dict) -> list:
+    """After the commit marker: move anything else out of pending into kept/
+    (preserved for a human, never deleted, and no longer blocking the
+    namespace), then drop the attempt record, the retry note, the pre-apply
+    copies and the journal. Returns the kept entries."""
+    ns_dir = root / "dream" / ns
+    pending = ns_dir / "pending"
+    kept = []
+    if pending.is_dir():
+        kept = sorted(p.name for p in pending.iterdir())
+        if kept:
+            keep_dir = ns_dir / "kept" / Path(journal["done"]).name
+            keep_dir.mkdir(parents=True, exist_ok=True)
+            for name in kept:
+                _dream_move_noclobber(pending / name, keep_dir, name)
+        pending.rmdir()
+    attempt = _dream_attempt_path(root, ns)
+    with contextlib.suppress(OSError, ValueError):
+        if json.loads(attempt.read_text()).get("attempt_id") == journal.get("attempt_id"):
+            attempt.unlink()
+    with contextlib.suppress(FileNotFoundError):
+        _dream_apply_side(root, ns, "apply-retry.json").unlink()
+    _dream_apply_side_cleanup(root, ns)
+    with contextlib.suppress(FileNotFoundError):
+        _dream_apply_journal_path(root, ns).unlink()
+    return kept
+
+
+def _dream_apply_restore(root: Path, ns: str, journal: dict) -> list:
+    """Undo every publication of an uncommitted apply, newest first. A
+    target is restored to its saved pre-apply bytes (or removed if it did not
+    exist). A journaled door also gets a compensating journal record, and
+    NOW.md's carries "[rolled back seq N]" so the consumed floor is cancelled.
+    A target is restored ONLY when its current digest equals the digest this
+    apply recorded right after writing it. When that record is missing (a
+    crash before it was written) or the content differs (someone changed it
+    since), the file is left exactly as it is and returned as a named hold."""
+    posts = {}
+    log = _dream_apply_side(root, ns, "apply-post.jsonl")
+    if log.is_file():
+        for line in log.read_text(encoding="utf-8").splitlines():
+            with contextlib.suppress(ValueError):
+                row = json.loads(line)
+                posts[row["path"]] = row["sha256"]
+    seq = int(journal["captured_seq"])
+    conflicts = []
+    for entry in reversed(journal.get("targets", [])):
+        path = root / entry["path"]
+        current = file_sha256(path) if path.is_file() else None
+        pre = entry.get("sha256") if entry["existed"] else None
+        is_now = entry["kind"] == "door" and entry["file"] == "NOW.md" and entry["ns"] == ns
+        marker = is_now and _dream_consumed_net(root, ns, seq) > int(journal.get("consumed_net_before", 0))
+        if current == pre and not marker:
+            continue
+        if current != pre and (entry["path"] not in posts or posts[entry["path"]] != current):
+            conflicts.append(entry["path"])
+            continue
+        if current != pre:
+            if entry["existed"]:
+                data = (root / "dream" / ns / entry["saved"]).read_bytes()
+                fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".restore-")
+                with os.fdopen(fd, "wb") as f:
+                    f.write(data)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
+            else:
+                path.unlink()
+        if entry["kind"] == "door":
+            summary = (f"dream rollback: restore {entry['file']} after an interrupted apply"
+                       + (f" [rolled back seq {seq}]" if is_now else ""))
+            append_journal_entry(root, entry["ns"], entry["file"], "now" if is_now else "door",
+                                 "update" if entry["existed"] else "delete",
+                                 journal.get("harness") or "unknown", summary, origin=DREAM_ORIGIN)
+    return conflicts
+
+
+def _dream_recover_apply(root: Path, ns: str) -> str:
+    """Complete (commit marker present) or roll back (absent) an interrupted
+    apply. The caller holds the attempt lock. A rollback undoes every
+    publication, then returns the dream files to pending and notes that the
+    retry must apply the SAME saved response, never compose again."""
+    path = _dream_apply_journal_path(root, ns)
+    journal = json.loads(path.read_text(encoding="utf-8"))
+    ns_dir = root / "dream" / ns
+    if journal.get("committed") is True:
+        _dream_apply_moves(root, ns, journal)
+        kept = _dream_apply_cleanup(root, ns, journal)
+        return "apply_completed" + (f" (kept for a human: {', '.join(kept)})" if kept else "")
+    conflicts = _dream_apply_restore(root, ns, journal)
+    done = ns_dir / journal["done"]
+    pending = ns_dir / "pending"
+    if done.is_dir():
+        pending.mkdir(parents=True, exist_ok=True)
+        for name in journal["files"]:
+            if os.path.lexists(done / name):
+                _dream_move_noclobber(done / name, pending, name, uniquify=False)
+        with contextlib.suppress(OSError):
+            (done / "OPLOG.md").unlink()
+            done.rmdir()
+    # Always written from the journal: the retry may only re-apply the saved
+    # response and critic. If either is now missing or changed, the retry
+    # check holds; it never falls back to composing again. Files the rollback
+    # could not prove to be ours are listed, and the retry holds on them too.
+    _dream_durable_json(_dream_apply_side(root, ns, "apply-retry.json"), {
+        "attempt_id": journal.get("attempt_id"),
+        "response_sha256": journal.get("response_sha256"),
+        "critic_sha256": journal.get("critic_sha256"),
+        "rollback_holds": conflicts,
+    })
+    _dream_apply_side_cleanup(root, ns)
+    path.unlink()
+    return "apply_rolled_back" + (f" (held: rollback_not_restored {', '.join(conflicts)})"
+                                  if conflicts else "")
+
+
+def _dream_load_attempt(root: Path, ns: str):
+    """The recorded attempt, None when absent; raises ValueError when unreadable."""
+    path = _dream_attempt_path(root, ns)
+    if not path.is_file():
+        return None
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(record, dict) or not record.get("attempt_id") or record.get("ns") != ns:
+        raise ValueError("attempt record malformed")
+    return record
+
+
+def _dream_attempt_hold(pending: Path, record: dict, prior: dict) -> str | None:
+    """None when pending is still exactly the recorded attempt and either the
+    failure stamp names it or it is an orphan (its parent died before
+    stamping) older than the backoff; otherwise the name of the hold. An
+    orphan is only dispatched once the attempt lock is free, which the child
+    holds for as long as it runs."""
+    named = prior.get("ns") == record["ns"] and prior.get("attempt_id") == record["attempt_id"]
+    if not named:
+        try:
+            recent = time.time() - float(record.get("recorded_at", 0)) < DREAM_AUTO_BACKOFF_S
+        except (TypeError, ValueError):
+            recent = True
+        if recent:
+            return "attempt_unresolved"
+    try:
+        files, manifest = _dream_input_set(pending)
+        raw = json.loads((pending / "MANIFEST.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return "pending_changed_since_dispatch"
+    if raw.get("attempt_id") not in (None, record["attempt_id"]):
+        return "pending_changed_since_dispatch"
+    if files != record["files"] or manifest != record["manifest"]:
+        return "pending_changed_since_dispatch"
+    return None
+
+
+def _dream_legacy_unchanged(pending: Path, prior: dict, ns: str, manifest: dict) -> bool:
+    """A namespace-bound legacy failure predates records. Both content and
+    directory metadata must predate its stamp."""
+    try:
+        cutoff = float(prior["ts"])
+        entries = [pending, *pending.rglob('*')]
+        unchanged = all(max(p.stat().st_mtime, p.stat().st_ctime) <= cutoff for p in entries)
+    except (OSError, ValueError, TypeError, KeyError):
+        unchanged = False
+    return prior.get("ns") == ns and unchanged and not manifest.get("attempt_id")
 
 
 def _dreamers_load() -> list:
@@ -6341,6 +6708,7 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
     sleep (round-4 Q3: never stage briefs across a long cap window — the
     read-version fence would refuse them anyway)."""
     backoff = root / "dream" / "auto-backoff.json"
+    stamp = {}
     if backoff.is_file():
         try:
             stamp = json.loads(backoff.read_text(encoding="utf-8"))
@@ -6351,6 +6719,7 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
         except Exception:
             pass
     candidates = []
+    pending_holds = []
     dream_root = root / "dream"
     if dream_root.is_dir():
         try:
@@ -6375,6 +6744,22 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
                     continue
             elif ns_filter and ns_filter != "_global" and ns != ns_filter:
                 continue
+            if _dream_apply_journal_path(root, ns).is_file():
+                apply_lock = _dream_attempt_lock(root, ns)
+                if apply_lock is None:
+                    continue   # the applying child still holds the lock
+                try:
+                    outcome = _dream_recover_apply(root, ns)
+                    print(f"auto-dream[{ns}]: interrupted apply recovered ({outcome})")
+                    _dream_receipt(root, "deferred", f"{ns}: {outcome}", ns)
+                    if "rollback_not_restored" in outcome:
+                        pending_holds.append(f"{ns}: rollback_not_restored")
+                except (OSError, ValueError, TypeError, KeyError) as exc:
+                    pending_holds.append(f"{ns}: apply_journal_unrecoverable")
+                    print(f"auto-dream[{ns}]: held (apply_journal_unrecoverable: {str(exc)[:120]})")
+                    continue
+                finally:
+                    _flock_close(apply_lock)
             watermark = load_dream_watermark(root, ns, view=view)
             last_ts = watermark.get("last_dream_ts")
             if last_ts:
@@ -6389,14 +6774,48 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
                     pass
             if dream_quiescence_violation(root, ns, view=view):
                 continue
-            if (ns_dir / "pending" / "MANIFEST.json").is_file():
+            pending = ns_dir / "pending"
+            retry_pending = False
+            if not (pending / "MANIFEST.json").is_file() and pending.is_dir() and any(pending.iterdir()):
+                # Something without a manifest sits in pending: it is not a
+                # staged attempt, and staging over it would destroy it.
+                pending_holds.append(f"{ns}: pending_occupied")
+                print(f"auto-dream[{ns}]: held (pending_occupied)")
                 continue
+            if (pending / "MANIFEST.json").is_file():
+                local_stamp = ns_dir / "auto-backoff.json"
+                try:
+                    prior = json.loads(local_stamp.read_text()) if local_stamp.is_file() else stamp
+                    if time.time() - float(prior.get("ts", 0)) < DREAM_AUTO_BACKOFF_S:
+                        continue
+                    manifest = json.loads((pending / "MANIFEST.json").read_text())
+                except (OSError, ValueError, TypeError):
+                    continue
+                try:
+                    record = _dream_load_attempt(root, ns)
+                except (OSError, ValueError, TypeError):
+                    record, hold = None, "attempt_record_unreadable"
+                else:
+                    hold = None
+                if record is not None:
+                    hold = _dream_attempt_hold(pending, record, prior)
+                elif hold is None and (prior.get("attempt_id") or prior.get("pending_files")):
+                    # A stamp that names an attempt but has no pre-dispatch
+                    # record cannot prove what was dispatched.
+                    hold = "pending_unrecorded"
+                elif hold is None and not _dream_legacy_unchanged(pending, prior, ns, manifest):
+                    hold = "legacy_pending_unverified"
+                if hold:
+                    pending_holds.append(f"{ns}: {hold}")
+                    print(f"auto-dream[{ns}]: held ({hold})")
+                    continue
+                retry_pending = True
             consumed = watermark.get("last_seq", 0)
             summary = view.pending(ns, consumed)
             delta = summary["pending"]
             # [slice 2 trigger] work_due = new_source_delta OR temporal_deadline_due:
             # an expired/due claim with ZERO new deltas still deserves a dream.
-            if delta <= 0 and not temporal_work_due(root, ns):
+            if delta <= 0 and not retry_pending and not temporal_work_due(root, ns):
                 continue
             if delta <= 0:
                 delta = 1  # deadline-driven dream (temporal work, no deltas)
@@ -6404,20 +6823,23 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
             # small namespace (old pending, few deltas) can outrank a churny
             # big one; the pure-delta sort starved smaller namespaces.
             age_hours = summary["oldest_pending_s"] / 3600.0
-            candidates.append((delta * (1.0 + min(age_hours, 24.0) / 6.0), delta, ns, summary))
+            candidates.append((delta * (1.0 + min(age_hours, 24.0) / 6.0), delta, ns, summary, retry_pending))
     if not candidates:
+        if pending_holds:
+            _dream_receipt(root, "deferred", "; ".join(pending_holds))
+            return "auto-dream: held (" + "; ".join(pending_holds) + ")"
         _dream_receipt(root, "idle", "no candidate (clean tick)")
         return "auto-dream: no candidate (clean tick)"
     # [slice 2] FOCUS APPLIES TO RANKING ONLY — never to eligibility. The
     # quiescence/cooldown/pending filters above already ran; a boost cannot
     # resurrect a blocked namespace (focus reorders, it does not grant).
     ranked = []
-    for score, delta_count, ns_name, summary in candidates:
+    for score, delta_count, ns_name, summary, retry_pending in candidates:
         focus = focus_view(root, ns_name)
         if focus["exclusive"] and not focus["matched"]:
             continue  # exclusive mode: all DISCRETIONARY work goes to the scope
         ranked.append(
-            (score * focus["weight"], delta_count, ns_name, summary, focus["weight"])
+            (score * focus["weight"], delta_count, ns_name, summary, focus["weight"], retry_pending)
         )
     if not ranked:
         _dream_receipt(root, "deferred", "all candidates excluded by an exclusive focus")
@@ -6434,7 +6856,7 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
         key=lambda r: -r[3]["oldest_pending_s"],
     )
     chosen = overdue[0] if overdue else max(ranked, key=lambda r: r[0])
-    _, _, ns, _, weight = chosen
+    _, _, ns, _, weight, retry_pending = chosen
     # ⛔ `--ns <ns>` breaks when ns starts with a dash (every namespace does):
     # argparse reads the value as another option ("expected one argument").
     # The `=` form is the documented convention — the auto-dreamer died on
@@ -6445,12 +6867,146 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
     child_env = dict(os.environ)
     if dreamer and dreamer.get("composers"):
         child_env["YGG_DREAM_COMPOSERS"] = str(dreamer["composers"])
+    lock_fd = _dream_attempt_lock(root, ns)
+    if lock_fd is None:
+        _dream_receipt(root, "deferred", f"{ns}: attempt_in_flight", ns)
+        return f"auto-dream: held ({ns}: attempt_in_flight)"
+    try:
+        staged = _dream_stage_attempt(root, ns, retry_pending)
+        if isinstance(staged, str):
+            return staged
+        attempt_id, brief_sha, apply_retry = staged
+        child_env["YGG_DREAM_ATTEMPT_ID"] = attempt_id
+        child_env["YGG_DREAM_BRIEF_SHA256"] = brief_sha
+        if apply_retry:
+            child_env["YGG_DREAM_RESPONSE_SHA256"] = apply_retry["response_sha256"]
+            if apply_retry.get("critic_sha256"):
+                child_env["YGG_DREAM_CRITIC_SHA256"] = apply_retry["critic_sha256"]
+        return _dream_dispatch(root, ns, base, child_model, child_effort, child_env,
+                               attempt_id, dreamer, lock_fd, apply_only=bool(apply_retry))
+    finally:
+        # Close, never LOCK_UN: unlocking would release the lock for the
+        # child too, since it shares this open file description.
+        lock_fd.close()
+
+
+def _dream_attempt_lock(root: Path, ns: str):
+    """The attempt-claim lock for one namespace, held from staging until the
+    child exits. Non-blocking: a held lock means an attempt is in flight."""
+    path = root / "dream" / ns / "attempt.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def _dream_stage_attempt(root: Path, ns: str, retry_pending: bool):
+    """Under the attempt lock: stage (fresh) or re-verify (retry) the pending
+    set and durably record it. Returns (attempt_id, brief sha256) or a
+    receipt string when nothing is dispatched."""
+    ns_dir = root / "dream" / ns
+    pending = ns_dir / "pending"
+    for stale in ns_dir.glob(".staging-*"):
+        shutil.rmtree(stale, ignore_errors=True)   # only this function creates these
+    if retry_pending:
+        try:
+            local = ns_dir / "auto-backoff.json"
+            shared = root / "dream" / "auto-backoff.json"
+            prior = json.loads(local.read_text()) if local.is_file() else \
+                json.loads(shared.read_text()) if shared.is_file() else {}
+            record = _dream_load_attempt(root, ns)
+            manifest = json.loads((pending / "MANIFEST.json").read_text())
+            if record is not None:
+                hold = _dream_attempt_hold(pending, record, prior)
+            elif prior.get("attempt_id") or prior.get("pending_files"):
+                hold = "pending_unrecorded"
+            elif _dream_legacy_unchanged(pending, prior, ns, manifest):
+                record = _dream_record_attempt(root, ns, uuid.uuid4().hex, pending)
+                hold = None
+            else:
+                hold = "legacy_pending_unverified"
+        except (OSError, ValueError, TypeError):
+            hold = "pending_changed_since_dispatch"
+        apply_retry = None
+        if not hold:
+            hold, apply_retry = _dream_apply_retry_check(root, ns, pending, record)
+        if hold:
+            _dream_receipt(root, "deferred", f"{ns}: {hold}", ns)
+            return f"auto-dream: held ({ns}: {hold})"
+        return record["attempt_id"], record["files"].get("BRIEF.md", ""), apply_retry
+    if pending.is_dir() and any(pending.iterdir()):
+        _dream_receipt(root, "deferred", f"{ns}: pending_occupied", ns)
+        return f"auto-dream: held ({ns}: pending_occupied)"
+    attempt_id = uuid.uuid4().hex
+    staging = ns_dir / f".staging-{attempt_id}"
+    try:
+        staged = prepare_dream(root, ns, "synthesis", [], DREAM_INPUT_BUDGET_BYTES,
+                               pending_dir=staging, attempt_id=attempt_id)
+        if staged is None:
+            shutil.rmtree(staging, ignore_errors=True)
+            _dream_receipt(root, "idle", "clean tick (no delta at staging)", ns)
+            return f"auto-dream[{ns}]: clean tick (no delta at staging)"
+        record = _dream_record_attempt(root, ns, attempt_id, staging)
+        if pending.is_dir():
+            pending.rmdir()   # empty (checked above); fails, and holds, if not
+        os.rename(staging, pending)
+    except (Exception, SystemExit) as exc:
+        shutil.rmtree(staging, ignore_errors=True)
+        reason = f"staging failed: {str(exc)[:200]}"
+        _dream_auto_backoff(root, reason, ns)
+        _dream_receipt(root, "failed", reason, ns)
+        return "auto-dream: staging failed; 1h backoff stamped"
+    return attempt_id, record["files"].get("BRIEF.md", ""), None
+
+
+def _dream_apply_retry_check(root: Path, ns: str, pending: Path, record: dict):
+    """(hold, apply_retry). After a rolled-back apply the retry must apply the
+    saved response again, never compose a new one; a saved response or
+    critic that changed since is held."""
+    note = _dream_apply_side(root, ns, "apply-retry.json")
+    if not note.is_file():
+        return None, None
+    try:
+        retry = json.loads(note.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "apply_retry_unreadable", None
+    if retry.get("attempt_id") not in (None, record["attempt_id"]):
+        return "apply_retry_unresolved", None
+    if retry.get("rollback_holds"):
+        return "rollback_not_restored", None
+    if not retry.get("response_sha256"):
+        return "saved_response_unverified", None
+    for key, name in (("response_sha256", "RESPONSE.md"), ("critic_sha256", "CRITIC.md")):
+        if retry.get(key) and (not (pending / name).is_file() or file_sha256(pending / name) != retry[key]):
+            return "saved_response_changed", None
+    if not retry.get("critic_sha256") and (pending / "CRITIC.md").exists():
+        return "saved_response_changed", None
+    return None, retry
+
+
+def _dream_dispatch(root: Path, ns: str, base: list, child_model: str, child_effort: str,
+                    child_env: dict, attempt_id: str, dreamer, lock_fd, apply_only: bool = False) -> str:
+    # The child inherits the locked descriptor and passes it to every composer
+    # subprocess (_dream_lock_fds). flock belongs to the open file
+    # description, so the lock is held until the LAST process holding it has
+    # closed it: a child or composer that outlives a killed parent still keeps
+    # the next tick out. Nobody unlocks it explicitly. The kernel releases it
+    # when the last descriptor closes, which includes every holder's death,
+    # so a dead child never blocks the next tick.
+    child_env["YGG_DREAM_LOCK_FD"] = str(lock_fd.fileno())
     try:
         run_ = subprocess.run(
             base
             + [
                 "dream",
-                "--run",
+                # The parent staged and recorded the set; the child only runs
+                # it. After a rolled-back apply it only re-applies the saved
+                # response: the composer is not run again.
+                "--apply" if apply_only else "--retry-pending",
                 "--model",
                 child_model,
                 "--effort",
@@ -6460,17 +7016,21 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
             text=True,
             timeout=900,
             env=child_env,
+            pass_fds=(lock_fd.fileno(),),
         )
     except subprocess.TimeoutExpired:
-        _dream_auto_backoff(root, "composer timeout")
+        _dream_auto_backoff(root, "composer timeout", ns, attempt_id)
         _dream_receipt(root, "failed", "composer timeout", ns)
         return "auto-dream: composer timed out; 1h backoff stamped"
     if run_.returncode != 0:
         detail = (run_.stderr or run_.stdout or "").strip().splitlines()
         reason = detail[-1] if detail else "composer failed"
-        _dream_auto_backoff(root, reason)
+        _dream_auto_backoff(root, reason, ns, attempt_id)
         _dream_receipt(root, "failed", reason, ns)
         return "auto-dream: composer failed; 1h backoff stamped"
+    if not (root / "dream" / ns / "pending" / "MANIFEST.json").exists():
+        with contextlib.suppress(OSError):
+            _dream_attempt_path(root, ns).unlink()
     if "clean tick" in (run_.stdout or ""):
         # F4 fix 2026-10-22: rc0 clean ticks must not be recorded as
         # applied — the delta was consumed by another seat's run.
@@ -8799,7 +9359,9 @@ def cmd_dream(args):
             print(json.dumps(state, indent=2))
         return
 
-    if args.prepare or args.run:
+    if getattr(args, "retry_pending", False):
+        args.run = True
+    if args.prepare or (args.run and not getattr(args, "retry_pending", False)):
         if not getattr(args, "force", False):
             violation = dream_quiescence_violation(root, ns)
             if violation:
@@ -8825,7 +9387,21 @@ def cmd_dream(args):
 
     if args.run:
         pending = get_dream_dir(root, ns) / "pending"
-        brief = (pending / "BRIEF.md").read_text(encoding="utf-8")
+        brief_bytes = (pending / "BRIEF.md").read_bytes()
+        brief = brief_bytes.decode("utf-8")
+        if getattr(args, "retry_pending", False):
+            # The parent recorded what it dispatches; run exactly those bytes.
+            expected = os.environ.get("YGG_DREAM_BRIEF_SHA256")
+            if expected and hashlib.sha256(brief_bytes).hexdigest() != expected:
+                raise SystemExit("dream: REFUSED — staged brief changed after the dispatch record")
+            manifest_path = pending / "MANIFEST.json"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            attempt_id = os.environ.get("YGG_DREAM_ATTEMPT_ID")
+            if attempt_id and manifest.get("attempt_id") not in (None, attempt_id):
+                raise SystemExit("dream: REFUSED — staged manifest belongs to another attempt")
+            if attempt_id and not manifest.get("attempt_id"):
+                manifest["attempt_id"] = attempt_id
+                manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
         # [slice 1] BUDGET ADMISSION before any composer call — no compose
         # without a fleet-wide atomic reserve. Refusal is the designed
         # quota-cap sleep (round-3 sol Q-D: the red canary exposes it; the
@@ -8929,6 +9505,12 @@ def cmd_dream(args):
         if not manifest_path.is_file() or not response_path.is_file():
             raise SystemExit(f"dream: no pending dream in {pending} (run --prepare, compose RESPONSE.md first)")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        # A retry after a rolled-back apply applies the SAME saved response;
+        # the parent passes its digest and nothing else may be applied.
+        for env_key, name in (("YGG_DREAM_RESPONSE_SHA256", "RESPONSE.md"), ("YGG_DREAM_CRITIC_SHA256", "CRITIC.md")):
+            expected = os.environ.get(env_key)
+            if expected and (not (pending / name).is_file() or file_sha256(pending / name) != expected):
+                raise SystemExit(f"dream: REFUSED — saved {name} changed since the interrupted apply")
         # [T-027 sol pre-gate] verify the critic binding BEFORE anything
         # consumes the verdicts: the verdict set must belong to THIS
         # candidate bytes + critic identity + policy version. Legacy
@@ -9007,6 +9589,32 @@ def cmd_dream(args):
             print(json.dumps(plan, indent=2))
             return
 
+        applied_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        done_name = f"done/{applied_at.replace(':', '').replace('-', '')[:15]}-seq{manifest['captured_seq']}"
+        # Every publication target, captured before anything is written, so
+        # an uncommitted apply can be undone completely.
+        global_dir = get_namespace_dir(root, "_global", create=False)
+        targets = [("door", ns, "NOW.md", ns_dir / "NOW.md"), ("file", ns, None, ns_dir / "MEMORY.md")]
+        if parsed["owner_now"]:
+            targets += [("door", "_global", "owner-now.md", global_dir / "owner-now.md"),
+                        ("file", "_global", None, global_dir / "MEMORY.md")]
+        targets += [("door", ns, op["file"], ns_dir / op["file"])
+                    for op in parsed["ops"] if op["op"] == "append-section"]
+        targets += [("file", ns, None, _claims_path(root, ns)),
+                    ("file", ns, None, get_dream_dir(root, ns) / "watermark.json")]
+        apply_journal = {"ns": ns, "captured_seq": manifest["captured_seq"], "done": done_name,
+                         "files": [n for n in DREAM_APPLY_FILES if (pending / n).is_file()],
+                         "attempt_id": manifest.get("attempt_id"), "harness": harness,
+                         "response_sha256": file_sha256(response_path),
+                         "critic_sha256": file_sha256(critic_path) if critic_path.is_file() else None,
+                         "consumed_net_before": _dream_consumed_net(root, ns, int(manifest["captured_seq"])),
+                         "targets": _dream_apply_capture(root, ns, targets),
+                         "committed": False}
+        with contextlib.suppress(FileNotFoundError):
+            _dream_apply_side(root, ns, "apply-post.jsonl").unlink()
+        # Journal first: nothing is published or moved before this is durable.
+        _dream_durable_json(_dream_apply_journal_path(root, ns), apply_journal)
+
         lock = _flock_open(root / ".ygg-memory.lock")
         try:
             today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
@@ -9028,7 +9636,9 @@ def cmd_dream(args):
                 root, ns, "NOW.md", now_content, harness, "now",
                 f"dream rollup {today} (phase {manifest['phase']}, {len(parsed['claims'])} claims, {contested} contested) [consumed seq {manifest['captured_seq']}]",
             )
+            _dream_apply_post(root, ns, ns_dir / "NOW.md")
             _upsert_ns_index_line(ns_dir, "NOW.md", description)
+            _dream_apply_post(root, ns, ns_dir / "MEMORY.md")
 
             if parsed["owner_now"]:
                 owner = parsed["owner_now"]
@@ -9048,7 +9658,9 @@ def cmd_dream(args):
                     root, "_global", "owner-now.md", owner_content, harness, "owner-now",
                     f"owner-now update {today} (evidence: {', '.join(owner.get('evidence', [])[:3])})",
                 )
+                _dream_apply_post(root, ns, global_dir / "owner-now.md")
                 _upsert_ns_index_line(get_namespace_dir(root, "_global"), "owner-now.md", "fast-rotting owner context (dreamer-maintained)")
+                _dream_apply_post(root, ns, global_dir / "MEMORY.md")
 
             applied_ops = []
             for op in parsed["ops"]:
@@ -9059,6 +9671,7 @@ def cmd_dream(args):
                         root, ns, op["file"], door_path.read_text(encoding="utf-8"), harness, "door",
                         f"dream op: append {op['section']} ({op['reason'][:80]})",
                     )
+                    _dream_apply_post(root, ns, door_path)
                     applied_ops.append({**op, "applied": True})
                 else:
                     applied_ops.append({**op, "applied": False, "note": "proposal logged only"})
@@ -9072,12 +9685,13 @@ def cmd_dream(args):
             state = load_claim_state(root, ns)
             state = merge_claims(state, parsed["claims"], today)
             save_claim_state(root, ns, state)
+            _dream_apply_post(root, ns, _claims_path(root, ns))
         except Exception as state_error:
             print(f"dream: claim-state persistence skipped: {state_error}", file=sys.stderr)
 
         watermark = load_dream_watermark(root, ns)
         dream_record = {
-            "applied_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "applied_at": applied_at,
             "captured_seq": manifest["captured_seq"],
             "deltas": manifest["delta_count"],
             "now_bytes": len(parsed["now_md"].encode("utf-8")),
@@ -9091,8 +9705,9 @@ def cmd_dream(args):
         watermark.setdefault("dreams", []).append(dream_record)
         watermark["dreams"] = watermark["dreams"][-20:]
         save_dream_watermark(root, ns, watermark)
+        _dream_apply_post(root, ns, get_dream_dir(root, ns) / "watermark.json")
 
-        done = dream_dir / "done" / f"{dream_record['applied_at'].replace(':', '').replace('-', '')[:15]}-seq{manifest['captured_seq']}"
+        done = dream_dir / done_name
         done.mkdir(parents=True, exist_ok=True)
         oplog = [
             f"# DREAM OPLOG — {ns} — {dream_record['applied_at']}",
@@ -9107,11 +9722,15 @@ def cmd_dream(args):
             f"dream record: {json.dumps(dream_record)}",
         ]
         (done / "OPLOG.md").write_text("\n".join(oplog) + "\n", encoding="utf-8")
-        for name in ("BRIEF.md", "MANIFEST.json", "RESPONSE.md", "CRITIC.md"):
-            source = pending / name
-            if source.is_file():
-                shutil.move(str(source), str(done / name))
-        shutil.rmtree(pending, ignore_errors=True)
+        _dream_apply_moves(root, ns, apply_journal)
+        _dream_apply_make_durable(root, ns, apply_journal)
+        # The commit marker: written only after publication, the watermark
+        # and every move have succeeded. Recovery trusts nothing else.
+        apply_journal["committed"] = True
+        _dream_durable_json(_dream_apply_journal_path(root, ns), apply_journal)
+        kept = _dream_apply_cleanup(root, ns, apply_journal)
+        if kept:
+            print(f"dream: kept pending entries for a human in kept/: {', '.join(kept)[:300]}")
 
         print(
             f"dream: applied — NOW.md {dream_record['now_bytes']}B, {dream_record['claims']} claims "
@@ -9603,6 +10222,7 @@ def main():
     dream_actions = p_dream.add_mutually_exclusive_group(required=True)
     dream_actions.add_argument("--prepare", action="store_true", help="stage pending/BRIEF.md + MANIFEST.json from journal deltas (clean tick if nothing new)")
     dream_actions.add_argument("--apply", action="store_true", help="validate + land pending/RESPONSE.md (+CRITIC.md) through the journaled publish path")
+    dream_actions.add_argument("--retry-pending", action="store_true", help="retry the existing staged brief without replacing its inputs")
     dream_actions.add_argument("--run", action="store_true", help="prepare + compose via codex (sol) + critic + apply in one shot")
     dream_actions.add_argument("--status", action="store_true", help="dream watermark, pending state, recent dreams")
     dream_actions.add_argument("--auto", action="store_true", help="the auto-dreamer: pick the hungriest eligible namespace (delta-sorted, cooldown + quiescence filtered) and run prepare->compose->critic->apply; never raises (tick-safe)")

@@ -183,7 +183,7 @@ with tempfile.TemporaryDirectory() as d:
         "exec": ["--preflight-only", "--", "true"], "login": [], "import": [os.path.join(d, "foreign.json")],
         "fetch": ["peer.test", "team-a"], "give": ["peer.test", "team-a"], "access": ["--for-reader", "--slug", "team-a"],
         "adopt": [], "litellm-switch": ["team-a"], "redeem": ["team-a"], "assign": ["team-a", "peer.test"],
-        "refresh": ["team-a"], "sync": [], "forget": ["team-a"], "usage": [], "autoswitch": ["--dry-run"], "publish": ["--dry-run"]}
+        "refresh": ["team-a"], "sync": [], "forget": ["team-a"], "usage": [], "publish": ["--dry-run"]}
     json.dump({"tokens": {}}, open(os.path.join(d, "foreign.json"), "w"))
     bad = []
     os.open, builtins.open = _spy_os_open_g, _spy_open_g
