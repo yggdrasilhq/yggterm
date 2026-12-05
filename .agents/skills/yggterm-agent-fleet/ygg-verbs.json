@@ -29,7 +29,8 @@
     "ygg-fs-locations.json",
     "ygg-steer.py",
     "ygg-steer-seed.json",
-    "ygg-ledger.py"
+    "ygg-ledger.py",
+    "ygg-ask.py"
   ],
   "owner_managed": [
     "ygg-memory",
@@ -98,13 +99,15 @@
     "ygg-inspect.py",
     "ygg-fs.py",
     "ygg-steer.py",
-    "ygg-ledger.py"
+    "ygg-ledger.py",
+    "ygg-ask.py"
   ],
   "tier_data": [
     "ygg_command_tree.py",
     "commands.json",
     "ygg_v1.py",
     "ygg-steer-compiler.py",
-    "working_ledger.py"
+    "working_ledger.py",
+    "ygg_ask_policy.py"
   ]
 }

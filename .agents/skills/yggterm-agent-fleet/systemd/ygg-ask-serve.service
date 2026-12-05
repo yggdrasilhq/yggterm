@@ -1,0 +1,12 @@
+# ygg ask: serve the request spool once. Shipped, NOT enabled: an operator
+# installs and enables the timer on a host that has granted at least one caller.
+[Unit]
+Description=ygg ask: serve queued delegated requests once
+
+[Service]
+Type=oneshot
+Environment=PATH=%h/.local/bin:%h/.ygg/ynpm/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/python3 -I %h/.ygg/bin/ygg/ygg-ask.py serve --once
+TimeoutStartSec=3700
+Nice=10
+NoNewPrivileges=yes

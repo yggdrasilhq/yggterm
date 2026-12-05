@@ -1080,6 +1080,75 @@
     },
     {
       "path": [
+        "fleet",
+        "grant"
+      ],
+      "summary": "Grant a caller key bounded use of this host's harnesses (ygg ask).",
+      "effect": "legacy",
+      "handler": "legacy",
+      "options": [],
+      "examples": [
+        {
+          "title": "Let a caller key ask this host's harnesses to read one directory",
+          "command": "ygg fleet grant helper-agent --harness claude,codex --class read,repo-check --scope ~/src/project:ro --expires 30d --key helper-agent.pub",
+          "tags": "delegate grant"
+        }
+      ],
+      "legacy": [
+        "ygg-ask.py",
+        "fleet-grant"
+      ],
+      "strict": false,
+      "component": "ask"
+    },
+    {
+      "path": [
+        "fleet",
+        "revoke"
+      ],
+      "summary": "Revoke a caller's grant and remove its forced-command key line.",
+      "effect": "legacy",
+      "handler": "legacy",
+      "options": [],
+      "examples": [
+        {
+          "title": "Revoke a caller at once",
+          "command": "ygg fleet revoke helper-agent",
+          "tags": "delegate revoke"
+        }
+      ],
+      "legacy": [
+        "ygg-ask.py",
+        "fleet-revoke"
+      ],
+      "strict": false,
+      "component": "ask"
+    },
+    {
+      "path": [
+        "fleet",
+        "grants"
+      ],
+      "summary": "List the callers granted on this host and when each grant expires.",
+      "effect": "legacy",
+      "handler": "legacy",
+      "options": [],
+      "examples": [
+        {
+          "title": "List the grants on this host",
+          "command": "ygg fleet grants --json",
+          "tags": "delegate grants"
+        }
+      ],
+      "legacy": [
+        "ygg-ask.py",
+        "fleet-grants"
+      ],
+      "strict": false,
+      "component": "ask"
+    },
+    {
+      "path": [
         "board"
       ],
       "summary": "Read topic boards, or access the existing row-board view.",
@@ -1124,6 +1193,42 @@
       ],
       "strict": false,
       "component": "memory"
+    },
+    {
+      "path": [
+        "ask"
+      ],
+      "summary": "Hand a bounded task to a granted harness on another host, and read its result.",
+      "effect": "legacy",
+      "handler": "legacy",
+      "options": [],
+      "examples": [
+        {
+          "title": "Ask a codex on another host to read a repository",
+          "command": "ygg ask buildbox:codex --task-file task.md --scope ~/src/project:ro",
+          "tags": "delegate remote harness"
+        },
+        {
+          "title": "Read the result of an earlier request",
+          "command": "ygg ask --result buildbox 0123456789abcdef0123456789abcdef",
+          "tags": "delegate receipt result"
+        },
+        {
+          "title": "Generate one wrapper per granted host and harness",
+          "command": "ygg ask shortcuts --pairs buildbox:claude,buildbox:codex",
+          "tags": "delegate shortcuts"
+        },
+        {
+          "title": "Serve queued requests once on this host",
+          "command": "ygg ask serve --once",
+          "tags": "delegate watcher"
+        }
+      ],
+      "legacy": [
+        "ygg-ask.py"
+      ],
+      "strict": false,
+      "component": "ask"
     },
     {
       "path": [
@@ -3125,6 +3230,20 @@
       "interpreter": "python3",
       "owns": [
         "local attributable working notes, immutable events, revision conflicts and replay intents"
+      ]
+    },
+    "ask": {
+      "runner": "ygg-ask.py",
+      "aliases": [
+        "ygg-ask.py"
+      ],
+      "resolution": [
+        "env_dir:YGG_BIN_DIR",
+        "payload:ygg-ask.py"
+      ],
+      "interpreter": "python3",
+      "owns": [
+        "per-caller delegation grants, the forced-command key lines it installs, and the ask request spool and results"
       ]
     }
   }
