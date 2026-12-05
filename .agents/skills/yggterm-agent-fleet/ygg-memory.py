@@ -5589,6 +5589,16 @@ def _dream_pending_summary(root: Path, ns: str, *, view=None) -> dict:
     }
 
 
+def _dream_pending_files(pending: Path) -> dict:
+    files = {}
+    for path in pending.rglob('*'):
+        if path.is_symlink() or not (path.is_file() or path.is_dir()):
+            raise ValueError('unsupported pending entry')
+        if path.is_file():
+            files[str(path.relative_to(pending))] = file_sha256(path)
+    return files
+
+
 def _dream_auto_backoff(root: Path, reason: str, ns: str | None = None, attempt_id: str | None = None) -> None:
     stamp_dir = root / "dream"
     stamp_dir.mkdir(parents=True, exist_ok=True)
@@ -5596,10 +5606,14 @@ def _dream_auto_backoff(root: Path, reason: str, ns: str | None = None, attempt_
     pending = stamp_dir / ns / "pending" if ns else None
     if ns:
         stamp["ns"] = ns
-        if attempt_id:
-            stamp["attempt_id"] = attempt_id
-        elif pending and (pending / "MANIFEST.json").is_file():
-            stamp["pending_files"] = {p.name: file_sha256(p) for p in pending.iterdir() if p.is_file()}
+        if pending and (pending / "MANIFEST.json").is_file():
+            try:
+                manifest = json.loads((pending / "MANIFEST.json").read_text())
+                stamp["pending_files"] = _dream_pending_files(pending)
+                if attempt_id and manifest.get("attempt_id") == attempt_id:
+                    stamp["attempt_id"] = attempt_id
+            except (OSError, ValueError, TypeError):
+                pass  # An unreadable staging is held, not claimed.
         (stamp_dir / ns / "auto-backoff.json").parent.mkdir(parents=True, exist_ok=True)
         (stamp_dir / ns / "auto-backoff.json").write_text(json.dumps(stamp), encoding="utf-8")
     (stamp_dir / "auto-backoff.json").write_text(json.dumps(stamp), encoding="utf-8")
@@ -5703,22 +5717,17 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
                     manifest = json.loads((pending / "MANIFEST.json").read_text())
                 except (OSError, ValueError, TypeError):
                     continue
-                attempt = prior.get("attempt_id")
-                if attempt:
-                    if manifest.get("attempt_id") != attempt:
-                        continue
-                    retry_pending = True
-                elif prior.get("pending_files"):
-                    actual = {p.name: file_sha256(p) for p in pending.iterdir() if p.is_file()}
-                    if prior.get("ns") != ns or actual != prior["pending_files"] or any(not p.is_file() for p in pending.iterdir()):
-                        continue
-                    retry_pending = True
-                elif prior and not prior.get("ns") and not manifest.get("attempt_id"):
-                    # Older stamps did not identify the staging. Retry its exact
-                    # bytes rather than discard or reconstruct its inputs.
-                    retry_pending = True
-                else:
+                try:
+                    actual = _dream_pending_files(pending)
+                except (OSError, ValueError):
                     continue
+                attempt = prior.get("attempt_id")
+                if (prior.get("ns") != ns or not prior.get("pending_files")
+                        or actual != prior["pending_files"]
+                        or (attempt and manifest.get("attempt_id") != attempt)
+                        or (not attempt and manifest.get("attempt_id"))):
+                    continue
+                retry_pending = True
             consumed = watermark.get("last_seq", 0)
             summary = view.pending(ns, consumed)
             delta = summary["pending"]

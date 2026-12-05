@@ -2314,6 +2314,10 @@ def _persist_writer(harness, slug, rec, refreshed):
             os.unlink(recovery)
     if refreshed:
         if live is not None and identity_of(live, harness)["slug"] == slug:
+            current = live_record(harness)
+            if current != live:
+                raise AuthError(5, "live auth changed during sync; write held",
+                                {"reason": "identity_collision"})
             atomic_write_json(HARNESSES[harness]["auth_file"](harness), rec)
             _restart_codex_for(harness)
 
