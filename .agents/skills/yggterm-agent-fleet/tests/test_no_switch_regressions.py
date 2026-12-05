@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 import subprocess
 import tempfile
 import time
@@ -16,7 +17,7 @@ def load(name):
     spec.loader.exec_module(module)
     return module
 
-class RegressionTests(unittest.TestCase):
+class Scratch(unittest.TestCase):
     def setUp(self):
         scratch = Path.home() / '.yggterm/scratchpad/no-switch-tests'
         scratch.mkdir(parents=True, exist_ok=True)
@@ -24,6 +25,8 @@ class RegressionTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
 
+
+class RegressionTests(Scratch):
     def test_failure_classes_count(self):
         m = load('ygg-memory')
         for msg, expected in [('authentication failed', 'auth'), ('token expired', 'auth'), ('ratelimit', 'limit')]:
@@ -39,7 +42,8 @@ class RegressionTests(unittest.TestCase):
         pending.mkdir(parents=True)
         (pending / 'MANIFEST.json').write_text('{}')
         (self.root / 'journal.jsonl').write_text(json.dumps({'seq': 1, 'ts': time.time()-5000, 'ns': ns, 'file': 'door.md', 'origin': 'fixture'}) + '\n')
-        m._dream_auto_backoff(self.root, 'quota', ns)
+        m._dream_record_attempt(self.root, ns, 'a1', pending)
+        m._dream_auto_backoff(self.root, 'quota', ns, 'a1')
         stamp = self.root / 'dream/auto-backoff.json'
         data = json.loads(stamp.read_text()); data['ts'] -= 3700; stamp.write_text(json.dumps(data)); (self.root / 'dream' / ns / 'auto-backoff.json').write_text(json.dumps(data))
         with patch.object(m.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'ok', '')) as run:
@@ -56,7 +60,8 @@ class RegressionTests(unittest.TestCase):
         manifest = pending / 'MANIFEST.json'
         manifest.write_text('{}')
         (self.root / 'journal.jsonl').write_text(json.dumps({'seq': 1, 'ts': time.time()-5000, 'ns': ns, 'file': 'door.md', 'origin': 'fixture'}) + '\n')
-        m._dream_auto_backoff(self.root, 'quota', ns)
+        m._dream_record_attempt(self.root, ns, 'a1', pending)
+        m._dream_auto_backoff(self.root, 'quota', ns, 'a1')
         stamp = self.root / 'dream/auto-backoff.json'
         data = json.loads(stamp.read_text()); data['ts'] -= 3700; stamp.write_text(json.dumps(data)); (self.root / 'dream' / ns / 'auto-backoff.json').write_text(json.dumps(data))
         manifest.write_text('{"changed": true}')
@@ -137,11 +142,12 @@ class ReviewRegressionTests(RegressionTests):
         m = load('ygg-memory')
         self.pending('-legacy')
         m._dream_auto_backoff(self.root, 'quota', '-legacy')
-        self.expire('-legacy')
+        now = time.time()
         with patch.object(m.subprocess, 'run', return_value=subprocess.CompletedProcess([], 1, '', 'failed')) as run:
-            m._dream_auto(self.root, '-legacy', types.SimpleNamespace())
-            self.expire('-legacy')
-            m._dream_auto(self.root, '-legacy', types.SimpleNamespace())
+            with patch.object(m.time, 'time', return_value=now + 4000):
+                m._dream_auto(self.root, '-legacy', types.SimpleNamespace())
+            with patch.object(m.time, 'time', return_value=now + 8100):
+                m._dream_auto(self.root, '-legacy', types.SimpleNamespace())
         self.assertEqual(run.call_count, 2)
 
     def test_writer_rechecks_live_before_overwrite(self):
@@ -163,8 +169,8 @@ class ReviewRegressionTests(RegressionTests):
         m = load('ygg-memory')
         self.pending('-legacy')
         m._dream_auto_backoff(self.root, 'quota', '-legacy')
-        self.expire('-legacy')
-        with patch.object(m.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'ok', '')) as run:
+        with patch.object(m.time, 'time', return_value=time.time() + 4000), \
+             patch.object(m.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'ok', '')) as run:
             m._dream_auto(self.root, '', types.SimpleNamespace())
         self.assertEqual(run.call_count, 1)
         self.assertIn('--retry-pending', run.call_args.args[0])
@@ -197,7 +203,7 @@ class ReviewRegressionTests(RegressionTests):
     def test_namespace_attempts_remain_independent(self):
         m = load('ygg-memory')
         for ns in ('-alpha', '-beta'):
-            self.pending(ns, ns)
+            m._dream_record_attempt(self.root, ns, ns, self.pending(ns, ns))
             m._dream_auto_backoff(self.root, 'quota', ns, ns)
         for ns in ('-alpha', '-beta'):
             p = self.root / 'dream' / ns / 'auto-backoff.json'
@@ -242,5 +248,159 @@ class ReviewRegressionTests(RegressionTests):
         write.assert_not_called()
         stamp.assert_not_called()
         self.assertEqual(store.read_bytes(), b'original store bytes')
+
+
+class PreDispatchRecordTests(Scratch):
+    """The parent stages and records the pending set before launching the child."""
+    NS = '-pre'
+
+    def setUp(self):
+        super().setUp()
+        self.m = load('ygg-memory')
+        (self.root / 'journal.jsonl').write_text(json.dumps({'seq': 1, 'ts': time.time()-5000, 'ns': self.NS, 'file': 'door.md', 'origin': 'fixture'}) + '\n')
+        (self.root / 'dream' / self.NS).mkdir(parents=True)
+        self.pending = self.root / 'dream' / self.NS / 'pending'
+        def stage(root, ns, phase, extras, budget, pending_dir=None, attempt_id=None):
+            pending_dir.mkdir(parents=True)
+            (pending_dir / 'BRIEF.md').write_text('brief for ' + ns)
+            (pending_dir / 'MANIFEST.json').write_text(json.dumps({'ns': ns, 'attempt_id': attempt_id}))
+            return pending_dir / 'BRIEF.md', {}
+        self.stage = stage
+
+    def expire(self):
+        for stamp in (self.root / 'dream/auto-backoff.json', self.root / 'dream' / self.NS / 'auto-backoff.json'):
+            data = json.loads(stamp.read_text()); data['ts'] -= 4000; stamp.write_text(json.dumps(data))
+
+    def two_ticks(self, during_run):
+        calls = []
+        def child(argv, **kwargs):
+            calls.append((list(argv), dict(kwargs['env'])))
+            if len(calls) == 1:
+                during_run()
+            return subprocess.CompletedProcess(argv, 1, '', 'usage limit reached')
+        with patch.object(self.m, 'prepare_dream', side_effect=self.stage), \
+             patch.object(self.m.subprocess, 'run', side_effect=child):
+            self.m._dream_auto(self.root, self.NS, types.SimpleNamespace())
+            early = self.m._dream_auto(self.root, self.NS, types.SimpleNamespace())
+            self.expire()
+            result = self.m._dream_auto(self.root, self.NS, types.SimpleNamespace())
+        return calls, early, result
+
+    def test_a_brief_edited_during_run_is_held_and_kept(self):
+        def edit():
+            self.pending.mkdir(parents=True, exist_ok=True)
+            (self.pending / 'BRIEF.md').write_text('edited by hand')
+        calls, _, result = self.two_ticks(edit)
+        self.assertEqual(len(calls), 1)
+        self.assertIn('pending_changed_since_dispatch', result)
+        self.assertEqual((self.pending / 'BRIEF.md').read_text(), 'edited by hand')
+
+    def test_b_manual_brief_created_during_run_is_held_and_kept(self):
+        def create():
+            self.pending.mkdir(parents=True, exist_ok=True)
+            (self.pending / 'manual-brief.md').write_text('a brief written by hand')
+        calls, _, result = self.two_ticks(create)
+        self.assertEqual(len(calls), 1)
+        self.assertIn('pending_changed_since_dispatch', result)
+        self.assertEqual((self.pending / 'manual-brief.md').read_text(), 'a brief written by hand')
+
+    def test_c_unchanged_failed_attempt_retries_once_after_backoff(self):
+        calls, early, _ = self.two_ticks(lambda: None)
+        self.assertIn('backing off', early)
+        self.assertEqual(len(calls), 2)
+        self.assertIn('--retry-pending', calls[1][0])
+        self.assertEqual(calls[0][1]['YGG_DREAM_ATTEMPT_ID'], calls[1][1]['YGG_DREAM_ATTEMPT_ID'])
+        self.assertEqual((self.pending / 'BRIEF.md').read_text(), 'brief for ' + self.NS)
+
+    def test_d_child_staging_during_run_does_not_hold(self):
+        def child_writes():
+            manifest = self.pending / 'MANIFEST.json'
+            data = json.loads(manifest.read_text())
+            data.update(budget_reservation='r1', composer_model='example-model', composer_transport='example')
+            manifest.write_text(json.dumps(data))
+            (self.pending / 'RESPONSE.md').write_text('partial response')
+            (self.pending / 'CRITIC.md').write_text('partial critic')
+        calls, _, _ = self.two_ticks(child_writes)
+        self.assertEqual(len(calls), 2)
+        self.assertIn('--retry-pending', calls[1][0])
+
+    def test_pending_without_manifest_is_never_staged_over(self):
+        self.pending.mkdir(parents=True)
+        (self.pending / 'notes.md').write_text('kept')
+        with patch.object(self.m, 'prepare_dream', side_effect=self.stage) as prep, \
+             patch.object(self.m.subprocess, 'run') as run:
+            result = self.m._dream_auto(self.root, self.NS, types.SimpleNamespace())
+        self.assertIn('pending_occupied', result)
+        prep.assert_not_called(); run.assert_not_called()
+        self.assertEqual((self.pending / 'notes.md').read_text(), 'kept')
+
+
+class NativeAuthReplacementTests(Scratch):
+    """Live auth replacement versus a native CLI that writes without a lock."""
+
+    def setUp(self):
+        super().setUp()
+        self.m = load('ygg-auth')
+        self.home = self.root / 'codex-home'
+        self.home.mkdir()
+        self.live = self.home / 'auth.json'
+        self.m.STORE_ROOT = str(self.root / 'vault')
+        self.m.HARNESSES = {k: dict(v, auth_file=lambda h: str(self.live)) for k, v in self.m.HARNESSES.items()}
+        self.a = {'tokens': {'account_id': 'a', 'n': 1}}
+        self.m.atomic_write_json(str(self.live), self.a)
+
+    def stub_cli(self):
+        bindir = self.root / 'bin'; bindir.mkdir()
+        exe = bindir / 'codex'
+        exe.write_bytes(Path('/bin/sleep').read_bytes()); exe.chmod(0o755)
+        proc = subprocess.Popen([str(exe), '30'], env={'CODEX_HOME': str(self.home), 'HOME': str(self.root)})
+        self.addCleanup(proc.wait); self.addCleanup(proc.kill)
+        time.sleep(0.2)
+        return proc
+
+    def test_detector_finds_stub_cli_for_its_home_only(self):
+        proc = self.stub_cli()
+        self.assertIn(proc.pid, self.m.native_cli_pids('codex', str(self.home)))
+        self.assertNotIn(proc.pid, self.m.native_cli_pids('codex', str(self.root / 'other-home')))
+
+    def test_running_cli_holds_and_nothing_is_written(self):
+        self.stub_cli()
+        before = self.live.read_bytes()
+        identity = lambda rec, h: {'slug': 'same', 'account_id': rec['tokens']['account_id']}
+        with patch.object(self.m, 'identity_of', side_effect=identity), \
+             patch.object(self.m, 'refresh_profile') as refresh, patch.object(self.m, 'atomic_write_json') as write, \
+             patch.object(self.m, 'access_expiry', return_value=0), patch.object(self.m, 'profile_health', return_value={}), \
+             patch.object(self.m, '_refresh_gate', return_value=None), patch.object(self.m, 'fleet_evidence', return_value=[]), \
+             patch.object(self.m, '_self_bytes', return_value=b''), patch.object(self.m, 'fleet_lock'):
+            with self.assertRaises(self.m.AuthError) as exc:
+                self.m._writer_access('codex', 'same')
+        self.assertEqual(exc.exception.details['reason'], 'native_cli_running')
+        refresh.assert_not_called(); write.assert_not_called()
+        with self.assertRaises(self.m.AuthError):
+            self.m._replace_native_auth('codex', {'tokens': {'account_id': 'a', 'n': 2}}, self.m._live_snapshot(str(self.live)))
+        self.assertEqual(self.live.read_bytes(), before)
+        self.assertEqual([p.name for p in self.home.iterdir()], ['auth.json'])
+
+    def test_change_between_validation_and_rename_is_refused(self):
+        snapshot = self.m._live_snapshot(str(self.live))
+        native = b'{"tokens": {"account_id": "a", "n": 9}}'
+        real_replace = os.replace
+        def native_write_then_replace(src, dst):
+            if dst == str(self.live) and not getattr(native_write_then_replace, 'done', False):
+                native_write_then_replace.done = True
+                raise AssertionError('rename reached without a final compare')
+            return real_replace(src, dst)
+        real_snapshot = self.m._live_snapshot
+        calls = []
+        def snap(path):
+            calls.append(path)
+            if len(calls) == 1:
+                self.live.write_bytes(native)   # the native CLI refreshes right here
+            return real_snapshot(path)
+        with patch.object(self.m, '_live_snapshot', side_effect=snap), patch.object(self.m.os, 'replace', side_effect=native_write_then_replace):
+            with self.assertRaises(self.m.AuthError) as exc:
+                self.m._replace_native_auth('codex', {'tokens': {'account_id': 'a', 'n': 2}}, snapshot)
+        self.assertEqual(exc.exception.details['reason'], 'live_changed')
+        self.assertEqual(self.live.read_bytes(), native)
 
 if __name__ == '__main__': unittest.main()

@@ -222,6 +222,29 @@ it never degrades to a silent no-op that reports success.
    still fails. A subprocess falsifier holds the lock beyond ten seconds and
    verifies that the foreground gate waits and actually synchronizes.
 
+## Dream attempt records and retry holds
+
+The auto-dreamer stages the pending brief itself, under the namespace's
+attempt lock, and durably records the pre-dispatch set (`attempt.json`: each
+staged file's digest and the manifest) before it launches the child. The lock
+is held until the child exits. A failed attempt retries after the backoff only
+while pending still matches that record. The child's own writes are ignored:
+`RESPONSE.md`, `CRITIC.md`, and the runner keys it adds to the manifest. The
+child also refuses a brief whose digest differs from the recorded one. Any
+other difference is held and kept, never retried or deleted:
+
+- `pending_changed_since_dispatch`: a recorded file was edited, or a file was
+  added, after the record was written.
+- `pending_occupied`: pending holds files but no manifest, so it is not a
+  staged attempt.
+- `pending_unrecorded`: a failure stamp names an attempt that has no record.
+- `attempt_unresolved`: a record exists but no failure stamp names it, for
+  example after the parent was killed during a run.
+- `attempt_in_flight`: another tick holds the attempt lock.
+
+A successful apply moves only the four dream files and leaves anything else
+in pending for a human.
+
 ## Legacy dream retry holds
 
 An expired, namespace-bound legacy failure without a file snapshot may retry

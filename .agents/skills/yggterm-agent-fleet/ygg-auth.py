@@ -991,6 +991,164 @@ def codex_daemon_pids(home):
     return sorted(pids)
 
 
+# Native CLIs that rewrite their own live auth file without a lock we can
+# share. Only codex is listed: its refresh rewrites auth.json in place.
+NATIVE_CLI_NAMES = {"codex": ("codex",)}
+NATIVE_CLI_PREFIXES = {"codex": ("codex-code-mode-host",)}
+
+
+def _native_home_from_env(harness, env):
+    if harness == "codex":
+        if env.get("CODEX_HOME"):
+            return env["CODEX_HOME"]
+        if env.get("HOME"):
+            return os.path.join(env["HOME"], ".codex")
+    return None
+
+
+def native_cli_pids(harness, home, proc_root="/proc"):
+    """PIDs of native CLI processes (any subcommand: daemon, TUI, exec) whose
+    auth home is `home`. The binary comes from cmdline (argv[0], or argv[1]
+    under a node launcher); the home from the process environment, or, when
+    the environment is unreadable, from its cwd lying inside `home`. A process
+    whose environment and cwd are both unreadable belongs to another user, who
+    cannot open this owner-only home, and is not counted. Without /proc the
+    list is empty and a warning is printed, as for codex_daemon_pids."""
+    names = NATIVE_CLI_NAMES.get(harness)
+    if not names:
+        return []
+    prefixes = NATIVE_CLI_PREFIXES.get(harness, ())
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        print(f"⚠️  no {proc_root} here — cannot check for running {harness} processes", file=sys.stderr)
+        return []
+    target = os.path.realpath(home)
+    pids = []
+    for entry in entries:
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        base = os.path.join(proc_root, entry)
+        try:
+            with open(os.path.join(base, "cmdline"), "rb") as fh:
+                argv = [t.decode("utf-8", "replace") for t in fh.read().split(b"\0") if t]
+            with open(os.path.join(base, "stat"), "r") as fh:
+                if fh.read().rsplit(")", 1)[1].split()[0] == "Z":
+                    continue
+        except (OSError, IndexError):
+            continue
+        if not argv:
+            continue
+        exes = [os.path.basename(argv[0])]
+        if exes[0].startswith("node") and len(argv) > 1:
+            exes.append(os.path.basename(argv[1]))
+        if not any(e in names or e.startswith(prefixes) for e in exes if e):
+            continue
+        env = None
+        try:
+            with open(os.path.join(base, "environ"), "rb") as fh:
+                env = {}
+                for chunk in fh.read().split(b"\0"):
+                    k, sep, v = chunk.partition(b"=")
+                    if sep:
+                        env[k.decode("utf-8", "replace")] = v.decode("utf-8", "replace")
+        except OSError:
+            env = None
+        if env is not None:
+            resolved = _native_home_from_env(harness, env)
+            if resolved and os.path.realpath(resolved) == target:
+                pids.append(int(entry))
+            continue
+        try:
+            cwd = os.path.realpath(os.readlink(os.path.join(base, "cwd")))
+        except OSError:
+            continue
+        if cwd == target or cwd.startswith(target + os.sep):
+            pids.append(int(entry))
+    return sorted(pids)
+
+
+def native_writer_hold(harness):
+    """Refuse (named hold, nothing written) while a native CLI for this
+    harness's auth home is running: it may rewrite the file at any moment."""
+    path = HARNESSES[harness]["auth_file"](harness)
+    if not path:
+        return
+    pids = native_cli_pids(harness, os.path.dirname(path))
+    if pids:
+        raise AuthError(5, f"a native {harness} CLI is running for this auth home (pid "
+                           f"{', '.join(map(str, pids))}); live auth not replaced",
+                        {"reason": "native_cli_running", "pids": pids})
+
+
+def _live_snapshot(path):
+    """(bytes, inode) of the live auth file, or None when it is absent."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return None
+    try:
+        chunks = []
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks), os.fstat(fd).st_ino
+    finally:
+        os.close(fd)
+
+
+def _validated_snapshot(harness, validated):
+    """Snapshot the live file and require it to be the record just validated."""
+    snap = _live_snapshot(HARNESSES[harness]["auth_file"](harness))
+    try:
+        same = snap is not None and json.loads(snap[0].decode("utf-8")) == validated
+    except (UnicodeDecodeError, ValueError):
+        same = False
+    if not same:
+        raise AuthError(5, "live auth changed during sync; write held", {"reason": "live_changed"})
+    return snap
+
+
+def _replace_native_auth(harness, rec, snapshot):
+    """Replace the live auth file only if it still holds the validated bytes
+    and inode, and no native CLI for its home is running."""
+    if _READ_ONLY[0]:
+        return
+    path = HARNESSES[harness]["auth_file"](harness)
+    native_writer_hold(harness)
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(dir=directory, prefix=".tmp-auth-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(rec, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        # Final compare, immediately before the rename. DOCUMENTED LIMIT: a
+        # native writer that takes no shared lock can still rewrite the file
+        # between this re-read and os.replace; no compare-and-replace can be
+        # atomic against it. The process hold above makes that writer absent
+        # in the ordinary case; this window is the accepted residue.
+        if _live_snapshot(path) != snapshot:
+            raise AuthError(5, "live auth changed after validation; replacement refused",
+                            {"reason": "live_changed"})
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+    try:
+        dir_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
 def stop_codex_daemons(home, grace_seconds=3.0):
     """Pull the codex app-server family for `home` down: SIGTERM, wait for
     exit, SIGKILL stragglers, wait again. Returns only the pids CONFIRMED
@@ -2300,10 +2458,14 @@ def _persist_writer(harness, slug, rec, refreshed):
     live = live_record(harness)
     if live is not None and identity_of(live, harness)["slug"] == slug:
         _require_same_codex_account(harness, live, rec)
+    snapshot = None
     if refreshed:
         live = live_record(harness)
         if live is not None and identity_of(live, harness)["slug"] == slug:
             _require_same_codex_account(harness, live, rec)
+            # The bytes and inode this validation saw; replacement compares
+            # against them immediately before the rename.
+            snapshot = _validated_snapshot(harness, live)
     atomic_write_json(_store_path(harness, slug), rec)
     stamp_provenance(harness, slug, record=rec, writer=HOSTNAME, role="writer",
                      source="refresh" if refreshed else "capture", writer_updated_at=time.time(),
@@ -2312,14 +2474,11 @@ def _persist_writer(harness, slug, rec, refreshed):
         recovery = os.path.join(store_dir("claude"), ".recovery", record_hash(rec) + ".json")
         if os.path.exists(recovery):
             os.unlink(recovery)
-    if refreshed:
-        if live is not None and identity_of(live, harness)["slug"] == slug:
-            current = live_record(harness)
-            if current != live:
-                raise AuthError(5, "live auth changed during sync; write held",
-                                {"reason": "identity_collision"})
-            atomic_write_json(HARNESSES[harness]["auth_file"](harness), rec)
-            _restart_codex_for(harness)
+    if refreshed and snapshot is not None:
+        # The fresh grant is already in the store, so a hold here loses no
+        # rotated grant; the live file is left to its native owner.
+        _replace_native_auth(harness, rec, snapshot)
+        _restart_codex_for(harness)
 
 
 def _writer_access(harness, slug):
@@ -2349,6 +2508,11 @@ def _writer_access(harness, slug):
                             strict=harness != "claude")
         if why:
             raise AuthError(5, f"refresh held for {slug}: {why}", {"reason": "held_unproven"})
+        live = live_record(harness)
+        if live is not None and identity_of(live, harness)["slug"] == slug:
+            # A refresh here would end in replacing native auth. Hold before
+            # the provider sees the grant, so nothing is rotated or written.
+            native_writer_hold(harness)
         fresh = refresh_profile(harness, slug, rec)   # raises refresh_invalid on a dead grant
         _persist_writer(harness, slug, fresh, refreshed=True)
         return access_bundle(fresh, harness, slug), True
@@ -2415,14 +2579,19 @@ def apply_reader_bundle(harness, slug, bundle, writer, lock_held=False, supersed
         if live_here and not is_reader_record(live) and (_native_epoch(live) or 0) >= new_epoch:
             raise AuthError(5, f"the live {slug} login here is a writer at least as new as {writer}'s; "
                                "not demoting it", {"reason": "live_writer_newer"})
+    replace_live = live_here and record_hash(live) != record_hash(rec)
+    snapshot = None
+    if replace_live:
+        native_writer_hold(harness)    # held before any write
+        snapshot = _validated_snapshot(harness, live)
     atomic_write_json(_store_path(harness, slug), rec)
     stamp_provenance(harness, slug, record=rec, writer=writer, role="reader",
                      source="sync", writer_updated_at=time.time())
     # Rewrite the live file and restart the daemons that cache it ONLY when the record
     # actually changed. A reader pulls every run; restarting on an unchanged record would
     # interrupt running codex work every few hours for nothing.
-    if live_here and record_hash(live) != record_hash(rec):
-        atomic_write_json(HARNESSES[harness]["auth_file"](harness), rec)
+    if replace_live:
+        _replace_native_auth(harness, rec, snapshot)
         _restart_codex_for(harness)
         if is_claude:
             claude_apply_account(slug)

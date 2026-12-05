@@ -4179,8 +4179,14 @@ def prepare_dream(
     phase: str,
     extra_inputs: list[str],
     budget: int,
+    pending_dir: Path | None = None,
+    attempt_id: str | None = None,
 ) -> tuple[Path, dict] | None:
-    """Stage pending/BRIEF.md + MANIFEST.json. None on a clean tick."""
+    """Stage pending/BRIEF.md + MANIFEST.json. None on a clean tick.
+
+    With `pending_dir` the brief is staged into that fresh directory (which
+    must not exist) and nothing already staged is removed; the auto-dreamer
+    stages this way and moves the result into place itself."""
     watermark = load_dream_watermark(root, ns)
     deltas, captured = collect_dream_deltas(root, ns, watermark["last_seq"])
     extras = []
@@ -4215,10 +4221,14 @@ def prepare_dream(
     # never revive through its inputs what the owner dismissed on its outputs.
     current_now = apply_owner_filters(root, current_now)
 
-    pending = get_dream_dir(root, ns) / "pending"
-    if pending.exists():
-        shutil.rmtree(pending)
-    pending.mkdir(parents=True)
+    if pending_dir is not None:
+        pending = pending_dir
+        pending.mkdir(parents=True)
+    else:
+        pending = get_dream_dir(root, ns) / "pending"
+        if pending.exists():
+            shutil.rmtree(pending)
+        pending.mkdir(parents=True)
 
     # [slice 4] COVERAGE MANIFEST: every delta accounted for — represented,
     # deferred (budget), or excluded (why). An acknowledged event need not
@@ -4315,7 +4325,7 @@ def prepare_dream(
 
     manifest = {
         "ns": ns,
-        "attempt_id": os.environ.get("YGG_DREAM_ATTEMPT_ID"),
+        "attempt_id": attempt_id or os.environ.get("YGG_DREAM_ATTEMPT_ID"),
         "phase": phase,
         "prepared_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "watermark_seq": watermark["last_seq"],
@@ -5603,20 +5613,108 @@ def _dream_auto_backoff(root: Path, reason: str, ns: str | None = None, attempt_
     stamp_dir = root / "dream"
     stamp_dir.mkdir(parents=True, exist_ok=True)
     stamp = {"ts": time.time(), "reason": reason[:300]}
-    pending = stamp_dir / ns / "pending" if ns else None
     if ns:
         stamp["ns"] = ns
-        if pending and (pending / "MANIFEST.json").is_file():
-            try:
-                manifest = json.loads((pending / "MANIFEST.json").read_text())
-                stamp["pending_files"] = _dream_pending_files(pending)
-                if attempt_id and manifest.get("attempt_id") == attempt_id:
-                    stamp["attempt_id"] = attempt_id
-            except (OSError, ValueError, TypeError):
-                pass  # An unreadable staging is held, not claimed.
+        if attempt_id:
+            # Names the attempt only; what it may retry is the pre-dispatch
+            # record written before launch (_dream_record_attempt).
+            stamp["attempt_id"] = attempt_id
         (stamp_dir / ns / "auto-backoff.json").parent.mkdir(parents=True, exist_ok=True)
         (stamp_dir / ns / "auto-backoff.json").write_text(json.dumps(stamp), encoding="utf-8")
     (stamp_dir / "auto-backoff.json").write_text(json.dumps(stamp), encoding="utf-8")
+
+
+# The pre-dispatch record. Before the auto-dreamer launches a child it writes,
+# under the namespace's attempt lock, the exact pending set it dispatches:
+# every staged file's digest plus the manifest. A retry dispatches only that
+# set. The child's own writes during the run (its outputs and the runner keys
+# it adds to the manifest) are not compared; anything else that differs was
+# made by someone else and is held for a human, never retried or deleted.
+DREAM_RUNNER_MANIFEST_KEYS = frozenset({
+    "attempt_id", "budget_reservation", "composer_model", "critic_model",
+    "critic_effort", "critic_policy", "composer_transport", "critic_transport",
+})
+DREAM_CHILD_OUTPUTS = frozenset({"RESPONSE.md", "CRITIC.md"})
+
+
+def _dream_attempt_path(root: Path, ns: str) -> Path:
+    return root / "dream" / ns / "attempt.json"
+
+
+def _dream_input_set(pending: Path) -> tuple[dict, dict]:
+    """(file digests without manifest or child outputs, manifest without runner keys)."""
+    files = _dream_pending_files(pending)
+    manifest = json.loads((pending / "MANIFEST.json").read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ValueError("manifest is not an object")
+    inputs = {k: v for k, v in files.items() if k != "MANIFEST.json" and k not in DREAM_CHILD_OUTPUTS}
+    return inputs, {k: v for k, v in manifest.items() if k not in DREAM_RUNNER_MANIFEST_KEYS}
+
+
+def _dream_record_attempt(root: Path, ns: str, attempt_id: str, pending: Path) -> dict:
+    """Durably record the pre-dispatch set (fsync file and directory)."""
+    files, manifest = _dream_input_set(pending)
+    record = {"attempt_id": attempt_id, "ns": ns, "recorded_at": time.time(),
+              "files": files, "manifest": manifest}
+    path = _dream_attempt_path(root, ns)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".attempt-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(record, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+    return record
+
+
+def _dream_load_attempt(root: Path, ns: str):
+    """The recorded attempt, None when absent; raises ValueError when unreadable."""
+    path = _dream_attempt_path(root, ns)
+    if not path.is_file():
+        return None
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(record, dict) or not record.get("attempt_id") or record.get("ns") != ns:
+        raise ValueError("attempt record malformed")
+    return record
+
+
+def _dream_attempt_hold(pending: Path, record: dict, prior: dict) -> str | None:
+    """None when pending is still exactly the recorded attempt and the failure
+    stamp names it; otherwise the name of the hold."""
+    if prior.get("ns") != record["ns"] or prior.get("attempt_id") != record["attempt_id"]:
+        return "attempt_unresolved"
+    try:
+        files, manifest = _dream_input_set(pending)
+        raw = json.loads((pending / "MANIFEST.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return "pending_changed_since_dispatch"
+    if raw.get("attempt_id") not in (None, record["attempt_id"]):
+        return "pending_changed_since_dispatch"
+    if files != record["files"] or manifest != record["manifest"]:
+        return "pending_changed_since_dispatch"
+    return None
+
+
+def _dream_legacy_unchanged(pending: Path, prior: dict, ns: str, manifest: dict) -> bool:
+    """A namespace-bound legacy failure predates records. Both content and
+    directory metadata must predate its stamp."""
+    try:
+        cutoff = float(prior["ts"])
+        entries = [pending, *pending.rglob('*')]
+        unchanged = all(max(p.stat().st_mtime, p.stat().st_ctime) <= cutoff for p in entries)
+    except (OSError, ValueError, TypeError, KeyError):
+        unchanged = False
+    return prior.get("ns") == ns and unchanged and not manifest.get("attempt_id")
 
 
 def _dreamers_load() -> list:
@@ -5709,6 +5807,12 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
                 continue
             pending = ns_dir / "pending"
             retry_pending = False
+            if not (pending / "MANIFEST.json").is_file() and pending.is_dir() and any(pending.iterdir()):
+                # Something without a manifest sits in pending: it is not a
+                # staged attempt, and staging over it would destroy it.
+                pending_holds.append(f"{ns}: pending_occupied")
+                print(f"auto-dream[{ns}]: held (pending_occupied)")
+                continue
             if (pending / "MANIFEST.json").is_file():
                 local_stamp = ns_dir / "auto-backoff.json"
                 try:
@@ -5719,26 +5823,22 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
                 except (OSError, ValueError, TypeError):
                     continue
                 try:
-                    actual = _dream_pending_files(pending)
-                except (OSError, ValueError):
-                    continue
-                attempt = prior.get("attempt_id")
-                if not prior.get("pending_files"):
-                    # A namespace-bound legacy failure predates snapshots. Both
-                    # content and directory metadata must predate its stamp.
-                    try:
-                        cutoff = float(prior["ts"])
-                        entries = [pending, *pending.rglob('*')]
-                        unchanged = all(max(p.stat().st_mtime, p.stat().st_ctime) <= cutoff for p in entries)
-                    except (OSError, ValueError, TypeError, KeyError):
-                        unchanged = False
-                    if prior.get("ns") != ns or not unchanged or manifest.get("attempt_id"):
-                        pending_holds.append(f"{ns}: legacy_pending_unverified")
-                        print(f"auto-dream[{ns}]: held (legacy_pending_unverified)")
-                        continue
-                elif (prior.get("ns") != ns or actual != prior["pending_files"]
-                        or (attempt and manifest.get("attempt_id") != attempt)
-                        or (not attempt and manifest.get("attempt_id"))):
+                    record = _dream_load_attempt(root, ns)
+                except (OSError, ValueError, TypeError):
+                    record, hold = None, "attempt_record_unreadable"
+                else:
+                    hold = None
+                if record is not None:
+                    hold = _dream_attempt_hold(pending, record, prior)
+                elif hold is None and (prior.get("attempt_id") or prior.get("pending_files")):
+                    # A stamp that names an attempt but has no pre-dispatch
+                    # record cannot prove what was dispatched.
+                    hold = "pending_unrecorded"
+                elif hold is None and not _dream_legacy_unchanged(pending, prior, ns, manifest):
+                    hold = "legacy_pending_unverified"
+                if hold:
+                    pending_holds.append(f"{ns}: {hold}")
+                    print(f"auto-dream[{ns}]: held ({hold})")
                     continue
                 retry_pending = True
             consumed = watermark.get("last_seq", 0)
@@ -5798,17 +5898,101 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
     child_env = dict(os.environ)
     if dreamer and dreamer.get("composers"):
         child_env["YGG_DREAM_COMPOSERS"] = str(dreamer["composers"])
-    attempt_id = uuid.uuid4().hex
-    child_env["YGG_DREAM_ATTEMPT_ID"] = attempt_id
-    if retry_pending:
-        attempt_id = json.loads((root / "dream" / ns / "pending" / "MANIFEST.json").read_text()).get("attempt_id") or attempt_id
+    lock_fd = _dream_attempt_lock(root, ns)
+    if lock_fd is None:
+        _dream_receipt(root, "deferred", f"{ns}: attempt_in_flight", ns)
+        return f"auto-dream: held ({ns}: attempt_in_flight)"
+    try:
+        staged = _dream_stage_attempt(root, ns, retry_pending)
+        if isinstance(staged, str):
+            return staged
+        attempt_id, brief_sha = staged
         child_env["YGG_DREAM_ATTEMPT_ID"] = attempt_id
+        child_env["YGG_DREAM_BRIEF_SHA256"] = brief_sha
+        return _dream_dispatch(root, ns, base, child_model, child_effort, child_env,
+                               attempt_id, dreamer)
+    finally:
+        _flock_close(lock_fd)
+
+
+def _dream_attempt_lock(root: Path, ns: str):
+    """The attempt-claim lock for one namespace, held from staging until the
+    child exits. Non-blocking: a held lock means an attempt is in flight."""
+    path = root / "dream" / ns / "attempt.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a+")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def _dream_stage_attempt(root: Path, ns: str, retry_pending: bool):
+    """Under the attempt lock: stage (fresh) or re-verify (retry) the pending
+    set and durably record it. Returns (attempt_id, brief sha256) or a
+    receipt string when nothing is dispatched."""
+    ns_dir = root / "dream" / ns
+    pending = ns_dir / "pending"
+    for stale in ns_dir.glob(".staging-*"):
+        shutil.rmtree(stale, ignore_errors=True)   # only this function creates these
+    if retry_pending:
+        try:
+            local = ns_dir / "auto-backoff.json"
+            prior = json.loads(local.read_text()) if local.is_file() else \
+                json.loads((root / "dream" / "auto-backoff.json").read_text())
+            record = _dream_load_attempt(root, ns)
+            manifest = json.loads((pending / "MANIFEST.json").read_text())
+            if record is not None:
+                hold = _dream_attempt_hold(pending, record, prior)
+            elif prior.get("attempt_id") or prior.get("pending_files"):
+                hold = "pending_unrecorded"
+            elif _dream_legacy_unchanged(pending, prior, ns, manifest):
+                record = _dream_record_attempt(root, ns, uuid.uuid4().hex, pending)
+                hold = None
+            else:
+                hold = "legacy_pending_unverified"
+        except (OSError, ValueError, TypeError):
+            hold = "pending_changed_since_dispatch"
+        if hold:
+            _dream_receipt(root, "deferred", f"{ns}: {hold}", ns)
+            return f"auto-dream: held ({ns}: {hold})"
+        return record["attempt_id"], record["files"].get("BRIEF.md", "")
+    if pending.is_dir() and any(pending.iterdir()):
+        _dream_receipt(root, "deferred", f"{ns}: pending_occupied", ns)
+        return f"auto-dream: held ({ns}: pending_occupied)"
+    attempt_id = uuid.uuid4().hex
+    staging = ns_dir / f".staging-{attempt_id}"
+    try:
+        staged = prepare_dream(root, ns, "synthesis", [], DREAM_INPUT_BUDGET_BYTES,
+                               pending_dir=staging, attempt_id=attempt_id)
+        if staged is None:
+            shutil.rmtree(staging, ignore_errors=True)
+            _dream_receipt(root, "idle", "clean tick (no delta at staging)", ns)
+            return f"auto-dream[{ns}]: clean tick (no delta at staging)"
+        record = _dream_record_attempt(root, ns, attempt_id, staging)
+        if pending.is_dir():
+            pending.rmdir()   # empty (checked above); fails, and holds, if not
+        os.rename(staging, pending)
+    except (Exception, SystemExit) as exc:
+        shutil.rmtree(staging, ignore_errors=True)
+        reason = f"staging failed: {str(exc)[:200]}"
+        _dream_auto_backoff(root, reason, ns)
+        _dream_receipt(root, "failed", reason, ns)
+        return "auto-dream: staging failed; 1h backoff stamped"
+    return attempt_id, record["files"].get("BRIEF.md", "")
+
+
+def _dream_dispatch(root: Path, ns: str, base: list, child_model: str, child_effort: str,
+                    child_env: dict, attempt_id: str, dreamer) -> str:
     try:
         run_ = subprocess.run(
             base
             + [
                 "dream",
-                "--retry-pending" if retry_pending else "--run",
+                # The parent staged and recorded the set; the child only runs it.
+                "--retry-pending",
                 "--model",
                 child_model,
                 "--effort",
@@ -5829,6 +6013,9 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
         _dream_auto_backoff(root, reason, ns, attempt_id)
         _dream_receipt(root, "failed", reason, ns)
         return "auto-dream: composer failed; 1h backoff stamped"
+    if not (root / "dream" / ns / "pending" / "MANIFEST.json").exists():
+        with contextlib.suppress(OSError):
+            _dream_attempt_path(root, ns).unlink()
     if "clean tick" in (run_.stdout or ""):
         # F4 fix 2026-10-22: rc0 clean ticks must not be recorded as
         # applied — the delta was consumed by another seat's run.
@@ -8185,11 +8372,18 @@ def cmd_dream(args):
 
     if args.run:
         pending = get_dream_dir(root, ns) / "pending"
-        brief = (pending / "BRIEF.md").read_text(encoding="utf-8")
+        brief_bytes = (pending / "BRIEF.md").read_bytes()
+        brief = brief_bytes.decode("utf-8")
         if getattr(args, "retry_pending", False):
+            # The parent recorded what it dispatches; run exactly those bytes.
+            expected = os.environ.get("YGG_DREAM_BRIEF_SHA256")
+            if expected and hashlib.sha256(brief_bytes).hexdigest() != expected:
+                raise SystemExit("dream: REFUSED — staged brief changed after the dispatch record")
             manifest_path = pending / "MANIFEST.json"
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             attempt_id = os.environ.get("YGG_DREAM_ATTEMPT_ID")
+            if attempt_id and manifest.get("attempt_id") not in (None, attempt_id):
+                raise SystemExit("dream: REFUSED — staged manifest belongs to another attempt")
             if attempt_id and not manifest.get("attempt_id"):
                 manifest["attempt_id"] = attempt_id
                 manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -8478,7 +8672,13 @@ def cmd_dream(args):
             source = pending / name
             if source.is_file():
                 shutil.move(str(source), str(done / name))
-        shutil.rmtree(pending, ignore_errors=True)
+        # Only the four dream files move; anything else in pending (a file a
+        # human added during the run) is kept for a human, never deleted.
+        try:
+            pending.rmdir()
+        except OSError:
+            kept = sorted(str(p.relative_to(pending)) for p in pending.rglob('*'))
+            print(f"dream: kept unrecognized pending entries for a human: {', '.join(kept)[:300]}")
 
         print(
             f"dream: applied — NOW.md {dream_record['now_bytes']}B, {dream_record['claims']} claims "
