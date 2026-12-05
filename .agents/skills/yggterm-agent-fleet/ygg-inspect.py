@@ -13,6 +13,19 @@ except (ImportError, ValueError, TypeError, KeyError, OSError) as exc:
     raise SystemExit(3)
 
 
+V1_PATHS = frozenset({("join",), ("join", "remove"), ("status",), ("whoami",), ("remote",),
+                      ("release", "install")})
+
+
+def _activated_version():
+    """The release this root last activated, or None when none is recorded."""
+    try:
+        import ygg_v1
+        return ygg_v1.activated_version(ygg_v1.resolve_ygg_root())
+    except Exception:
+        return None
+
+
 def _adapter():
     """Resolve the inspection adapter beside the repo kernel or the dispersed
     one; import failure is an honest unavailable, never an empty ledger."""
@@ -98,6 +111,13 @@ def main(argv=None):
         return 3
     try:
         path, args, rest = parse(argv)
+    except SystemExit as exc:
+        # argparse has written its static usage text; a v1 verb under --json
+        # still owes the caller one parseable object.
+        if exc.code == 2 and context(before_delimiter) in V1_PATHS:
+            import ygg_v1
+            return ygg_v1.parse_failure(context(before_delimiter), argv)
+        raise
     except PlannedFamily as exc:
         # A declared planned family refuses effects explicitly; local help stays.
         print("ygg: " + str(exc), file=sys.stderr)
@@ -108,7 +128,7 @@ def main(argv=None):
     node = TREE[path]
     if node.handler == "version":
         version = {"schema_version": 1,
-                   "frontend": {"name": "ygg-python-compat", "version": None,
+                   "frontend": {"name": "ygg-python-compat", "version": _activated_version(),
                                 "os": sys.platform},
                    "command_contract": {"name": "ygg4-cli", "schema_version": 1,
                                         "sha256": CONTRACT_HASH}}
@@ -152,6 +172,9 @@ complete -F _ygg_complete ygg''')
             print("ygg: compatibility tool unavailable: " + target, file=sys.stderr)
             return 3
         os.execv(str(executable), [str(executable), *fixed, *rest])
+    if path in V1_PATHS:
+        import ygg_v1
+        return ygg_v1.dispatch(path, vars(args), rest)
     # Query/attach leaves resolve real bounded snapshots when the adapter
     # resolves; otherwise the result is an honest unavailable (exit 3) that
     # never pretends an empty fleet.
