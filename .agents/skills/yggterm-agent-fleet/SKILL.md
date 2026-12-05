@@ -1380,7 +1380,10 @@ python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py capture                 #
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py switch <email>          # move to a stored account
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py rotate                  # next fresh account (the rate-limit verb)
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py usage                   # MEASURED limits per profile (5h + 7d windows)
+python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py router-policy [set --mode M --pin S --disable S]   # the codex routing policy (see account API)
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py login                   # device-code OAuth for a NEW account (owner's browser)
+python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py login --start --name <email> --json   # the same flow, non-blocking: returns the code + URL + login_id
+python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py login --status <login_id> --json      # one poll: pending | ok | expired | error
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py import <flat.json>     # seed from a litellm-prototype record
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py fetch <host> <email> --activate   # pull a profile from another host
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py refresh                 # renew tokens (live by default) — see single-writer law
@@ -1423,12 +1426,47 @@ five_hour seven_day seven_day_opus seven_day_sonnet error stale}`; the fleet row
 `held_by{host: role, live, expiries}` and `live_on`, and the freshest reading. Readings come from
 a cache the timer keeps warm; `--measure` takes them fresh.
 
+A codex row's usage also carries the account's **banked reset credits** — a count the provider
+grants, not window fullness: `banked_reset_credits` (int, null when unknown), `banked_weekly_left`
+(percent left in the weekly window), `plan_type` and `redeemable` (a paid plan with at least one
+credit, i.e. `redeem` is worth calling). `plan_type` is one word of a closed vocabulary (`free`, `plus`,
+`pro`, `team`, `business`, `enterprise`, `edu`, `unknown`), never the provider's own text. A codex
+measurement counts only when the reply carries quota evidence (a rate-limit object with at least one numeric
+window): an HTTP 200 whose body is an error object is a failure, keeps the last good reading and says so in a
+fixed sentence. A reader host shows the writer's last reading.
+**Observed harnesses** (antigravity, zcode, autoclaw) own their own grant; ygg auth reports them
+through the same document. Autoclaw's metric is a wallet balance, not windows: `usage.credits =
+{kind:"credits", balance, as_of}` with `windows: []`. The balance is read from the local signing
+relay (plain `http` to a loopback address with no userinfo, path or query; `$YGG_AUTOCLAW_RELAY`, default
+`http://127.0.0.1:8731`; no environment proxy and no redirect is followed) and attributed only to the account
+whose plan this host runs. On a fleet host that relay is the autoclaw proxy run by the user who holds the live
+plan, so it signs for exactly that plan. A relay that is down or mid-rotation leaves the last good balance
+`stale: true` with the error beside it (the failure is stored with the balance, so a later passive read still
+says so), and a host with no relay reports `measured: false`. Errors are fixed sentences plus a numeric
+status, never the relay's words or its address. One malformed stored plan is that account's own unmeasured
+row and never aborts the document, and the fleet merge never lets an unmeasured row replace a balance.
+
+**The codex routing policy is owned here.** A service that fronts the codex accounts reads
+`{mode: "rotate"|"pinned", pinned: <slug|null>, disabled: [<slug>...], updated_at, updated_by}` from
+`<store>/codex/.router-policy.json`, and ygg auth is its only writer: `router-policy --harness codex`
+prints it (the default when nothing was ever set; a damaged file reads as the default with
+`invalid: true`), and `router-policy --harness codex set [--mode rotate|pinned] [--pin SLUG | --unpin]
+[--disable SLUG]... [--enable SLUG]... [--no-propagate]` validates, then writes it atomically (0600) and
+stamps host and time. A pin or disable must name an account this host stores, a pinned account cannot
+be disabled, mode `pinned` needs a pin, and a refused `set` changes nothing (an entry a forgotten
+account left behind can still be enabled away). The policy converges like the roster: `set` tells the
+other hosts at once, every `sync` asks the peers, the newest stamp wins (a tie goes to the larger
+`updated_by`; a stamp far in the future or a body of the wrong shape is ignored), and a pulled policy
+keeps the writer's stamp. The account document carries it as `harnesses.codex.router_policy` (the
+fleet document adds `from_host`, the host whose copy is newest).
+
 **Another machine asks through the gateway.** Give its ssh key an `authorized_keys` entry of
 `restrict,command="<home>/.ygg/bin/ygg/ygg-auth.py gateway --scope read" <key>` (`--scope control`
 adds switch/rotate/redeem/assign/sync/forget/login). Then `ssh <host> accounts --fleet` runs that
 one allowlisted sentence: the client's words are data (tokenised, never shell-evaluated), paths
 and shell punctuation are refused, `--json` is forced, and grant-bearing verbs (`access`, `give`,
-`exec`, `import`, `adopt`, `fetch`, `refresh`) are on no list.
+`exec`, `import`, `adopt`, `fetch`, `refresh`) are on no list. `router-policy` has a read form (any
+key) and a `set` form (control key only, exact option spellings, one value each for `--mode`/`--pin`).
 
 ### Reading usage (`ygg auth board`)
 
@@ -1538,7 +1576,7 @@ Behaviour is not identical, so it is stated per kind:
   and replaces nothing. `agy` and `zcode` keep their older acceptance rule: a reply with a window
   and no error is a measured reading even when a window carries no figure (`agy` stores it as
   `used_percent: null`, `zcode` as 0), and it is cached as such. **Persisting the outcome
-  of a failed refresh is opt-in per observer, and only `vercel` and `opencode` opt in.** They store the
+  of a failed refresh is opt-in per observer, and only `vercel`, `opencode` and `autoclaw` opt in.** They store the
   outcome beside the figures as `{ok, reason, http, at}`: a code from one fixed table and a numeric HTTP
   status, never the provider's words or any other text, and the sentence a reader sees is rebuilt from
   that table. A later passive read therefore still reports the figures as `stale: true` with the
@@ -1796,9 +1834,23 @@ piecemeal edit of harness state. Everything else in that law stands.
   auth.json is the only fresh copy — rotation kills its snapshots);
   `litellm-switch <slug>` pushes a profile in, restarts the container, and
   health-checks. After litellm-switch, litellm owns the lineage.
-- **login surfaces its code where the owner looks** (dream ACK-52ebf788f0):
-  the device code also posts as a pinned `infra/auth` card that auto-closes
-  when the poll completes. `--no-notify` silences it.
+- **Blocking login shows its device code only in its own terminal.** The
+  `--no-notify` option is accepted for compatibility; no card is posted.
+- **A UI drives the same login in two steps.** `login --start --name <email> --json` requests the
+  device code and returns at once: `{state:"pending", user_code, verification_url, expires_at,
+  login_id}` (the pending flow is kept 0600 beside the store). `login --status <login_id> --json`
+  makes at most one provider poll per call (none while the provider's interval has not passed, while
+  the flow is finalizing, or once it has ended) and answers `pending | ok | expired | error`. When the
+  approval has landed it completes exactly like the blocking login (account stored and live, daemon
+  teardown, provenance, propagate); `ok` is published only after finalization (lifting a forget marker,
+  telling the fleet) has finished, and a failure there leaves the flow `pending` with `stage:
+  "finalizing"` so the next status call retries it without exchanging the single-use code again. A
+  repeated `--status` after `ok` repeats the answer. The user code lives only in the start/status
+  response and the pending flow file, is deleted when the flow ends, and the stepped flow never posts it
+  to any notification sink (`--no-notify` is accepted and has nothing to silence). Provider text never
+  leaves the process: errors are fixed sentences plus a numeric HTTP status, and a malformed reply is a
+  typed error. Both go through the `control` gateway. Codex only:
+  claude's login is already two-step (`login`, then `login --code`).
 
 Origin: the owner's switch-chatgpt.py prototype on the litellm LXC
 (device-code login + per-account snapshots), productized 2026-09-20 after a
