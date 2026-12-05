@@ -7,10 +7,10 @@ Terminal work is rarely one shell doing one thing. It is many long-running sessi
 machines, SSH connections that drop, AI agent conversations, and half-finished threads of
 thought. When a laptop sleeps or a window closes, you lose not only the processes but the map
 in your head of what was running where, and why. I built yggterm so that a background service
-on each machine owns the sessions, they survive when the window changes or closes, and a
-sidebar tree shows every session with a title and a short summary. The same pieces now
-coordinate AI coding agents spread over several computers, and `ygg` is the command line for
-that side.
+on each machine owns the sessions. They survive switching views, and the ones you mark Keep
+Alive survive closing the app. A sidebar tree organizes them and can show generated titles
+and summaries. The same pieces now coordinate AI coding agents spread over several computers,
+and `ygg` is the command line for that side.
 
 ## Try it
 
@@ -38,8 +38,10 @@ The `ygg` command line is installed separately from a checkout; the steps are in
 ## What works today
 
 - Local shells, SSH sessions and agent sessions (Codex and other agent command-line tools)
-  run in a background service, so switching views or closing the window does not kill them.
-- Sessions you mark Keep Alive come back after the app restarts.
+  run in a background service, so switching views does not kill them.
+- Sessions you mark Keep Alive survive closing the app and come back when it restarts.
+  Closing the last window asks the other live sessions to end and force-closes them after an
+  hour. Their saved transcripts stay.
 - A sidebar tree of sessions, terminals, notes and folders, with generated titles.
 - Updates are built to keep running sessions alive. An update that cannot hand them over
   safely is postponed.
