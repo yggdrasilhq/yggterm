@@ -5668,6 +5668,7 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
         except Exception:
             pass
     candidates = []
+    pending_holds = []
     dream_root = root / "dream"
     if dream_root.is_dir():
         try:
@@ -5722,8 +5723,20 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
                 except (OSError, ValueError):
                     continue
                 attempt = prior.get("attempt_id")
-                if (prior.get("ns") != ns or not prior.get("pending_files")
-                        or actual != prior["pending_files"]
+                if not prior.get("pending_files"):
+                    # A namespace-bound legacy failure predates snapshots. Both
+                    # content and directory metadata must predate its stamp.
+                    try:
+                        cutoff = float(prior["ts"])
+                        entries = [pending, *pending.rglob('*')]
+                        unchanged = all(max(p.stat().st_mtime, p.stat().st_ctime) <= cutoff for p in entries)
+                    except (OSError, ValueError, TypeError, KeyError):
+                        unchanged = False
+                    if prior.get("ns") != ns or not unchanged or manifest.get("attempt_id"):
+                        pending_holds.append(f"{ns}: legacy_pending_unverified")
+                        print(f"auto-dream[{ns}]: held (legacy_pending_unverified)")
+                        continue
+                elif (prior.get("ns") != ns or actual != prior["pending_files"]
                         or (attempt and manifest.get("attempt_id") != attempt)
                         or (not attempt and manifest.get("attempt_id"))):
                     continue
@@ -5743,6 +5756,9 @@ def _dream_auto(root: Path, ns_filter: str, args, dreamer: dict | None = None) -
             age_hours = summary["oldest_pending_s"] / 3600.0
             candidates.append((delta * (1.0 + min(age_hours, 24.0) / 6.0), delta, ns, summary, retry_pending))
     if not candidates:
+        if pending_holds:
+            _dream_receipt(root, "deferred", "; ".join(pending_holds))
+            return "auto-dream: held (" + "; ".join(pending_holds) + ")"
         _dream_receipt(root, "idle", "no candidate (clean tick)")
         return "auto-dream: no candidate (clean tick)"
     # [slice 2] FOCUS APPLIES TO RANKING ONLY — never to eligibility. The

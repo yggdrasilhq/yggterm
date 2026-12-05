@@ -221,3 +221,16 @@ it never degrades to a silent no-op that reports success.
    shorter than a full native pass even after these optimizations. Expiry
    still fails. A subprocess falsifier holds the lock beyond ten seconds and
    verifies that the foreground gate waits and actually synchronizes.
+
+## Legacy dream retry holds
+
+An expired, namespace-bound legacy failure without a file snapshot may retry
+when all pending entries and their directory predate the failure stamp. If
+that cannot be established, the auto-dream output reports
+`legacy_pending_unverified` and preserves the pending work. Inspect it before
+clearing the hold. To preserve it outside the pending slot, set `DREAM_DIR` to
+the affected namespace's dream directory and run:
+
+```sh
+mv -- "$DREAM_DIR/pending" "$(mktemp -d "$DREAM_DIR/preserved.XXXXXXXX")/pending"
+```

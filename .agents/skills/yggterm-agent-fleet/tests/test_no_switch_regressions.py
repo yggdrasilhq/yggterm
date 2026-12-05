@@ -169,6 +169,31 @@ class ReviewRegressionTests(RegressionTests):
         self.assertEqual(run.call_count, 1)
         self.assertIn('--retry-pending', run.call_args.args[0])
 
+    def test_actual_legacy_stamp_unchanged_retries(self):
+        m = load('ygg-memory')
+        ns = '-legacy-old'
+        self.pending(ns)
+        stamp = {'ns': ns, 'ts': time.time() + 1, 'reason': 'quota'}
+        for path in (self.root / 'dream/auto-backoff.json', self.root / 'dream' / ns / 'auto-backoff.json'):
+            path.write_text(json.dumps(stamp))
+        with patch.object(m.time, 'time', return_value=stamp['ts'] + 4000), patch.object(m.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'ok', '')) as run:
+            m._dream_auto(self.root, ns, types.SimpleNamespace())
+        self.assertEqual(run.call_count, 1)
+
+    def test_actual_legacy_stamp_changed_reports_hold(self):
+        m = load('ygg-memory')
+        ns = '-legacy-edited'
+        p = self.pending(ns)
+        stamp = {'ns': ns, 'ts': time.time() - 4000, 'reason': 'quota'}
+        for path in (self.root / 'dream/auto-backoff.json', self.root / 'dream' / ns / 'auto-backoff.json'):
+            path.write_text(json.dumps(stamp))
+        (p / 'BRIEF.md').write_text('human edit')
+        with patch.object(m.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, 'ok', '')) as run:
+            result = m._dream_auto(self.root, ns, types.SimpleNamespace())
+        self.assertIn('legacy_pending_unverified', result)
+        self.assertEqual(run.call_count, 0)
+        self.assertEqual((p / 'BRIEF.md').read_text(), 'human edit')
+
     def test_namespace_attempts_remain_independent(self):
         m = load('ygg-memory')
         for ns in ('-alpha', '-beta'):
