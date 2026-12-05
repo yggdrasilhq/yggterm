@@ -1902,6 +1902,35 @@ Acceptance (owner, ACK-a0bd107330): on ANY fleet host, `~/.yggterm` carries
 the ygg verbs and `ygg-auth.py status` works without hand-staging.
 Tests: `tests/test_ygg_disperse.py`.
 
+## 3h. ygg ask — hand a bounded task to another host's harness (v0)
+
+A caller on one host asks a named harness on another host to do a bounded task
+(read a repository, check it) without getting a shell there. The caller is
+identified by a dedicated SSH key, never by anything it types.
+
+- **Target host (owner runs):** `ygg fleet grant helper-agent --harness claude,codex
+  --class read,repo-check --scope ~/src/project:ro --expires 30d --key helper-agent.pub`
+  stores `~/.ygg/fleet/grants/<caller>.json` (0600) plus an append-only ledger, and
+  installs one `command="ygg ask gateway --caller helper-agent",...,restrict` line in
+  `authorized_keys` (backed up first; other lines untouched; idempotent). `ygg fleet
+  revoke helper-agent` removes both at once. `ygg fleet grants` lists them.
+  Never grantable: mail or messages, spending, filings, credential export, account switching.
+- **Gateway (the forced command):** accepts exactly `submit` (JSON on stdin, bounded)
+  and `result <receipt>`. A request outside the grant is refused synchronously and
+  nothing is spooled; a receipt belonging to another caller answers like a missing one.
+- **Watcher:** `ygg ask serve --once` (shipped as `systemd/ygg-ask-serve.{service,timer}`,
+  not enabled) re-checks the grant, runs the harness headless in the scope (codex:
+  `--sandbox read-only|workspace-write`; claude: Read/Grep/Glob, no shell, no web) and
+  stores `done|declined|blocked|refused-by-grant` under `~/.ygg/ask/done/`. `--board B`
+  mirrors one audit line, best effort; the board is never read as authority.
+- **Caller:** `ygg ask buildbox:codex --task-file t.md --scope ~/src/project --key K`
+  prints a receipt; `ygg ask --result buildbox <receipt>` reads it. `ygg ask shortcuts
+  --pairs buildbox:claude,buildbox:codex` writes `claude-buildbox`-style wrappers into
+  `~/.ygg/dots` and prunes the ones no longer listed. Enrolled hosts (`ygg join`) use the
+  pinned transport; others use strict ssh with the caller's known_hosts.
+- **Limit, stated:** admission constrains which harness, class and directory; what the
+  task text makes the harness do is bounded only by that harness's own sandbox.
+
 ## 4. Correspondence — any session can reach any other
 
 A row is an address. That is the whole mechanism, and it needs no new protocol:

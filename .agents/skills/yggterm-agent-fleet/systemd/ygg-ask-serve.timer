@@ -1,0 +1,12 @@
+[Unit]
+Description=ygg ask: look for queued delegated requests every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=1min
+RandomizedDelaySec=10s
+Persistent=true
+Unit=ygg-ask-serve.service
+
+[Install]
+WantedBy=timers.target
