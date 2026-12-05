@@ -55,6 +55,12 @@ VERBS:
                                    device-code OAuth (codex; owner completes it);
                                    the code also lands on a pinned infra/auth
                                    card that auto-closes when the poll ends
+  login   --harness codex --start [--name S] [--no-notify] [--json]
+                                   the same device flow without blocking: returns the
+                                   code, the verification URL, an expiry and a login_id
+  login   --harness codex --status LOGIN_ID [--json]
+                                   one poll of a started login: pending | ok | expired
+                                   | error (ok completes it like the blocking login)
   login   --harness claude [--code CODE [--activate] [--no-propagate]]
                                    two-step PKCE: the first call prints an
                                    authorize URL (open it signed in as the target
@@ -1256,12 +1262,18 @@ SCHEMA_VERSION = 1
 TYPED_FAILURES = ("auth_invalid", "token_expired", "rate_limited")
 
 
+# Harnesses whose quota is a credit BALANCE read by an observer. The codex-shaped meter (rotation
+# ranking, the exec receipt) measures windows through the codex usage endpoint and must never be
+# pointed at them, even though they do measure quota.
+CREDIT_HARNESSES = ("autoclaw",)
+
+
 def capabilities(harness):
     require_harness(harness)
     observed = harness in OBSERVED_HARNESSES
     return {"capture": not observed, "switch": not observed, "rotate": not observed, "fallback": not observed,
             "oauth_refresh": harness in ("codex", "claude"),
-            "quota_measurement": harness in ("codex", "claude", "zcode", "agy", "vercel", "jev"),
+            "quota_measurement": harness in ("codex", "claude", "zcode", "agy", "vercel", "jev", "autoclaw"),
             "login": harness in ("codex", "claude"), "native_exec": not observed,
             "native_health_verification": False,
             "host_keyring_migration": False}
@@ -1432,7 +1444,7 @@ def pick_rotate_target(harness, measure=True):
     candidates, report = selection_inventory(harness)
     if not candidates:
         raise AuthError(2, "no eligible local profile; inspect selection counts and reasons", report)
-    measure = measure and capabilities(harness)["quota_measurement"]
+    measure = measure and capabilities(harness)["quota_measurement"] and harness not in CREDIT_HARNESSES
     ranked = [(rotate_score(p, measure, harness), p) for p in candidates]
     for score, p in ranked:
         if score[0] == 4:
@@ -1689,7 +1701,7 @@ def meter_snapshot(harness, record, measure=False):
     quota evidence is never labeled measured (fresh-P6)."""
     if not measure:
         return {"measured": False, "state": "unknown"}
-    if not capabilities(harness)["quota_measurement"]:
+    if not capabilities(harness)["quota_measurement"] or harness in CREDIT_HARNESSES:
         return {"measured": False, "state": "unsupported"}
     snap = claude_usage_snapshot(record) if harness == "claude" else usage_snapshot(record)
     if not snap.get("ok"):
@@ -1935,130 +1947,170 @@ def now_rfc3339_nanos():
     return dt.strftime("%Y-%m-%dT%H:%M:%S") + ".%09dZ" % (dt.microsecond * 1000)
 
 
-def _msgboard_post(args_list):
-    """Best-effort msgGraph post; the plane exists on fleet hosts, not everywhere."""
-    msgboard = os.path.expanduser("~/data/msggraph/bin/msgboard")
-    if not os.path.exists(msgboard):
-        return None
-    try:
-        proc = subprocess.run([msgboard, *args_list], capture_output=True, text=True, timeout=20)
-    except (subprocess.TimeoutExpired, OSError):
-        return None
-    m = re.search(r"ACK-[0-9a-f]+", proc.stdout)
-    return m.group(0) if m else None
-
-
 def device_login(harness, name=None, notify=True, force=False):
-    """Ported from the proven litellm prototype: codex device-code OAuth.
-    Dream ACK-52ebf788f0: the code is the one thing a human must touch, so it
-    also goes where the owner actually looks — a pinned msgGraph card that
-    auto-closes when the poll completes."""
+    """Codex device-code OAuth; the code is shown only on this terminal."""
     if HARNESSES[harness]["login"] is None:
         raise AuthError(4, f"login is not implemented for {harness}: {HARNESSES[harness]['live_note']}")
 
     if not force:
         _sign_in_gate(harness, name)
 
-    def post_json(url, payload, as_form=False):
-        if _READ_ONLY[0]:
-            raise AuthError(2, "HTTP POST is not allowed in read-only mode")
-        if as_form:
-            data = urllib.parse.urlencode(payload).encode()
-            headers = {"Content-Type": "application/x-www-form-urlencoded"}
-        else:
-            data = json.dumps(payload).encode()
-            headers = {"Content-Type": "application/json"}
-        headers["User-Agent"] = CODEX_USER_AGENT
-        req = urllib.request.Request(url, data=data, headers=headers)
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-
-    try:
-        code = post_json(f"{CHATGPT_AUTH_BASE}/api/accounts/deviceauth/usercode",
-                         {"client_id": CHATGPT_CLIENT_ID})
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise AuthError(5, f"device-code request failed: {exc}")
-    device_auth_id = code.get("device_auth_id")
-    user_code = code.get("user_code") or code.get("usercode")
-    interval = int(code.get("interval", POLL_INTERVAL_SECONDS))
-    if not device_auth_id or not user_code:
-        raise AuthError(5, "device-code response missing device_auth_id/user_code")
+    code = _device_request()
+    device_auth_id, user_code, interval = code["device_auth_id"], code["user_code"], code["interval"]
 
     print(f"  1) open  {CHATGPT_AUTH_BASE}/codex/device  in a browser")
     print(f"  2) enter the code:  {user_code}")
     print(f"  polling every {interval}s (timeout {DEVICE_CODE_TIMEOUT_SECONDS // 60} min)…", file=sys.stderr)
-    notify_ack = None
-    if notify:
-        notify_ack = _msgboard_post([
-            "post", "infra/auth", "--kind", "question", "--ttl-days", "0",
-            "--tags", "ygg-auth,device-login",
-            "--body",
-            f"⏳ device login needed on {HOSTNAME} ({harness}): open "
-            f"{CHATGPT_AUTH_BASE}/codex/device and enter code {user_code} "
-            f"(expires in {DEVICE_CODE_TIMEOUT_SECONDS // 60} min). This card "
-            f"auto-closes when the poll completes.",
-        ])
-        if notify_ack:
-            print(f"  card posted: {notify_ack} (infra/auth)", file=sys.stderr)
-
     deadline = time.time() + DEVICE_CODE_TIMEOUT_SECONDS
     auth_code_data = None
     while time.time() < deadline:
-        try:
-            got = post_json(f"{CHATGPT_AUTH_BASE}/api/accounts/deviceauth/token",
-                            {"device_auth_id": device_auth_id, "user_code": user_code})
-            if all(k in got for k in ("authorization_code", "code_challenge", "code_verifier")):
-                auth_code_data = got
-                break
-        except urllib.error.HTTPError as exc:
-            if exc.code not in (403, 404):
-                raise AuthError(5, f"device poll failed: HTTP {exc.code}")
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            raise AuthError(5, f"device poll failed: {exc}")
+        auth_code_data = _device_poll_once(device_auth_id, user_code)
+        if auth_code_data is not None:
+            break
         sys.stderr.write(".")
         sys.stderr.flush()
         time.sleep(interval)
     if auth_code_data is None:
-        if notify_ack:
-            _msgboard_post(["answer", "infra/auth", notify_ack, "--body",
-                            f"⛔ poll timed out on {HOSTNAME} — run login again for a fresh code"])
         raise AuthError(5, "timed out waiting for browser authorization")
 
+    record = _device_exchange(auth_code_data)
+    ident = identity_of(record)
+    slug = slug_for(name) if name else ident["slug"] or "unnamed-account"
+    return _device_store(harness, slug, record, ident)
+
+
+# ── Codex device-code login ──────────────────────────────────────────────────────────────────
+# One flow, two ways to drive it. The BLOCKING login (`login`) requests a code, prints it and polls
+# until the human has approved it in a browser. The STEPPED login (`login --start`, then
+# `login --status <id>`) is the same flow cut at its two seams, so a UI can show the code and poll:
+# `--start` requests the code, persists the pending flow and returns at once; each `--status` call
+# polls the provider ONCE and, when the approval has landed, completes exactly as the blocking login
+# does. Both finish through `_device_store` and `_login_finish`.
+DEVICE_VERIFY_PATH = "/codex/device"
+LOGIN_ID_RE = re.compile(r"[0-9a-f]{32}")
+LOGIN_KEEP_S = 2 * 3600         # a finished or abandoned stepped flow is swept this long after it was last touched
+
+
+def _device_post_json(url, payload, as_form=False):
+    if _READ_ONLY[0]:
+        raise AuthError(2, "HTTP POST is not allowed in read-only mode")
+    if as_form:
+        data = urllib.parse.urlencode(payload).encode()
+        headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    else:
+        data = json.dumps(payload).encode()
+        headers = {"Content-Type": "application/json"}
+    headers["User-Agent"] = CODEX_USER_AGENT
+    req = urllib.request.Request(url, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+# Everything the provider says about a failure is data, and none of it leaves this process: a failure
+# becomes a fixed sentence plus, when there is one, the numeric HTTP status. The reason phrase, the
+# transport's message and the body are never copied into an error, a flow file or a notification.
+def _device_failure(what, exc):
+    """The AuthError for a failed provider call: fixed words and the numeric status only."""
+    if isinstance(exc, urllib.error.HTTPError):
+        code = exc.code if type(exc.code) is int and 100 <= exc.code <= 599 else 0
+        return AuthError(5, f"{what} failed: HTTP {code}" if code else f"{what} failed",
+                         {"reason": "http", "http": code or None})
+    if isinstance(exc, (urllib.error.URLError, OSError)):
+        return AuthError(5, f"{what} failed: provider unreachable", {"reason": "unreachable"})
+    return AuthError(5, f"{what} failed: unexpected reply", {"reason": "unexpected_reply"})
+
+
+DEVICE_FIELD_MAX = 256              # longest id or user code taken from the provider
+DEVICE_INTERVAL_MIN_S, DEVICE_INTERVAL_MAX_S = 1, 60
+
+
+def _device_text(value, what):
+    """A required provider string: non-empty, bounded, printable. Anything else is a malformed reply."""
+    if not isinstance(value, str) or not 1 <= len(value) <= DEVICE_FIELD_MAX or not value.isprintable():
+        raise AuthError(5, f"device-code response malformed: {what}", {"reason": "unexpected_reply"})
+    return value
+
+
+def _device_interval(value):
+    """The poll interval the provider asked for, as whole seconds inside [MIN, MAX]. Absent means the default;
+    a number or numeric text is clamped; anything else is a malformed reply."""
+    if value is None:
+        return POLL_INTERVAL_SECONDS
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,9}(\.[0-9]{1,3})?", value.strip()):
+        value = float(value)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or (isinstance(value, float) and not math.isfinite(value)):
+        raise AuthError(5, "device-code response malformed: interval", {"reason": "unexpected_reply"})
+    return int(min(max(value, DEVICE_INTERVAL_MIN_S), DEVICE_INTERVAL_MAX_S))
+
+
+def _device_request():
+    """Ask the provider for a device code: {device_auth_id, user_code, interval}, validated."""
     try:
-        tokens = post_json(
+        code = _device_post_json(f"{CHATGPT_AUTH_BASE}/api/accounts/deviceauth/usercode",
+                                 {"client_id": CHATGPT_CLIENT_ID})
+    except (urllib.error.URLError, OSError, ValueError, RecursionError) as exc:
+        raise _device_failure("device-code request", exc)
+    if not isinstance(code, dict):
+        raise AuthError(5, "device-code response malformed: not an object", {"reason": "unexpected_reply"})
+    user_code = code.get("user_code") if code.get("user_code") is not None else code.get("usercode")
+    return {"device_auth_id": _device_text(code.get("device_auth_id"), "device_auth_id"),
+            "user_code": _device_text(user_code, "user_code"),
+            "interval": _device_interval(code.get("interval"))}
+
+
+def _device_poll_once(device_auth_id, user_code):
+    """One poll. Returns the authorization data when the human has approved, None while they have not (a
+    refusal that means 'not yet', or a reply that is not the grant). Raises AuthError with reason `http` for any
+    other refusal and `unreachable` for the network: fixed words and the numeric status only."""
+    try:
+        got = _device_post_json(f"{CHATGPT_AUTH_BASE}/api/accounts/deviceauth/token",
+                                {"device_auth_id": device_auth_id, "user_code": user_code})
+    except urllib.error.HTTPError as exc:
+        if exc.code in (403, 404):
+            return None
+        raise _device_failure("device poll", exc)
+    except (urllib.error.URLError, OSError, ValueError, RecursionError) as exc:
+        raise _device_failure("device poll", exc)
+    if isinstance(got, dict) and all(isinstance(got.get(k), str) and got.get(k) for k in ("authorization_code", "code_challenge", "code_verifier")):
+        return got
+    return None
+
+
+def _device_exchange(auth_code_data):
+    """Trade the approved authorization for tokens; returns the record codex keeps."""
+    try:
+        tokens = _device_post_json(
             f"{CHATGPT_AUTH_BASE}/oauth/token",
             {"grant_type": "authorization_code", "code": auth_code_data["authorization_code"],
              "redirect_uri": f"{CHATGPT_AUTH_BASE}/deviceauth/callback",
              "client_id": CHATGPT_CLIENT_ID, "code_verifier": auth_code_data["code_verifier"]},
             as_form=True)
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        raise AuthError(5, f"token exchange failed: {exc}")
-    if not all(k in tokens for k in ("access_token", "refresh_token", "id_token")):
-        raise AuthError(5, "token exchange response missing required fields")
-
-    record = {
+    except (urllib.error.URLError, OSError, ValueError, RecursionError) as exc:
+        raise _device_failure("token exchange", exc)
+    if not isinstance(tokens, dict) or not all(isinstance(tokens.get(k), str) and tokens.get(k)
+                                               for k in ("access_token", "refresh_token", "id_token")):
+        raise AuthError(5, "token exchange response missing required fields", {"reason": "unexpected_reply"})
+    account_id = tokens.get("account_id")
+    return {
         "auth_mode": "chatgpt",
         "OPENAI_API_KEY": None,
         "tokens": {
             "id_token": tokens["id_token"],
             "access_token": tokens["access_token"],
             "refresh_token": tokens["refresh_token"],
-            "account_id": tokens.get("account_id") or identity_of(tokens).get("account_id") or "none",
+            "account_id": (account_id if isinstance(account_id, str) and account_id else None)
+                          or identity_of(tokens).get("account_id") or "none",
         },
         "last_refresh": now_rfc3339_nanos(),
     }
-    ident = identity_of(record)
-    slug = name or ident["slug"] or "unnamed-account"
-    if notify_ack:
-        _msgboard_post(["answer", "infra/auth", notify_ack, "--body",
-                        f"✅ login completed on {HOSTNAME} as {ident['email']} ({ident['plan']}); "
-                        f"profile {slug} stored + live"])
 
+
+def _device_store(harness, slug, record, ident):
+    """Make the new login the account's stored AND live record, capturing whoever was live. The
+    teardown of a running codex daemon is the same one switch() does: it caches auth at startup."""
     with fleet_lock():
         live_path = HARNESSES[harness]["auth_file"](harness)
         if harness == "codex":
-            # same daemon trap as switch(): the freshly logged-in record must
-            # be what a running app-server daemon serves, not its startup cache
             stop_codex_daemons(os.path.dirname(live_path))
         captured = None
         if os.path.exists(live_path):
@@ -2070,6 +2122,11 @@ def device_login(harness, name=None, notify=True, force=False):
                                            current_ident)
         atomic_write_json(os.path.join(store_dir(harness), f"{slug}.json"), record)
         atomic_write_json(live_path, record)
+        try:   # a sign-in makes this host the account's writer; a bad sidecar must not undo the sign-in
+            stamp_provenance(harness, slug, record=record, writer=HOSTNAME, source="login", role="writer",
+                             writer_updated_at=time.time())
+        except AuthError:
+            pass
         if harness == "codex":
             respawned = stop_codex_daemons(os.path.dirname(live_path))
             if respawned:
@@ -2084,18 +2141,181 @@ def device_login(harness, name=None, notify=True, force=False):
     return {"logged_in": slug, "identity": ident, "captured_before_leaving": captured}
 
 
+def _login_finish(harness, out, propagate=True):
+    """What follows a stored login, blocking or stepped: lift a forget tombstone, tell the fleet."""
+    if isinstance(out, dict) and out.get("logged_in"):
+        _set_forgotten(harness, out["logged_in"], clear=True)
+        if propagate:
+            out["propagated"] = fleet_propagate(harness, out["logged_in"])
+    return out
+
+
+# -- the stepped login ---------------------------------------------------------------------------
+# State lives in one 0600 file per flow beside the store: `.login-<id>.json`. While the flow waits for the
+# human it holds what the poll needs (the device_auth_id and the user code the provider issued). The user
+# code is shown to the UI through the start/status response and kept here and nowhere else: it is never
+# handed to a notification sink, and it is deleted the moment the flow ends. Once the grant has been stored
+# the flow moves to the `finalizing` stage, which holds no secret at all; `ok` is published only after
+# finalization (clearing a forget marker, telling the fleet) has finished, and a failure there is retried by
+# the next status call without exchanging the single-use code again.
+LOGIN_FINALIZE_WARNING = "the login is stored; finalizing it failed and will be retried on the next status call"
+
+
+def _login_path(login_id):
+    if not isinstance(login_id, str) or not LOGIN_ID_RE.fullmatch(login_id):
+        raise AuthError(6, "login: that is not a login id", {"reason": "bad_login_id"})
+    return os.path.join(store_dir("codex"), f".login-{login_id}.json")
+
+
+def _login_view(doc):
+    """The flow as a client sees it: state and what it needs to show, never anything the poll needs."""
+    view = {"state": doc["state"], "harness": "codex", "login_id": doc["login_id"]}
+    if doc["state"] == "pending" and doc.get("stage") is None:
+        view["user_code"] = doc.get("user_code")
+    view.update(verification_url=CHATGPT_AUTH_BASE + DEVICE_VERIFY_PATH, expires_at=doc.get("expires_at"),
+                interval=doc.get("interval"))
+    for key in ("stage", "logged_in", "identity", "captured_before_leaving", "propagated", "error", "warning"):
+        if doc.get(key) is not None:
+            view[key] = doc[key]
+    return view
+
+
+def _login_sweep():
+    directory = store_dir("codex")
+    if not os.path.isdir(directory):
+        return
+    for fname in os.listdir(directory):
+        if fname.startswith(".login-") and (fname.endswith(".json") or fname.endswith(".lock")):
+            path = os.path.join(directory, fname)
+            try:
+                if time.time() - os.stat(path).st_mtime > LOGIN_KEEP_S:
+                    os.unlink(path)
+            except OSError:
+                pass
+
+
+def device_login_start(harness, name=None, notify=True, force=False, propagate=True):
+    """Request a device code and return at once. The caller shows the code and polls `device_login_status`.
+    `notify` is accepted for symmetry with the blocking login and ignored: the code goes to the UI response only."""
+    if harness != "codex":
+        raise AuthError(6, f"login --start is the codex device flow; {harness} has its own login")
+    if _READ_ONLY[0]:
+        raise AuthError(2, "login --start is not allowed in read-only mode")
+    if not force:
+        _sign_in_gate(harness, name)
+    _login_sweep()
+    code = _device_request()
+    now = time.time()
+    doc = {"state": "pending", "login_id": os.urandom(16).hex(), "harness": harness, "name": name,
+           "device_auth_id": code["device_auth_id"], "user_code": code["user_code"], "interval": code["interval"],
+           "created_at": now, "expires_at": now + DEVICE_CODE_TIMEOUT_SECONDS, "last_polled_at": None,
+           "propagate": bool(propagate)}
+    atomic_write_json(_login_path(doc["login_id"]), doc)
+    return _login_view(doc)
+
+
+def _login_terminal(path, doc, state, **fields):
+    """End the flow: record the outcome and delete everything the poll needed, the user code included."""
+    doc.update(state=state, finished_at=time.time(), **fields)
+    for gone in ("device_auth_id", "user_code", "stage", "warning"):
+        doc.pop(gone, None)
+    atomic_write_json(path, doc)
+    return doc
+
+
+def _login_finalize(path, doc):
+    """Finish a stored login: lift the forget marker and tell the fleet. Idempotent, so a failure leaves the
+    flow in its `finalizing` stage and the next status call simply runs it again."""
+    try:
+        extra = _login_finish("codex", {"logged_in": doc["logged_in"]}, propagate=bool(doc.get("propagate", True)))
+    except Exception:       # whatever failed, none of its words are kept: the flow only says it will retry
+        doc["warning"] = LOGIN_FINALIZE_WARNING
+        atomic_write_json(path, doc)
+        return _login_view(doc)
+    if extra.get("propagated") is not None:
+        doc["propagated"] = extra["propagated"]
+    return _login_view(_login_terminal(path, doc, "ok"))
+
+
+def device_login_status(login_id):
+    """Poll the provider at most ONCE for this flow (none while it is finalizing, paced, expired or finished).
+    pending | ok | expired | error; terminal answers are kept and repeated."""
+    if _READ_ONLY[0]:
+        raise AuthError(2, "login --status is not allowed in read-only mode")
+    path = _login_path(login_id)
+    if not os.path.exists(path):
+        raise AuthError(6, f"login: unknown login id {login_id}", {"reason": "unknown_login"})
+    lock_fd = os.open(path[:-5] + ".lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:   # another poll of this flow is in flight: it will settle the answer
+            return _login_view(read_json(path))
+        try:
+            doc = read_json(path)
+        except (OSError, ValueError):
+            raise AuthError(6, f"login: unknown login id {login_id}", {"reason": "unknown_login"})
+        if doc.get("state") != "pending":
+            return _login_view(doc)
+        if doc.get("stage") == "finalizing":
+            return _login_finalize(path, doc)
+        now = time.time()
+        if now >= doc["expires_at"]:
+            return _login_view(_login_terminal(path, doc, "expired"))
+        if doc.get("last_polled_at") and now - doc["last_polled_at"] < doc.get("interval", 0):
+            return _login_view(doc)       # the provider's own pacing: not yet time to ask again
+        doc["last_polled_at"] = now
+        doc.pop("warning", None)
+        try:
+            granted = _device_poll_once(doc["device_auth_id"], doc["user_code"])
+        except AuthError as exc:
+            if exc.details.get("reason") == "http":
+                return _login_view(_login_terminal(path, doc, "error", error=str(exc)))
+            doc["warning"] = "device poll could not reach the provider"
+            atomic_write_json(path, doc)
+            return _login_view(doc)
+        if granted is None:
+            atomic_write_json(path, doc)
+            return _login_view(doc)
+        try:   # the authorization code is single-use: whatever happens next, this flow cannot poll again
+            record = _device_exchange(granted)
+        except AuthError as exc:
+            return _login_view(_login_terminal(path, doc, "error", error=str(exc)))
+        try:
+            ident = identity_of(record)
+            slug = slug_for(doc["name"]) if doc.get("name") else ident["slug"] or "unnamed-account"
+            stored = _device_store("codex", slug, record, ident)
+        except (AuthError, OSError, ValueError, KeyError, TypeError):
+            return _login_view(_login_terminal(path, doc, "error", error="login failed: the account could not be stored"))
+        # the grant is stored: from here the flow only finalizes, and holds nothing the poll needed
+        for gone in ("device_auth_id", "user_code"):
+            doc.pop(gone, None)
+        doc.update(stage="finalizing", **stored)
+        atomic_write_json(path, doc)
+        return _login_finalize(path, doc)
+    finally:
+        os.close(lock_fd)
+
+
 def cmd_login(args):
     require_token_harness(require_harness(args.harness), "login", allow=("codex", "claude"))
+    start, status = getattr(args, "start", False), getattr(args, "status", None)
+    if start and status:
+        raise AuthError(6, "login: --start and --status are two different steps; pass one")
     if args.harness == "claude":
+        if start or status:
+            raise AuthError(6, "login --start/--status are the codex device flow; claude's login is `login`, then `login --code`")
         return cmd_login_claude(args)
+    if start:
+        return device_login_start(args.harness, name=args.name, notify=not args.no_notify,
+                                  force=getattr(args, "force", False),
+                                  propagate=not getattr(args, "no_propagate", False))
+    if status:
+        return device_login_status(status)
 
     out = device_login(require_harness(args.harness), name=args.name,
                        notify=not args.no_notify, force=getattr(args, "force", False))
-    if isinstance(out, dict) and out.get("logged_in"):
-        _set_forgotten(args.harness, out["logged_in"], clear=True)
-        if not getattr(args, "no_propagate", False):
-            out["propagated"] = fleet_propagate(args.harness, out["logged_in"])
-    return out
+    return _login_finish(args.harness, out, propagate=not getattr(args, "no_propagate", False))
 
 
 def import_foreign(path, harness, name=None, writer=None):
@@ -2879,6 +3099,7 @@ def cmd_sync(args):
     force = bool(getattr(args, "now", False))
     named = slug_for(args.slug) if getattr(args, "slug", None) else None
     discovered = discover_accounts(harness, script_bytes, force or (named is not None and named not in stored_slugs(harness)))
+    policy_pull = sync_router_policy(script_bytes, force) if harness == "codex" else None
     rows = []
     if getattr(args, "discover_only", False):
         scope = []
@@ -2893,7 +3114,200 @@ def cmd_sync(args):
     out = {"harness": harness, "lineages": rows}
     if discovered:
         out["discovered"] = discovered
+    if policy_pull:
+        out["router_policy"] = policy_pull
     return out
+
+
+# ── Router policy: the file a codex routing service obeys, owned here ───────────────────────
+# A service that fronts the codex accounts decides which one to use from a small policy:
+#     {"mode": "rotate"|"pinned", "pinned": <slug|null>, "disabled": [<slug>...],
+#      "updated_at": <epoch>, "updated_by": <host>}
+# ygg auth is its only writer. `router-policy` prints it; `router-policy set ...` validates against
+# the accounts this host stores and writes `<store>/codex/.router-policy.json` atomically (0600).
+# It converges like roster state: every `sync` asks the peers and the newest stamp wins (a tie goes
+# to the larger `updated_by`, so every host picks the same winner); a pulled policy keeps the
+# writer's stamp. A stamp from the far future, or a body of the wrong shape, is ignored.
+ROUTER_POLICY_MODES = ("rotate", "pinned")
+ROUTER_POLICY_FILE = ".router-policy.json"
+ROUTER_POLICY_FUTURE_S = 300
+ROUTER_POLICY_EVERY_S = 300
+ROUTER_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_.\-]{0,127}")
+ROUTER_ARG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.@+\-]{0,127}")   # what the gateway lets through as a slug or email
+
+
+def router_policy_path():
+    return os.path.join(store_dir("codex"), ROUTER_POLICY_FILE)
+
+
+def _router_policy_default():
+    return {"mode": "rotate", "pinned": None, "disabled": [], "updated_at": None, "updated_by": None}
+
+
+def _router_policy_parse(doc):
+    """The five policy fields in canonical form, or None when `doc` is not a policy."""
+    if not isinstance(doc, dict):
+        return None
+    mode, pinned, disabled = doc.get("mode"), doc.get("pinned"), doc.get("disabled")
+    at, by = doc.get("updated_at"), doc.get("updated_by")
+    if mode not in ROUTER_POLICY_MODES:
+        return None
+    if pinned is not None and not (isinstance(pinned, str) and ROUTER_SLUG_RE.fullmatch(pinned)):
+        return None
+    if not isinstance(disabled, list) or not all(isinstance(x, str) and ROUTER_SLUG_RE.fullmatch(x) for x in disabled):
+        return None
+    if at is not None and (isinstance(at, bool) or not isinstance(at, (int, float))):
+        return None
+    if by is not None:
+        if not valid_host(by) or '@' in by:
+            return None
+        hosts = {host.rsplit('@', 1)[-1] for host in (HOSTNAME, *load_fleet_hosts())}
+        if by not in hosts:
+            return None
+    return {"mode": mode, "pinned": pinned, "disabled": sorted(set(disabled)), "updated_at": at, "updated_by": by}
+
+
+def load_router_policy():
+    """(policy, invalid): the stored policy, or the default when there is none. A file that is
+    unreadable or of the wrong shape reads as the default with invalid=True; `set` repairs it."""
+    try:
+        doc = read_json(router_policy_path())
+    except FileNotFoundError:
+        return _router_policy_default(), False
+    except (OSError, ValueError):
+        return _router_policy_default(), True
+    parsed = _router_policy_parse(doc)
+    return (parsed, False) if parsed is not None else (_router_policy_default(), True)
+
+
+def _router_policy_key(policy):
+    return (policy.get("updated_at") or 0, policy.get("updated_by") or "")
+
+
+def router_policy_view(policy=None, invalid=False):
+    """The policy as a client reads it, plus what this host can say about it."""
+    if policy is None:
+        policy, invalid = load_router_policy()
+    view = dict(policy)
+    if invalid:
+        view["invalid"] = True
+    stored = set(stored_slugs("codex"))
+    names = set(policy["disabled"]) | ({policy["pinned"]} if policy["pinned"] else set())
+    missing = sorted(names - stored)
+    if missing:
+        view["not_stored_here"] = missing
+    return view
+
+
+def _router_slug(value, what):
+    slug = slug_for(value) if isinstance(value, str) else ""
+    if not ROUTER_SLUG_RE.fullmatch(slug):
+        raise AuthError(6, f"router-policy: {what} is not an account name", {"reason": "bad_slug"})
+    return slug
+
+
+def set_router_policy(mode=None, pin=None, unpin=False, disable=(), enable=()):
+    """Validate against the accounts this host stores, then write atomically. Nothing is written
+    unless the whole request is valid."""
+    if not valid_host(HOSTNAME) or '@' in HOSTNAME:
+        raise AuthError(6, "router-policy: invalid local fleet name")
+    if mode is not None and mode not in ROUTER_POLICY_MODES:
+        raise AuthError(6, f"router-policy: mode must be one of {', '.join(ROUTER_POLICY_MODES)}", {"reason": "bad_mode"})
+    if _READ_ONLY[0]:
+        raise AuthError(2, "router-policy set is not allowed in read-only mode")
+    if pin and unpin:
+        raise AuthError(6, "router-policy: --pin and --unpin are opposites; pass one", {"reason": "conflict"})
+    if mode is None and not pin and not unpin and not disable and not enable:
+        raise AuthError(6, "router-policy set: nothing to set (--mode, --pin/--unpin, --disable, --enable)", {"reason": "empty"})
+    with fleet_lock():
+        cur, _invalid = load_router_policy()
+        stored = set(stored_slugs("codex"))
+        off = {_router_slug(x, "--disable value") for x in disable}
+        on = {_router_slug(x, "--enable value") for x in enable}
+        if off & on:
+            raise AuthError(6, "router-policy: the same account is both disabled and enabled", {"reason": "conflict"})
+        unknown = sorted(off - stored)
+        if unknown:
+            raise AuthError(6, f"router-policy: cannot disable an account this host does not store: {', '.join(unknown)}",
+                            {"reason": "unknown_account"})
+        stale = sorted(x for x in on if x not in stored and x not in cur["disabled"])
+        if stale:   # an entry left behind by a forgotten account may be enabled away; nothing else
+            raise AuthError(6, f"router-policy: cannot enable an account that is neither stored nor disabled: {', '.join(stale)}",
+                            {"reason": "unknown_account"})
+        disabled = (set(cur["disabled"]) | off) - on
+        pinned = cur["pinned"]
+        if unpin:
+            pinned = None
+        if pin:
+            pinned = _router_slug(pin, "--pin value")
+            if pinned not in stored:
+                raise AuthError(6, f"router-policy: cannot pin an account this host does not store: {pinned}",
+                                {"reason": "unknown_account"})
+        if pinned in disabled:
+            raise AuthError(6, f"router-policy: {pinned} cannot be both pinned and disabled", {"reason": "conflict"})
+        new_mode = mode or cur["mode"]
+        if new_mode == "pinned" and pinned is None:
+            raise AuthError(6, "router-policy: mode pinned needs an account to pin (--pin)", {"reason": "conflict"})
+        policy = {"mode": new_mode, "pinned": pinned, "disabled": sorted(disabled),
+                  "updated_at": time.time(), "updated_by": HOSTNAME}
+        atomic_write_json(router_policy_path(), policy)
+    return policy
+
+
+def sync_router_policy(script_bytes, force=False):
+    """Ask the peers for their policy and keep the newest stamp. A peer that cannot be reached, or
+    answers with something that is not a policy, is skipped."""
+    if _READ_ONLY[0]:       # pulling a peer's policy writes the local file: a read-only process never does
+        return None
+    if not _due("router-policy:codex", 0 if force else ROUTER_POLICY_EVERY_S):
+        return None
+    best, source = load_router_policy()[0], None
+    for host in load_fleet_hosts():
+        if host == HOSTNAME:
+            continue
+        for dest in ssh_dest_candidates(host):
+            proc = peer_script(dest, ["router-policy", "--harness", "codex", "--json"], script_bytes, timeout=40)
+            if proc is None or proc.returncode != 0:
+                continue
+            try:
+                doc = json.loads(proc.stdout.decode("utf-8"))
+            except ValueError:
+                continue
+            doc = doc.get("data", doc) if isinstance(doc, dict) else None
+            theirs = _router_policy_parse(doc) if isinstance(doc, dict) and not doc.get("invalid") else None
+            remember_ssh_dest(dest)
+            if theirs and theirs["updated_at"] is not None and theirs["updated_at"] <= time.time() + ROUTER_POLICY_FUTURE_S \
+                    and _router_policy_key(theirs) > _router_policy_key(best):
+                best, source = theirs, host
+            break
+    if source is None:
+        return None
+    with fleet_lock():
+        if _router_policy_key(load_router_policy()[0]) >= _router_policy_key(best):
+            return None
+        atomic_write_json(router_policy_path(), best)
+    return {"state": "updated", "from": source, "updated_at": best["updated_at"]}
+
+
+def cmd_router_policy(args):
+    harness = require_harness(args.harness)
+    if harness != "codex":
+        raise AuthError(6, f"router-policy is the codex routing policy; {harness} has none", {"reason": "unsupported_operation"})
+    wants_set = bool(args.mode or args.pin or args.unpin or args.disable or args.enable)
+    if args.action != "set":
+        if wants_set:
+            raise AuthError(6, "router-policy: pass `set` to change the policy", {"reason": "empty"})
+        return {"harness": harness, **router_policy_view()}
+    policy = set_router_policy(args.mode, args.pin, args.unpin, args.disable, args.enable)
+    out = {"harness": harness, **router_policy_view(policy)}
+    if not args.no_propagate:
+        out["propagated"] = fleet_propagate(harness, None, extra=("--discover-only",))
+    return out
+
+
+def _router_policy_section(harnesses):
+    """`{"codex": {"router_policy": ...}}` for the account document, or {} when codex is not asked for."""
+    return {"codex": {"router_policy": router_policy_view()}} if "codex" in harnesses else {}
 
 
 # ── The account API ──────────────────────────────────────────────────────────
@@ -2905,32 +3319,108 @@ def cmd_sync(args):
 ACCOUNTS_SCHEMA = "YGG-AUTH-ACCOUNTS/1"
 FLEET_SCHEMA = "YGG-AUTH-FLEET/1"
 CODEX_MEASURE_EVERY_S = 600
-ACCOUNT_HARNESSES = ("claude", "codex", "zcode", "agy", "vercel", "opencode", "jev")
+ACCOUNT_HARNESSES = ("claude", "codex", "zcode", "agy", "vercel", "opencode", "jev", "autoclaw")
 
 
 def _window_view(w):
     if not isinstance(w, dict) or not isinstance(w.get("used_percent"), (int, float)):
         return None
-    return {"used_percent": float(w["used_percent"]), "resets_at": w.get("reset_at") or w.get("resets_at"),
-            "window_minutes": w.get("window_minutes")}
+    return {"used_percent": float(w["used_percent"]), "resets_at": _parse_reset_epoch(w.get("reset_at") if w.get("reset_at") is not None else w.get("resets_at")),
+            "window_minutes": w.get("window_minutes"), "reset_in_minutes": w.get("reset_in_minutes")}
 
 
-def usage_view(snap, cached_at=None):
-    """A measurement (fresh or cached) in the one shape every consumer reads."""
+def _normalize_usage_windows(usage):
+    """Normalize both fresh and cached/peer windows at the document boundary."""
+    if not isinstance(usage, dict):
+        return {}
+    def clean(w):
+        if not isinstance(w, dict):
+            return w
+        out = {k: v for k, v in w.items() if k != "reset_at"}
+        out["resets_at"] = _parse_reset_epoch(w.get("resets_at") if w.get("resets_at") is not None else w.get("reset_at"))
+        return out
+    out = dict(usage)
+    for key in ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"):
+        if key in out:
+            out[key] = clean(out[key])
+    if isinstance(out.get("windows"), list):
+        out["windows"] = [clean(w) for w in out["windows"]]
+    return out
+
+
+# ── Codex banked reset credits ────────────────────────────────────────────────────────────
+# A reset credit is a grant from the provider: a COUNT of resets the account may redeem, not how
+# full a window is. The usage endpoint reports it beside the rate-limit windows; a snapshot keeps
+# the count and the weekly headroom as plain numbers so a reader of the account document (or of a
+# peer's cached reading) can decide whether `redeem` is worth calling without re-deriving either.
+def _credit_count(credits):
+    """A whole number >= 0, or None when the count is unknown."""
+    n = credits.get("available_count") if isinstance(credits, dict) else None
+    return n if type(n) is int and n >= 0 else None
+
+
+def _banked_fields(snap):
+    """{banked_reset_credits:int, banked_weekly_left:int|None} for one measured snapshot, derived
+    from the raw fields when a snapshot predates them (an older cache, an older peer)."""
+    snap = snap if isinstance(snap, dict) else {}
+    count = snap.get("banked_reset_credits")
+    if count == 0 and _credit_count(snap.get("reset_credits")) is None:
+        count = None
+    if not (type(count) is int and count >= 0):
+        count = _credit_count(snap.get("reset_credits"))
+    left = snap.get("banked_weekly_left")
+    if not (type(left) in (int, float) and not isinstance(left, bool)):
+        sw = snap.get("secondary")
+        used = sw.get("used_percent") if isinstance(sw, dict) else None
+        left = round(max(0, 100 - used)) if type(used) in (int, float) else None
+    return {"banked_reset_credits": count, "banked_weekly_left": None if left is None else round(left)}
+
+
+CODEX_PLANS = ("free", "plus", "pro", "team", "business", "enterprise", "edu", "unknown")
+
+
+def _codex_plan(value):
+    """The plan label a reader may see: one word of a closed vocabulary, never the provider's own text."""
+    return value if isinstance(value, str) and value in CODEX_PLANS else "unknown"
+
+
+def _banked_view(src):
+    """The credit fields a codex usage view adds: count, weekly headroom, the plan, and whether
+    a redeem is worth attempting (a paid plan with at least one credit). With no reading at all
+    there is no plan to name."""
+    fields = _banked_fields(src)
+    plan = _codex_plan(src.get("plan_type")) if isinstance(src, dict) and src else None
+    return {**fields, "plan_type": plan,
+            "redeemable": (fields["banked_reset_credits"] or 0) > 0 and plan in CODEX_PLANS[1:-1]}
+
+
+def _codex_reading_valid(snap):
+    """A codex measurement counts only when it carries quota evidence: a rate_limit object with at least one
+    window whose used_percent is a finite number in range. An HTTP 200 whose body is an error object, or a
+    rate_limit that says nothing, is a failure, never a reading of zero."""
+    return bool(snap.get("ok")) and any(
+        isinstance(w, dict) and _obs_num(w.get("used_percent"), 0, 100) is not None
+        for w in (snap.get("primary"), snap.get("secondary")))
+
+
+def usage_view(snap, cached_at=None, with_banked=False):
+    """A measurement (fresh or cached) in the one shape every consumer reads. `with_banked` adds the
+    codex reset-credit fields (the other harnesses have no such grant)."""
     if not isinstance(snap, dict):
-        return {"measured": False}
+        return {"measured": False, "banked_resets": None, **(_banked_view(None) if with_banked else {})}
     ok = bool(snap.get("ok"))
     src = snap if ok else (snap.get("last_known") or {})
-    rc = src.get("reset_credits")
-    banked_resets = (rc["available_count"]
-                     if isinstance(rc, dict) and type(rc.get("available_count")) is int and rc["available_count"] >= 0
-                     else None)
-    return {"measured": ok, "observed_at": src.get("observed_at") or cached_at,
+    banked_resets = _banked_fields(src)["banked_reset_credits"]
+    view = {"measured": ok, "observed_at": src.get("observed_at") or cached_at,
+            "limit_reached": src.get("limit_reached") if type(src.get("limit_reached")) is bool else None,
             "five_hour": _window_view(src.get("primary")), "seven_day": _window_view(src.get("secondary")),
             "seven_day_opus": _window_view(src.get("seven_day_opus")),
             "seven_day_sonnet": _window_view(src.get("seven_day_sonnet")),
             "banked_resets": banked_resets,
             "error": None if ok else snap.get("error"), "stale": bool(snap.get("stale"))}
+    if with_banked:
+        view.update(_banked_view(src))
+    return view
 
 
 def _account_usage(harness, slug, rec, live_slug, measure):
@@ -2942,6 +3432,8 @@ def _account_usage(harness, slug, rec, live_slug, measure):
             return usage_view(claude_measure(slug, live_slug, allow_refresh=False, use_cache=True))
         if time.time() - hit.get("at", 0) > CODEX_MEASURE_EVERY_S and not is_expired_access(rec):
             snap = usage_snapshot(rec)
+            if snap.get("ok") and not _codex_reading_valid(snap):
+                snap = {"ok": False, "error": "the usage reply carried no quota evidence"}
             if snap.get("ok"):
                 cache[slug] = {"at": time.time(), "snap": snap}
                 atomic_write_json(cache_path, cache)
@@ -2949,9 +3441,9 @@ def _account_usage(harness, slug, rec, live_slug, measure):
             elif hit.get("snap"):
                 hit = {"at": hit.get("at", 0), "snap": {**snap, "last_known": hit["snap"]}}
             else:
-                return usage_view(snap)
+                return usage_view(snap, with_banked=True)
     snap = hit.get("snap")
-    return usage_view(snap, hit.get("at")) if snap else {"measured": False}
+    return usage_view(snap, hit.get("at"), with_banked=True)
 
 
 def is_expired_access(rec):
@@ -2983,6 +3475,8 @@ class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
 
 
 _OBSERVER_OPENER = urllib.request.build_opener(_RefuseRedirect)
+# A local relay is reached directly: no environment proxy may stand between this process and a loopback address.
+_RELAY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirect)
 
 
 _UNREAD = object()   # the body could not be read at all (truncated, reset, over the bound)
@@ -3015,7 +3509,7 @@ def _observer_body(resp):
         return None
 
 
-def observer_http(method, url, headers=None, body=None, timeout=12):
+def observer_http(method, url, headers=None, body=None, timeout=12, opener=None):
     """(status, parsed-json|None). Replaceable in tests. The ONE transport every observer shares, defensive once:
     it never raises, never follows a redirect, never reads more than a bounded body, never echoes anything the
     transport said about a failure, and returns a body ONLY for a 2xx reply. A non-2xx reply (a refused redirect
@@ -3024,7 +3518,7 @@ def observer_http(method, url, headers=None, body=None, timeout=12):
     try:
         req = urllib.request.Request(url, data=data, method=method, headers={"Accept": "application/json", **(headers or {}),
                                      **({"Content-Type": "application/json"} if data is not None else {})})
-        with _OBSERVER_OPENER.open(req, timeout=timeout) as resp:
+        with (opener or _OBSERVER_OPENER).open(req, timeout=timeout) as resp:
             doc = _observer_body(resp)
             if doc is _UNREAD:
                 return None, None
@@ -3055,7 +3549,7 @@ def _obs_num(v, lo=None, hi=None):
 
 def _win(name, used, resets_at=None, window_minutes=None, **extra):
     return {"name": name, "used_percent": None if used is None else max(0.0, min(100.0, float(used))),
-            "resets_at": resets_at, "window_minutes": window_minutes, **extra}
+            "resets_at": _parse_reset_epoch(resets_at), "window_minutes": window_minutes, **extra}
 
 
 def _observed_usage(windows, level=None, error=None, observed_at=None):
@@ -3204,7 +3698,13 @@ REFRESH_FAILURES = {"auth_failed": "auth_failed HTTP {http}: the provider reject
                     "unexpected_credits": "unexpected credits shape",
                     "unexpected_catalogue": "unexpected catalogue response",
                     "credential_changed": "credential changed during the refresh",
-                    "refresh_failed": "refresh failed"}
+                    "refresh_failed": "refresh failed",
+                    "relay_login": "autoclaw relay: the plan's credential was rejected (the login must refresh)",
+                    "relay_refused": "autoclaw relay refused the request",
+                    "relay_not_loopback": "autoclaw relay must be on loopback; the configured address is refused",
+                    "relay_no_plan": "no live autoclaw plan on this host to attribute the relay's balance to",
+                    "relay_other_account": "this host's autoclaw relay serves another account",
+                    "plan_unreadable": "the stored autoclaw plan could not be read"}
 _FAILURE_PATTERNS = (("auth_failed", re.compile(r"auth_failed HTTP ([0-9]{3})(?![0-9])", re.ASCII)),
                      ("http_error", re.compile(r"HTTP ([0-9]{3})(?![0-9])", re.ASCII)))
 
@@ -3217,6 +3717,9 @@ def _failure_note(error, now):
         hit = pat.match(text)
         if hit:
             return {"ok": False, "reason": reason, "http": int(hit.group(1)), "at": now}
+    for reason, fixed in REFRESH_FAILURES.items():      # an observer's own fixed sentence is its table code
+        if "{http}" not in fixed and text == fixed:
+            return {"ok": False, "reason": reason, "http": None, "at": now}
     reason = ("unreachable" if text == "unreachable" else "unexpected_credits" if text.startswith("unexpected credits")
               else "unexpected_catalogue" if text.startswith("unexpected catalogue") else "refresh_failed")
     return {"ok": False, "reason": reason, "http": None, "at": now}
@@ -3437,7 +3940,117 @@ def observe_zcode(measure=False):
     return rows
 
 
-OBSERVERS = {"agy": observe_agy, "zcode": observe_zcode}
+# ── autoclaw: a wallet CREDIT balance, read through the local signing relay ────────────────────
+# Autoclaw's metric is not a rate-limit window but a balance of credits. The balance is not behind a
+# key this tool holds: a signing relay running beside the plan (`GET /credits` -> {"code":0,"data":
+# {"total_balance":N}}, code 0 = ok) signs the gateway request with the plan's own credential. On a
+# fleet host that relay is the autoclaw proxy (`autoclaw proxy`, default port 8731, bound to loopback)
+# run by the same user that holds the live plan file, so it signs for exactly the live plan: the balance
+# is attributed to the account whose plan this host runs and to no other. The relay answers HTTP 200 with
+# an error envelope while the account token is mid-rotation: the last good balance is then re-served
+# stale with the failure beside it. Everything the relay says is data: a failure becomes a fixed sentence
+# (REFRESH_FAILURES) plus a numeric status, never the relay's own words and never the configured address.
+AUTOCLAW_RELAY_ENV = "YGG_AUTOCLAW_RELAY"
+AUTOCLAW_RELAY_DEFAULT = "http://127.0.0.1:8731"
+AUTOCLAW_RELAY_LOGIN_CODE = 410000     # the gateway's "log in to continue" envelope
+
+
+def _loopback_base(url):
+    """The relay base URL when it is plain http to this machine (localhost or a loopback address) with no
+    userinfo, path, query or fragment, else None. A relay address is an origin, not a place to keep a secret."""
+    import ipaddress
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname
+        parts.port   # raises on a malformed port
+    except ValueError:
+        return None
+    if parts.scheme != "http" or not host or "@" in parts.netloc or parts.query or parts.fragment or parts.path not in ("", "/"):
+        return None
+    if host != "localhost":
+        try:
+            if not ipaddress.ip_address(host).is_loopback:
+                return None
+        except ValueError:
+            return None
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _credits_usage(balance=None, error=None, observed_at=None):
+    """A credit balance in the shared usage shape: no windows, the number under `credits`."""
+    now = observed_at or time.time()
+    usage = _observed_usage([], error=error, observed_at=now)
+    usage["measured"] = error is None and balance is not None
+    if usage["measured"]:
+        usage["credits"] = {"kind": "credits", "balance": balance, "as_of": now}
+    return usage
+
+
+def _autoclaw_fetch(base):
+    status, doc = observer_http("GET", base + "/credits", opener=_RELAY_OPENER)
+    if status is None:
+        return _credits_usage(error="unreachable")
+    if not 200 <= status < 300:
+        return _credits_usage(error=f"HTTP {status}" if 100 <= status <= 599 else REFRESH_FAILURES["refresh_failed"])
+    if not isinstance(doc, dict) or type(doc.get("code")) is not int:
+        return _credits_usage(error=REFRESH_FAILURES["unexpected_credits"])
+    if doc["code"] != 0:
+        return _credits_usage(error=REFRESH_FAILURES["relay_login" if doc["code"] == AUTOCLAW_RELAY_LOGIN_CODE else "relay_refused"])
+    data = doc.get("data")
+    balance = _obs_num(data.get("total_balance")) if isinstance(data, dict) else None
+    if balance is None:
+        return _credits_usage(error=REFRESH_FAILURES["unexpected_credits"])
+    return _credits_usage(balance=balance)
+
+
+def _autoclaw_slugs(live_slug):
+    """Stored plan names (from the file names alone, so a malformed plan costs only its own row) plus the live one."""
+    directory = store_dir("autoclaw")
+    names = {f[:-5] for f in os.listdir(directory) if f.endswith(".json") and not f.startswith(".")} if os.path.isdir(directory) else set()
+    return sorted(names | ({live_slug} if live_slug else set()))
+
+
+def observe_autoclaw(measure=False):
+    try:
+        live = live_record("autoclaw")
+        live_slug = identity_of(live, "autoclaw")["slug"] if live is not None else None
+    except Exception:       # an unreadable or malformed live plan: nothing is attributable, the document is still produced
+        live_slug = None
+    configured = os.environ.get(AUTOCLAW_RELAY_ENV) or AUTOCLAW_RELAY_DEFAULT
+    base = _loopback_base(configured)
+    rows = []
+    for slug in _autoclaw_slugs(live_slug):
+        try:
+            _src, rec = local_lineage("autoclaw", slug)
+            if rec is None:
+                continue
+            ident = identity_of(rec, "autoclaw")
+            role = "reader" if is_reader_record(rec) else "writer"
+            writer = get_writer("autoclaw", slug) or HOSTNAME
+            cooling = cooling_until("autoclaw", slug)
+        except Exception:   # one malformed plan is that account's row, never the whole document
+            rows.append({"harness": "autoclaw", "slug": slug, "email": None, "plan": None, "live": False, "role": "unknown",
+                         "writer": HOSTNAME, "access_expires_at": None, "refresh_expires_at": None, "auth_health": "unknown",
+                         "cooling_until": None, "usage": _credits_usage(error=REFRESH_FAILURES["plan_unreadable"])})
+            continue
+        if base is None:
+            fetch = lambda: _credits_usage(error=REFRESH_FAILURES["relay_not_loopback"])
+        elif live_slug is None:
+            fetch = lambda: _credits_usage(error=REFRESH_FAILURES["relay_no_plan"])
+        elif slug != live_slug:
+            fetch = lambda: _credits_usage(error=REFRESH_FAILURES["relay_other_account"])
+        else:
+            fetch = lambda b=base: _autoclaw_fetch(b)
+        usage = _observer_cached("autoclaw", slug, fetch, measure, persist_failure=True)
+        rows.append({"harness": "autoclaw", "slug": slug, "email": ident.get("email"), "plan": ident.get("plan"),
+                     "live": slug == live_slug, "role": role, "writer": writer,
+                     "access_expires_at": ident.get("expires_at") or None, "refresh_expires_at": None,
+                     "auth_health": "ok" if usage.get("measured") and not usage.get("stale") else "unknown",
+                     "cooling_until": cooling, "usage": usage})
+    return rows
+
+
+OBSERVERS = {"agy": observe_agy, "zcode": observe_zcode, "autoclaw": observe_autoclaw}
 
 
 # ── Observed harnesses, second batch: vercel · opencode · jev ────────────────
@@ -4138,7 +4751,13 @@ def _local_accounts(harnesses, measure):
                 "usage": _account_usage(harness, slug, rec, live_slug, measure)})
             if rows[-1]["auth_health"] == "unknown" and rows[-1]["usage"].get("measured"):
                 rows[-1]["auth_health"] = "ok"
-    return {"schema": ACCOUNTS_SCHEMA, "host": HOSTNAME, "generated_at": time.time(), "accounts": rows}
+    for row in rows:
+        row["usage"] = _normalize_usage_windows(row.get("usage"))
+    doc = {"schema": ACCOUNTS_SCHEMA, "host": HOSTNAME, "generated_at": time.time(), "accounts": rows}
+    sections = _router_policy_section(harnesses)
+    if sections:
+        doc["harnesses"] = sections
+    return doc
 
 
 # Observed key stores are NOT replicated: each key lives on the host that holds it and that host measures it. For
@@ -4146,6 +4765,16 @@ def _local_accounts(harnesses, measure):
 # them is parsed, merged, cached or echoed. The fleet document states that, per harness, as a fixed field.
 THIS_HOST_SCOPE = "this-host"
 THIS_HOST_HARNESSES = NO_ROSTER_HARNESSES
+
+
+def _reading_wins(u, cur):
+    """Whether host reading `u` should replace the merged reading `cur`. A reading that carries a balance beats one
+    that does not, however newer the second is (a host that could not reach its relay says nothing about the
+    balance a peer just read); otherwise the newer wins, and a measured one beats an unmeasured one."""
+    has = lambda x: isinstance(x.get("credits"), dict)
+    if has(u) != has(cur):
+        return has(u)
+    return (u.get("observed_at") or 0) > (cur.get("observed_at") or 0) or bool(u.get("measured") and not cur.get("measured"))
 
 
 def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False, persist=True):
@@ -4186,7 +4815,7 @@ def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False, persist=True):
                 "writer": None, "live_on": [], "held_by": {}, "usage": {"measured": False}, "cooling_until": None})
             m["email"] = m["email"] or a.get("email")
             m["plan"] = m["plan"] or a.get("plan")
-            u = a.get("usage") or {}
+            u = _normalize_usage_windows(a.get("usage") or {})
             u_has_data = bool(u.get("windows") or u.get("credits") or u.get("counters")
                               or any(u.get(k) for k in ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")))
             m["held_by"][host] = {"role": a["role"], "live": a["live"], "access_expires_at": a.get("access_expires_at"),
@@ -4200,7 +4829,7 @@ def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False, persist=True):
             if a.get("cooling_until") and a["cooling_until"] > (m["cooling_until"] or 0):
                 m["cooling_until"] = a["cooling_until"]
             cur = m["usage"]
-            if (u.get("observed_at") or 0) > (cur.get("observed_at") or 0) or (u.get("measured") and not cur.get("measured")):
+            if _reading_wins(u, cur):
                 m["usage"] = {**u, "from_host": host}
     accounts = sorted(merged.values(), key=lambda m: (m["harness"], m["slug"]))
     for m in accounts:
@@ -4213,6 +4842,14 @@ def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False, persist=True):
     scopes = {h: THIS_HOST_SCOPE for h in harnesses if h in THIS_HOST_HARNESSES}
     if scopes:
         out["scopes"] = scopes
+    if "codex" in harnesses:   # the newest policy any reachable host holds, and which host that was
+        seen = [(host, ((doc.get("harnesses") or {}).get("codex") or {}).get("router_policy")) for host, doc in docs.items()]
+        seen = [(h, p) for h, p in seen if isinstance(p, dict) and _router_policy_parse(p) is not None]
+        if seen:
+            host, pol = max(seen, key=lambda hp: (_router_policy_key(hp[1]), hp[0] == HOSTNAME))
+            # only what the validator returns is published: a peer's object is data, and any member of it
+            # beyond the canonical fields (or a `from_host` of its own) stops here
+            out["harnesses"] = {"codex": {"router_policy": {**_router_policy_parse(pol), "from_host": host}}}
     return out
 
 
@@ -4262,6 +4899,8 @@ def _peer_usage(harness, slug):
         return None
     snap = hit.get("snap")
     if isinstance(snap, dict) and snap.get("ok") and isinstance(hit.get("at"), (int, float)):
+        if harness == "codex":   # offer the credit fields even from a cache written before they existed
+            snap = {**snap, **_banked_fields(snap), "plan_type": _codex_plan(snap.get("plan_type"))}
         return {"at": hit["at"], "snap": snap}
     return None
 
@@ -4271,6 +4910,8 @@ def _merge_peer_usage(harness, slug, usage, writer):
     for measuring (a fresh local reading simply overwrites it)."""
     if not isinstance(usage, dict) or not isinstance(usage.get("snap"), dict) or not usage["snap"].get("ok"):
         return
+    if harness == "codex" and not _codex_reading_valid(usage["snap"]):
+        return      # a peer's evidence-free reading is no more a measurement than ours would be
     at = usage.get("at")
     if not isinstance(at, (int, float)) or at > time.time() + 60:
         return
@@ -4364,22 +5005,32 @@ def usage_snapshot(record):
     except (urllib.error.URLError, OSError, ValueError) as exc:
         return {"ok": False, "error": type(exc).__name__}
 
-    rl = payload.get("rate_limit") or {}
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": "unexpected reply"}
+    rl = payload.get("rate_limit") if isinstance(payload.get("rate_limit"), dict) else {}
 
     def window(w):
         if not isinstance(w, dict):
             return None
+        secs = lambda v: _obs_num(v, 0) or 0
+        reset_at = _parse_reset_epoch(w.get("reset_at"))
+        after = _obs_num(w.get("reset_after_seconds"), 0)
+        if after is None and reset_at is not None:
+            after = max(0, reset_at - time.time())
         return {"used_percent": w.get("used_percent"),
-                "window_minutes": round(w.get("limit_window_seconds", 0) / 60),
-                "reset_at": w.get("reset_at"),
-                "reset_in_minutes": round(w.get("reset_after_seconds", 0) / 60)}
+                "window_minutes": round(secs(w.get("limit_window_seconds")) / 60),
+                "reset_at": reset_at,
+                "reset_in_minutes": round(after / 60) if after is not None else None}
 
     pw, sw = window(rl.get("primary_window")), window(rl.get("secondary_window"))
     # BANKED = OpenAI granted a rate-limit-reset credit that is still available
     # (owner 2026-09-30: it is the credit, not window fullness — windows are
     # the windows). Paid plans only; free accounts have no reset credits.
-    gift = ((payload.get("rate_limit_reset_credits") or {}).get("available_count")) or 0
-    banked = gift > 0 and (payload.get("plan_type") or "") not in ("", "free")
+    credits = payload.get("reset_credits")
+    if not isinstance(credits, dict):
+        credits = payload.get("rate_limit_reset_credits")   # the field's earlier name
+    gift = _credit_count(credits)
+    banked = (gift or 0) > 0 and _codex_plan(payload.get("plan_type")) in CODEX_PLANS[1:-1]
     quota = {"ok": True,
             "email": payload.get("email"),
             "plan_type": payload.get("plan_type"),
@@ -4390,7 +5041,8 @@ def usage_snapshot(record):
             "banked": banked,
             "banked_weekly_left": (round(max(0, 100 - sw["used_percent"]))
                                    if sw and type(sw.get("used_percent")) in (int, float) else None),
-            "reset_credits": payload.get("rate_limit_reset_credits")}
+            "banked_reset_credits": gift,
+            "reset_credits": credits}
     quota["evidence"] = "quota" if _quota_evidence(quota) else "none"
     return quota
 
@@ -4552,7 +5204,7 @@ def cmd_usage(args):
         record = read_json(p["path"])
         snap = usage_snapshot(record)
         out.append({"slug": p["slug"], "live": bool(live_ident and p["slug"] == live_ident["slug"]),
-                    "access_expired": p["expired"], "usage": snap})
+                    "access_expired": p["expired"], "usage": {k: v for k, v in usage_view(snap, with_banked=True).items() if k != "plan_type"}})
     return {"harness": harness, "accounts": out}
 
 
@@ -5347,10 +5999,7 @@ def claude_apply_account(slug):
 
 # -- usage / measurement ------------------------------------------------------
 def _iso_epoch(text):
-    try:
-        return datetime.fromisoformat(str(text).replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return None
+    return _parse_reset_epoch(text)
 
 
 def claude_usage_snapshot(record, identity=None):
@@ -5811,7 +6460,7 @@ def cmd_login_claude(args):
 # paths and shell punctuation are refused; --json is forced. Grant-bearing verbs (access, give,
 # exec, import, adopt, fetch, refresh) are on no list.
 GATEWAY_READ = frozenset({"accounts", "board", "usage", "status", "list", "slugs", "harnesses", "evidence", "fleet",
-                          "policy", "doctor", "provenance"})
+                          "policy", "doctor", "provenance", "router-policy"})
 GATEWAY_CONTROL = GATEWAY_READ | frozenset({"switch", "rotate", "autoswitch", "sync", "forget", "assign",
                                            "capture", "reconcile", "fallback", "publish", "login"})
 GATEWAY_NAMES = ("ygg-auth", "ygg-auth.py", "ygg", "auth")
@@ -5844,6 +6493,8 @@ def gateway_argv(scope, original):
         raise AuthError(6, f"gateway: {verb or '?'} is not allowed in scope {scope}; allowed: " + ", ".join(sorted(allowed)))
     if verb == "board" and any(t == "--watch" or t.startswith("--watch=") for t in toks):
         raise AuthError(6, "gateway: --watch is not allowed over gateway")
+    if verb == "router-policy":
+        _gateway_router_policy(scope, toks, i)
     if "--json" not in toks:
         toks.append("--json")
     return toks
@@ -5929,21 +6580,32 @@ def _board_num(val, lo=None):
 def _parse_reset_epoch(val):
     if isinstance(val, bool):
         return None
-    if isinstance(val, (int, float)):
-        if not math.isfinite(val) or val <= 0:
-            return None
-        return float(val) / 1000.0 if val > 1e12 else float(val)
     if isinstance(val, str):
         s = val.strip()
         if not s or len(s) > 48:
             return None
         try:
-            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
-            return dt.timestamp()
+            if re.fullmatch(r'\d{8}', s):
+                raise ValueError
+            val = float(s)
         except ValueError:
+            try:
+                dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                val = dt.timestamp()
+            except (ValueError, OverflowError, OSError):
+                return None
+    if isinstance(val, (int, float)):
+        try:
+            val = float(val)
+        except (ValueError, OverflowError, OSError):
             return None
+        if math.isfinite(val):
+            if val > 1e11:
+                val /= 1000
+            if 946684800 <= val <= 4102444800:
+                return val
     return None
 
 
@@ -6371,6 +7033,50 @@ def cmd_board(args):
     return build_board_doc(doc, harnesses)
 
 
+# `router-policy` is the one allowlisted verb whose READ form and WRITE form share a name, so the
+# gateway reads its words itself: the read form is two options at most; `set` is control-only and
+# every option it takes is spelled exactly (no `--opt=value`, no abbreviations), with a value that
+# looks like an account name or a mode, each given at most once.
+_ROUTER_VALUE_OPTS = {"--mode": None, "--pin": ROUTER_ARG_RE, "--disable": ROUTER_ARG_RE, "--enable": ROUTER_ARG_RE}
+_ROUTER_FLAG_OPTS = ("--unpin", "--no-propagate")
+
+
+def _gateway_router_policy(scope, toks, verb_at):
+    words = toks[:verb_at] + toks[verb_at + 1:]
+    seen_set, seen = False, {}
+    k = 0
+    while k < len(words):
+        w = words[k]
+        if w == "set":
+            if seen_set:
+                raise AuthError(6, "gateway: router-policy takes `set` once")
+            if scope != "control":
+                raise AuthError(6, "gateway: router-policy set needs a control key")
+            seen_set = True
+        elif w == "--json":
+            pass
+        elif w == "--harness" or w in _ROUTER_VALUE_OPTS:
+            if w != "--harness" and not seen_set:
+                raise AuthError(6, f"gateway: router-policy {w} belongs after `set`")
+            value = words[k + 1] if k + 1 < len(words) else None
+            ok = (isinstance(value, str) and ROUTER_ARG_RE.fullmatch(value) is not None) if w == "--harness" or _ROUTER_VALUE_OPTS[w] else value in ROUTER_POLICY_MODES
+            if not ok:
+                raise AuthError(6, f"gateway: router-policy {w} needs a plain value")
+            if w in seen and w in ("--harness", "--mode", "--pin"):
+                raise AuthError(6, f"gateway: router-policy {w} is given once")
+            seen[w] = seen.get(w, 0) + 1
+            k += 1
+        elif w in _ROUTER_FLAG_OPTS:
+            if not seen_set:
+                raise AuthError(6, f"gateway: router-policy {w} belongs after `set`")
+            seen[w] = seen.get(w, 0) + 1
+        else:
+            raise AuthError(6, "gateway: router-policy takes `set` and its documented options only")
+        k += 1
+    if "--pin" in seen and "--unpin" in seen:
+        raise AuthError(6, "gateway: router-policy --pin and --unpin are opposites")
+
+
 def gateway_main(rest):
     scope = "read"
     if "--scope" in rest:
@@ -6502,6 +7208,18 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_rotate)
 
+    p = sub.add_parser("router-policy", parents=[sub_parent],
+                       help="the codex routing policy this fleet owns: print it, or `set` mode/pin/disabled")
+    p.add_argument("action", nargs="?", choices=["set"])
+    p.add_argument("--mode", choices=ROUTER_POLICY_MODES)
+    p.add_argument("--pin", metavar="SLUG", help="route everything to this account (mode pinned)")
+    p.add_argument("--unpin", action="store_true")
+    p.add_argument("--disable", action="append", default=[], metavar="SLUG", help="never route to this account (repeatable)")
+    p.add_argument("--enable", action="append", default=[], metavar="SLUG", help="allow a disabled account again (repeatable)")
+    p.add_argument("--no-propagate", action="store_true", help="do not tell the other hosts now; their next sync finds it")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_router_policy)
+
     p = sub.add_parser("policy", parents=[sub_parent], help="inspect validated local rotation policy")
     p.add_argument("action", choices=["status"])
     p.add_argument("--json", action="store_true")
@@ -6540,7 +7258,11 @@ def main(argv=None):
                    help="owner override: sign in even when the fleet shows a live lineage")
     p.add_argument("--name", help="override the profile slug")
     p.add_argument("--no-notify", action="store_true",
-                   help="do not post the device-code card to infra/auth")
+                   help="accepted for compatibility; device codes are never posted")
+    p.add_argument("--start", action="store_true",
+                   help="codex: request the device code and return at once (state, user_code, verification_url, expires_at, login_id); poll with --status")
+    p.add_argument("--status", metavar="LOGIN_ID",
+                   help="codex: poll a started login once: pending | ok | expired | error (ok completes it like the blocking login)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_login)
 
@@ -6710,6 +7432,21 @@ def main(argv=None):
                       + (" and made it live" if out.get("activated") else " (live account untouched)"))
                 for row in out.get("propagated", []):
                     print(f"   · {row['host']}: {row['state']}")
+        elif args.verb == "login" and out.get("state") == "pending" and out.get("stage") == "finalizing":
+            print(f"  login stored for {out.get('logged_in')}; finishing up ({out.get('warning') or 'in progress'})")
+            print(f"  then: ygg auth login --harness codex --status {out['login_id']}")
+        elif args.verb == "login" and out.get("state") == "pending":
+            print(f"  1) open  {out['verification_url']}  in a browser")
+            print(f"  2) enter the code:  {out['user_code']}")
+            if out.get("warning"):
+                print(f"  ({out['warning']})")
+            print(f"  then: ygg auth login --harness codex --status {out['login_id']}")
+        elif args.verb == "login" and out.get("state") == "ok":
+            idt = out["identity"]
+            print(f"🎉 logged in as {idt['email']} ({idt['plan']}); profile {out['logged_in']} stored + live")
+        elif args.verb == "login" and out.get("state"):
+            print(f"⛔ login {out['state']}" + (f": {out['error']}" if out.get("error") else "")
+                  + " — start again with `login --start`")
         elif args.verb == "login":
             idt = out["identity"]
             print(f"🎉 logged in as {idt['email']} ({idt['plan']}); profile {out['logged_in']} stored + live")
@@ -6771,27 +7508,26 @@ def main(argv=None):
             for acct in out["accounts"]:
                 u = acct["usage"]
                 name = acct["slug"] + (" ←live" if acct["live"] else "")
-                if not u.get("ok"):
-                    oneline = " ".join(u.get("error", "unknown error").split())
+                if not u.get("measured"):
+                    oneline = " ".join((u.get("error") or "unknown error").split())
                     print(f"  {name:<44} ⛔ {oneline[:90]}")
                     continue
-                pri, sec = u["primary"], u["secondary"]
+                pri, sec = u["five_hour"], u["seven_day"]
                 def w(x):
                     if not x:
                         return "—"
-                    length = f"{x['window_minutes']}m-window"
-                    return f"{length}: {x['used_percent']}% used, resets ~{x['reset_in_minutes']}m"
+                    minutes = x.get('reset_in_minutes')
+                    when = f"in {minutes}m" if minutes is not None else f"at {x.get('resets_at') or '?'}"
+                    return f"{x['used_percent']}% used, resets {when}"
                 if u.get("limit_reached"):
                     flag = "⛔ LIMIT"
-                elif u.get("banked"):
-                    flag = f"⭐ BANKED {u.get('banked_weekly_left', 0)}%"
-                elif (u.get("secondary") or {}).get("used_percent", 0) >= 100:
+                elif (sec or {}).get("used_percent", 0) >= 100:
                     flag = "⏳ WALLED"
-                elif u.get("banked"):
-                    flag = "\U0001F381 BANKED RESET"
+                elif u.get("redeemable"):
+                    flag = "⭐ BANKED"
                 else:
                     flag = "ok"
-                print(f"  {name:<44} {u['plan_type']:<6} {flag:<8} {w(pri)} | {w(sec)}")
+                print(f"  {name:<44} {flag:<8} {w(pri)} | {w(sec)}")
         elif args.verb == "refresh":
             print(f"🔄 refreshed {out['refreshed']}; persisted to {out['persisted']}")
         elif args.verb == "fleet":
