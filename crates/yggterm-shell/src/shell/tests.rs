@@ -28447,12 +28447,12 @@ console.log('ok');
 
     #[test]
     fn merged_sidebar_rows_include_saved_ssh_machine_roots() {
-        let expanded_paths = HashSet::from(["__remote_machine__/pi-raspberry".to_string()]);
+        let expanded_paths = HashSet::from(["__remote_machine__/tester-host-six".to_string()]);
         let rows = merged_sidebar_rows(
             &[],
             &[],
             &[SshConnectTarget {
-                label: "raspberry".to_string(),
+                label: "host-six".to_string(),
                 kind: SessionKind::SshShell,
                 ssh_target: "tester@host-six".to_string(),
                 prefix: None,
@@ -28462,22 +28462,22 @@ console.log('ok');
             &expanded_paths,
         );
         assert!(rows.iter().any(|row| {
-            row.kind == BrowserRowKind::Group && row.depth == 0 && row.label == "raspberry [cached]"
+            row.kind == BrowserRowKind::Group && row.depth == 0 && row.label == "host-six [cached]"
         }));
     }
     #[test]
     fn merged_sidebar_rows_include_scanned_remote_sessions_under_machine_root() {
         let expanded_paths = HashSet::from([
-            "__remote_machine__/pi-raspberry".to_string(),
-            "__remote_folder__/pi-raspberry/srv/app".to_string(),
+            "__remote_machine__/tester-host-six".to_string(),
+            "__remote_folder__/tester-host-six/srv/app".to_string(),
         ]);
         let rows = merged_sidebar_rows(
             &[],
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "pi-raspberry".to_string(),
-                label: "raspberry".to_string(),
+                machine_key: "tester-host-six".to_string(),
+                label: "host-six".to_string(),
                 ssh_target: "tester@host-six".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
@@ -28485,7 +28485,7 @@ console.log('ok');
                 health: RemoteMachineHealth::Healthy,
                 sessions: vec![RemoteScannedSession {
                     kind: None,
-                    session_path: "remote-session://pi-raspberry/019caa6f".to_string(),
+                    session_path: "remote-session://tester-host-six/019caa6f".to_string(),
                     session_id: "019caa6f".to_string(),
                     cwd: "/srv/app".to_string(),
                     started_at: "2026-03-23T10:00:00Z".to_string(),
@@ -28508,15 +28508,15 @@ console.log('ok');
         );
         assert!(
             rows.iter()
-                .any(|row| row.kind == BrowserRowKind::Group && row.label == "raspberry [ok]")
+                .any(|row| row.kind == BrowserRowKind::Group && row.label == "host-six [ok]")
         );
         assert!(rows.iter().any(|row| {
             row.kind == BrowserRowKind::Group
-                && row.full_path == "__remote_folder__/pi-raspberry/srv/app"
+                && row.full_path == "__remote_folder__/tester-host-six/srv/app"
                 && row.label == "/srv/app"
         }));
         assert!(rows.iter().any(|row| row.kind == BrowserRowKind::Session
-            && row.full_path == "remote-session://pi-raspberry/019caa6f"));
+            && row.full_path == "remote-session://tester-host-six/019caa6f"));
     }
     #[test]
     fn merged_sidebar_rows_expand_remote_hash_labels_until_unique() {
@@ -28659,14 +28659,14 @@ console.log('ok');
     }
     #[test]
     fn merged_sidebar_rows_hide_nested_remote_children_when_folder_collapsed() {
-        let expanded_paths = HashSet::from(["__remote_machine__/pi-raspberry".to_string()]);
+        let expanded_paths = HashSet::from(["__remote_machine__/tester-host-six".to_string()]);
         let rows = merged_sidebar_rows(
             &[],
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "pi-raspberry".to_string(),
-                label: "raspberry".to_string(),
+                machine_key: "tester-host-six".to_string(),
+                label: "host-six".to_string(),
                 ssh_target: "tester@host-six".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
@@ -28674,7 +28674,7 @@ console.log('ok');
                 health: RemoteMachineHealth::Healthy,
                 sessions: vec![RemoteScannedSession {
                     kind: None,
-                    session_path: "remote-session://pi-raspberry/019caa6f".to_string(),
+                    session_path: "remote-session://tester-host-six/019caa6f".to_string(),
                     session_id: "019caa6f".to_string(),
                     cwd: "/srv/app".to_string(),
                     started_at: "2026-03-23T10:00:00Z".to_string(),
@@ -28697,12 +28697,12 @@ console.log('ok');
         );
         assert!(
             rows.iter()
-                .any(|row| row.full_path == "__remote_folder__/pi-raspberry/srv/app")
+                .any(|row| row.full_path == "__remote_folder__/tester-host-six/srv/app")
         );
         assert!(
             !rows
                 .iter()
-                .any(|row| row.full_path == "remote-session://pi-raspberry/019caa6f")
+                .any(|row| row.full_path == "remote-session://tester-host-six/019caa6f")
         );
     }
     #[test]
@@ -31557,7 +31557,7 @@ console.log('ok');
     fn remote_scanned_session_label_uses_cached_copy_before_generic_codex_label() {
         let mut session = RemoteScannedSession {
             kind: None,
-            session_path: "remote-session://dev/019dfc16-7e12-73d0-b8dd-aa9e9c887f9a".to_string(),
+            session_path: "remote-session://example-host/019dfc16-7e12-73d0-b8dd-aa9e9c887f9a".to_string(),
             session_id: "019dfc16-7e12-73d0-b8dd-aa9e9c887f9a".to_string(),
             cwd: "/home/user/gh/yggterm".to_string(),
             started_at: "2026-05-06T12:30:25Z".to_string(),
@@ -53911,33 +53911,33 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                 RemoteMachineSnapshot {
                     cli_presence: Vec::new(),
                     apps: Vec::new(),
-                    machine_key: "dev".to_string(),
-                    label: "dev".to_string(),
-                    ssh_target: "user@example-host".to_string(),
+                    machine_key: "host-one".to_string(),
+                    label: "host-one".to_string(),
+                    ssh_target: "user@host-one".to_string(),
                     prefix: None,
                     remote_binary_expr: None,
                     remote_deploy_state: RemoteDeployState::Ready,
                     health: RemoteMachineHealth::Healthy,
                     sessions: vec![
-                        remote_session("dev", "older-yggterm", "/home/user/gh/yggterm", 10),
-                        remote_session("dev", "newer-other-cwd", "/home/user/gh/other", 40),
-                        remote_session("dev", "newest-yggterm", "/home/user/gh/yggterm", 30),
-                        remote_session("dev", "child-yggterm", "/home/user/gh/yggterm/crates", 20),
+                        remote_session("host-one", "older-yggterm", "/home/user/gh/yggterm", 10),
+                        remote_session("host-one", "newer-other-cwd", "/home/user/gh/other", 40),
+                        remote_session("host-one", "newest-yggterm", "/home/user/gh/yggterm", 30),
+                        remote_session("host-one", "child-yggterm", "/home/user/gh/yggterm/crates", 20),
                     ],
                 },
                 RemoteMachineSnapshot {
                     cli_presence: Vec::new(),
                     apps: Vec::new(),
-                    machine_key: "oc".to_string(),
-                    label: "oc".to_string(),
+                    machine_key: "host-two".to_string(),
+                    label: "host-two".to_string(),
                     ssh_target: "tester@host-two".to_string(),
                     prefix: None,
                     remote_binary_expr: None,
                     remote_deploy_state: RemoteDeployState::Ready,
                     health: RemoteMachineHealth::Healthy,
                     sessions: vec![remote_session(
-                        "oc",
-                        "newer-oc",
+                        "host-two",
+                        "newer-host-two",
                         "/home/user/gh/yggterm",
                         50,
                     )],
@@ -53949,14 +53949,14 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
         let mut snapshot = shell.snapshot();
         snapshot.selected_row = Some(BrowserRow {
             kind: BrowserRowKind::Group,
-            full_path: "__remote_folder__/dev/home/user/gh/yggterm".to_string(),
+            full_path: "__remote_folder__/host-one/home/user/gh/yggterm".to_string(),
             label: "yggterm".to_string(),
             detail_label: String::new(),
             document_kind: None,
             group_kind: None,
             session_title: None,
             depth: 3,
-            host_label: "dev".to_string(),
+            host_label: "host-one".to_string(),
             descendant_sessions: 3,
             expanded: true,
             session_id: None,
@@ -53964,9 +53964,9 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             session_kind: None,
         });
         snapshot.rows = vec![test_browser_session_row(
-            "remote-session://dev/older-yggterm",
+            "remote-session://host-one/older-yggterm",
             "older-yggterm",
-            "dev",
+            "host-one",
             Some("/home/user/gh/yggterm"),
         )];
 
@@ -53979,14 +53979,14 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             paths,
             [
                 // The selected folder's own machine and cwd LEAD, by recency.
-                "remote-session://dev/newest-yggterm",
-                "remote-session://dev/child-yggterm",
-                "remote-session://dev/older-yggterm",
+                "remote-session://host-one/newest-yggterm",
+                "remote-session://host-one/child-yggterm",
+                "remote-session://host-one/older-yggterm",
                 // Then everything else, still by recency: another machine, then
                 // another cwd on this one. Both used to be dropped, and a
                 // dropped row cannot be told apart from a row that never was.
-                "remote-session://oc/newer-oc",
-                "remote-session://dev/newer-other-cwd",
+                "remote-session://host-two/newer-host-two",
+                "remote-session://host-one/newer-other-cwd",
             ]
         );
     }
@@ -54328,12 +54328,12 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
         live_terminal.id = "remote-shell".to_string();
         live_terminal.kind = SessionKind::Codex;
         live_terminal.source = SessionSource::LiveSsh;
-        live_terminal.host_label = "samplenotes-webapp".to_string();
+        live_terminal.host_label = "host-four".to_string();
         live_terminal.ssh_target = Some("tester@host-four".to_string());
         live_terminal.metadata = vec![
             SessionMetadataEntry {
                 label: "Target",
-                value: "samplenotes-webapp".to_string(),
+                value: "host-four".to_string(),
             },
             SessionMetadataEntry {
                 label: "Cwd",
@@ -54352,14 +54352,14 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
         let mut snapshot = shell.snapshot();
         snapshot.selected_row = Some(BrowserRow {
             kind: BrowserRowKind::Group,
-            full_path: "__remote_folder__/samplenotes-webapp/home/user".to_string(),
+            full_path: "__remote_folder__/host-four/home/user".to_string(),
             label: "/home/user".to_string(),
             detail_label: String::new(),
             document_kind: None,
             group_kind: Some(WorkspaceGroupKind::Folder),
             session_title: None,
             depth: 1,
-            host_label: "samplenotes-webapp".to_string(),
+            host_label: "host-four".to_string(),
             descendant_sessions: 1,
             expanded: true,
             session_id: None,
@@ -54371,17 +54371,17 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             {
                 let mut row = test_browser_session_row(
                     live_terminal_path,
-                    "samplenotes-webapp",
-                    "samplenotes-webapp",
+                    "host-four",
+                    "host-four",
                     Some("/home/user"),
                 );
                 row.session_kind = Some(SessionKind::Codex);
                 row
             },
             test_browser_session_row(
-                "remote-session://samplenotes-webapp/durable",
+                "remote-session://host-four/durable",
                 "Durable Codex",
-                "samplenotes-webapp",
+                "host-four",
                 Some("/home/user"),
             ),
         ];
@@ -54393,7 +54393,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
 
         // The live row now SURVIVES, and it sorts ahead of the durable scanned
         // row because live rows are pushed first. Before the 2026-08-06 fix
-        // this asserted `["remote-session://samplenotes-webapp/durable"]` — the
+        // this asserted `["remote-session://host-four/durable"]` — the
         // live session had been silently dropped off the page.
         assert!(
             paths.contains(&live_terminal_path.to_string()),
@@ -54408,7 +54408,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             "and it must appear exactly ONCE — one session, one card"
         );
         assert!(
-            paths.contains(&"remote-session://samplenotes-webapp/durable".to_string()),
+            paths.contains(&"remote-session://host-four/durable".to_string()),
             "the durable scanned session is unaffected; got {paths:?}"
         );
     }
@@ -57137,15 +57137,15 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
     fn terminal_bootstrap_does_not_wait_for_inactive_or_non_terminal_session() {
         assert!(!terminal_bootstrap_should_wait_for_mount_epoch_sync(
             WorkspaceViewMode::Rendered,
-            Some("remote-session://oc/test"),
-            "remote-session://oc/test",
+            Some("remote-session://other-host/test"),
+            "remote-session://other-host/test",
             0,
             0,
         ));
         assert!(!terminal_bootstrap_should_wait_for_mount_epoch_sync(
             WorkspaceViewMode::Terminal,
             Some("remote-session://example-host/test"),
-            "remote-session://oc/test",
+            "remote-session://other-host/test",
             0,
             0,
         ));
@@ -60147,18 +60147,18 @@ Updated at   Branch  Conversation\n\
     fn terminal_resume_notification_visibility_requires_active_terminal_session() {
         assert!(terminal_resume_notification_should_be_visible(
             WorkspaceViewMode::Terminal,
-            Some("remote-session://oc/test"),
-            "remote-session://oc/test",
+            Some("remote-session://other-host/test"),
+            "remote-session://other-host/test",
         ));
         assert!(!terminal_resume_notification_should_be_visible(
             WorkspaceViewMode::Rendered,
-            Some("remote-session://oc/test"),
-            "remote-session://oc/test",
+            Some("remote-session://other-host/test"),
+            "remote-session://other-host/test",
         ));
         assert!(!terminal_resume_notification_should_be_visible(
             WorkspaceViewMode::Terminal,
             Some("remote-session://example-host/test"),
-            "remote-session://oc/test",
+            "remote-session://other-host/test",
         ));
     }
     #[test]

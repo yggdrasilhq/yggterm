@@ -42220,7 +42220,7 @@ mod tests {
         let cc = PersistedLiveSession {
             app_launch: None,
             terminal_identity_exports: Vec::new(),
-            key: "remote-cc://practice/8247344a-6764-4c06-9cf5-d74757ee09d0".to_string(),
+            key: "remote-cc://host-three/8247344a-6764-4c06-9cf5-d74757ee09d0".to_string(),
             id: "8247344a-6764-4c06-9cf5-d74757ee09d0".to_string(),
             title: "cc keep-alive".to_string(),
             kind: super::SessionKind::ClaudeCode,
@@ -46944,14 +46944,14 @@ mod tests {
     fn app_control_open_path_ready_rejects_session_view_contract_violations() {
         let state = json!({
             "session_view_contract_violations": [
-                "remote scanned terminal session is not backed by LiveSsh: remote-session://dev/test"
+                "remote scanned terminal session is not backed by LiveSsh: remote-session://host-one/test"
             ],
             "browser": {
-                "selected_path": "remote-session://dev/test"
+                "selected_path": "remote-session://host-one/test"
             },
             "active_surface_requests": [],
             "viewport": {
-                "active_session_path": "remote-session://dev/test",
+                "active_session_path": "remote-session://host-one/test",
                 "active_view_mode": "Terminal",
                 "ready": true,
                 "interactive": true,
@@ -46970,17 +46970,17 @@ mod tests {
         });
         assert!(!app_control_open_path_ready(
             &state,
-            "remote-session://dev/test",
+            "remote-session://host-one/test",
             Some(&super::AppControlViewMode::Terminal),
         ));
         assert_eq!(
             super::app_control_open_path_failure(
                 &state,
-                "remote-session://dev/test",
+                "remote-session://host-one/test",
                 Some(&super::AppControlViewMode::Terminal),
             ),
             Some(
-                "session/view contract violation: remote scanned terminal session is not backed by LiveSsh: remote-session://dev/test"
+                "session/view contract violation: remote scanned terminal session is not backed by LiveSsh: remote-session://host-one/test"
                     .to_string()
             )
         );
@@ -46990,7 +46990,7 @@ mod tests {
     // (stranded/inconsistent) session must NOT deadlock opening a valid target session.
     #[test]
     fn app_control_open_path_failure_scopes_contract_violation_to_target() {
-        let target = "remote-session://dev/test";
+        let target = "remote-session://host-one/test";
         let healthy_viewport = json!({
             "active_session_path": target,
             "active_view_mode": "Terminal",
@@ -49541,9 +49541,9 @@ terminal_window_id: None,
                 kind: None,
                 session_path: remote_scanned_session_path(
                     "example-host",
-                    "00000000-0000-4000-8000-000000000001",
+                    "01900000-0000-7000-8000-000000000001",
                 ),
-                session_id: "00000000-0000-4000-8000-000000000001".to_string(),
+                session_id: "01900000-0000-7000-8000-000000000001".to_string(),
                 cwd: "/home/user".to_string(),
                 started_at: "2026-04-01T00:00:00Z".to_string(),
                 modified_epoch: 1,
@@ -49562,7 +49562,7 @@ terminal_window_id: None,
 
         let session_path = server.open_remote_scanned_session(
             "example-host",
-            "00000000-0000-4000-8000-000000000001",
+            "01900000-0000-7000-8000-000000000001",
             Some("/home/user"),
             Some("Q60029a9"),
         )?;
@@ -49571,11 +49571,11 @@ terminal_window_id: None,
             .get_mut(&session_path)
             .expect("session")
             .launch_command =
-            "ssh example-host 'yggterm server attach 00000000-0000-4000-8000-000000000001'".to_string();
+            "ssh example-host 'yggterm server attach 01900000-0000-7000-8000-000000000001'".to_string();
 
         let reopened = server.open_remote_scanned_session(
             "example-host",
-            "00000000-0000-4000-8000-000000000001",
+            "01900000-0000-7000-8000-000000000001",
             Some("/home/user"),
             Some("Q60029a9"),
         )?;
@@ -50260,9 +50260,9 @@ terminal_window_id: None,
                 kind: None,
                 session_path: remote_scanned_session_path(
                     "example-host",
-                    "00000000-0000-4000-8000-000000000002",
+                    "01900000-0000-7000-8000-000000000002",
                 ),
-                session_id: "00000000-0000-4000-8000-000000000002".to_string(),
+                session_id: "01900000-0000-7000-8000-000000000002".to_string(),
                 cwd: "/home/user".to_string(),
                 started_at: "2026-04-01T00:00:00Z".to_string(),
                 modified_epoch: 1,
@@ -50281,7 +50281,7 @@ terminal_window_id: None,
 
         let session_path = server.open_remote_scanned_session_with_view(
             "example-host",
-            "00000000-0000-4000-8000-000000000002",
+            "01900000-0000-7000-8000-000000000002",
             Some("/home/user"),
             Some("Example Session"),
             Some(WorkspaceViewMode::Rendered),
@@ -50315,7 +50315,7 @@ terminal_window_id: None,
     /// for the kind it was given; the kind was invented here.
     #[test]
     fn an_unscanned_session_is_never_opened_as_a_guessed_codex_row() -> Result<()> {
-        let session_id = "00000000-0000-4000-8000-000000000002";
+        let session_id = "01900000-0000-7000-8000-000000000003";
         let machine = || RemoteMachineSnapshot {
             cli_presence: Vec::new(),
             apps: Vec::new(),
@@ -50450,7 +50450,7 @@ terminal_window_id: None,
             GhosttyHostSupport::shadow("test".to_string(), false, false),
             UiTheme::ZedLight,
         );
-        let session_id = "00000000-0000-4000-8000-000000000002";
+        let session_id = "01900000-0000-7000-8000-000000000004";
         server.remote_machines.push(RemoteMachineSnapshot {
             cli_presence: Vec::new(),
             apps: Vec::new(),
@@ -50993,8 +50993,8 @@ terminal_window_id: None,
             health: RemoteMachineHealth::Healthy,
             sessions: vec![RemoteScannedSession {
                 kind: None,
-                session_id: "00000000-0000-4000-8000-000000000002".to_string(),
-                session_path: "remote-session://example-host/00000000-0000-4000-8000-000000000002"
+                session_id: "01900000-0000-7000-8000-000000000005".to_string(),
+                session_path: "remote-session://example-host/01900000-0000-7000-8000-000000000005"
                     .to_string(),
                 cwd: "/home/user".to_string(),
                 started_at: "2026-03-24T12:00:00Z".to_string(),
@@ -51015,7 +51015,7 @@ terminal_window_id: None,
 
         let session_path = server.open_remote_scanned_session_with_view(
             "example-host",
-            "00000000-0000-4000-8000-000000000002",
+            "01900000-0000-7000-8000-000000000005",
             Some("/home/user"),
             Some("Example Session"),
             Some(WorkspaceViewMode::Rendered),
@@ -53612,8 +53612,8 @@ terminal_window_id: None,
     #[test]
     fn managed_session_from_snapshot_filters_scaffold_preview_blocks() {
         let session = managed_session_from_snapshot(SnapshotSessionView {
-            id: "00000000-0000-4000-8000-000000000003".to_string(),
-            session_path: "remote-session://example-host/00000000-0000-4000-8000-000000000003".to_string(),
+            id: "01900000-0000-7000-8000-000000000006".to_string(),
+            session_path: "remote-session://example-host/01900000-0000-7000-8000-000000000006".to_string(),
             title: "Router issue".to_string(),
             kind: SessionKind::Codex,
             host_label: "example-host".to_string(),

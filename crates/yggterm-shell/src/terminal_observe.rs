@@ -5197,7 +5197,7 @@ tGPT
     fn terminal_host_problem_rejects_guihost_sparse_prompt_after_update() {
         let text_tail = "› say hi\n\n\n•\n\n\n\n\n\n\n\n\n \n› Use /skills to list available skills\n \n  gpt-5.5 xhigh · ~/gh/yggterm";
         let host = json!({
-            "session_path": "remote-session://example-host/00000000-0000-4000-8000-000000000004",
+            "session_path": "remote-session://example-host/01900000-0000-7000-8000-000000000007",
             "text_sample": text_tail,
             "text_tail": text_tail,
             "buffer_text_sample": text_tail,
@@ -5237,7 +5237,7 @@ tGPT
      {
         let text_tail = "Fixes Applied\n\n- Updated app_control.rs to capture resource baselines.\n- Added smoke coverage for remote startup.\n\nVerification\n\n- cargo test passed.\n- example-host screenshot showed a readable terminal.\n\n› Use /skills to list available skills\n\n  gpt-5.5 xhigh · ~/gh/yggterm";
         let host = json!({
-            "session_path": "remote-session://dev/retained-ready",
+            "session_path": "remote-session://example-host/retained-ready",
             "text_sample": text_tail,
             "text_tail": text_tail,
             "buffer_text_sample": text_tail,
@@ -7107,7 +7107,7 @@ No session yet \u{2014} one will be created on your first message.";
         // even when input is enabled and no prompt is visible — the gate must
         // not reject them as "not ready". This used to assert Some(reason).
         let host = json!({
-            "session_path": "remote-session://dev/stale-codex",
+            "session_path": "remote-session://example-host/stale-codex",
             "text_sample": "The sample artifacts are ready. Before replacing the test installation, the process captures one more runtime snapshot.",
             "text_tail": "The sample artifacts are ready. Before replacing the test installation, the process captures one more runtime snapshot.",
             "cursor_line_text": "stale scan processes.",
@@ -7219,7 +7219,7 @@ No session yet \u{2014} one will be created on your first message.";
         // cursor line is a real running session; the gate must not reject
         // it. This used to assert Some(reason).
         let host = json!({
-            "session_path": "remote-session://dev/stale-codex",
+            "session_path": "remote-session://example-host/stale-codex",
             "text_sample": "- Active chart: SAMPLENOTES_BENCH_0099\n  - Log rows: 742\n  - Physical PDFs in output dir: 2510",
             "text_tail": "- Active chart: SAMPLENOTES_BENCH_0099\n  - Log rows: 742\n  - Physical PDFs in output dir: 2510\n\nThe current actionable improvement is not astrology logic yet.",
             "cursor_line_text": "  - Physical PDFs in output",
@@ -7260,7 +7260,7 @@ No session yet \u{2014} one will be created on your first message.";
     #[test]
     fn terminal_host_problem_rejects_large_daemon_pty_scrollback_with_blank_input_row() {
         let host = json!({
-            "session_path": "remote-session://dev/stale-codex",
+            "session_path": "remote-session://example-host/stale-codex",
             "text_sample": "- Active chart: SAMPLENOTES_BENCH_0099\n  - Log rows: 742\n  - Physical PDFs in output dir: 2510",
             "text_tail": "- Active chart: SAMPLENOTES_BENCH_0099\n  - Log rows: 742\n  - Physical PDFs in output dir: 2510\n\nThe immediate engineering priority is still the harness: no fixture corpus, no rigorous parity measurement.",
             "buffer_text_sample": "- Active chart: SAMPLENOTES_BENCH_0099\n  - Log rows: 742\n  - Physical PDFs in output dir: 2510",
@@ -7304,7 +7304,7 @@ No session yet \u{2014} one will be created on your first message.";
     #[test]
     fn terminal_host_problem_rejects_daemon_pty_old_prompt_tail_with_enabled_input() {
         let host = json!({
-            "session_path": "remote-session://dev/stale-codex",
+            "session_path": "remote-session://example-host/stale-codex",
             "text_sample": "- Active chart: SAMPLENOTES_BENCH_0099\n  - Log rows: 742\n  - Physical PDFs in output dir: 2510",
             "text_tail": "- Active chart: SAMPLENOTES_BENCH_0099\n  - Log rows: 742\n\nThe immediate engineering priority is still the harness: no fixture corpus, no rigorous parity measurement.\n \n \n› I’ll use the SAMPLENOTES v3 research workflow here and check the live PL9 batch before recommending parallel work. I’m going to distinguish runner health from v3 parity work so we do not confuse fixture generation progress with solved logic.git/samplenotes\n\nThe batch is still alive and the repaired open path is working, but the main friction has shifted: VP2+ generation is failing on some charts after the chart opens correctly.",
             "buffer_text_sample": "- Active chart: SAMPLENOTES_BENCH_0099\n  - Log rows: 742",
@@ -7378,7 +7378,7 @@ No session yet \u{2014} one will be created on your first message.";
     fn terminal_host_problem_rejects_input_disabled_stale_retained_remote_prose() {
         let stale_tail = "The commit and signed tag are pushed. I’m creating the GitHub release directly with the Linux installer archive, companion binaries, `.deb`, and checksums so the curl installer can resolve `v2.1.44` immediately; the tag workflow can still add any matrix artifacts afterward.";
         let host = json!({
-            "session_path": "remote-session://dev/stale-codex",
+            "session_path": "remote-session://example-host/stale-codex",
             "text_sample": stale_tail,
             "text_tail": stale_tail,
             "buffer_text_sample": stale_tail,
@@ -7416,7 +7416,7 @@ No session yet \u{2014} one will be created on your first message.";
     fn terminal_host_problem_rejects_server_prompt_snapshot_as_terminal_source() {
         let stale_tail = "Killing the stale helper exposed another deterministic bug instead of hiding it: the 2.1.150 helper relaunched\nand the daemon now has two runtime keys for the same id.\n\n› Improve documentation in @filename\n\n  gpt-5.5 xhigh · ~/gh/yggterm";
         let host = json!({
-            "session_path": "remote-session://dev/stale-codex",
+            "session_path": "remote-session://example-host/stale-codex",
             "text_sample": stale_tail,
             "text_tail": stale_tail,
             "buffer_text_sample": stale_tail,
