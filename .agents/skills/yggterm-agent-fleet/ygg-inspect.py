@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 try:
-    from ygg_command_tree import TREE, CONTRACT_HASH, PlannedFamily, complete, context, help_text, parse, search_examples
+    from ygg_command_tree import TREE, CONTRACT_HASH, PlannedFamily, children, complete, context, help_text, parse, search_examples
 except (ImportError, ValueError, TypeError, KeyError, OSError) as exc:
     print("ygg: command catalog unavailable (" + type(exc).__name__ + "); install a matching generation", file=sys.stderr)
     raise SystemExit(3)
@@ -79,6 +79,20 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "--version":
         argv[0] = "version"
+    # The fleet sentence owns every token after its host, including --help.
+    if argv[:1] == ["fleet"] and len(argv) > 1:
+        tail = argv[1:]
+        i = 0
+        while i < len(tail) and tail[i] in ("--cwd", "--json", "--dry-run"):
+            i += 2 if tail[i] == "--cwd" else 1
+        reserved = set(children(("fleet",)))
+        if i < len(tail) and tail[i] not in ("--help", "-h"):
+            if tail[i] not in reserved or (i + 1 < len(tail) and not tail[i + 1].startswith("-")):
+                import ygg_fleet_exec
+                return ygg_fleet_exec.main(tail)
+        elif any(t in ("--cwd", "--dry-run") for t in tail):
+            import ygg_fleet_exec
+            return ygg_fleet_exec.main(tail)
     # Respect the literal-arguments delimiter. No imported host adapter or
     # subprocess is touched on ANY help route, including legacy leaves.
     before_delimiter = argv[:argv.index("--")] if "--" in argv else argv

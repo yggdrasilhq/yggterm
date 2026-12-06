@@ -191,7 +191,18 @@ def examples_text(path):
 def help_text(path=()):
     node = TREE[path]
     kids = children(path)
+    if path == ():
+        return ("ygg — " + node.summary + "\n\nNext words:\n" +
+                "\n".join("  " + n.ljust(12) + TREE[(n,)].summary for n in kids) +
+                "\n\nRun on a host: ygg fleet buildbox dream ls\n" +
+                "  ygg fleet laptop claude -p 'summarise README.md'\n")
     title = "ygg" + (" " + " ".join(path) if path else "")
+    if path == ("fleet",):
+        return ("ygg fleet — run a sentence on a host or inspect pressure\n\n"
+                "Usage: ygg fleet [--cwd DIR] [--json] [--dry-run] HOST WORD [ARGS...]\n"
+                "       ygg fleet pressure [--json]\n\n"
+                "Examples:\n  ygg fleet buildbox dream ls\n"
+                "  ygg fleet laptop claude -p 'summarise README.md'\n")
     if not kids and node.strict:
         return parser_for(path).format_help()
     lines = [title + " — " + node.summary, "", "Usage: " + title + (" <next word> [options]" if kids else " [owned-tool arguments]"), ""]
@@ -258,6 +269,42 @@ def parse(words):
 
 def complete(words):
     """Completion is catalog-only; operands/IDs never trigger discovery."""
+    if words and words[0] == "fleet":
+        try:
+            import ygg_fleet_exec
+        except ImportError:
+            skill_dir = Path(__file__).resolve().parents[3] / ".agents" / "skills" / "yggterm-agent-fleet"
+            if skill_dir.is_dir() and str(skill_dir) not in sys.path:
+                sys.path.insert(0, str(skill_dir))
+            try:
+                import ygg_fleet_exec
+            except ImportError:
+                ygg_fleet_exec = None
+        names = set()
+        harnesses = ('claude', 'codex', 'agy', 'opencode', 'zcode', 'grok', 'gemini', 'muse')
+        if ygg_fleet_exec is not None:
+            harnesses = ygg_fleet_exec.HARNESSES
+            try:
+                _, enrolled = ygg_fleet_exec.hosts()
+                names = set(enrolled) | ygg_fleet_exec.ssh_aliases() | ygg_fleet_exec.local_host_names()
+            except (OSError, ValueError, Exception):
+                names = set()
+        tail = list(words[1:])
+        while len(tail) > 1 and tail[0] in ("--cwd", "--json", "--dry-run"):
+            if tail[0] == "--cwd":
+                if len(tail) <= 2:
+                    return []
+                tail = tail[2:]
+            else:
+                tail = tail[1:]
+        prefix = tail[-1] if tail else ""
+        previous = tail[:-1] if tail else []
+        if not previous:
+            return sorted(x for x in names | set(children(("fleet",))) if x.startswith(prefix))
+        if len(previous) == 1 and previous[0] not in children(("fleet",)):
+            return sorted(x for x in set(children(())) | set(harnesses) if x.startswith(prefix))
+        if previous[0] not in children(("fleet",)):
+            return []
     prefix = words[-1] if words else ""
     preceding = words[:-1] if words else []
     path = context(preceding)

@@ -5199,3 +5199,13 @@ not mere tidiness about whose job it nominally is.
 filed where that row will read it, then the delivery is DONE and a message buys nothing but an
 interruption. **Report what you measured and what you chose** — the weighing is the deliverable, not
 the obedience.
+
+### Run a sentence on another host
+
+Use `ygg fleet buildbox dream ls` to run an installed ygg command on a
+registered host, or `ygg fleet laptop claude -p 'summarise README.md'` for a
+supported harness. Put `--cwd DIR`, `--json`, or `--dry-run` before the host;
+words after the host are forwarded unchanged. The target uses its own login.
+The working directory falls back to the target home when unavailable. Literal
+SSH config aliases and the local host name are also accepted. `ygg fleet pressure`
+remains a fleet view.

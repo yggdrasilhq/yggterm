@@ -1056,8 +1056,29 @@
       "path": [
         "fleet"
       ],
-      "summary": "Existing fleet compatibility views.",
-      "options": []
+      "summary": "Run a sentence on a fleet host, or inspect fleet pressure.",
+      "options": [
+        {
+          "flags": [
+            "--cwd"
+          ],
+          "help": "Working directory on the target"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "help": "Print dry-run argv as JSON",
+          "action": "store_true"
+        },
+        {
+          "flags": [
+            "--dry-run"
+          ],
+          "help": "Print SSH argv without connecting",
+          "action": "store_true"
+        }
+      ]
     },
     {
       "path": [

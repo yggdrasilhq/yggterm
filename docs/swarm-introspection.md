@@ -136,3 +136,12 @@ not amount to a complete inspection release.
 - [operating-python-status.md](operating-python-status.md): what is finished.
 - [ygg-system.md](ygg-system.md): the words these commands use.
 - [spec-ygg-verb-dispersal.md](spec-ygg-verb-dispersal.md): how commands are installed.
+
+### Running a sentence on a host
+
+`ygg fleet buildbox dream ls` runs the target's ygg command; `ygg fleet
+laptop claude -p 'summarise README.md'` runs a supported harness. Options such
+as `--cwd DIR`, `--json`, and `--dry-run` precede the host. Arguments after
+the host pass through to the target. If the requested working directory is
+absent, the command runs from the target's home and reports the choice on
+stderr.
