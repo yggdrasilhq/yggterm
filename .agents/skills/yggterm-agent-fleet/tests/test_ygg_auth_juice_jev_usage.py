@@ -7,9 +7,12 @@ import importlib.util
 import io
 import json
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import time
+from unittest.mock import patch
 from datetime import datetime, timezone
 
 PASS, FAIL = [], []
@@ -98,6 +101,8 @@ with tempfile.TemporaryDirectory() as d:
                     "credits": {"available_usd": 8.40},
                     "estimated_per_design_usd": 0.27,
                 }
+            if http_state["mode"] == "derived":
+                return 200, {"credits": {"available_usd": 8, "balance_usd": 10}}
             return 200, {
                 "credits": {"available_usd": 12.34, "balance_usd": 15.79, "held_usd": 3.45},
                 "estimated_per_design_usd": 0.27,
@@ -111,6 +116,7 @@ with tempfile.TemporaryDirectory() as d:
             }
         return 404, None
 
+    real_observer_http = m.observer_http
     m.observer_http = fake_http
 
     # 1. Passive read before any measurement touches neither Infisical nor HTTP
@@ -283,6 +289,7 @@ with tempfile.TemporaryDirectory() as d:
         "board renders both juice credits and jev partial counters with period",
         rc == 0
         and "$12.34 left" in board_txt
+        and "$3.45 held" in board_txt and "$3.45 spent" not in board_txt
         and "calls 17 (14 ok, 3 fail)" in board_txt
         and "partial (local_observations_only)" in board_txt
         and "2026-11-01..2026-11-07" in board_txt,
@@ -321,7 +328,7 @@ with tempfile.TemporaryDirectory() as d:
         and "held unknown" in p1_usage_txt
         and "$19.25 available" not in p1_usage_txt
         and "available unknown" in p1_board_txt
-        and "held/spent unknown" in p1_board_txt
+        and "held unknown" in p1_board_txt
         and "total $19.25" in p1_board_txt,
         repr((p1_usage_txt, p1_board_txt)),
     )
@@ -342,9 +349,18 @@ with tempfile.TemporaryDirectory() as d:
         m.main(["board", "--harness", "juice"])
     check(
         "partial juice (no held_usd/balance_usd): board renders available + held/spent unknown",
-        "$8.40 left" in buf_b.getvalue() and "held/spent unknown" in buf_b.getvalue(),
+        "$8.40 left" in buf_b.getvalue() and "held unknown" in buf_b.getvalue(),
         repr(buf_b.getvalue()),
     )
+
+    os.unlink(cache_path)
+    http_state["mode"] = "derived"
+    m.local_accounts(("juice",), measure=True)
+    buf_b = io.StringIO()
+    with contextlib.redirect_stdout(buf_b):
+        m.main(["board", "--harness", "juice"])
+    check("board labels derived difference", "$2.00 balance minus available" in buf_b.getvalue()
+          and "$2.00 spent" not in buf_b.getvalue(), repr(buf_b.getvalue()))
 
     # 8. Absent readings through real export path (`accounts --fleet --measure --json`)
     os.unlink(FEED)
@@ -404,6 +420,93 @@ with tempfile.TemporaryDirectory() as d:
         and "secret-stderr" not in json.dumps(inf_row),
         str(inf_row),
     )
+
+    # Board JSON is the dashboard publisher in this checkout. Exercise its
+    # real CLI path with complete, partial and absent observations.
+    def board_json():
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = m.main(["board", "--harness", "juice,jev", "--json"])
+        return result, {b["harness"]: b["accounts"] for b in json.loads(output.getvalue())["harnesses"]}
+
+    with open(FEED, "w") as f:
+        json.dump({"schema": "JEV-USAGE-VIEW/1", "generated_at_utc": iso(time.time()),
+                   "totals": {"calls": 2, "successes": 2, "failures": 0},
+                   "coverage": {"complete": False, "partial_reasons": ["local_observations_only"]}}, f)
+    with open(INF_MODE, "w") as f:
+        f.write("ok")
+    http_state["mode"] = "ok"
+    os.unlink(cache_path)
+    m.local_accounts(("juice",), measure=True)
+    rc, published = board_json()
+    check("publisher: full juice and partial jev", rc == 0 and published["juice"][0]["credits"]["used_kind"] == "held"
+          and published["jev"][0]["counters"]["complete"] is False, str(published))
+    with open(FEED) as f:
+        feed = json.load(f)
+    feed["coverage"] = {"complete": True, "partial_reasons": []}
+    with open(FEED, "w") as f:
+        json.dump(feed, f)
+    rc, published = board_json()
+    check("publisher: full jev reading", rc == 0 and published["jev"][0]["counters"]["values"]["calls"] == 2,
+          str(published))
+    os.unlink(cache_path)
+    http_state["mode"] = "partial_no_avail"
+    m.local_accounts(("juice",), measure=True)
+    rc, published = board_json()
+    check("publisher: partial juice stays unknown", rc == 0 and published["juice"][0]["credits"]["balance_text"] is None,
+          str(published))
+    os.unlink(FEED)
+    os.unlink(cache_path)
+    rc, published = board_json()
+    check("publisher: absent readings stay absent", rc == 0 and not published["jev"]
+          and published["juice"][0]["credits"] is None, str(published))
+
+    # A key echoed into any serialized numeric field is rejected before cache.
+    for field in ("limits", "active_jobs", "balance_usd"):
+        key = "987654"
+        os.environ["JUICE_API_KEY"] = key
+        doc = {"credits": {"available_usd": 20, "balance_usd": 30}, "limits": {}, "active_jobs": 1}
+        if field == "limits":
+            doc["limits"]["daily_designs"] = int(key)
+        elif field == "balance_usd":
+            doc["credits"][field] = int(key)
+        else:
+            doc[field] = int(key)
+        with patch.object(m, "observer_http", return_value=(200, doc)):
+            row = m.local_accounts(("juice",), measure=True)["accounts"][0]
+        cache = open(cache_path).read() if os.path.exists(cache_path) else ""
+        check("numeric key rejected in " + field, not row["usage"]["measured"]
+              and key not in json.dumps(row) and key not in cache, str(row))
+        if os.path.exists(cache_path):
+            os.unlink(cache_path)
+    os.environ.pop("JUICE_API_KEY", None)
+
+    started = time.monotonic()
+    with patch.object(m.subprocess, "run", side_effect=subprocess.TimeoutExpired(["fake"], 10)) as call:
+        failure = m._juice_fetch()
+    check("secret store timeout is bounded and sanitized", time.monotonic() - started < 2
+          and call.call_args.kwargs["timeout"] == 10 and failure["error"] == "infisical_unavailable"
+          and FAKE_KEY not in json.dumps(failure), str(failure))
+
+    class TimeoutOpener:
+        def open(self, request, timeout):
+            self.timeout = timeout
+            raise TimeoutError(FAKE_KEY)
+    opener = TimeoutOpener()
+    started = time.monotonic()
+    with patch.object(m, "_juice_read_key", return_value=(FAKE_KEY, None)):
+        with patch.object(m, "_OBSERVER_OPENER", opener), patch.object(m, "observer_http", real_observer_http):
+            failure = m._juice_fetch()
+    check("HTTP timeout is bounded and sanitized", time.monotonic() - started < 2
+          and opener.timeout == 12 and failure["error"] == "unreachable"
+          and FAKE_KEY not in json.dumps(failure), str(failure))
+
+    with open(m.__file__, encoding="utf-8") as f:
+        source = f.read()
+    project_lines = "\n".join(line for line in source.splitlines() if "project" in line.lower())
+    juice_source = source[source.index("def _juice_infisical_bin"):source.index("def observe_juice")]
+    check("public source has no UUID-shaped project identifier", not re.search(
+        r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", project_lines + juice_source))
 
 print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
 sys.exit(1 if FAIL else 0)

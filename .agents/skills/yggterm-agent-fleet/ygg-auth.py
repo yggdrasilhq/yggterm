@@ -5153,9 +5153,6 @@ def _juice_fetch():
         used_ref = None
     used_text = _juice_money_text(used_ref) if used_ref is not None else None
     unit_text = _juice_money_text(est) if est is not None else None
-    for part in (bal_text, used_text, unit_text):
-        if part and key in part:
-            return _observed_failure("unexpected_juice_shape")
     usage = _observed_usage([])
     usage.update(measured=True, credits={
         "kind": "balance",
@@ -5169,6 +5166,10 @@ def _juice_fetch():
         "active_jobs": jobs,
         "limits": limits,
     })
+    # Check the entire emitted reading, including numeric fields and metadata,
+    # before it can reach either the caller or the persistent cache.
+    if key in json.dumps(usage, ensure_ascii=True):
+        return _observed_failure("unexpected_juice_shape")
     return usage
 
 
@@ -7051,7 +7052,7 @@ def _board_windows(usage, now):
     return out
 
 
-def _board_credits(usage):
+def _board_credits(usage, harness=None):
     c = usage.get("credits") if isinstance(usage, dict) else None
     if not isinstance(c, dict) or c.get("kind") != "balance":
         return None
@@ -7060,6 +7061,9 @@ def _board_credits(usage):
     if bal is None and used is None and total is None:
         return None
     out = {"kind": "balance", "balance_text": bal, "used_text": used}
+    if harness == "juice":
+        out["used_kind"] = ("held" if _juice_num(c.get("held_usd")) is not None
+                            else "balance_minus_available" if used is not None else "unknown")
     if total is not None and bal is None:
         out["total_text"] = total
     return out
@@ -7117,7 +7121,7 @@ def _board_account_row(a, host, now, known):
         live_on = [host] if a.get("live") is True else []
         role_raw = a.get("role")
         held_by = None
-    windows, credits, counters = _board_windows(u, now), _board_credits(u), _board_counters(u)
+    windows, credits, counters = _board_windows(u, now), _board_credits(u, a.get("harness")), _board_counters(u)
     has_data = bool(windows or credits or counters)
     observed_at = _board_num(u.get("observed_at"), 0)
     age_s, reading = _usage_state(u, now, has_data=has_data)
@@ -7374,7 +7378,10 @@ def render_board(board, width=None, color=None, now=None):
             elif acct.get("credits"):
                 c = acct["credits"]
                 bal_s = f"${float(c['balance_text']):.2f} left" if c.get("balance_text") is not None else "available unknown"
-                used_s = f"${float(c['used_text']):.2f} spent" if c.get("used_text") is not None else "held/spent unknown"
+                kind = c.get("used_kind")
+                label = {"held": "held", "balance_minus_available": "balance minus available"}.get(kind, "spent")
+                used_s = (f"${float(c['used_text']):.2f} {label}" if c.get("used_text") is not None
+                          else "held unknown" if kind == "unknown" else "spent unknown")
                 parts = [bal_s, used_s]
                 if c.get("total_text") is not None:
                     parts.append(f"total ${float(c['total_text']):.2f}")
