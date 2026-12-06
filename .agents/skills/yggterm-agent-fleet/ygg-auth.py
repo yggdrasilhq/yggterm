@@ -4763,7 +4763,7 @@ def _juice_limits(raw):
         if isinstance(k, str) and k in JUICE_LIMIT_KEYS:
             if type(v) is int and 0 <= v < 10 ** 7:
                 out[k] = v
-    return out
+    return out or None
 
 
 def _clean_juice_usage(u):
@@ -4781,7 +4781,7 @@ def _clean_juice_usage(u):
     if jobs is not None and (isinstance(jobs, bool) or type(jobs) is not int or not 0 <= jobs <= 10 ** 6):
         return None
     limits = _juice_limits(c.get("limits")) if c.get("limits") is not None else None
-    if c.get("limits") is not None and limits is None:
+    if c.get("limits") is not None and not isinstance(c["limits"], dict):
         return None
     if all(v is None for v in (avail, bal, held, est, jobs, limits)):
         return None

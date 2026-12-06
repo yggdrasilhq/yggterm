@@ -481,6 +481,94 @@ with tempfile.TemporaryDirectory() as d:
           and unit_board["credits"]["unit_cost_text"] == "0.27"
           and unit_board["credits"]["balance_text"] is None
           and type(unit_board["observed_at"]) is int, str(unit_board))
+    display_errors = []
+    def compare_display(harness, case):
+        usage_out, board_out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(usage_out):
+            m.main(["--harness", harness, "usage"])
+        with contextlib.redirect_stdout(board_out):
+            m.main(["board", "--harness", harness])
+        rc, feed_rows = board_json()
+        if rc or not feed_rows[harness]:
+            display_errors.append((case, "missing board row"))
+            return
+        row = feed_rows[harness][0]
+        c = row["credits"] if harness == "juice" else row["counters"]
+        # Each rule consumes one rendered field and checks its corresponding
+        # export. Unconsumed text fails: adding a display field requires adding
+        # its export comparison, rather than silently skipping a new marker.
+        rules = [
+            (r"as of (\S+)", lambda x: iso(row["observed_at"]) == x),
+            (r"(refresh failed)", lambda x: m._board_error_code(x, None) == row["unmeasured_reason"]),
+            (r"(ok|partial|stale)(?=\s+(?:\$|\d|available))",
+             lambda x: row["reading"] == ("stale" if x == "stale" else "current")),
+        ]
+        if harness == "juice":
+            rules += [
+                (r"\$(\d+\.\d+) available", lambda x: float(x) == c.get("available_usd")),
+                (r"balance \$(\d+\.\d+)", lambda x: float(x) == c.get("balance_usd")),
+                (r"held \$(\d+\.\d+)", lambda x: float(x) == c.get("held_usd")),
+                (r"\$(\d+\.\d+)/design", lambda x: x == c.get("unit_cost_text")),
+                (r"(\d+) active", lambda x: int(x) == c.get("active_jobs")),
+                (r"\$(\d+\.\d+) left", lambda x: float(x) == float(c["balance_text"])),
+                (r"\$(\d+\.\d+) held", lambda x: float(x) == float(c["used_text"]) and c.get("used_kind") == "held"),
+                (r"(available unknown)", lambda x: c.get("balance_text") is None),
+                (r"(held unknown)", lambda x: c.get("held_usd") is None if surface == "usage" else c.get("used_text") is None),
+                (r"(unit cost \?)", lambda x: c.get("unit_cost_text") is None),
+                (r"\$(\d+\.\d+) balance minus available", lambda x: float(x) == float(c["used_text"]) and c.get("used_kind") == "balance_minus_available"),
+                (r"total \$(\d+\.\d+)", lambda x: float(x) == float(c["total_text"])),
+            ]
+        else:
+            rules += [
+                (r"(\d+) calls", lambda x: int(x) == c["values"].get("calls")),
+                (r"calls (\d+)", lambda x: int(x) == c["values"].get("calls")),
+                (r"(\d+) ok", lambda x: int(x) == c["values"].get("successes")),
+                (r"(\d+) fail", lambda x: int(x) == c["values"].get("failures")),
+                (r"est \$([\d.]+)", lambda x: x == c.get("estimated_cost_text")),
+                (r"\$([\d.]+)/1M input tok", lambda x: x == c.get("rate_usd_per_1m_input_text")),
+                (r"partial \(([^)]+)\)", lambda x: c.get("complete") is False and x.split(", ") == c.get("partial_reasons")),
+                (r"(partial)(?=\s*[|·])", lambda x: c.get("complete") is False and not c.get("partial_reasons")),
+                (r"(?:period )?(\d{4}-\d{2}-\d{2}\.\.\d{4}-\d{2}-\d{2})",
+                 lambda x: x.split("..") == [c["period"].get("since"), c["period"].get("until")]),
+                (r"(recorded_period_monthly_aggregate)\)", lambda x: x == c["period"].get("scope")),
+            ]
+        usage_lines = usage_out.getvalue().splitlines()
+        board_lines = board_out.getvalue().splitlines()
+        # Strip only the fixed account/section framing, not field content.
+        if len(usage_lines) != 1 or len(board_lines) < 3 or board_lines[0] != harness.upper():
+            display_errors.append((harness, "unexpected framing", usage_lines, board_lines))
+            return
+        usage_text = re.sub(r" \(unexpected_juice_shape\)$", "", usage_lines[0])
+        usage_text = re.sub(r"^\s*\S+\s+", "", usage_text, count=1)
+        try:
+            section_end = board_lines.index("", 2)
+        except ValueError:
+            display_errors.append((harness, "missing board section boundary", board_lines))
+            return
+        header = board_lines[1]
+        if row["reading"] == "stale":
+            header = re.sub(r"\s+stale \([^)]*\)\s*$", "", header)
+        if not re.fullmatch(r"\s*[○●]\s+" + re.escape(row["label"]) + r"\s*", header):
+            display_errors.append((harness, "unrecognized account header", board_lines[1]))
+        board_text = " ".join(board_lines[2:section_end]).strip()
+        if harness == "juice":
+            board_text = re.sub(r"^credits\s+", "", board_text, count=1)
+        for surface, text in (("usage", usage_text), ("board", board_text)):
+            while text:
+                text = text.lstrip(" ,|·()")
+                if not text:
+                    break
+                for pattern, exported in rules:
+                    match = re.match(pattern, text)
+                    if match:
+                        if not exported(match.group(1)):
+                            display_errors.append((case, harness, surface, match.group(0), "not exported"))
+                        text = text[match.end():]
+                        break
+                else:
+                    display_errors.append((case, harness, surface, "unrecognized displayed field", text))
+                    break
+
     # Every subset passes through parsing, cache sanitization, disk reload and
     # the actual board command; absent source fields remain unknown at each step.
     fields = {"available_usd": 11.25, "balance_usd": 14.5, "held_usd": 2.25,
@@ -498,98 +586,61 @@ with tempfile.TemporaryDirectory() as d:
             m.observe_juice(measure=True, require=True)
             reloaded = m.observe_juice(require=True)[0]["usage"]
             rc, feed_rows = board_json()
+            compare_display("juice", "subset %d" % mask)
         stages = (parsed.get("credits"), (cleaned or {}).get("credits"), reloaded.get("credits"), feed_rows["juice"][0]["credits"])
         if rc or any(stage is None or any(stage.get(k) != selected.get(k) for k in fields) for stage in stages):
             subset_errors.append((mask, stages))
     check("all Juice field subsets survive parse, cache clean, reload and board JSON", not subset_errors, str(subset_errors[:1]))
 
-    # Compare the displayed semantic fields to those in the JSON feed, using
-    # distinct fixture values so each human-readable field is observable.
-    with open(FEED, "w") as f:
-        json.dump({"schema": "JEV-USAGE-VIEW/1", "generated_at_utc": iso(time.time()),
-                   "window_utc": {"since": "2026-11-01", "until": "2026-11-07", "scope": "recorded_period_monthly_aggregate"},
-                   "totals": {"calls": 17, "successes": 14, "failures": 3, "estimated_cost_usd": "0.0345",
-                              "rate": {"usd_per_1m_input_tokens": "0.089"}},
-                   "coverage": {"complete": False, "partial_reasons": ["local_observations_only"]}}, f)
-    if os.path.exists(cache_path):
-        os.unlink(cache_path)
-    http_state["mode"] = "ok"
-    m.local_accounts(("juice",), measure=True)
-    rc, feed_rows = board_json()
-    display_errors = []
-    for harness in ("juice", "jev"):
-        usage_out, board_out = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(usage_out):
-            m.main(["--harness", harness, "usage"])
-        with contextlib.redirect_stdout(board_out):
-            m.main(["board", "--harness", harness])
-        row = feed_rows[harness][0]
-        c = row["credits"] if harness == "juice" else row["counters"]
-        # Each rule consumes one rendered field and checks its corresponding
-        # export. Unconsumed text fails: adding a display field requires adding
-        # its export comparison, rather than silently skipping a new marker.
-        rules = [
-            (r"as of (\S+)", lambda x: iso(row["observed_at"]) == x),
-            (r"(ok|partial|stale)(?=\s+\$|\s+\d+ calls)",
-             lambda x: row["reading"] == ("stale" if x == "stale" else "current")),
-        ]
-        if harness == "juice":
-            rules += [
-                (r"\$(\d+\.\d+) available", lambda x: float(x) == c.get("available_usd")),
-                (r"balance \$(\d+\.\d+)", lambda x: float(x) == c.get("balance_usd")),
-                (r"held \$(\d+\.\d+)", lambda x: float(x) == c.get("held_usd")),
-                (r"\$(\d+\.\d+)/design", lambda x: x == c.get("unit_cost_text")),
-                (r"(\d+) active", lambda x: int(x) == c.get("active_jobs")),
-                (r"\$(\d+\.\d+) left", lambda x: float(x) == float(c["balance_text"])),
-                (r"\$(\d+\.\d+) held", lambda x: float(x) == float(c["used_text"]) and c.get("used_kind") == "held"),
-                (r"total \$(\d+\.\d+)", lambda x: float(x) == float(c["total_text"])),
-            ]
-        else:
-            rules += [
-                (r"(\d+) calls", lambda x: int(x) == c["values"].get("calls")),
-                (r"calls (\d+)", lambda x: int(x) == c["values"].get("calls")),
-                (r"(\d+) ok", lambda x: int(x) == c["values"].get("successes")),
-                (r"(\d+) fail", lambda x: int(x) == c["values"].get("failures")),
-                (r"est \$([\d.]+)", lambda x: x == c.get("estimated_cost_text")),
-                (r"\$([\d.]+)/1M input tok", lambda x: x == c.get("rate_usd_per_1m_input_text")),
-                (r"partial \(([^)]+)\)", lambda x: c.get("complete") is False and x.split(", ") == c.get("partial_reasons")),
-                (r"(?:period )?(\d{4}-\d{2}-\d{2}\.\.\d{4}-\d{2}-\d{2})",
-                 lambda x: x.split("..") == [c["period"].get("since"), c["period"].get("until")]),
-                (r"(recorded_period_monthly_aggregate)\)", lambda x: x == c["period"].get("scope")),
-            ]
-        usage_lines = usage_out.getvalue().splitlines()
-        board_lines = board_out.getvalue().splitlines()
-        # Strip only the fixed account/section framing, not field content.
-        if len(usage_lines) != 1 or len(board_lines) < 3 or board_lines[0] != harness.upper():
-            display_errors.append((harness, "unexpected framing", usage_lines, board_lines))
-            continue
-        usage_text = re.sub(r"^\s*\S+\s+", "", usage_lines[0], count=1)
-        try:
-            section_end = board_lines.index("", 2)
-        except ValueError:
-            display_errors.append((harness, "missing board section boundary", board_lines))
-            continue
-        if not re.fullmatch(r"\s*[○●]\s+" + re.escape(row["label"]) + r"\s*", board_lines[1]):
-            display_errors.append((harness, "unrecognized account header", board_lines[1]))
-        board_text = " ".join(board_lines[2:section_end]).strip()
-        if harness == "juice":
-            board_text = re.sub(r"^credits\s+", "", board_text, count=1)
-        for surface, text in (("usage", usage_text), ("board", board_text)):
-            while text:
-                text = text.lstrip(" ,|·()")
-                if not text:
-                    break
-                for pattern, exported in rules:
-                    match = re.match(pattern, text)
-                    if match:
-                        if not exported(match.group(1)):
-                            display_errors.append((harness, surface, match.group(0), "not exported"))
-                        text = text[match.end():]
-                        break
-                else:
-                    display_errors.append((harness, surface, "unrecognized displayed field", text))
-                    break
-    check("every human display field is represented in board JSON", rc == 0 and not display_errors, str(display_errors))
+    # A failed refresh preserves each prior partial or complete reading as stale.
+    for mask in range(1, 1 << len(fields)):
+        selected = {k: v for i, (k, v) in enumerate(fields.items()) if mask & (1 << i)}
+        doc = {k: v for k, v in selected.items() if k not in ("available_usd", "balance_usd", "held_usd")}
+        doc["credits"] = {k: selected[k] for k in ("available_usd", "balance_usd", "held_usd") if k in selected}
+        if os.path.exists(cache_path):
+            os.unlink(cache_path)
+        with patch.object(m, "_juice_read_key", return_value=(FAKE_KEY, None)):
+            with patch.object(m, "observer_http", return_value=(200, doc)):
+                m.observe_juice(measure=True, require=True)
+            with open(cache_path) as f:
+                cached = json.load(f)
+            cached["juice"]["at"] = 0
+            with open(cache_path, "w") as f:
+                json.dump(cached, f)
+            with patch.object(m, "observer_http", return_value=(200, {})):
+                m.observe_juice(measure=True, require=True)
+                compare_display("juice", "stale subset %d" % mask)
+
+    # Exercise complete and partial Jev, with and without stale state.
+    for complete in (True, False):
+        with open(FEED, "w") as f:
+            json.dump({"schema": "JEV-USAGE-VIEW/1", "generated_at_utc": iso(time.time()),
+                       "window_utc": {"since": "2026-11-01", "until": "2026-11-07", "scope": "recorded_period_monthly_aggregate"},
+                       "totals": {"calls": 17, "successes": 14, "failures": 3, "estimated_cost_usd": "0.0345",
+                                  "rate": {"usd_per_1m_input_tokens": "0.089"}},
+                       "coverage": {"complete": complete, "partial_reasons": [] if complete else ["local_observations_only"]}}, f)
+        compare_display("jev", "jev complete=%s" % complete)
+        rows = m.observe_jev(measure=True)
+        rows[0]["usage"]["stale"] = True
+        with patch.object(m, "observe_jev", return_value=rows), patch.dict(m.OBSERVERS, {"jev": lambda measure=False: rows}):
+            compare_display("jev", "jev stale complete=%s" % complete)
+    check("every conditional human display field is represented in board JSON", not display_errors, str(display_errors[:25]))
+
+    # Empty or unrecognized limits cannot create a reading, including on reload.
+    for limits in ({}, {"unrecognized": 2}, {"daily_designs": -1}):
+        if os.path.exists(cache_path):
+            os.unlink(cache_path)
+        with patch.object(m, "_juice_read_key", return_value=(FAKE_KEY, None)), \
+             patch.object(m, "observer_http", return_value=(200, {"limits": limits})):
+            reading = m.observe_juice(measure=True, require=True)[0]["usage"]
+            reloaded = m.observe_juice(require=True)[0]["usage"]
+            rc, published = board_json()
+        check("empty sanitized limits stay unmeasured through cache and board: " + repr(limits),
+              not reading.get("measured") and not reloaded.get("measured")
+              and published["juice"][0]["reading"] == "unavailable"
+              and published["juice"][0]["credits"] is None, str(published))
+        stored = {"measured": True, "observed_at": int(time.time()), "credits": {"kind": "balance", "limits": limits}}
+        check("cached limits alone cannot be a reading: " + repr(limits), m._clean_juice_usage(stored) is None)
 
     os.unlink(FEED)
     os.unlink(cache_path)
@@ -648,7 +699,7 @@ with tempfile.TemporaryDirectory() as d:
             reading = m._juice_fetch("ms_test_abcdefghijklmnop")
         credits = reading["credits"]
         check("invalid numeric field dropped: " + repr(value), credits["available_usd"] is None
-              and credits["active_jobs"] is None and credits["limits"] == {})
+              and credits["active_jobs"] is None and credits["limits"] is None)
     check("partial key fragment rejected case-insensitively",
           m._juice_echoed({"field": "prefix-ABCDEFGHIJKL-suffix"}, "ms_test_abcdefghijklmnop"))
 
@@ -666,7 +717,7 @@ with tempfile.TemporaryDirectory() as d:
     cached_reading = json.loads(rounded_cache)['juice']
     cached_reading.pop('_bind', None)
     check("numeric fragments quantized before output and cache",
-          rounded["credits"]["available_usd"] == 0.12 and rounded["credits"]["limits"] == {}
+          rounded["credits"]["available_usd"] == 0.12 and rounded["credits"]["limits"] is None
           and fragment not in serialized and fragment not in rounded_cache
           and not re.search(r'\d[eE][+-]?\d', json.dumps(rounded['credits'])
                             + json.dumps(cached_reading)))
