@@ -5129,9 +5129,9 @@ def _juice_configured():
 
 
 def _juice_key_error(key):
-    # A valid token has letters and a prefix, so no bounded number can represent it.
-    if not isinstance(key, str) or not re.fullmatch(r"ms_(?:live|test)_[A-Za-z0-9]{16,}", key):
-        return "juice unconfigured: set a valid JUICE_API_KEY (ms_live_ or ms_test_ plus at least 16 alphanumeric characters)"
+    # The required prefix contains letters, so no bounded number can represent a valid key.
+    if not isinstance(key, str) or not re.fullmatch(r"ms_(?:live|test)_[A-Za-z0-9_-]{16,}", key):
+        return "juice unconfigured: set a valid JUICE_API_KEY (ms_live_ or ms_test_ plus at least 16 letters, digits, hyphens or underscores)"
     return None
 
 

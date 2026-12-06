@@ -678,7 +678,7 @@ with tempfile.TemporaryDirectory() as d:
     with open(INF_MODE, "w") as f:
         f.write("ok")
 
-    for key in ("ms_test_short", "123456789"):
+    for key in ("ms_test_short", "12345678901234567890", "wrong_ExampleKey12345678"):
         with patch.object(m, "observer_http") as request:
             reading = m._juice_fetch(key)
         check("invalid key refused before request: " + key, not request.called
@@ -688,8 +688,8 @@ with tempfile.TemporaryDirectory() as d:
         reading = m._juice_fetch()
     check("invalid secret-store key refused before request", not request.called and "unconfigured" in reading["error"])
     with patch.object(m, "observer_http", return_value=(200, {"credits": {"available_usd": 5}})) as request:
-        reading = m._juice_fetch(FAKE_KEY)
-    check("valid shaped key reaches request", request.called and reading["measured"])
+        reading = m._juice_fetch("ms_live_Example-Key_12345678")
+    check("URL-safe key reaches request", request.called and reading["measured"])
 
     # Reject non-number and implausible values without coercing secret-like strings.
     for value in ("654321", "00654321", 10 ** 7):
