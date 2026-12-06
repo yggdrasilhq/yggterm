@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
-"""ygg-auth juice & jev quota sources: Infisical piped key (never on argv), fake HTTP,
-`usage` (JSON + text), `accounts` / `accounts --fleet` / `board` export, cache & failure hardening."""
+"""ygg-auth juice & jev quota sources: Infisical / env key (never on argv), fake HTTP,
+`usage` (JSON + text), `accounts --measure --json` / `accounts --fleet --json` / `board` export,
+allowlisted limits, partial readings (never invented), and failure hardening."""
 import contextlib
 import importlib.util
 import io
 import json
 import os
-import stat
 import sys
 import tempfile
 import time
 from datetime import datetime, timezone
-from types import SimpleNamespace
 
 PASS, FAIL = [], []
 
@@ -25,7 +24,7 @@ def iso(t):
     return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-FAKE_KEY = "JK-test-fake-juice-key-999"
+FAKE_KEY = "example-juice-key-000"
 
 with tempfile.TemporaryDirectory() as d:
     FEED = os.path.join(d, "jev", "usage-view.json")
@@ -37,7 +36,7 @@ with tempfile.TemporaryDirectory() as d:
     with open(FAKE_INF, "w") as f:
         f.write(
             "#!/usr/bin/env python3\n"
-            "import os, sys\n"
+            "import sys\n"
             f"with open({INF_LOG!r}, 'a') as lf:\n"
             "    lf.write(' '.join(sys.argv[1:]) + '\\n')\n"
             f"mode = open({INF_MODE!r}).read().strip()\n"
@@ -53,12 +52,14 @@ with tempfile.TemporaryDirectory() as d:
         )
     os.chmod(FAKE_INF, 0o755)
 
+    os.environ.pop("JUICE_API_KEY", None)
+    os.environ.pop("YGG_JUICE_INFISICAL_PROJECT", None)
     os.environ.update(
         YGG_AUTH_HOME=os.path.join(d, "auth"),
         HOME=d,
         YGG_JEV_USAGE_VIEW=FEED,
         YGG_INFISICAL_BIN=FAKE_INF,
-        YGG_JUICE_INFISICAL_PROJECT="ai-services-test-proj",
+        JUICE_INFISICAL_PROJECT="example-proj-id",
         CODEX_HOME=os.path.join(d, "codex"),
         CLAUDE_CONFIG_DIR=os.path.join(d, "claude"),
         AGY_OAUTH_TOKEN=os.path.join(d, "agy-token.json"),
@@ -86,11 +87,27 @@ with tempfile.TemporaryDirectory() as d:
                 return 401, None
             if http_state["mode"] == "bad_shape":
                 return 200, {"unexpected": True}
+            if http_state["mode"] == "partial_no_avail":
+                return 200, {
+                    "credits": {"balance_usd": 19.25},
+                    "estimated_per_design_usd": 0.27,
+                    "active_jobs": 2,
+                }
+            if http_state["mode"] == "partial_no_held":
+                return 200, {
+                    "credits": {"available_usd": 8.40},
+                    "estimated_per_design_usd": 0.27,
+                }
             return 200, {
-                "credits": {"available_usd": 4.3, "balance_usd": 5.0, "held_usd": 0.7},
-                "estimated_per_design_usd": 0.15,
-                "limits": {"max_concurrent_jobs": 2, "daily_designs": 50},
-                "active_jobs": 1,
+                "credits": {"available_usd": 12.34, "balance_usd": 15.79, "held_usd": 3.45},
+                "estimated_per_design_usd": 0.27,
+                "limits": {
+                    "max_concurrent_jobs": 4,
+                    "daily_designs": 80,
+                    FAKE_KEY: 99,
+                    "unexpected_limit_key": 7,
+                },
+                "active_jobs": 3,
             }
         return 404, None
 
@@ -104,7 +121,7 @@ with tempfile.TemporaryDirectory() as d:
         str(passive),
     )
 
-    # 2. `ygg-auth --harness juice usage --json`
+    # 2. `ygg-auth --harness juice usage --json` + allowlisted limits (drops secret-shaped key)
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         rc = m.main(["--harness", "juice", "usage", "--json"])
@@ -112,29 +129,36 @@ with tempfile.TemporaryDirectory() as d:
     acct_j = out_j["accounts"][0]
     cr_j = acct_j["usage"]["credits"]
     inf_calls = open(INF_LOG).read().splitlines()
+    cache_raw = open(os.path.join(d, "auth", "juice", ".usage-cache.json")).read()
     check(
-        "juice: usage --json returns balance, unit cost, active_jobs, limits, observed_at",
+        "juice: usage --json returns balance, unit cost, active_jobs, allowlisted limits, observed_at",
         rc == 0
         and out_j["harness"] == "juice"
         and acct_j["auth_health"] == "ok"
         and acct_j["usage"]["measured"] is True
-        and cr_j["available_usd"] == 4.3
-        and cr_j["balance_usd"] == 5.0
-        and cr_j["held_usd"] == 0.7
-        and cr_j["estimated_per_design_usd"] == 0.15
-        and cr_j["active_jobs"] == 1
-        and cr_j["limits"] == {"max_concurrent_jobs": 2, "daily_designs": 50}
+        and cr_j["available_usd"] == 12.34
+        and cr_j["balance_usd"] == 15.79
+        and cr_j["held_usd"] == 3.45
+        and cr_j["estimated_per_design_usd"] == 0.27
+        and cr_j["active_jobs"] == 3
+        and cr_j["limits"] == {"max_concurrent_jobs": 4, "daily_designs": 80}
         and isinstance(acct_j["observed_at"], (int, float)),
         buf.getvalue()[:300],
     )
     check(
-        "juice: Infisical invoked with --plain --silent --projectId and key never on argv or in output/cache",
+        "juice: secret-shaped and unknown limits keys dropped before output and cache",
+        FAKE_KEY not in buf.getvalue()
+        and FAKE_KEY not in cache_raw
+        and "unexpected_limit_key" not in buf.getvalue()
+        and "unexpected_limit_key" not in cache_raw,
+        cache_raw[:300],
+    )
+    check(
+        "juice: Infisical invoked with --plain --silent --projectId via JUICE_INFISICAL_PROJECT",
         len(inf_calls) == 1
         and "--plain" in inf_calls[0]
-        and "--projectId ai-services-test-proj" in inf_calls[0]
-        and FAKE_KEY not in inf_calls[0]
-        and FAKE_KEY not in buf.getvalue()
-        and FAKE_KEY not in open(os.path.join(d, "auth", "juice", ".usage-cache.json")).read(),
+        and "--projectId example-proj-id" in inf_calls[0]
+        and FAKE_KEY not in inf_calls[0],
         str(inf_calls),
     )
 
@@ -146,9 +170,10 @@ with tempfile.TemporaryDirectory() as d:
     check(
         "juice: usage text shows balance, unit cost, and reading time without key",
         rc == 0
-        and "$4.30 available" in txt_j
-        and "balance $5.00" in txt_j
-        and "$0.15/design" in txt_j
+        and "$12.34 available" in txt_j
+        and "balance $15.79" in txt_j
+        and "held $3.45" in txt_j
+        and "$0.27/design" in txt_j
         and "as of 20" in txt_j
         and FAKE_KEY not in txt_j,
         repr(txt_j),
@@ -168,17 +193,17 @@ with tempfile.TemporaryDirectory() as d:
             {
                 "schema": "JEV-USAGE-VIEW/1",
                 "generated_at_utc": iso(now - 30),
-                "window_utc": {"since": "2026-12-01", "until": "2026-12-06", "scope": "recorded_period_monthly_aggregate"},
+                "window_utc": {"since": "2026-11-01", "until": "2026-11-07", "scope": "recorded_period_monthly_aggregate"},
                 "totals": {
-                    "calls": 10,
-                    "successes": 8,
-                    "failures": 2,
-                    "http_status_classes": {"2xx": 8, "5xx": 2},
-                    "input_tokens": 1200,
-                    "output_tokens": 300,
-                    "latency_ms": {"count": 10, "p95": 420, "scope": "retained_raw_events"},
-                    "estimated_cost_usd": "0.0123",
-                    "rate": {"usd_per_1m_input_tokens": "0.042", "as_of_utc": iso(now - 3600)},
+                    "calls": 17,
+                    "successes": 14,
+                    "failures": 3,
+                    "http_status_classes": {"2xx": 14, "5xx": 3},
+                    "input_tokens": 4500,
+                    "output_tokens": 900,
+                    "latency_ms": {"count": 17, "p95": 310, "scope": "retained_raw_events"},
+                    "estimated_cost_usd": "0.0345",
+                    "rate": {"usd_per_1m_input_tokens": "0.089", "as_of_utc": iso(now - 3600)},
                 },
                 "coverage": {"complete": False, "partial_reasons": ["local_observations_only"]},
                 "balance": {"state": "unknown", "reason": "no_authoritative_source", "value": None, "source": None, "observed_at_utc": None},
@@ -191,13 +216,14 @@ with tempfile.TemporaryDirectory() as d:
         rc = m.main(["--harness", "jev", "usage", "--json"])
     out_v = json.loads(buf.getvalue())
     check(
-        "jev: usage --json returns counters, cost, rate, observed_at",
+        "jev: usage --json returns counters, cost, rate, period, coverage, observed_at",
         rc == 0
         and out_v["harness"] == "jev"
         and out_v["accounts"][0]["usage"]["measured"] is True
-        and out_v["accounts"][0]["usage"]["counters"]["values"]["calls"] == 10
-        and out_v["accounts"][0]["usage"]["counters"]["estimated_cost_text"] == "0.0123"
-        and out_v["accounts"][0]["usage"]["counters"]["rate_usd_per_1m_input_text"] == "0.042",
+        and out_v["accounts"][0]["usage"]["counters"]["values"]["calls"] == 17
+        and out_v["accounts"][0]["usage"]["counters"]["estimated_cost_text"] == "0.0345"
+        and out_v["accounts"][0]["usage"]["counters"]["rate_usd_per_1m_input_text"] == "0.089"
+        and out_v["accounts"][0]["usage"]["counters"]["complete"] is False,
         buf.getvalue()[:300],
     )
 
@@ -206,21 +232,47 @@ with tempfile.TemporaryDirectory() as d:
         rc = m.main(["--harness", "jev", "usage"])
     txt_v = buf.getvalue()
     check(
-        "jev: usage text shows calls, cost, unit rate, and reading time",
-        rc == 0 and "10 calls (8 ok, 2 fail)" in txt_v and "est $0.0123" in txt_v and "$0.042/1M input tok" in txt_v and "as of 20" in txt_v,
+        "jev: usage text labels partial with coverage and recorded period, never bare ok",
+        rc == 0
+        and "  jev                  partial " in txt_v
+        and "17 calls (14 ok, 3 fail)" in txt_v
+        and "est $0.0345" in txt_v
+        and "$0.089/1M input tok" in txt_v
+        and "partial (local_observations_only)" in txt_v
+        and "period 2026-11-01..2026-11-07 (recorded_period_monthly_aggregate)" in txt_v
+        and "as of 20" in txt_v,
         repr(txt_v),
     )
 
-    # 6. Export feed (`accounts` / `accounts --fleet` / `board`) includes both juice and jev
-    fleet = m.fleet_accounts(("juice", "jev"), measure=False)
-    by_h = {a["harness"]: a for a in fleet["accounts"]}
+    # 6. Real export paths: timer (`accounts --measure --json`) & dashboard (`accounts --fleet --json`) + `board`
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = m.main(["accounts", "--measure", "--only", "juice,jev", "--json"])
+    timer_doc = json.loads(buf.getvalue())
+    timer_by_h = {a["harness"]: a for a in timer_doc["accounts"]}
     check(
-        "accounts --fleet includes juice and jev with this-host scope",
-        set(by_h) == {"juice", "jev"}
-        and fleet["scopes"] == {"juice": "this-host", "jev": "this-host"}
-        and by_h["juice"]["usage"]["credits"]["available_usd"] == 4.3
-        and by_h["jev"]["usage"]["counters"]["values"]["calls"] == 10,
-        str(fleet)[:300],
+        "timer export (accounts --measure --json) serializes juice and jev",
+        rc == 0
+        and timer_doc["schema"] == m.ACCOUNTS_SCHEMA
+        and timer_by_h["juice"]["usage"]["credits"]["available_usd"] == 12.34
+        and timer_by_h["jev"]["usage"]["counters"]["values"]["calls"] == 17,
+        buf.getvalue()[:300],
+    )
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = m.main(["accounts", "--fleet", "--only", "juice,jev", "--json"])
+    fleet_doc = json.loads(buf.getvalue())
+    fleet_by_h = {a["harness"]: a for a in fleet_doc["accounts"]}
+    check(
+        "dashboard export (accounts --fleet --json) serializes juice and jev with this-host scope",
+        rc == 0
+        and fleet_doc["schema"] == m.FLEET_SCHEMA
+        and set(fleet_by_h) == {"juice", "jev"}
+        and fleet_doc["scopes"] == {"juice": "this-host", "jev": "this-host"}
+        and fleet_by_h["juice"]["usage"]["credits"]["available_usd"] == 12.34
+        and fleet_by_h["jev"]["usage"]["counters"]["values"]["calls"] == 17,
+        buf.getvalue()[:300],
     )
 
     buf = io.StringIO()
@@ -228,13 +280,93 @@ with tempfile.TemporaryDirectory() as d:
         rc = m.main(["board", "--harness", "juice,jev"])
     board_txt = buf.getvalue()
     check(
-        "board renders both juice credits and jev counters",
-        rc == 0 and "$4.30 left" in board_txt and "calls 10" in board_txt,
+        "board renders both juice credits and jev partial counters with period",
+        rc == 0
+        and "$12.34 left" in board_txt
+        and "calls 17 (14 ok, 3 fail)" in board_txt
+        and "partial (local_observations_only)" in board_txt
+        and "2026-11-01..2026-11-07" in board_txt,
         repr(board_txt),
     )
 
-    # 7. Failure hardening: HTTP 503 preserves stale cached reading; 401 marks reauthorization_required; Infisical failure never leaks stderr
+    # 7. Partial readings: never substitute balance_usd for available_usd or invent 0 for used_text
     cache_path = os.path.join(d, "auth", "juice", ".usage-cache.json")
+    os.unlink(cache_path)
+    http_state["mode"] = "partial_no_avail"
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = m.main(["accounts", "--fleet", "--measure", "--only", "juice,jev", "--json"])
+    p1_doc = json.loads(buf.getvalue())
+    p1_cr = {a["harness"]: a for a in p1_doc["accounts"]}["juice"]["usage"]["credits"]
+    check(
+        "partial juice (no available_usd): stays unknown, never substituted with balance_usd",
+        rc == 0
+        and p1_cr["available_usd"] is None
+        and p1_cr["balance_usd"] == 19.25
+        and p1_cr["balance_text"] is None
+        and p1_cr["used_text"] is None,
+        str(p1_cr),
+    )
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        m.main(["--harness", "juice", "usage"])
+    p1_usage_txt = buf.getvalue()
+    buf_b = io.StringIO()
+    with contextlib.redirect_stdout(buf_b):
+        m.main(["board", "--harness", "juice"])
+    p1_board_txt = buf_b.getvalue()
+    check(
+        "partial juice (no available_usd): usage & board render unknown fields, not $19.25 available",
+        "available unknown" in p1_usage_txt
+        and "held unknown" in p1_usage_txt
+        and "$19.25 available" not in p1_usage_txt
+        and "available unknown" in p1_board_txt
+        and "held/spent unknown" in p1_board_txt
+        and "total $19.25" in p1_board_txt,
+        repr((p1_usage_txt, p1_board_txt)),
+    )
+
+    os.unlink(cache_path)
+    http_state["mode"] = "partial_no_held"
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = m.main(["accounts", "--measure", "--only", "juice", "--json"])
+    p2_cr = json.loads(buf.getvalue())["accounts"][0]["usage"]["credits"]
+    check(
+        "partial juice (no held_usd/balance_usd): used_text stays None, never invented 0",
+        rc == 0 and p2_cr["available_usd"] == 8.4 and p2_cr["held_usd"] is None and p2_cr["used_text"] is None,
+        str(p2_cr),
+    )
+    buf_b = io.StringIO()
+    with contextlib.redirect_stdout(buf_b):
+        m.main(["board", "--harness", "juice"])
+    check(
+        "partial juice (no held_usd/balance_usd): board renders available + held/spent unknown",
+        "$8.40 left" in buf_b.getvalue() and "held/spent unknown" in buf_b.getvalue(),
+        repr(buf_b.getvalue()),
+    )
+
+    # 8. Absent readings through real export path (`accounts --fleet --measure --json`)
+    os.unlink(FEED)
+    os.unlink(cache_path)
+    http_state["mode"] = "ok"
+    os.environ["JUICE_API_KEY"] = FAKE_KEY
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = m.main(["accounts", "--fleet", "--measure", "--only", "juice,jev", "--json"])
+    abs_doc = json.loads(buf.getvalue())
+    abs_by_h = {a["harness"]: a for a in abs_doc["accounts"]}
+    check(
+        "export path handles absent jev feed and reads JUICE_API_KEY env like juice-gen.sh",
+        rc == 0
+        and "jev" not in abs_by_h
+        and abs_by_h["juice"]["usage"]["credits"]["available_usd"] == 12.34
+        and FAKE_KEY not in buf.getvalue(),
+        buf.getvalue()[:300],
+    )
+    os.environ.pop("JUICE_API_KEY", None)
+
+    # 9. Failure hardening: HTTP 503 preserves stale cached reading; 401 marks reauthorization_required; Infisical failure never leaks stderr
     with open(cache_path) as f:
         c = json.load(f)
     for e in c.values():
@@ -247,7 +379,7 @@ with tempfile.TemporaryDirectory() as d:
     check(
         "juice: HTTP 503 keeps last good credits flagged stale",
         stale_row["usage"]["stale"] is True
-        and stale_row["usage"]["credits"]["available_usd"] == 4.3
+        and stale_row["usage"]["credits"]["available_usd"] == 12.34
         and stale_row["auth_health"] == "unknown",
         str(stale_row),
     )

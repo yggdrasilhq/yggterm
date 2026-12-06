@@ -4354,8 +4354,8 @@ HARNESSES.update({
             "live_note": "OBSERVED: the cached usage-ledger feed ($YGG_JEV_USAGE_VIEW, default ~/.ygg/jev/usage-view.json); "
                          "whitelisted counts only, read locally with no network. No switching."},
     "juice": {"auth_file": _NO_LIVE_FILE, "login": None,
-              "live_note": "OBSERVED: Juice design-taste API (GET /v1/account); key read via Infisical CLI "
-                           "(project ai-services, secret JUICE_API_KEY, piped, never on argv). No switching."},
+              "live_note": "OBSERVED: Juice design-taste API (GET /v1/account); key read from $JUICE_API_KEY "
+                           "or Infisical CLI (secret JUICE_API_KEY, piped, never on argv). No switching."},
 })
 PROVIDERS.update({"vercel": "vercel", "opencode": "opencode", "jev": "jev", "juice": "juice"})
 
@@ -4373,9 +4373,19 @@ JEV_SCHEMA = "JEV-USAGE-VIEW/1"
 JEV_VIEW_ENV = "YGG_JEV_USAGE_VIEW"
 JUICE_BASE = "https://api.tryjuice.ai/v1"
 JUICE_SECRET_NAME = "JUICE_API_KEY"
+JUICE_API_KEY_ENV = "JUICE_API_KEY"
 JUICE_INFISICAL_BIN_ENV = "YGG_INFISICAL_BIN"
-JUICE_INFISICAL_PROJECT_ENV = "YGG_JUICE_INFISICAL_PROJECT"
-JUICE_INFISICAL_ENV_ENV = "YGG_JUICE_INFISICAL_ENV"
+JUICE_INFISICAL_PROJECT_ENV = "JUICE_INFISICAL_PROJECT"
+JUICE_INFISICAL_ENV_ENV = "JUICE_INFISICAL_ENV"
+JUICE_LIMIT_KEYS = frozenset({
+    "max_concurrent_jobs",
+    "daily_designs",
+    "hourly_designs",
+    "monthly_designs",
+    "max_designs_per_day",
+    "max_designs_per_hour",
+    "max_designs_per_month",
+})
 
 
 _OVER_BOUND = object()   # a label past the per-call read bound: named, never opened
@@ -4739,7 +4749,7 @@ def _juice_limits(raw):
         return None
     out = {}
     for k, v in raw.items():
-        if isinstance(k, str) and 1 <= len(k) <= 48:
+        if isinstance(k, str) and k in JUICE_LIMIT_KEYS:
             num = _obs_num(v, 0)
             if num is not None:
                 out[k] = num
@@ -4754,9 +4764,9 @@ def _clean_juice_usage(u):
     if not isinstance(c, dict) or c.get("kind") != "balance":
         return None
     avail = _juice_num(c.get("available_usd"))
-    if avail is None:
-        return None
     bal = _juice_num(c.get("balance_usd"))
+    if avail is None and bal is None:
+        return None
     held = _juice_num(c.get("held_usd"))
     est = _juice_num(c.get("estimated_per_design_usd"))
     jobs = c.get("active_jobs")
@@ -4765,15 +4775,20 @@ def _clean_juice_usage(u):
     limits = _juice_limits(c.get("limits")) if c.get("limits") is not None else None
     if c.get("limits") is not None and limits is None:
         return None
-    used_ref = held if held is not None else (max(0.0, bal - avail) if bal is not None and bal >= avail else 0)
+    if held is not None:
+        used_ref = held
+    elif bal is not None and avail is not None and bal >= avail:
+        used_ref = bal - avail
+    else:
+        used_ref = None
     credits = {
         "kind": "balance",
         "available_usd": avail,
         "balance_usd": bal,
         "held_usd": held,
         "estimated_per_design_usd": est,
-        "balance_text": _juice_money_text(avail),
-        "used_text": _juice_money_text(used_ref),
+        "balance_text": _juice_money_text(avail) if avail is not None else None,
+        "used_text": _juice_money_text(used_ref) if used_ref is not None else None,
         "unit_cost_text": _juice_money_text(est) if est is not None else None,
         "active_jobs": jobs,
         "limits": limits,
@@ -5064,7 +5079,8 @@ def _juice_infisical_bin():
 
 
 def _juice_configured():
-    if os.environ.get(JUICE_INFISICAL_BIN_ENV) or os.environ.get(JUICE_INFISICAL_PROJECT_ENV):
+    if (os.environ.get(JUICE_API_KEY_ENV) or os.environ.get(JUICE_INFISICAL_BIN_ENV)
+            or os.environ.get(JUICE_INFISICAL_PROJECT_ENV) or os.environ.get("YGG_JUICE_INFISICAL_PROJECT")):
         return True
     if os.path.exists(os.path.expanduser("~/.infisical.json")) or os.path.isdir(os.path.expanduser("~/.infisical")):
         return True
@@ -5072,13 +5088,18 @@ def _juice_configured():
 
 
 def _juice_read_key():
-    """Read JUICE_API_KEY via Infisical CLI with stdout piped; never put the secret on argv."""
+    """Read JUICE_API_KEY from env or via Infisical CLI with stdout piped; never put the secret on argv."""
+    env_key = (os.environ.get(JUICE_API_KEY_ENV) or "").strip()
+    if env_key:
+        if not OBSERVE_KEY_RE.match(env_key):
+            return None, "no_usable_key"
+        return env_key, None
     bin_path = _juice_infisical_bin()
     cmd = [bin_path, "secrets", "get", JUICE_SECRET_NAME, "--plain", "--silent"]
-    proj = os.environ.get(JUICE_INFISICAL_PROJECT_ENV)
+    proj = os.environ.get(JUICE_INFISICAL_PROJECT_ENV) or os.environ.get("YGG_JUICE_INFISICAL_PROJECT")
     if proj:
         cmd.extend(["--projectId", proj])
-    env_name = os.environ.get(JUICE_INFISICAL_ENV_ENV)
+    env_name = os.environ.get(JUICE_INFISICAL_ENV_ENV) or os.environ.get("YGG_JUICE_INFISICAL_ENV")
     if env_name:
         cmd.extend(["--env", env_name])
     try:
@@ -5087,7 +5108,8 @@ def _juice_read_key():
         return None, "infisical_unavailable"
     if proc.returncode != 0:
         return None, "infisical_failed"
-    key = (proc.stdout or "").strip()
+    lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+    key = lines[-1] if lines else ""
     if not key or not OBSERVE_KEY_RE.match(key):
         return None, "no_usable_key"
     return key, None
@@ -5108,9 +5130,7 @@ def _juice_fetch():
     avail = _juice_num(cobj.get("available_usd"))
     bal = _juice_num(cobj.get("balance_usd"))
     held = _juice_num(cobj.get("held_usd"))
-    if avail is None:
-        avail = bal
-    if avail is None:
+    if avail is None and bal is None:
         return _observed_failure("unexpected_juice_shape")
     est_raw = doc.get("estimated_per_design_usd")
     if est_raw is None:
@@ -5124,9 +5144,14 @@ def _juice_fetch():
     else:
         jobs = None
     limits = _juice_limits(doc.get("limits"))
-    bal_text = _juice_money_text(avail)
-    used_ref = held if held is not None else (max(0.0, bal - avail) if bal is not None and bal >= avail else 0)
-    used_text = _juice_money_text(used_ref)
+    bal_text = _juice_money_text(avail) if avail is not None else None
+    if held is not None:
+        used_ref = held
+    elif bal is not None and avail is not None and bal >= avail:
+        used_ref = bal - avail
+    else:
+        used_ref = None
+    used_text = _juice_money_text(used_ref) if used_ref is not None else None
     unit_text = _juice_money_text(est) if est is not None else None
     for part in (bal_text, used_text, unit_text):
         if part and key in part:
@@ -7031,9 +7056,13 @@ def _board_credits(usage):
     if not isinstance(c, dict) or c.get("kind") != "balance":
         return None
     bal, used = _decimal_text(c.get("balance_text")), _decimal_text(c.get("used_text"))
-    if bal is None or used is None:
+    total = _juice_money_text(c.get("balance_usd")) if c.get("balance_usd") is not None else None
+    if bal is None and used is None and total is None:
         return None
-    return {"kind": "balance", "balance_text": bal, "used_text": used}
+    out = {"kind": "balance", "balance_text": bal, "used_text": used}
+    if total is not None and bal is None:
+        out["total_text"] = total
+    return out
 
 
 def _board_counters(usage):
@@ -7047,6 +7076,18 @@ def _board_counters(usage):
     est = _decimal_text(c.get("estimated_cost_text"))
     if est is not None:
         out["estimated_cost_text"] = est
+    if c.get("complete") is False:
+        out["complete"] = False
+        reasons = [r for r in (c.get("partial_reasons") or []) if isinstance(r, str) and r in JEV_PARTIAL_REASONS]
+        if reasons:
+            out["partial_reasons"] = reasons
+    p = c.get("period") if isinstance(c.get("period"), dict) else None
+    if p:
+        since = _jev_period(p.get("since"))
+        until = _jev_period(p.get("until"))
+        scope = _jev_enum(p.get("scope"), JEV_WINDOW_SCOPES)
+        if since or until or scope:
+            out["period"] = {"since": since, "until": until, "scope": scope}
     return out
 
 
@@ -7283,7 +7324,13 @@ def render_board(board, width=None, color=None, now=None):
                               for w in acct["windows"] if w.get("used_percent") is not None]
                     num_part = " ".join(w_bits)
                 elif acct.get("credits"):
-                    num_part = f"${acct['credits']['balance_text']} left"
+                    c = acct["credits"]
+                    if c.get("balance_text") is not None:
+                        num_part = f"${c['balance_text']} left"
+                    elif c.get("total_text") is not None:
+                        num_part = f"avail ? (total ${c['total_text']})"
+                    else:
+                        num_part = "avail ?"
                 elif acct.get("counters"):
                     num_part = f"calls {(acct['counters'].get('values') or {}).get('calls', 0)}"
                 else:
@@ -7326,7 +7373,12 @@ def render_board(board, width=None, color=None, now=None):
                     lines.append(f"    {w['name']:<12} {_paint(bar, ansi, color)} {_paint(pct_s, ansi, color)}  {reset_s}".rstrip())
             elif acct.get("credits"):
                 c = acct["credits"]
-                txt = f"credits ${float(c['balance_text']):.2f} left · ${float(c['used_text']):.2f} spent"
+                bal_s = f"${float(c['balance_text']):.2f} left" if c.get("balance_text") is not None else "available unknown"
+                used_s = f"${float(c['used_text']):.2f} spent" if c.get("used_text") is not None else "held/spent unknown"
+                parts = [bal_s, used_s]
+                if c.get("total_text") is not None:
+                    parts.append(f"total ${float(c['total_text']):.2f}")
+                txt = "credits " + " · ".join(parts)
                 lines.append("    " + _paint(txt, "" if current else grey, color))
             elif acct.get("counters"):
                 c = acct["counters"]
@@ -7334,6 +7386,12 @@ def render_board(board, width=None, color=None, now=None):
                 txt = f"calls {vals.get('calls', 0)} ({vals.get('successes', 0)} ok, {vals.get('failures', 0)} fail)"
                 if c.get("estimated_cost_text"):
                     txt += f" · est ${c['estimated_cost_text']}"
+                if c.get("complete") is False:
+                    reasons = [r for r in (c.get("partial_reasons") or []) if r]
+                    txt += f" · partial ({', '.join(reasons)})" if reasons else " · partial"
+                p = c.get("period") if isinstance(c.get("period"), dict) else None
+                if p and (p.get("since") or p.get("until")):
+                    txt += f" · {p.get('since') or '?'}..{p.get('until') or '?'}"
                 lines.append("    " + _paint(txt, "" if current else grey, color))
             else:
                 lines.append("    " + _paint(f"— {acct.get('unmeasured_reason') or 'unmeasured'}", grey, color))
@@ -7835,11 +7893,13 @@ def main(argv=None):
                 bal = c.get("balance_usd")
                 held = c.get("held_usd")
                 est = c.get("estimated_per_design_usd")
-                parts = [f"${avail:.2f} available" if isinstance(avail, (int, float)) else f"${c.get('balance_text', '?')} available"]
+                parts = [f"${avail:.2f} available" if isinstance(avail, (int, float)) else "available unknown"]
                 if isinstance(bal, (int, float)):
                     parts.append(f"balance ${bal:.2f}")
                 if isinstance(held, (int, float)) and held > 0:
                     parts.append(f"held ${held:.2f}")
+                elif held is None:
+                    parts.append("held unknown")
                 unit_s = f"${_juice_money_text(est)}/design" if est is not None else "unit cost ?"
                 jobs_s = f" | {c['active_jobs']} active" if c.get("active_jobs") is not None else ""
                 err_s = f" ({u['error']})" if u.get("stale") and u.get("error") else ""
@@ -7863,7 +7923,15 @@ def main(argv=None):
                 bad_c = vals.get("failures", 0)
                 est_s = f"est ${c['estimated_cost_text']}" if c.get("estimated_cost_text") else "est $?"
                 rate_s = f"${c['rate_usd_per_1m_input_text']}/1M input tok" if c.get("rate_usd_per_1m_input_text") else "rate ?"
-                print(f"  {name:<20} ok       {calls} calls ({ok_c} ok, {bad_c} fail) | {est_s} | {rate_s} | as of {when}")
+                p = c.get("period") or {}
+                since_s, until_s = p.get("since") or "?", p.get("until") or "?"
+                period_s = f"{since_s}..{until_s}"
+                if p.get("scope"):
+                    period_s += f" ({p['scope']})"
+                reasons = [r for r in (c.get("partial_reasons") or []) if r]
+                cov_s = f"partial ({', '.join(reasons)})" if reasons else "partial"
+                flag = "stale" if u.get("stale") else "partial"
+                print(f"  {name:<20} {flag:<8} {calls} calls ({ok_c} ok, {bad_c} fail) | {est_s} | {rate_s} | {cov_s} | period {period_s} | as of {when}")
         elif args.verb == "usage" and args.harness == "claude":
             def cw(w):
                 if not w:
