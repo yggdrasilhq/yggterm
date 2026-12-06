@@ -9805,10 +9805,10 @@ JSON.stringify({{
         assert_eq!(
             app_control_created_session_path(
                 &snapshot,
-                Some("started remote-session://redacted/ghi789")
+                Some("started remote-session://example-host/ghi789")
             )
             .as_deref(),
-            Some("remote-session://redacted/ghi789")
+            Some("remote-session://example-host/ghi789")
         );
     }
     #[test]
@@ -23906,7 +23906,7 @@ console.log('ok');
         assert!(probe.contains("xterm_pointer_selection_not_observed"));
         assert!(
             !probe.contains("document.createRange()"),
-            "DOM Range selection bypasses xterm.js and hid the redacted regression"
+            "DOM Range selection bypasses xterm.js and hid the example-host regression"
         );
         assert!(
             !probe.contains("selection.addRange"),
@@ -25567,12 +25567,12 @@ console.log('ok');
             request_id: "req-1".to_string(),
             operation: "open_row".to_string(),
             target: YggTarget::Session {
-                session_path: "remote-session://redacted/preview-target".to_string(),
+                session_path: "remote-session://example-host/preview-target".to_string(),
             },
         };
         assert_eq!(
-            active_request_session_target_path(&request, Some("remote-session://redacted/old")),
-            Some("remote-session://redacted/preview-target".to_string())
+            active_request_session_target_path(&request, Some("remote-session://example-host/old")),
+            Some("remote-session://example-host/preview-target".to_string())
         );
     }
     #[test]
@@ -25583,8 +25583,8 @@ console.log('ok');
             target: YggTarget::ActiveSession,
         };
         assert_eq!(
-            active_request_session_target_path(&request, Some("remote-session://redacted/current")),
-            Some("remote-session://redacted/current".to_string())
+            active_request_session_target_path(&request, Some("remote-session://example-host/current")),
+            Some("remote-session://example-host/current".to_string())
         );
     }
     #[test]
@@ -28454,7 +28454,7 @@ console.log('ok');
             &[SshConnectTarget {
                 label: "raspberry".to_string(),
                 kind: SessionKind::SshShell,
-                ssh_target: "redacted@redacted6".to_string(),
+                ssh_target: "tester@host-six".to_string(),
                 prefix: None,
                 cwd: None,
             }],
@@ -28478,7 +28478,7 @@ console.log('ok');
                 apps: Vec::new(),
                 machine_key: "pi-raspberry".to_string(),
                 label: "raspberry".to_string(),
-                ssh_target: "redacted@redacted6".to_string(),
+                ssh_target: "tester@host-six".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -28521,17 +28521,17 @@ console.log('ok');
     #[test]
     fn merged_sidebar_rows_expand_remote_hash_labels_until_unique() {
         let expanded_paths = HashSet::from([
-            "__remote_machine__/redacted".to_string(),
-            "__remote_folder__/redacted/home".to_string(),
-            "__remote_folder__/redacted/home/user".to_string(),
+            "__remote_machine__/example-host".to_string(),
+            "__remote_folder__/example-host/home".to_string(),
+            "__remote_folder__/example-host/home/user".to_string(),
         ]);
         let rows = merged_sidebar_rows(
             &[],
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "redacted".to_string(),
-                label: "redacted".to_string(),
+                machine_key: "example-host".to_string(),
+                label: "example-host".to_string(),
                 ssh_target: "user@example-host".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
@@ -28540,7 +28540,7 @@ console.log('ok');
                 sessions: vec![
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://redacted/a".to_string(),
+                        session_path: "remote-session://example-host/a".to_string(),
                         session_id: "019d0a2e-bd7b-7260-925e-1f0ed8d3189b".to_string(),
                         cwd: "/home/user".to_string(),
                         started_at: "2026-03-23T10:00:00Z".to_string(),
@@ -28558,7 +28558,7 @@ console.log('ok');
                     },
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://redacted/b".to_string(),
+                        session_path: "remote-session://example-host/b".to_string(),
                         session_id: "019d0fff-bd7b-7260-925e-1f0ed8d3189b".to_string(),
                         cwd: "/home/user".to_string(),
                         started_at: "2026-03-23T10:05:00Z".to_string(),
@@ -28592,17 +28592,17 @@ console.log('ok');
     #[test]
     fn merged_sidebar_rows_sort_remote_sessions_by_modified_epoch_desc() {
         let expanded_paths = HashSet::from([
-            "__remote_machine__/redacted".to_string(),
-            "__remote_folder__/redacted/home/user".to_string(),
+            "__remote_machine__/example-host".to_string(),
+            "__remote_folder__/example-host/home/user".to_string(),
         ]);
         let rows = merged_sidebar_rows(
             &[],
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "redacted".to_string(),
-                label: "redacted".to_string(),
-                ssh_target: "redacted".to_string(),
+                machine_key: "example-host".to_string(),
+                label: "example-host".to_string(),
+                ssh_target: "example-host".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -28610,7 +28610,7 @@ console.log('ok');
                 sessions: vec![
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://redacted/older".to_string(),
+                        session_path: "remote-session://example-host/older".to_string(),
                         session_id: "older".to_string(),
                         cwd: "/home/user".to_string(),
                         started_at: "2026-03-23T10:00:00Z".to_string(),
@@ -28628,7 +28628,7 @@ console.log('ok');
                     },
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://redacted/newer".to_string(),
+                        session_path: "remote-session://example-host/newer".to_string(),
                         session_id: "newer".to_string(),
                         cwd: "/home/user".to_string(),
                         started_at: "2026-03-23T10:05:00Z".to_string(),
@@ -28667,7 +28667,7 @@ console.log('ok');
                 apps: Vec::new(),
                 machine_key: "pi-raspberry".to_string(),
                 label: "raspberry".to_string(),
-                ssh_target: "redacted@redacted6".to_string(),
+                ssh_target: "tester@host-six".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -28832,8 +28832,8 @@ console.log('ok');
     fn saved_ssh_target_machine_key_only_matches_persisted_remote_machine_rows() {
         let row = BrowserRow {
             kind: BrowserRowKind::Group,
-            full_path: "__remote_machine__/redacted-redacted6".to_string(),
-            label: "redacted6 [cached]".to_string(),
+            full_path: "__remote_machine__/tester-host-six".to_string(),
+            label: "host-six [cached]".to_string(),
             detail_label: String::new(),
             document_kind: None,
             group_kind: None,
@@ -28847,15 +28847,15 @@ console.log('ok');
             session_kind: None,
         };
         let targets = vec![SshConnectTarget {
-            label: "redacted6".to_string(),
+            label: "host-six".to_string(),
             kind: SessionKind::SshShell,
-            ssh_target: "redacted@redacted6".to_string(),
+            ssh_target: "tester@host-six".to_string(),
             prefix: None,
             cwd: None,
         }];
         assert_eq!(
             saved_ssh_target_machine_key(&row, &targets).as_deref(),
-            Some("redacted-redacted6")
+            Some("tester-host-six")
         );
         assert_eq!(saved_ssh_target_machine_key(&row, &[]), None);
     }
@@ -29023,17 +29023,17 @@ console.log('ok');
     #[test]
     fn remote_folder_rows_show_descendant_session_counts() {
         let expanded_paths = HashSet::from([
-            "__remote_machine__/redacted".to_string(),
-            "__remote_folder__/redacted/home/user".to_string(),
+            "__remote_machine__/example-host".to_string(),
+            "__remote_folder__/example-host/home/user".to_string(),
         ]);
         let rows = merged_sidebar_rows(
             &[],
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "redacted".to_string(),
-                label: "redacted".to_string(),
-                ssh_target: "redacted".to_string(),
+                machine_key: "example-host".to_string(),
+                label: "example-host".to_string(),
+                ssh_target: "example-host".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -29041,7 +29041,7 @@ console.log('ok');
                 sessions: vec![
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://redacted/1".to_string(),
+                        session_path: "remote-session://example-host/1".to_string(),
                         session_id: "1".to_string(),
                         cwd: "/home/user".to_string(),
                         started_at: "2026-03-24T10:00:00Z".to_string(),
@@ -29059,7 +29059,7 @@ console.log('ok');
                     },
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://redacted/2".to_string(),
+                        session_path: "remote-session://example-host/2".to_string(),
                         session_id: "2".to_string(),
                         cwd: "/home/user".to_string(),
                         started_at: "2026-03-24T10:01:00Z".to_string(),
@@ -29083,31 +29083,31 @@ console.log('ok');
         );
         let home_row = rows
             .iter()
-            .find(|row| row.full_path == "__remote_folder__/redacted/home/user")
+            .find(|row| row.full_path == "__remote_folder__/example-host/home/user")
             .expect("home row");
         assert_eq!(home_row.descendant_sessions, 2);
     }
     #[test]
     fn merged_sidebar_rows_compress_single_child_remote_folder_chains() {
         let expanded_paths = HashSet::from([
-            "__remote_machine__/redacted".to_string(),
-            "__remote_folder__/redacted/mnt/net/data/netshare/notes/obsidian/codex".to_string(),
+            "__remote_machine__/example-host".to_string(),
+            "__remote_folder__/example-host/mnt/net/data/netshare/notes/obsidian/codex".to_string(),
         ]);
         let rows = merged_sidebar_rows(
             &[],
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "redacted".to_string(),
-                label: "redacted".to_string(),
-                ssh_target: "redacted".to_string(),
+                machine_key: "example-host".to_string(),
+                label: "example-host".to_string(),
+                ssh_target: "example-host".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
                 health: RemoteMachineHealth::Healthy,
                 sessions: vec![RemoteScannedSession {
                     kind: None,
-                    session_path: "remote-session://redacted/1".to_string(),
+                    session_path: "remote-session://example-host/1".to_string(),
                     session_id: "1".to_string(),
                     cwd: "/mnt/net/data/netshare/notes/obsidian/codex".to_string(),
                     started_at: "2026-03-24T10:00:00Z".to_string(),
@@ -29131,13 +29131,13 @@ console.log('ok');
         assert!(rows.iter().any(|row| {
             row.kind == BrowserRowKind::Group
                 && row.full_path
-                    == "__remote_folder__/redacted/mnt/net/data/netshare/notes/obsidian/codex"
+                    == "__remote_folder__/example-host/mnt/net/data/netshare/notes/obsidian/codex"
                 && row.label == "/mnt/net/data/netshare/notes/obsidian/codex"
         }));
         assert!(
             !rows
                 .iter()
-                .any(|row| row.full_path == "__remote_folder__/redacted/run")
+                .any(|row| row.full_path == "__remote_folder__/example-host/run")
         );
     }
     #[test]
@@ -30398,7 +30398,7 @@ console.log('ok');
         let session =
             |id: &str, cached_summary: Option<&str>, context: &str| RemoteScannedSession {
                 kind: None,
-                session_path: format!("remote-session://redacted/{id}"),
+                session_path: format!("remote-session://example-host/{id}"),
                 session_id: id.to_string(),
                 cwd: format!("/home/user/{id}"),
                 started_at: "2026-04-01T00:00:00Z".to_string(),
@@ -30417,9 +30417,9 @@ console.log('ok');
         RemoteMachineSnapshot {
             cli_presence: Vec::new(),
             apps: Vec::new(),
-            machine_key: "redacted".to_string(),
-            label: "redacted".to_string(),
-            ssh_target: "redacted".to_string(),
+            machine_key: "example-host".to_string(),
+            label: "example-host".to_string(),
+            ssh_target: "example-host".to_string(),
             prefix: Some("sudo -u pi".to_string()),
             remote_binary_expr: Some("$HOME/.yggterm/bin/yggterm".to_string()),
             remote_deploy_state: RemoteDeployState::Ready,
@@ -30467,7 +30467,7 @@ console.log('ok');
         let BackgroundCopyJob::Title(target) = job else {
             panic!("title job should stay a title job");
         };
-        assert_eq!(target.session_path, "remote-session://redacted/two");
+        assert_eq!(target.session_path, "remote-session://example-host/two");
         assert_eq!(
             target.remote_context.as_deref(),
             Some("USER: two"),
@@ -30869,10 +30869,10 @@ console.log('ok');
     fn supports_generated_session_copy_rejects_virtual_sidebar_paths() {
         let session = ManagedSessionView {
             id: "virtual".to_string(),
-            session_path: "__remote_machine__/redacted".to_string(),
-            title: "redacted".to_string(),
+            session_path: "__remote_machine__/example-host".to_string(),
+            title: "example-host".to_string(),
             kind: SessionKind::Shell,
-            host_label: "redacted".to_string(),
+            host_label: "example-host".to_string(),
             source: yggterm_server::SessionSource::Stored,
             backend: TerminalBackend::Xterm,
             bridge_available: true,
@@ -31569,7 +31569,7 @@ console.log('ok');
             recent_context: String::new(),
             cached_precis: None,
             cached_summary: Some(
-                "Terminal latency and xterm rendering fixes for the redacted live Codex viewport."
+                "Terminal latency and xterm rendering fixes for the example-host live Codex viewport."
                     .to_string(),
             ),
             live_runtime: false,
@@ -32271,16 +32271,16 @@ console.log('ok');
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "redacted".to_string(),
-                label: "redacted".to_string(),
-                ssh_target: "redacted".to_string(),
+                machine_key: "example-host".to_string(),
+                label: "example-host".to_string(),
+                ssh_target: "example-host".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Planned,
                 health: RemoteMachineHealth::Cached,
                 sessions: vec![RemoteScannedSession {
                     kind: None,
-                    session_path: "remote-session://redacted/abc".to_string(),
+                    session_path: "remote-session://example-host/abc".to_string(),
                     session_id: "abc".to_string(),
                     cwd: "/home/user".to_string(),
                     started_at: "2026-03-24T10:00:00Z".to_string(),
@@ -32300,10 +32300,10 @@ console.log('ok');
             &[],
             &[ManagedSessionView {
                 id: "abc".to_string(),
-                session_path: "remote-session://redacted/abc".to_string(),
+                session_path: "remote-session://example-host/abc".to_string(),
                 title: "Cached Remote Session".to_string(),
                 kind: SessionKind::Codex,
-                host_label: "redacted".to_string(),
+                host_label: "example-host".to_string(),
                 source: yggterm_server::SessionSource::LiveLocal,
                 backend: TerminalBackend::Xterm,
                 bridge_available: true,
@@ -32329,7 +32329,7 @@ console.log('ok');
                 last_launch_error: None,
                 last_window_error: None,
                 last_activity_epoch_ms: None,
-                ssh_target: Some("redacted".to_string()),
+                ssh_target: Some("example-host".to_string()),
                 ssh_prefix: None,
                 stored_preview_hydrated: true,
                 working: None,
@@ -32343,7 +32343,7 @@ console.log('ok');
             }],
             &HashSet::from([
                 "__live_sessions__".to_string(),
-                "__remote_machine__/redacted".to_string(),
+                "__remote_machine__/example-host".to_string(),
             ]),
         );
         assert!(
@@ -32352,12 +32352,12 @@ console.log('ok');
         );
         assert!(
             rows.iter()
-                .any(|row| row.full_path == "remote-session://redacted/abc" && row.depth == 1),
+                .any(|row| row.full_path == "remote-session://example-host/abc" && row.depth == 1),
             "restored remote live session row should remain in Live Sessions while bridge startup is pending: {rows:?}"
         );
         assert!(
             rows.iter()
-                .any(|row| row.full_path == "__remote_machine__/redacted"),
+                .any(|row| row.full_path == "__remote_machine__/example-host"),
             "remote machine should still stay visible in the machine tree: {rows:?}"
         );
     }
@@ -32369,10 +32369,10 @@ console.log('ok');
             &[],
             &[ManagedSessionView {
                 id: "abc".to_string(),
-                session_path: "remote-session://redacted/abc".to_string(),
+                session_path: "remote-session://example-host/abc".to_string(),
                 title: "Remote Live Session".to_string(),
                 kind: SessionKind::Codex,
-                host_label: "redacted".to_string(),
+                host_label: "example-host".to_string(),
                 source: yggterm_server::SessionSource::LiveSsh,
                 backend: TerminalBackend::Xterm,
                 bridge_available: true,
@@ -32398,7 +32398,7 @@ console.log('ok');
                 last_launch_error: None,
                 last_window_error: None,
                 last_activity_epoch_ms: None,
-                ssh_target: Some("redacted".to_string()),
+                ssh_target: Some("example-host".to_string()),
                 ssh_prefix: None,
                 stored_preview_hydrated: true,
                 working: None,
@@ -32418,25 +32418,25 @@ console.log('ok');
         );
         assert!(
             rows.iter()
-                .any(|row| row.full_path == "remote-session://redacted/abc" && row.depth == 1),
+                .any(|row| row.full_path == "remote-session://example-host/abc" && row.depth == 1),
             "real remote live session row should remain in Live Sessions: {rows:?}"
         );
     }
     #[test]
     fn merged_sidebar_rows_break_compression_when_middle_folder_has_sessions() {
         let expanded_paths = HashSet::from([
-            "__remote_machine__/redacted".to_string(),
-            "__remote_folder__/redacted/home/user".to_string(),
-            "__remote_folder__/redacted/home/user/data/netshare".to_string(),
+            "__remote_machine__/example-host".to_string(),
+            "__remote_folder__/example-host/home/user".to_string(),
+            "__remote_folder__/example-host/home/user/data/netshare".to_string(),
         ]);
         let rows = merged_sidebar_rows(
             &[],
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "redacted".to_string(),
-                label: "redacted".to_string(),
-                ssh_target: "redacted".to_string(),
+                machine_key: "example-host".to_string(),
+                label: "example-host".to_string(),
+                ssh_target: "example-host".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -32444,7 +32444,7 @@ console.log('ok');
                 sessions: vec![
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://redacted/1".to_string(),
+                        session_path: "remote-session://example-host/1".to_string(),
                         session_id: "1".to_string(),
                         cwd: "/home/user".to_string(),
                         started_at: "2026-03-24T10:00:00Z".to_string(),
@@ -32462,7 +32462,7 @@ console.log('ok');
                     },
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://redacted/2".to_string(),
+                        session_path: "remote-session://example-host/2".to_string(),
                         session_id: "2".to_string(),
                         cwd: "/home/user/data/netshare".to_string(),
                         started_at: "2026-03-24T10:01:00Z".to_string(),
@@ -32486,32 +32486,32 @@ console.log('ok');
         );
         assert!(rows.iter().any(|row| {
             row.kind == BrowserRowKind::Group
-                && row.full_path == "__remote_folder__/redacted/home/user"
+                && row.full_path == "__remote_folder__/example-host/home/user"
                 && row.label == "/home/user"
         }));
         assert!(rows.iter().any(|row| {
             row.kind == BrowserRowKind::Group
-                && row.full_path == "__remote_folder__/redacted/home/user/data/netshare"
+                && row.full_path == "__remote_folder__/example-host/home/user/data/netshare"
                 && row.label == "data/netshare"
         }));
         assert!(
             !rows
                 .iter()
-                .any(|row| row.full_path == "__remote_folder__/redacted/home")
+                .any(|row| row.full_path == "__remote_folder__/example-host/home")
         );
     }
     #[test]
     fn compressed_remote_folder_paths_follow_rendered_chain() {
         let machine = SidebarRemoteMachine {
-            key: "redacted".to_string(),
-            label: "redacted".to_string(),
+            key: "example-host".to_string(),
+            label: "example-host".to_string(),
             health: MachineHealth::Healthy,
             remote_deploy_state: RemoteDeployState::Ready,
             needs_resort: false,
             workspace_folders: Vec::new(),
             scanned_sessions: vec![RemoteScannedSession {
                 kind: None,
-                session_path: "remote-session://redacted/1".to_string(),
+                session_path: "remote-session://example-host/1".to_string(),
                 session_id: "1".to_string(),
                 cwd: "/mnt/net/data/netshare/notes/obsidian/codex".to_string(),
                 started_at: "2026-03-24T10:00:00Z".to_string(),
@@ -32785,9 +32785,9 @@ console.log('ok');
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "redacted".to_string(),
-                label: "redacted".to_string(),
-                ssh_target: "redacted".to_string(),
+                machine_key: "example-host".to_string(),
+                label: "example-host".to_string(),
+                ssh_target: "example-host".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Planned,
@@ -32800,9 +32800,9 @@ console.log('ok');
         );
         let machine_row = rows
             .iter()
-            .find(|row| row.full_path == "__remote_machine__/redacted")
+            .find(|row| row.full_path == "__remote_machine__/example-host")
             .expect("machine row");
-        assert_eq!(machine_row.label, "redacted [cached]");
+        assert_eq!(machine_row.label, "example-host [cached]");
         assert_eq!(
             machine_row.detail_label,
             "cached snapshot · remote bootstrap planned"
@@ -32815,16 +32815,16 @@ console.log('ok');
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "redacted".to_string(),
-                label: "redacted".to_string(),
-                ssh_target: "redacted".to_string(),
+                machine_key: "example-host".to_string(),
+                label: "example-host".to_string(),
+                ssh_target: "example-host".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
                 health: RemoteMachineHealth::Cached,
                 sessions: vec![RemoteScannedSession {
                     kind: None,
-                    session_path: "remote-session://redacted/1".to_string(),
+                    session_path: "remote-session://example-host/1".to_string(),
                     session_id: "1".to_string(),
                     cwd: "/home/user".to_string(),
                     started_at: "2026-04-16T00:00:00Z".to_string(),
@@ -32847,9 +32847,9 @@ console.log('ok');
         );
         let machine_row = rows
             .iter()
-            .find(|row| row.full_path == "__remote_machine__/redacted")
+            .find(|row| row.full_path == "__remote_machine__/example-host")
             .expect("machine row");
-        assert_eq!(machine_row.label, "redacted [cached]");
+        assert_eq!(machine_row.label, "example-host [cached]");
         assert_eq!(
             machine_row.detail_label,
             "cached snapshot · remote yggterm ready"
@@ -35882,19 +35882,19 @@ console.log('ok');
     fn app_control_open_and_expand_defer_background_refreshes() {
         assert!(app_control_command_defers_background_refresh(
             &AppControlCommand::SetSearch {
-                query: "redacted".to_string(),
+                query: "example-host".to_string(),
                 focused: Some(true),
             }
         ));
         assert!(app_control_command_defers_background_refresh(
             &AppControlCommand::OpenPath {
-                session_path: "remote-session://redacted/abc".to_string(),
+                session_path: "remote-session://example-host/abc".to_string(),
                 view_mode: Some(AppControlViewMode::Terminal),
             }
         ));
         assert!(app_control_command_defers_background_refresh(
             &AppControlCommand::SetRowExpanded {
-                row_path: "__remote_machine__/redacted".to_string(),
+                row_path: "__remote_machine__/example-host".to_string(),
                 expanded: true,
             }
         ));
@@ -35940,7 +35940,7 @@ console.log('ok');
                     tone: yggterm_server::PreviewTone::Assistant,
                     folded: false,
                     lines: vec![
-                        "Open live terminal redacted".to_string(),
+                        "Open live terminal example-host".to_string(),
                         "Launch command prepared: exec '/bin/bash' -i".to_string(),
                         "Daemon PTY: request main viewport terminal stream".to_string(),
                         "Target: /home/user".to_string(),
@@ -35980,10 +35980,10 @@ console.log('ok');
     fn remote_preview_needs_refresh_for_loading_metadata() {
         let session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://redacted/abc".to_string(),
+            session_path: "remote-session://example-host/abc".to_string(),
             title: "Loading Session".to_string(),
             kind: SessionKind::Codex,
-            host_label: "redacted".to_string(),
+            host_label: "example-host".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -36020,7 +36020,7 @@ console.log('ok');
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("redacted".to_string()),
+            ssh_target: Some("example-host".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -36039,10 +36039,10 @@ console.log('ok');
     fn remote_preview_needs_refresh_for_placeholder_summary_text() {
         let session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://redacted/abc".to_string(),
+            session_path: "remote-session://example-host/abc".to_string(),
             title: "Loading Session".to_string(),
             kind: SessionKind::Codex,
-            host_label: "redacted".to_string(),
+            host_label: "example-host".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -36090,7 +36090,7 @@ console.log('ok');
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("redacted".to_string()),
+            ssh_target: Some("example-host".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -36109,10 +36109,10 @@ console.log('ok');
     fn preview_scan_hydration_remains_visible_while_refreshing() {
         let session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://redacted/abc".to_string(),
+            session_path: "remote-session://example-host/abc".to_string(),
             title: "Scanned Session".to_string(),
             kind: SessionKind::Codex,
-            host_label: "redacted".to_string(),
+            host_label: "example-host".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -36163,7 +36163,7 @@ console.log('ok');
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("redacted".to_string()),
+            ssh_target: Some("example-host".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -36183,10 +36183,10 @@ console.log('ok');
     fn readable_remote_scan_with_storage_stays_visible_and_full_syncs() {
         let mut session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://redacted/abc".to_string(),
+            session_path: "remote-session://example-host/abc".to_string(),
             title: "Scanned Session".to_string(),
             kind: SessionKind::Codex,
-            host_label: "redacted".to_string(),
+            host_label: "example-host".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -36234,7 +36234,7 @@ console.log('ok');
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("redacted".to_string()),
+            ssh_target: Some("example-host".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -36262,10 +36262,10 @@ console.log('ok');
     fn readable_remote_scan_without_storage_does_not_loop_auto_sync() {
         let mut session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://redacted/abc".to_string(),
+            session_path: "remote-session://example-host/abc".to_string(),
             title: "Scanned Session".to_string(),
             kind: SessionKind::Codex,
-            host_label: "redacted".to_string(),
+            host_label: "example-host".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -36299,7 +36299,7 @@ console.log('ok');
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("redacted".to_string()),
+            ssh_target: Some("example-host".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -36326,10 +36326,10 @@ console.log('ok');
     fn remote_placeholder_rendered_sections_without_scan_stay_hidden() {
         let session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://redacted/abc".to_string(),
+            session_path: "remote-session://example-host/abc".to_string(),
             title: "Loading Session".to_string(),
             kind: SessionKind::Codex,
-            host_label: "redacted".to_string(),
+            host_label: "example-host".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -36358,7 +36358,7 @@ console.log('ok');
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("redacted".to_string()),
+            ssh_target: Some("example-host".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -36392,7 +36392,7 @@ model:     gpt-5.4 high   /model to change\n\
     fn terminal_chunk_has_meaningful_output_rejects_remote_loading_placeholder() {
         let data = "\
 Resuming live Codex session...\n\
-Host: redacted\n\
+Host: example-host\n\
 Workspace: /home/user\n\
 Deploy: ready\n\
 Waiting for the remote terminal to paint...\n";
@@ -37922,7 +37922,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
     }
     #[test]
     fn terminal_chunk_detects_launcher_boilerplate() {
-        let data = "Open live terminal redacted\nLaunch command prepared:\nDaemon PTY: request main viewport terminal stream\n";
+        let data = "Open live terminal example-host\nLaunch command prepared:\nDaemon PTY: request main viewport terminal stream\n";
         assert!(terminal_chunk_is_launcher_boilerplate(data));
     }
     #[test]
@@ -38589,7 +38589,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             "viewport_present": true,
             "rows_present": true,
             "canvas_count": 1,
-            "text_sample": "Open live terminal redacted\nLaunch command prepared:\nDaemon PTY: request main viewport terminal stream"
+            "text_sample": "Open live terminal example-host\nLaunch command prepared:\nDaemon PTY: request main viewport terminal stream"
         });
         let surface = summarize_terminal_surface_for_app_control(&[host], false);
         assert_eq!(surface.get("rendered").and_then(Value::as_bool), Some(true));
@@ -38777,7 +38777,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
     #[test]
     fn describe_viewport_snapshot_treats_resume_toast_without_input_as_recovering() {
         let snapshot = json!({
-            "active_session_path": "remote-session://redacted/test",
+            "active_session_path": "remote-session://example-host/test",
             "active_view_mode": "Terminal",
             "active_title": "Yes Yggdrasil Server Use Case",
             "active_summary": "Saved context",
@@ -38785,8 +38785,8 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                 "terminal_attach_in_flight": [],
                 "notifications": [{
                     "title": "Retrying Remote Terminal",
-                    "message": "Yggterm hit a bad intermediate terminal surface on redacted and is retrying the restore.",
-                    "job_key": "terminal-resume:remote-session://redacted/test"
+                    "message": "Yggterm hit a bad intermediate terminal surface on example-host and is retrying the restore.",
+                    "job_key": "terminal-resume:remote-session://example-host/test"
                 }]
             },
             "active_surface_requests": []
@@ -38810,7 +38810,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             "document_editor_count": 0,
             "document_body_sample": "",
             "terminal_hosts": [{
-                "session_path": "remote-session://redacted/test",
+                "session_path": "remote-session://example-host/test",
                 "child_count": 1,
                 "xterm_present": true,
                 "screen_present": true,
@@ -38857,16 +38857,16 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
     #[test]
     fn describe_viewport_snapshot_treats_clean_daemon_pty_as_visible_despite_stale_resume_toast() {
         let snapshot = json!({
-            "active_session_path": "remote-session://redacted/test",
+            "active_session_path": "remote-session://example-host/test",
             "active_view_mode": "Terminal",
             "active_title": "samplenotes",
             "active_summary": "Saved context",
             "shell": {
-                "terminal_attach_in_flight": ["remote-session://redacted/test"],
+                "terminal_attach_in_flight": ["remote-session://example-host/test"],
                 "notifications": [{
                     "title": "Resuming Remote Terminal",
-                    "message": "Resuming the live terminal on redacted.",
-                    "job_key": "terminal-resume:remote-session://redacted/test"
+                    "message": "Resuming the live terminal on example-host.",
+                    "job_key": "terminal-resume:remote-session://example-host/test"
                 }]
             },
             "active_surface_requests": []
@@ -38890,7 +38890,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             "document_editor_count": 0,
             "document_body_sample": "",
             "terminal_hosts": [{
-                "session_path": "remote-session://redacted/test",
+                "session_path": "remote-session://example-host/test",
                 "child_count": 2,
                 "xterm_present": true,
                 "screen_present": true,
@@ -39132,16 +39132,16 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
     fn describe_viewport_snapshot_rejects_retained_prompt_follow_snapshot_without_current_input_row()
      {
         let snapshot = json!({
-            "active_session_path": "remote-session://redacted/test",
+            "active_session_path": "remote-session://example-host/test",
             "active_view_mode": "Terminal",
             "active_title": "samplenotes",
             "active_summary": "Saved context",
             "shell": {
-                "terminal_attach_in_flight": ["remote-session://redacted/test"],
+                "terminal_attach_in_flight": ["remote-session://example-host/test"],
                 "notifications": [{
                     "title": "Resuming Remote Terminal",
-                    "message": "Resuming the live terminal on redacted.",
-                    "job_key": "terminal-resume:remote-session://redacted/test"
+                    "message": "Resuming the live terminal on example-host.",
+                    "job_key": "terminal-resume:remote-session://example-host/test"
                 }]
             },
             "active_surface_requests": []
@@ -39165,7 +39165,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             "document_editor_count": 0,
             "document_body_sample": "",
             "terminal_hosts": [{
-                "session_path": "remote-session://redacted/test",
+                "session_path": "remote-session://example-host/test",
                 "child_count": 2,
                 "xterm_present": true,
                 "screen_present": true,
@@ -48016,8 +48016,8 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             remote_machines: vec![RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "redacted".to_string(),
-                label: "redacted".to_string(),
+                machine_key: "example-host".to_string(),
+                label: "example-host".to_string(),
                 ssh_target: "user@example-host".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
@@ -48026,7 +48026,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                 sessions: vec![
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://redacted/a".to_string(),
+                        session_path: "remote-session://example-host/a".to_string(),
                         session_id: "a".to_string(),
                         cwd: "/home/user/one".to_string(),
                         started_at: "2026-04-17T00:00:00Z".to_string(),
@@ -48044,7 +48044,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                     },
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://redacted/b".to_string(),
+                        session_path: "remote-session://example-host/b".to_string(),
                         session_id: "b".to_string(),
                         cwd: "/home/user/two".to_string(),
                         started_at: "2026-04-17T00:01:00Z".to_string(),
@@ -48063,7 +48063,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                 ],
             }],
             ssh_targets: vec![SshConnectTarget {
-                label: "redacted".to_string(),
+                label: "example-host".to_string(),
                 kind: SessionKind::Codex,
                 ssh_target: "user@example-host".to_string(),
                 prefix: None,
@@ -48073,8 +48073,8 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
         });
         let machine_row = BrowserRow {
             kind: BrowserRowKind::Group,
-            full_path: "__remote_machine__/redacted".to_string(),
-            label: "redacted [ok]".to_string(),
+            full_path: "__remote_machine__/example-host".to_string(),
+            label: "example-host [ok]".to_string(),
             detail_label: String::new(),
             document_kind: None,
             group_kind: None,
@@ -48096,8 +48096,8 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
         assert_eq!(
             paths,
             vec![
-                "remote-session://redacted/a".to_string(),
-                "remote-session://redacted/b".to_string(),
+                "remote-session://example-host/a".to_string(),
+                "remote-session://example-host/b".to_string(),
             ]
         );
     }
@@ -52035,10 +52035,10 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
     fn sidebar_busy_icon_clears_bridge_pending_spinner_for_restored_idle_remote_session() {
         let restored_remote = ManagedSessionView {
             id: "remote-idle".to_string(),
-            session_path: "remote-session://redacted/idle".to_string(),
+            session_path: "remote-session://example-host/idle".to_string(),
             title: "Remote Idle".to_string(),
             kind: SessionKind::Shell,
-            host_label: "redacted".to_string(),
+            host_label: "example-host".to_string(),
             source: SessionSource::LiveLocal,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -52119,7 +52119,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             title_is_explicit: false,
             outline_prefix: None,
         };
-        let row = test_sidebar_row("remote-session://redacted/idle");
+        let row = test_sidebar_row("remote-session://example-host/idle");
         let snapshot = RenderSnapshot {
             // [s56-ttl] fixtures carry no wall-clock deadlines.
             wall_clock_fresh_until_ms: u64::MAX,
@@ -53930,7 +53930,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                     apps: Vec::new(),
                     machine_key: "oc".to_string(),
                     label: "oc".to_string(),
-                    ssh_target: "redacted@redacted2".to_string(),
+                    ssh_target: "tester@host-two".to_string(),
                     prefix: None,
                     remote_binary_expr: None,
                     remote_deploy_state: RemoteDeployState::Ready,
@@ -54329,7 +54329,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
         live_terminal.kind = SessionKind::Codex;
         live_terminal.source = SessionSource::LiveSsh;
         live_terminal.host_label = "samplenotes-webapp".to_string();
-        live_terminal.ssh_target = Some("redacted@redacted4".to_string());
+        live_terminal.ssh_target = Some("tester@host-four".to_string());
         live_terminal.metadata = vec![
             SessionMetadataEntry {
                 label: "Target",
@@ -56923,7 +56923,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
     #[test]
     fn shell_snapshot_trims_inactive_live_payloads_for_sidebar_and_retention() {
         let active_path = "local://active";
-        let inactive_path = "remote-session://redacted/heavy";
+        let inactive_path = "remote-session://example-host/heavy";
         let mut shell = ShellState::new(test_shell_bootstrap_with_active_session(active_path));
         let heavy_lines = (0..160)
             .map(|ix| format!("terminal line {ix}"))
@@ -56999,13 +56999,13 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             session_path: inactive_path.to_string(),
             title: "Inactive".to_string(),
             kind: SessionKind::SshShell,
-            host_label: "redacted".to_string(),
+            host_label: "example-host".to_string(),
             source: SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: true,
             launch_phase: yggterm_server::TerminalLaunchPhase::Running,
             remote_deploy_state: RemoteDeployState::Ready,
-            launch_command: "ssh redacted".to_string(),
+            launch_command: "ssh example-host".to_string(),
             status_line: "ready".to_string(),
             terminal_lines: heavy_lines.clone(),
             rendered_sections: vec![SessionRenderedSection {
@@ -57042,7 +57042,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("redacted".to_string()),
+            ssh_target: Some("example-host".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: true,
             working: None,
@@ -57144,7 +57144,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
         ));
         assert!(!terminal_bootstrap_should_wait_for_mount_epoch_sync(
             WorkspaceViewMode::Terminal,
-            Some("remote-session://redacted/test"),
+            Some("remote-session://example-host/test"),
             "remote-session://oc/test",
             0,
             0,
@@ -58571,7 +58571,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
             &frame, true, false, false, false,
         ));
         assert!(!terminal_output_should_drop_unfocused_tui_frame(
-            "\x1b[?1049l\r\nredacted@host:~$ ",
+            "\x1b[?1049l\r\ntester@host:~$ ",
             false,
             false,
             false,
@@ -58583,16 +58583,16 @@ Shared connection to 192.0.2.14 closed.\r\n";
             false,
         ));
         assert!(!terminal_output_should_continue_unfocused_tui_frame_drop(
-            "\x1b[?25h\x1b[?1049l\r\nredacted@host:~$ ",
+            "\x1b[?25h\x1b[?1049l\r\ntester@host:~$ ",
             true,
             false,
         ));
         assert_eq!(
             terminal_unfocused_tui_exit_suffix(
-                "41 [############]\r\n\x1b[?25h\x1b[?1049l\r\nredacted@host:~$ "
+                "41 [############]\r\n\x1b[?25h\x1b[?1049l\r\ntester@host:~$ "
             )
             .as_deref(),
-            Some("\x1b[?25h\x1b[?1049l\r\nredacted@host:~$ ")
+            Some("\x1b[?25h\x1b[?1049l\r\ntester@host:~$ ")
         );
     }
 
@@ -58760,16 +58760,16 @@ Shared connection to 192.0.2.14 closed.\r\n";
     fn remote_resume_agent_session_excludes_plain_remote_shells() {
         let mut session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://redacted/abc".to_string(),
+            session_path: "remote-session://example-host/abc".to_string(),
             title: "/home/user".to_string(),
             kind: SessionKind::SshShell,
-            host_label: "redacted".to_string(),
+            host_label: "example-host".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
             launch_phase: yggterm_server::TerminalLaunchPhase::Running,
             remote_deploy_state: yggterm_server::RemoteDeployState::Ready,
-            launch_command: "ssh redacted".to_string(),
+            launch_command: "ssh example-host".to_string(),
             status_line: "ready".to_string(),
             terminal_lines: Vec::new(),
             rendered_sections: Vec::new(),
@@ -58789,7 +58789,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("redacted".to_string()),
+            ssh_target: Some("example-host".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -58809,10 +58809,10 @@ Shared connection to 192.0.2.14 closed.\r\n";
     fn remote_resume_overlay_excerpt_prefers_preview_context() {
         let session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://redacted/abc".to_string(),
+            session_path: "remote-session://example-host/abc".to_string(),
             title: "Resume".to_string(),
             kind: SessionKind::Codex,
-            host_label: "redacted".to_string(),
+            host_label: "example-host".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -58848,7 +58848,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("redacted".to_string()),
+            ssh_target: Some("example-host".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: true,
             working: None,
@@ -58869,10 +58869,10 @@ Shared connection to 192.0.2.14 closed.\r\n";
     fn remote_resume_overlay_excerpt_ignores_rooted_summary_copy() {
         let session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://redacted/abc".to_string(),
+            session_path: "remote-session://example-host/abc".to_string(),
             title: "/home/user".to_string(),
             kind: SessionKind::Codex,
-            host_label: "redacted".to_string(),
+            host_label: "example-host".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -58901,7 +58901,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("redacted".to_string()),
+            ssh_target: Some("example-host".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -59698,7 +59698,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
     #[test]
     fn terminal_resume_output_excerpt_strips_saved_transcript_boilerplate() {
         let data = "\
-Saved transcript · redacted · typing takes over the live terminal\r\n\
+Saved transcript · example-host · typing takes over the live terminal\r\n\
 \r\n\
 USER · Nov 30, 2025\r\n\
 The machine has ip 192.0.2.12 but I can ssh from 192.0.2.11.\r\n\
@@ -60157,7 +60157,7 @@ Updated at   Branch  Conversation\n\
         ));
         assert!(!terminal_resume_notification_should_be_visible(
             WorkspaceViewMode::Terminal,
-            Some("remote-session://redacted/test"),
+            Some("remote-session://example-host/test"),
             "remote-session://oc/test",
         ));
     }
@@ -64086,13 +64086,13 @@ mod webtabs_menu_switcher_locks {
     #[test]
     fn a_locked_target_profile_refuses_with_the_named_holder() {
         let locks = vec![
-            ("work".to_string(), "shadow-redacted".to_string(), 41_233u32),
+            ("work".to_string(), "shadow-example-host".to_string(), 41_233u32),
             ("personal".to_string(), "me".to_string(), 7u32),
         ];
         assert_eq!(
             web_profile_switch_gate("work", &locks, "me", 7),
             WebProfileSwitchGate::Refused {
-                holder_client_id: "shadow-redacted".to_string(),
+                holder_client_id: "shadow-example-host".to_string(),
                 holder_pid: 41_233,
             },
         );
@@ -64126,12 +64126,12 @@ mod webtabs_menu_switcher_locks {
         assert_eq!(
             web_profile_switch_gate(
                 "work",
-                &[("work ".to_string(), "shadow-redacted".to_string(), 41_233u32)],
+                &[("work ".to_string(), "shadow-example-host".to_string(), 41_233u32)],
                 "me",
                 7,
             ),
             WebProfileSwitchGate::Refused {
-                holder_client_id: "shadow-redacted".to_string(),
+                holder_client_id: "shadow-example-host".to_string(),
                 holder_pid: 41_233,
             },
         );
@@ -64140,13 +64140,13 @@ mod webtabs_menu_switcher_locks {
         let WebProfileSwitchPlan::Refuse(message) = web_profile_switch_plan(
             "work",
             WebProfileSwitchGate::Refused {
-                holder_client_id: "shadow-redacted".to_string(),
+                holder_client_id: "shadow-example-host".to_string(),
                 holder_pid: 41_233,
             },
         ) else {
             panic!("a locked profile must refuse, not switch");
         };
-        assert!(message.contains("shadow-redacted"), "{message}");
+        assert!(message.contains("shadow-example-host"), "{message}");
         assert!(message.contains("41233"), "{message}");
         assert!(message.contains("work"), "{message}");
     }
@@ -64165,7 +64165,7 @@ mod webtabs_menu_switcher_locks {
         let plan = web_profile_switch_plan(
             "work",
             WebProfileSwitchGate::Refused {
-                holder_client_id: "shadow-redacted".to_string(),
+                holder_client_id: "shadow-example-host".to_string(),
                 holder_pid: 41_233,
             },
         );

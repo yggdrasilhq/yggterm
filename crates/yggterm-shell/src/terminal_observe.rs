@@ -5197,7 +5197,7 @@ tGPT
     fn terminal_host_problem_rejects_guihost_sparse_prompt_after_update() {
         let text_tail = "› say hi\n\n\n•\n\n\n\n\n\n\n\n\n \n› Use /skills to list available skills\n \n  gpt-5.5 xhigh · ~/gh/yggterm";
         let host = json!({
-            "session_path": "remote-session://redacted/redacted",
+            "session_path": "remote-session://example-host/00000000-0000-4000-8000-000000000004",
             "text_sample": text_tail,
             "text_tail": text_tail,
             "buffer_text_sample": text_tail,
@@ -5235,7 +5235,7 @@ tGPT
     #[test]
     fn terminal_host_problem_accepts_retained_remote_codex_prompt_with_real_scrollback_when_unfocused()
      {
-        let text_tail = "Fixes Applied\n\n- Updated app_control.rs to capture resource baselines.\n- Added smoke coverage for remote startup.\n\nVerification\n\n- cargo test passed.\n- redacted screenshot showed a readable terminal.\n\n› Use /skills to list available skills\n\n  gpt-5.5 xhigh · ~/gh/yggterm";
+        let text_tail = "Fixes Applied\n\n- Updated app_control.rs to capture resource baselines.\n- Added smoke coverage for remote startup.\n\nVerification\n\n- cargo test passed.\n- example-host screenshot showed a readable terminal.\n\n› Use /skills to list available skills\n\n  gpt-5.5 xhigh · ~/gh/yggterm";
         let host = json!({
             "session_path": "remote-session://dev/retained-ready",
             "text_sample": text_tail,

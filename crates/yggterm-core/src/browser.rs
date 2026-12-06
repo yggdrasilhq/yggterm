@@ -1294,7 +1294,7 @@ mod tests {
         browser.restore_ui_state(
             &[
                 "__live_sessions__".to_string(),
-                "__remote_machine__/redacted".to_string(),
+                "__remote_machine__/example-host".to_string(),
             ],
             None,
         );
@@ -1303,7 +1303,7 @@ mod tests {
         assert!(
             expanded
                 .iter()
-                .any(|path| path == "__remote_machine__/redacted")
+                .any(|path| path == "__remote_machine__/example-host")
         );
     }
 
