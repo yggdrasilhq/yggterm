@@ -1,6 +1,7 @@
 # System unit template for /etc/systemd/system/ygg-ci-watch.service.
 # Render for the configured service user before installing:
-#   sed -e "s|@USER@|<service-user>|g" -e "s|@HOME@|<service-home>|g" \
+#   SERVICE_USER="$(id -un)"; SERVICE_HOME="$HOME"
+#   sed -e "s|@USER@|$SERVICE_USER|g" -e "s|@HOME@|$SERVICE_HOME|g" \
 #     scripts/systemd/ygg-ci-watch.service.in | sudo tee /etc/systemd/system/ygg-ci-watch.service >/dev/null
 #   sudo systemctl daemon-reload && sudo systemctl enable --now ygg-ci-watch.service
 

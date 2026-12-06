@@ -2250,13 +2250,27 @@ mod tests {
         let config_path = dir.join("title-hosts.json");
         std::fs::write(
             &config_path,
-            r#"{"server-a": "ssh-load-and-slowness", "alpha-host": "load"}"#,
+            r#"{"server-a": {"theme": "ssh-load-and-slowness", "triggers": ["sluggishly slow", "sluggish and slow", "server-a is sluggish"]}, "alpha-host": "load"}"#,
         )
         .expect("write title-hosts.json");
-        let hosts = load_title_hosts_from_path(&config_path);
+        let hosts = load_title_hosts_from_path(&config_path).expect("valid config");
         let configured = themed_title_from_context_with_hosts(&context, &hosts).expect("title");
         assert_eq!(configured, "Investigate Server A Slowness");
 
+        for input in [
+            "sluggishly slow",
+            "sluggish and slow",
+            "why server-a is sluggishly slow",
+            "server-a is sluggish",
+        ] {
+            assert_eq!(
+                themed_title_from_context_with_hosts(input, &hosts).as_deref(),
+                Some("Investigate Server A Slowness")
+            );
+        }
+        let old_load_fixture = "USER: Can you figure out what processes are making my laptop fan spin hard?\nUSER: okay and waht is eating ram and cpu in ssh server-a";
+        assert_eq!(themed_title_from_context_with_hosts(old_load_fixture, &hosts).as_deref(), Some("Diagnose Laptop Fan Load"));
+        assert_eq!(themed_summary_from_context_with_hosts(old_load_fixture, &hosts).as_deref(), Some("Diagnose which processes are driving laptop fan load and SSH-side CPU and RAM pressure."));
         let ssh_context = "USER: check ssh alpha-host right now";
         assert_eq!(themed_title_from_context_with_hosts(ssh_context, &[]), None);
         assert_eq!(
@@ -2274,6 +2288,32 @@ mod tests {
             )
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn title_host_config_precedence_and_process_cache() {
+        use super::{cached_title_hosts, load_title_hosts_from_paths};
+        let dir = tempfile_test_dir("title-precedence");
+        let first = dir.join("first.json");
+        let second = dir.join("second.json");
+        std::fs::write(&second, r#"{"fallback": "load"}"#).unwrap();
+        let paths = vec![first.clone(), second.clone()];
+        assert_eq!(load_title_hosts_from_paths(&paths)[0].0, "fallback");
+        std::fs::write(&first, "{").unwrap();
+        assert_eq!(load_title_hosts_from_paths(&paths)[0].0, "fallback");
+        std::fs::write(&first, r#"{"preferred": "load"}"#).unwrap();
+        assert_eq!(load_title_hosts_from_paths(&paths)[0].0, "preferred");
+        let cache = std::sync::OnceLock::new();
+        let reads = std::cell::Cell::new(0);
+        for _ in 0..4 {
+            let hosts = cached_title_hosts(&cache, || {
+                reads.set(reads.get() + 1);
+                load_title_hosts_from_paths(&paths)
+            });
+            assert_eq!(hosts[0].0, "preferred");
+        }
+        assert_eq!(reads.get(), 1);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn tempfile_test_dir(prefix: &str) -> std::path::PathBuf {
@@ -3091,37 +3131,97 @@ fn context_has_any(lower: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| lower.contains(needle))
 }
 
-fn load_title_hosts_from_path(path: &Path) -> Vec<(String, String)> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
-    let Ok(map) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw) else {
-        return Vec::new();
-    };
-    map.into_iter()
-        .map(|(host, theme)| (host.trim().to_string(), theme.trim().to_ascii_lowercase()))
-        .filter(|(host, theme)| !host.is_empty() && !theme.is_empty())
-        .collect()
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(untagged)]
+enum TitleHostConfig {
+    Legacy(String),
+    Detailed {
+        theme: String,
+        #[serde(default)]
+        triggers: Vec<String>,
+    },
 }
 
-fn load_title_hosts_from_config() -> Vec<(String, String)> {
-    if let Ok(home) = crate::resolve_yggterm_home() {
-        let path = home.join("title-hosts.json");
-        if path.is_file() {
-            return load_title_hosts_from_path(&path);
+type TitleHosts = Vec<(String, String, Vec<String>)>;
+
+fn load_title_hosts_from_path(path: &Path) -> Result<TitleHosts, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let map = serde_json::from_str::<std::collections::BTreeMap<String, TitleHostConfig>>(&raw)
+        .map_err(|e| e.to_string())?;
+    let mut hosts = Vec::new();
+    for (host, config) in map {
+        let (theme, triggers) = match config {
+            TitleHostConfig::Legacy(theme) => (theme, Vec::new()),
+            TitleHostConfig::Detailed { theme, triggers } => (theme, triggers),
+        };
+        let host = host.trim().to_string();
+        let theme = theme.trim().to_ascii_lowercase();
+        if host.is_empty()
+            || !matches!(
+                theme.as_str(),
+                "load" | "slowness" | "ssh-load-and-slowness"
+            )
+            || triggers.iter().any(|phrase| phrase.trim().is_empty())
+        {
+            return Err("invalid host, theme, or empty trigger".into());
         }
+        hosts.push((
+            host,
+            theme,
+            triggers
+                .into_iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect(),
+        ));
     }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-        .or_else(dirs::config_dir)
-    {
-        let path = xdg.join("yggterm").join("title-hosts.json");
-        if path.is_file() {
-            return load_title_hosts_from_path(&path);
+    Ok(hosts)
+}
+
+// First valid file wins; missing files are normal, invalid files warn and fall back.
+fn load_title_hosts_from_paths(paths: &[std::path::PathBuf]) -> TitleHosts {
+    for path in paths {
+        match std::fs::metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "cannot inspect title host configuration");
+                continue;
+            }
+            Ok(_) => {}
+        }
+        match load_title_hosts_from_path(path) {
+            Ok(hosts) => return hosts,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "invalid title host configuration")
+            }
         }
     }
     Vec::new()
+}
+
+// Configuration is a process-lifetime snapshot. Restart to pick up changes.
+fn load_title_hosts_from_config() -> &'static TitleHosts {
+    static HOSTS: std::sync::OnceLock<TitleHosts> = std::sync::OnceLock::new();
+    cached_title_hosts(&HOSTS, || {
+        let mut paths = Vec::new();
+        if let Ok(home) = crate::resolve_yggterm_home() {
+            paths.push(home.join("title-hosts.json"));
+        }
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            .map(std::path::PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+            .or_else(dirs::config_dir)
+        {
+            paths.push(xdg.join("yggterm").join("title-hosts.json"));
+        }
+        load_title_hosts_from_paths(&paths)
+    })
+}
+
+fn cached_title_hosts<F: FnOnce() -> TitleHosts>(
+    cache: &std::sync::OnceLock<TitleHosts>,
+    load: F,
+) -> &TitleHosts {
+    cache.get_or_init(load)
 }
 
 fn title_case_host(host: &str) -> String {
@@ -3153,14 +3253,15 @@ fn themed_title_from_context(context: &str) -> Option<String> {
 
 fn themed_title_from_context_with_hosts(
     context: &str,
-    hosts: &[(String, String)],
+    hosts: &[(String, String, Vec<String>)],
 ) -> Option<String> {
     let lower = context.to_ascii_lowercase();
     let load_match = context_has_any(
         &lower,
         &["fan spin hard", "eating ram and cpu", "cpu and ram in ssh"],
-    ) || hosts.iter().any(|(host, theme)| {
-        host_matches_load_theme(theme) && lower.contains(&format!("ssh {}", host.to_ascii_lowercase()))
+    ) || hosts.iter().any(|(host, theme, _)| {
+        host_matches_load_theme(theme)
+            && lower.contains(&format!("ssh {}", host.to_ascii_lowercase()))
     });
     if load_match {
         if lower.contains("fan") {
@@ -3168,19 +3269,19 @@ fn themed_title_from_context_with_hosts(
         }
         return Some(String::from("Diagnose System Load"));
     }
-    let slowness_host = hosts.iter().find(|(host, theme)| {
+    let slowness_host = hosts.iter().find(|(host, theme, triggers)| {
         if !host_matches_slowness_theme(theme) {
             return false;
         }
         let host_lower = host.to_ascii_lowercase();
-        lower.contains(&format!("why {host_lower} is sluggishly slow"))
+        triggers.iter().any(|trigger| lower.contains(trigger))
+            || lower.contains(&format!("why {host_lower} is sluggishly slow"))
             || lower.contains(&format!("{host_lower} is sluggish"))
     });
-    if slowness_host.is_some()
-        || context_has_any(&lower, &["sluggishly slow", "sluggish and slow"])
+    if slowness_host.is_some() || context_has_any(&lower, &["sluggishly slow", "sluggish and slow"])
     {
-        if let Some((host, _)) = slowness_host.or_else(|| {
-            hosts.iter().find(|(host, theme)| {
+        if let Some((host, _, _)) = slowness_host.or_else(|| {
+            hosts.iter().find(|(host, theme, _)| {
                 host_matches_slowness_theme(theme) && lower.contains(&host.to_ascii_lowercase())
             })
         }) {
@@ -3268,14 +3369,15 @@ fn themed_summary_from_context(context: &str) -> Option<String> {
 
 fn themed_summary_from_context_with_hosts(
     context: &str,
-    hosts: &[(String, String)],
+    hosts: &[(String, String, Vec<String>)],
 ) -> Option<String> {
     let lower = context.to_ascii_lowercase();
     let load_match = context_has_any(
         &lower,
         &["fan spin hard", "eating ram and cpu", "cpu and ram in ssh"],
-    ) || hosts.iter().any(|(host, theme)| {
-        host_matches_load_theme(theme) && lower.contains(&format!("ssh {}", host.to_ascii_lowercase()))
+    ) || hosts.iter().any(|(host, theme, _)| {
+        host_matches_load_theme(theme)
+            && lower.contains(&format!("ssh {}", host.to_ascii_lowercase()))
     });
     if load_match {
         let summary = if lower.contains("ssh") {

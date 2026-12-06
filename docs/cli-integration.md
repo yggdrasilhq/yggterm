@@ -2410,3 +2410,22 @@ Falsifier: fresh codex spawn on the GUI host shows codex's own Thread name
 and never an invention; a zcode-tui or muse session switch re-titles the row
 within ticks via the cure; `rows show` answers title_sources for every
 agent row.
+
+
+### Optional host-specific title themes
+
+At process startup, title generation uses the first valid `title-hosts.json`
+from the yggterm home (`$YGGTERM_HOME`, or its resolved default), then
+`$XDG_CONFIG_HOME/yggterm/title-hosts.json` (or the platform config directory
+when XDG_CONFIG_HOME is unset). Missing files are skipped; unreadable, malformed,
+or invalid files log a warning once per process and fall back to the next path.
+The configuration is cached for the lifetime of the process; restart to reload it.
+
+For example, `{"server-a": {"theme": "ssh-load-and-slowness", "triggers":
+["sluggishly slow", "sluggish and slow", "server-a is sluggish"]}}` associates
+these case-insensitive substrings with that host's slowness title, even when
+the host name is absent from the text. Supported themes are `load`, `slowness`,
+and `ssh-load-and-slowness`; the older string form such as
+`{"server-a": "load"}` remains supported. Host keys are ordered lexically if
+multiple entries match. Without configuration, generic slowness uses the system
+title. Never put real host names or phrases in the public repository.

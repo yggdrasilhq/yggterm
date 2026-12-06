@@ -1,8 +1,8 @@
 # Agent co-browse: WebAuthn is unreachable on an agent-created surface
 
 **Date:** 2026-07-28 · **yggterm:** 2.12.18 (`c8576e91`) · **host:** guihost
-**Job:** mint a Cloudflare DNS-01 API token to renew the `*.example.invalid` wildcard
-certificate, which expires 2026-07-30 08:37 UTC.
+**Job:** mint a Cloudflare DNS-01 API token to renew a wildcard certificate for a redacted domain,
+which expires 2026-07-30 08:37 UTC.
 **Outcome:** ✅ **job succeeded** — but *around* the passkey plane, not through it.
 
 This is a field report from a real deadline job, not a synthetic test. It is the
@@ -267,7 +267,7 @@ Recorded because there was **no lore for this domain at all** before today.
   into `#twofactor_token` via native-setter injection completes login.
   **Codes are single-use — #1 was consumed on 2026-07-28.**
 - Once logged in, **do not drive the token wizard.** Same-origin calls work:
-  - `GET /api/v4/zones?name=example.invalid` → zone id
+  - `GET /api/v4/zones?name=<REDACTED-DOMAIN>` → zone id
   - `GET /api/v4/user/tokens/permission_groups` → `DNS Write`, `Zone Read` ids
   - `POST /api/v4/user/tokens` with a zone-scoped policy → token in
     `result.value`. **No CSRF header was required** (`csrf_used: false`).
