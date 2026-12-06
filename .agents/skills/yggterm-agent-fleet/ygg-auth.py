@@ -3833,7 +3833,7 @@ def _observed_usage(windows, level=None, error=None, observed_at=None):
     by = {w["name"]: w for w in windows}
     pick = lambda *names: next((by[n] for n in names if n in by and by[n]["used_percent"] is not None), None)
     shape = lambda w: None if w is None else {k: w[k] for k in ("used_percent", "resets_at", "window_minutes")}
-    return {"measured": error is None and bool(windows), "observed_at": observed_at or time.time(),
+    return {"measured": error is None and bool(windows), "observed_at": int(observed_at or time.time()),
             "five_hour": shape(pick("5h")), "seven_day": shape(pick("week", "7d")), "seven_day_opus": None,
             "seven_day_sonnet": None, "windows": windows, "level": level, "error": error, "stale": False}
 
@@ -3920,6 +3920,12 @@ def _clean_observed_entry(e, clean_usage):
         if bind is None:
             return None
         out["_bind"] = bind
+    if clean_usage is _clean_juice_usage:
+        if not 0 <= out["at"] < 10 ** 10 or ("refresh" in out and not 0 <= out["refresh"]["at"] < 10 ** 10):
+            return None
+        out["at"] = int(out["at"])
+        if "refresh" in out:
+            out["refresh"]["at"] = int(out["refresh"]["at"])
     return out
 
 
@@ -4073,7 +4079,7 @@ def _observer_cached(harness, slug, fetch, measure, good=None, bind=_UNBOUND, cu
         return _serve_entry(hit)
     usage = fetch()     # the network happens outside the lock
     ok = bool(good(usage))
-    now = time.time()
+    now = int(time.time()) if harness == "juice" else time.time()
     seen = hit        # the newest reading of THIS credential that has been seen; replaced by what the locked reread finds
     if not ok and not persist_failure:
         # nothing is written for a failure: the last good reading, flagged, with the failure beside it
@@ -4762,17 +4768,17 @@ def _juice_limits(raw):
 
 def _clean_juice_usage(u):
     """A stored juice reading rebuilt from its declared members: balance, unit cost, limits, active_jobs."""
-    if not isinstance(u, dict) or u.get("measured") is not True or not _finite_number(u.get("observed_at")):
+    if not isinstance(u, dict) or u.get("measured") is not True or not _finite_number(u.get("observed_at")) or not 0 < u["observed_at"] < 10 ** 10:
         return None
     c = u.get("credits")
     if not isinstance(c, dict) or c.get("kind") != "balance":
         return None
     avail = _juice_num(c.get("available_usd"))
     bal = _juice_num(c.get("balance_usd"))
-    if avail is None and bal is None:
-        return None
     held = _juice_num(c.get("held_usd"))
     est = _juice_num(c.get("estimated_per_design_usd"))
+    if avail is None and bal is None and est is None:
+        return None
     jobs = c.get("active_jobs")
     if jobs is not None and (isinstance(jobs, bool) or type(jobs) is not int or not 0 <= jobs <= 10 ** 6):
         return None
@@ -4797,7 +4803,7 @@ def _clean_juice_usage(u):
         "active_jobs": jobs,
         "limits": limits,
     }
-    usage = _observed_usage([], observed_at=u["observed_at"])
+    usage = _observed_usage([], observed_at=int(u["observed_at"]))
     usage.update(measured=True, credits=credits)
     return usage
 
@@ -5189,12 +5195,12 @@ def _juice_fetch(key=None):
     avail = _juice_num(cobj.get("available_usd"))
     bal = _juice_num(cobj.get("balance_usd"))
     held = _juice_num(cobj.get("held_usd"))
-    if avail is None and bal is None:
-        return _observed_failure("unexpected_juice_shape")
     est_raw = doc.get("estimated_per_design_usd")
     if est_raw is None:
         est_raw = cobj.get("estimated_per_design_usd")
     est = _juice_num(est_raw)
+    if avail is None and bal is None and est is None:
+        return _observed_failure("unexpected_juice_shape")
     raw_jobs = doc.get("active_jobs")
     if type(raw_jobs) is int and 0 <= raw_jobs <= 10 ** 6:
         jobs = raw_jobs
@@ -5210,7 +5216,7 @@ def _juice_fetch(key=None):
         used_ref = None
     used_text = _juice_money_text(used_ref) if used_ref is not None else None
     unit_text = _juice_money_text(est) if est is not None else None
-    usage = _observed_usage([])
+    usage = _observed_usage([], observed_at=int(time.time()))
     usage.update(measured=True, credits={
         "kind": "balance",
         "available_usd": avail,
@@ -5296,7 +5302,7 @@ def _local_accounts(harnesses, measure):
                 rows[-1]["auth_health"] = "ok"
     for row in rows:
         row["usage"] = _normalize_usage_windows(row.get("usage"))
-    doc = {"schema": ACCOUNTS_SCHEMA, "host": HOSTNAME, "generated_at": time.time(), "accounts": rows}
+    doc = {"schema": ACCOUNTS_SCHEMA, "host": HOSTNAME, "generated_at": int(time.time()), "accounts": rows}
     sections = _router_policy_section(harnesses)
     if sections:
         doc["harnesses"] = sections
@@ -5381,7 +5387,7 @@ def fleet_accounts(harnesses=ACCOUNT_HARNESSES, measure=False, persist=True):
                             if states and all(x == "reauthorization_required" for x in states) else "unknown")
         if m["harness"] in THIS_HOST_HARNESSES:
             m["scope"] = THIS_HOST_SCOPE
-    out = {"schema": FLEET_SCHEMA, "generated_at": time.time(), "hosts": hosts, "accounts": accounts}
+    out = {"schema": FLEET_SCHEMA, "generated_at": int(time.time()), "hosts": hosts, "accounts": accounts}
     scopes = {h: THIS_HOST_SCOPE for h in harnesses if h in THIS_HOST_HARNESSES}
     if scopes:
         out["scopes"] = scopes
@@ -7189,6 +7195,8 @@ def _board_account_row(a, host, now, known):
     windows, credits, counters = _board_windows(u, now), _board_credits(u, a.get("harness")), _board_counters(u)
     has_data = bool(windows or credits or counters)
     observed_at = _board_num(u.get("observed_at"), 0)
+    if observed_at is not None and a.get("harness") in ("juice", "jev"):
+        observed_at = int(observed_at)
     age_s, reading = _usage_state(u, now, has_data=has_data)
     current = reading == "current"
     if held_by is not None:
@@ -7270,7 +7278,7 @@ def build_board_doc(accounts_doc, harnesses, now=None):
     blocks = [{"harness": h, "scope": "fleet" if fleet and scopes.get(h) != THIS_HOST_SCOPE else "this-host",
                "accounts": by_harness[h]} for h in harnesses]
     return {
-        "schema": BOARD_SCHEMA, "host": HOSTNAME, "generated_at": gen if gen is not None else now,
+        "schema": BOARD_SCHEMA, "host": HOSTNAME, "generated_at": int(gen if gen is not None else now),
         "fleet": fleet, "complete": all(h["reachable"] for h in hosts), "hosts": hosts,
         "harnesses": blocks, "next_with_headroom": _pick_next_with_headroom(blocks, now=now),
     }

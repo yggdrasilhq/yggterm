@@ -109,6 +109,8 @@ with tempfile.TemporaryDirectory() as d:
                     "credits": {"available_usd": 8.40},
                     "estimated_per_design_usd": 0.27,
                 }
+            if http_state["mode"] == "unit_only":
+                return 200, {"estimated_per_design_usd": 0.27}
             if http_state["mode"] == "derived":
                 return 200, {"credits": {"available_usd": 8, "balance_usd": 10}}
             return 200, {
@@ -156,7 +158,11 @@ with tempfile.TemporaryDirectory() as d:
         and cr_j["estimated_per_design_usd"] == 0.27
         and cr_j["active_jobs"] == 3
         and cr_j["limits"] == {"max_concurrent_jobs": 4, "daily_designs": 80}
-        and isinstance(acct_j["observed_at"], (int, float)),
+        and type(acct_j["observed_at"]) is int
+        and type(acct_j["usage"]["observed_at"]) is int
+        and type(json.loads(cache_raw)["juice"]["usage"]["observed_at"]) is int
+        and type(json.loads(cache_raw)["juice"]["at"]) is int
+        and type(json.loads(cache_raw)["juice"]["refresh"]["at"]) is int,
         buf.getvalue()[:300],
     )
     check(
@@ -465,6 +471,16 @@ with tempfile.TemporaryDirectory() as d:
     rc, published = board_json()
     check("publisher: partial juice stays unknown", rc == 0 and published["juice"][0]["credits"]["balance_text"] is None,
           str(published))
+    os.unlink(cache_path)
+    http_state["mode"] = "unit_only"
+    unit_row = m.local_accounts(("juice",), measure=True)["accounts"][0]
+    rc, published = board_json()
+    unit_board = published["juice"][0]
+    check("publisher: unit-cost-only reading survives cache and board JSON",
+          rc == 0 and unit_row["usage"]["measured"] and unit_board["reading"] == "current"
+          and unit_board["credits"]["unit_cost_text"] == "0.27"
+          and unit_board["credits"]["balance_text"] is None
+          and type(unit_board["observed_at"]) is int, str(unit_board))
     os.unlink(FEED)
     os.unlink(cache_path)
     rc, published = board_json()
