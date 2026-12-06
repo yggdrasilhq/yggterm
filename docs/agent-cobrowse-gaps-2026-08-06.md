@@ -61,9 +61,9 @@ carries `polls_ok`.
 and `~/gh` on dev: no `termux-sms.py` anywhere). The skill is a fleet-shared contract whose
 executable half is three independent copies kept in sync by hand.
 
-**Cost here:** D1 and D2 had to be hand-copied to guihost and oc by `scp`, and until that was done
-`oc` was still running the broken reader while its skill text claimed the path worked. Nothing
-would have told a session on `oc` otherwise. Verified all three now at
+**Cost here:** D1 and D2 had to be hand-copied to the GUI host and remote peer host by `scp`, and until that was done
+the remote peer host was still running the broken reader while its skill text claimed the path worked. Nothing
+would have told a session on the remote host otherwise. Verified all three now at
 `68a99704935861df60d2423711d7a22c`.
 
 **Ask:** give these scripts a versioned home (internal docs repo pointer redacted — it already holds the SSOT prose; the

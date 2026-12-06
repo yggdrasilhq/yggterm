@@ -791,7 +791,7 @@ orchestrator/relay/sub-session workflows. With N sessions hidden behind one row:
 * a tab spawned from `+ New session` appears nowhere in Live Sessions; a tab
   closed with × leaves its row untouched.
 
-**The contract (owner-specified, verbatim intent):**
+**The contract (owner-specified):**
 
 1. **Every open opencode2 tab ↔ one yggterm Live Sessions row.** Each session
    becomes addressable, ownable and claimable like any agent row.
@@ -2016,7 +2016,7 @@ writing the reader (the Issue 36 method law), both stores:
   today (the chatgpt rows carry real curated titles — the shape codex is
   clearly growing into); the projection is codex-maintained, so the reader
   orders by `source_recency_at` and codex+codex-litellm flip to Dynamic
-  mutability. ⛔ The db is ABSENT on dev/oc (older codex) — reader and
+  mutability. ⛔ The db is ABSENT on dev/peer-host (older codex) — reader and
   remote probe fail open to the cached/rollout chain. Codex-litellm's
   `~/.codex-litellm` home carries NO catalog on any fleet host (measured);
   its lookups miss and the fallback answers — and the shared reader now
@@ -2046,13 +2046,13 @@ each passed glob's first segment) and the muse remote probe offers
 ### Addendum 6 — the store-silent fallback, the strip law, and the end of prompt-as-title (2026-09-06)
 
 The live falsifier came back FAILING at fleet scale the morning after the
-map closed (owner: "none of the rows are being titled properly"), and the
+map closed (the owner reported that rows were not being titled properly), and the
 failure split three ways:
 
 * **codex — the deleted rollout arm had pumped raw prompts onto rows.**
   "You are being consulted as a depth advisor (gpt-5.6-sol) by ..." wore a
   row for a day: on every codex install too old for the Thread-name
-  catalog (dev, oc — the db is ABSENT there) the reader's rollout arm and
+  catalog (dev, peer-host — the db is ABSENT there) the reader's rollout arm and
   the remote probe's rollout arm answered the first real prompt, and the
   chore wrote it as a title. **A prompt is INPUT, not a title.** Both arms
   are DELETED (local reader: catalog -> generated-title cache -> None;

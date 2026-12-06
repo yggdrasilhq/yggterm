@@ -207,8 +207,7 @@ response's `data.session_path`, which is the row path by construction.
 
 ### ⭐ SEAT THE ROW AT CREATION — never create-then-reorder (3.0.45)
 
-The owner's standing requirement, after he dragged a mis-seated row into place by
-hand: *"From now on, we need to spawn session at the exact row we want."*
+The owner's standing requirement (after manually dragging a mis-seated row into place): sessions must be spawned directly at the exact target row.
 
 ```bash
 # The DURABLE form: a number stored on the row. Survives a restart and every
