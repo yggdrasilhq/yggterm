@@ -858,8 +858,9 @@ with tempfile.TemporaryDirectory() as d:
     class Response:
         status = 200
         headers = {}
-        def __init__(self, payload): self.payload = payload
-        def read(self, size): return self.payload[:size]
+        def __init__(self, payload): self.payload = io.BytesIO(payload)
+        def read(self, size): return self.payload.read(size)
+        def read1(self, size): return self.payload.read(size)
         def __enter__(self): return self
         def __exit__(self, *args): pass
     class FakeOpener:
@@ -895,6 +896,43 @@ with tempfile.TemporaryDirectory() as d:
         failure = m._juice_fetch(FAKE_KEY)
     check("MCP error is fixed and sanitized", failure.get("error") == "juice_rpc_error"
           and "private-error" not in json.dumps(failure))
+    progress = {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progress": 1}}
+    payload = (b"data: " + json.dumps(progress).encode() + b"\n\n: heartbeat\n\n"
+               + b"data: " + json.dumps(rpc(account)).encode() + b"\n\n")
+    with patch.object(m, "_OBSERVER_OPENER", FakeOpener(payload)), patch.object(m, "observer_http", real_observer_http):
+        reading = m._juice_fetch(FAKE_KEY)
+    check("MCP SSE skips progress and heartbeats", reading.get("measured") is True)
+
+    class Heartbeats(Response):
+        def read1(self, size): return b": heartbeat\n\n"
+    class HeartbeatOpener(FakeOpener):
+        def open(self, request, timeout): return Heartbeats(b"")
+    ticks = iter((0, 0, 1, 2, 3, 4, 12))
+    with patch.object(m, "_OBSERVER_OPENER", HeartbeatOpener(b"")), patch.object(m, "observer_http", real_observer_http), \
+            patch.object(m.time, "monotonic", side_effect=lambda: next(ticks, 12)):
+        failure = m._juice_fetch(FAKE_KEY)
+    check("MCP SSE heartbeat stream has a wall deadline", failure.get("error") == "unreachable")
+
+    payload = b": heartbeat\n" * (m.OBSERVE_MAX_BODY // 12 + 2)
+    with patch.object(m, "_OBSERVER_OPENER", FakeOpener(payload)), patch.object(m, "observer_http", real_observer_http):
+        failure = m._juice_fetch(FAKE_KEY)
+    check("MCP SSE stream has a total byte bound", failure.get("error") == "unreachable")
+
+    for label, envelope, expected in (
+        ("mismatched id", {**rpc(account), "id": 2}, "unexpected_juice_shape"),
+        ("wrong version", {**rpc(account), "jsonrpc": "1.0"}, "unexpected_juice_shape"),
+        ("tool error with content", {"jsonrpc": "2.0", "id": 1, "result":
+                                      {"isError": True, "structuredContent": account}}, "juice_rpc_error"),
+    ):
+        with patch.object(m, "_OBSERVER_OPENER", FakeOpener(json.dumps(envelope).encode())), \
+                patch.object(m, "observer_http", real_observer_http):
+            failure = m._juice_fetch(FAKE_KEY)
+        check("MCP " + label + " rejected", failure.get("error") == expected and "private" not in json.dumps(failure))
+
+    mismatch = b"data: " + json.dumps({**rpc(account), "id": 2}).encode() + b"\n\n"
+    with patch.object(m, "_OBSERVER_OPENER", FakeOpener(mismatch)), patch.object(m, "observer_http", real_observer_http):
+        failure = m._juice_fetch(FAKE_KEY)
+    check("MCP SSE mismatched id rejected", failure.get("error") == "unexpected_juice_shape")
     check("MCP bounded counts reject invalid values", all(m._juice_count(x) is None
           for x in (-1, 1000001, True, 1.5, "2")))
 

@@ -167,6 +167,7 @@ import shlex
 import shutil
 import signal
 import socket
+import threading
 import stat
 import subprocess
 import sys
@@ -3757,7 +3758,7 @@ _UNREAD = object()   # the body could not be read at all (truncated, reset, over
 _CONTENT_LENGTH_RE = re.compile(r"[0-9]{1,12}")
 
 
-def _observer_body(resp, reject_exponents=False, allow_sse=False):
+def _observer_body(resp, reject_exponents=False):
     """The bounded, parsed JSON body of a 2xx reply; None when it is empty or is not JSON; _UNREAD when the
     transport failed while reading it or the framing is malformed. No fault text survives either way."""
     try:
@@ -3776,8 +3777,6 @@ def _observer_body(resp, reject_exponents=False, allow_sse=False):
             return _UNREAD   # a short read is not an EOF the transport reports as an error, so check the framing here
     try:
         text = raw.decode("utf-8", "replace")
-        if allow_sse and text.lstrip().startswith(("data:", "event:", ":")):
-            text = "\n".join(line[5:].lstrip() for line in text.splitlines() if line.startswith("data:"))
         def parse_number(value):
             if "e" in value.lower():
                 raise ValueError("exponent not accepted")
@@ -3787,18 +3786,101 @@ def _observer_body(resp, reject_exponents=False, allow_sse=False):
         return None
 
 
+def _juice_mcp_body(resp, request_id, deadline):
+    """Read one matching MCP response, bounding both elapsed time and total bytes."""
+    raw = bytearray()
+    event = []
+    mode = None
+    scan = 0
+
+    def parse(payload):
+        def number(value):
+            if "e" in value.lower():
+                raise ValueError("exponent not accepted")
+            return float(value)
+        try:
+            return json.loads(payload, parse_float=number)
+        except (ValueError, RecursionError, UnicodeError):
+            return None
+
+    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    timer = None
+    if sock is not None:
+        def interrupt_read():
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        timer = threading.Timer(max(0, deadline - time.monotonic()), interrupt_read)
+        timer.daemon = True
+        timer.start()
+    try:
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return _UNREAD
+            # HTTPResponse.read1 performs at most one underlying read. Set its socket
+            # timeout to the remaining wall time, including after every heartbeat.
+            if sock is not None:
+                sock.settimeout(remaining)
+            read = getattr(resp, "read1", resp.read)
+            chunk = read(min(4096, OBSERVE_MAX_BODY + 1 - len(raw)))
+            if time.monotonic() >= deadline:
+                return _UNREAD
+            if not chunk:
+                if mode == "sse":
+                    return None
+                headers = getattr(resp, "headers", None)
+                declared = headers.get("Content-Length") if headers is not None else None
+                if declared is not None and (not isinstance(declared, str)
+                        or not _CONTENT_LENGTH_RE.fullmatch(declared.strip())
+                        or int(declared.strip()) != len(raw)):
+                    return _UNREAD
+                return parse(bytes(raw)) if raw.strip() else None
+            raw.extend(chunk)
+            if len(raw) > OBSERVE_MAX_BODY:
+                return _UNREAD
+            if mode is None and raw.lstrip():
+                mode = "json" if raw.lstrip().startswith((b"{", b"[")) else "sse"
+            if mode != "sse":
+                continue
+            while True:
+                end = raw.find(b"\n", scan)
+                if end < 0:
+                    break
+                line = bytes(raw[scan:end]).removesuffix(b"\r")
+                scan = end + 1
+                if not line:
+                    if event:
+                        doc = parse(b"\n".join(event))
+                        event.clear()
+                        if (isinstance(doc, dict) and type(doc.get("id")) is type(request_id)
+                                and doc.get("id") == request_id and ("result" in doc or "error" in doc)):
+                            return doc
+                elif line.startswith(b"data:"):
+                    value = line[5:]
+                    event.append(value[1:] if value.startswith(b" ") else value)
+    except (OSError, http.client.HTTPException, ValueError):
+        return _UNREAD
+    finally:
+        if timer is not None:
+            timer.cancel()
+
+
 def observer_http(method, url, headers=None, body=None, timeout=12, opener=None):
     """(status, parsed-json|None). Replaceable in tests. The ONE transport every observer shares, defensive once:
     it never raises, never follows a redirect, never reads more than a bounded body, never echoes anything the
     transport said about a failure, and returns a body ONLY for a 2xx reply. A non-2xx reply (a refused redirect
     included) is its numeric status and nothing else, so no observer can copy remote text from a failure."""
     data = json.dumps(body).encode() if body is not None else None
+    deadline = time.monotonic() + timeout
     try:
         req = urllib.request.Request(url, data=data, method=method, headers={"Accept": "application/json", **(headers or {}),
                                      **({"Content-Type": "application/json"} if data is not None else {})})
         with (opener or _OBSERVER_OPENER).open(req, timeout=timeout) as resp:
-            doc = _observer_body(resp, reject_exponents=url == f"{JUICE_BASE}/mcp",
-                                 allow_sse=url == f"{JUICE_BASE}/mcp")
+            doc = (_juice_mcp_body(resp, body.get("id"), deadline)
+                   if url == f"{JUICE_BASE}/mcp" and isinstance(body, dict)
+                   else _observer_body(resp))
             if doc is _UNREAD:
                 return None, None
             return (resp.status, doc) if 200 <= resp.status < 300 else (resp.status, None)
@@ -5208,9 +5290,11 @@ def _juice_fetch(key=None):
         return _observed_failure(f"HTTP {status}" if status else "unreachable")
     if not isinstance(doc, dict):
         return _observed_failure("unexpected_juice_shape")
-    if "error" in doc:
-        return _observed_failure("juice_rpc_error")
+    if doc.get("jsonrpc") != "2.0" or type(doc.get("id")) is not int or doc.get("id") != 1:
+        return _observed_failure("unexpected_juice_shape")
     result = doc.get("result")
+    if "error" in doc or (isinstance(result, dict) and result.get("isError") is True):
+        return _observed_failure("juice_rpc_error")
     doc = result.get("structuredContent") if isinstance(result, dict) else None
     if not isinstance(doc, dict):
         return _observed_failure("unexpected_juice_shape")
