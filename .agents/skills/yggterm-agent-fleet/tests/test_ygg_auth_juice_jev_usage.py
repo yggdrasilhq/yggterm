@@ -983,6 +983,123 @@ with tempfile.TemporaryDirectory() as d:
     check("MCP bounded counts reject invalid values", all(m._juice_count(x) is None
           for x in (-1, 1000001, True, 1.5, "2")))
 
+    def _generate_self_signed_cert(cert_dir):
+        cert_path = os.path.join(cert_dir, "cert.pem")
+        key_path = os.path.join(cert_dir, "key.pem")
+        try:
+            import ipaddress
+            from datetime import timedelta
+            from cryptography import x509
+            from cryptography.hazmat.primitives import hashes, serialization
+            from cryptography.hazmat.primitives.asymmetric import rsa
+            from cryptography.x509.oid import NameOID
+            key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+            now = datetime.now(timezone.utc)
+            cert = (
+                x509.CertificateBuilder()
+                .subject_name(subject)
+                .issuer_name(issuer)
+                .public_key(key.public_key())
+                .serial_number(x509.random_serial_number())
+                .not_valid_before(now - timedelta(hours=1))
+                .not_valid_after(now + timedelta(days=1))
+                .add_extension(
+                    x509.SubjectAlternativeName([x509.IPAddress(ipaddress.IPv4Address("127.0.0.1"))]),
+                    critical=False,
+                )
+                .sign(key, hashes.SHA256())
+            )
+            with open(key_path, "wb") as f:
+                f.write(key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.TraditionalOpenSSL,
+                    serialization.NoEncryption(),
+                ))
+            with open(cert_path, "wb") as f:
+                f.write(cert.public_bytes(serialization.Encoding.PEM))
+            return cert_path, key_path
+        except ImportError:
+            pass
+        try:
+            subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "rsa:2048",
+                    "-keyout", key_path, "-out", cert_path,
+                    "-days", "1", "-nodes",
+                    "-subj", "/CN=127.0.0.1",
+                    "-addext", "subjectAltName=IP:127.0.0.1",
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+            )
+            return cert_path, key_path
+        except (FileNotFoundError, subprocess.SubprocessError):
+            return None, None
+
+    with tempfile.TemporaryDirectory() as tls_dir:
+        cert_path, key_path = _generate_self_signed_cert(tls_dir)
+        if not cert_path:
+            print("SKIP MCP real TLS opener end-to-end: neither cryptography nor openssl is available")
+        else:
+            import http.server
+            import ssl
+
+            class _TlsMcpHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, format, *args):
+                    pass
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length") or 0)
+                    req_body = json.loads(self.rfile.read(length).decode())
+                    if self.path != "/mcp" or req_body.get("params", {}).get("name") != "get_account":
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    payload_bytes = json.dumps(rpc(account)).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload_bytes)))
+                    self.end_headers()
+                    self.wfile.write(payload_bytes)
+
+            server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TlsMcpHandler)
+            tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls_ctx.load_cert_chain(certfile=cert_path, keyfile=key_path)
+            server.socket = tls_ctx.wrap_socket(server.socket, server_side=True)
+            srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+            srv_thread.start()
+            prev_cert_file = os.environ.get("SSL_CERT_FILE")
+            os.environ["SSL_CERT_FILE"] = cert_path
+            try:
+                with patch.object(m, "JUICE_BASE", f"https://127.0.0.1:{server.server_address[1]}"), \
+                        patch.object(m, "observer_http", real_observer_http):
+                    tls_reading = m._juice_fetch(FAKE_KEY)
+            finally:
+                if prev_cert_file is None:
+                    os.environ.pop("SSL_CERT_FILE", None)
+                else:
+                    os.environ["SSL_CERT_FILE"] = prev_cert_file
+                server.shutdown()
+                server.server_close()
+                srv_thread.join(timeout=2)
+            check(
+                "MCP real TLS opener end-to-end parses full get_account reply",
+                tls_reading.get("measured") is True
+                and tls_reading.get("error") is None
+                and tls_reading.get("credits", {}).get("available_usd") == 7.5
+                and tls_reading.get("credits", {}).get("balance_usd") == 8.5
+                and tls_reading.get("credits", {}).get("held_usd") == 1.0
+                and tls_reading.get("credits", {}).get("estimated_per_design_usd") == 0.25
+                and tls_reading.get("credits", {}).get("active_jobs") == 2
+                and tls_reading.get("credits", {}).get("designs_left") == 30
+                and tls_reading.get("credits", {}).get("in_flight_designs") == 2
+                and tls_reading.get("credits", {}).get("limits") == {"retention_days": 30, "wait_timeout_max_ms": 60000, "max_active_jobs": 4},
+                str(tls_reading),
+            )
+
     legacy = os.path.join(d, ".ygg", "jev", "usage-view.json")
     default = os.path.join(d, "auth", "jev", "usage-view.json")
     for path, calls in ((legacy, 11), (default, 22), (FEED, 33)):

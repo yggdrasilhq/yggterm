@@ -3812,7 +3812,7 @@ def _juice_mcp_body(resp, request_id, deadline):
                 return _UNREAD
             # HTTPResponse.read1 performs at most one underlying read. Set its socket
             # timeout to the remaining wall time, including after every heartbeat.
-            if sock is not None:
+            if sock is not None and getattr(sock, "fileno", lambda: -1)() != -1:
                 sock.settimeout(remaining)
             read = getattr(resp, "read1", resp.read)
             chunk = read(min(4096, OBSERVE_MAX_BODY + 1 - len(raw)))
@@ -3951,7 +3951,7 @@ def _juice_opener(watchdog):
 
     class Handler(urllib.request.HTTPSHandler):
         def https_open(self, req):
-            return self.do_open(Connection, req, context=self._context, check_hostname=self._check_hostname)
+            return self.do_open(Connection, req, context=self._context)
 
     return urllib.request.build_opener(_RefuseRedirect, Handler)
 
