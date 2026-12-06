@@ -66,7 +66,7 @@ executable half is three independent copies kept in sync by hand.
 would have told a session on `oc` otherwise. Verified all three now at
 `68a99704935861df60d2423711d7a22c`.
 
-**Ask:** give these scripts a versioned home (`example.invalid/docs` already holds the SSOT prose; the
+**Ask:** give these scripts a versioned home (internal docs repo pointer redacted — it already holds the SSOT prose; the
 scripts want the same treatment) so a fix is `git pull`, not three `scp`s and a hope.
 
 ### D4 ⚠ `itr-portal.sh`'s OTP watcher is a hard-coded 150 s with no flag

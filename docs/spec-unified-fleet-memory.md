@@ -52,10 +52,10 @@ Currently, each CLI harness maintains its own isolated memory store. When one ha
 │   ├── grok.json
 │   └── codex.json
 └── namespaces/
-    ├── -home-pi/                        # Fleet-wide memories (rules, hardware topologies)
+    ├── -home-user/                      # Fleet-wide memories (rules, hardware topologies)
     │   ├── MEMORY.md                    # Root door index with intelligent steering block
     │   └── ...
-    └── -home-pi-gh-yggterm/             # Project-specific namespace
+    └── -home-user-gh-yggterm/           # Project-specific namespace
         ├── MEMORY.md                    # Root door index with intelligent steering block
         ├── campaign-*.md                # Campaign ledgers and handover logs (target: all)
         ├── finding-*.md                 # Verified empirical findings (target: all)
@@ -90,7 +90,7 @@ Every memory mutation appends a single JSON record with `target_harness`:
   "seq": 1042,
   "ts": 1786720100,
   "iso": "2026-08-15T14:15:00Z",
-  "ns": "-home-pi-gh-yggterm",
+  "ns": "-home-user-gh-yggterm",
   "file": "steer-gemini-ytop-pixel-test.md",
   "kind": "steer",
   "action": "create",
@@ -108,7 +108,7 @@ Tracks the sequence number and file state absorbed by each CLI harness:
   "last_seq": 1042,
   "last_sync_ts": "2026-08-15T15:15:00Z",
   "namespaces": {
-    "-home-pi-gh-yggterm": {
+    "-home-user-gh-yggterm": {
       "campaign-yggterm-unified.md": "sha256:4f8a...",
       "finding-pty-grid-ssot.md": "sha256:1a2b...",
       "steer-gemini-ytop-pixel-test.md": "sha256:9c8d..."

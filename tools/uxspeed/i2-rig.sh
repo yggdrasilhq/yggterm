@@ -2,7 +2,7 @@
 # i2-rig.sh — THE (i-r2) EXHAUSTION-PARK / LOOP-RESTART MEASUREMENT RIG (sitting 45)
 #
 # Constructs the REMOTE established-frame read-error exhaustion on a REAL
-# remote-agy row (PTY owned by oc) and measures the whole keep-alive chain:
+# remote-agy row (PTY owned by $UXSPEED_REMOTE_MACHINE) and measures the whole keep-alive chain:
 #   inject read errors -> post-attach recovery retries -> the remote
 #   exhaustion arm (park_terminal_content_claim + break) -> the drop guard
 #   punch -> the witnessed-death watchdog remount -> successor loop ->
@@ -32,6 +32,10 @@ export TERM=xterm-256color
 BIN=${1:?usage: i2-rig.sh <binary> [mode] [expect-fast-arm]}
 MODE=${2:-early-recover}
 FASTARM=${3:-}
+if [ -z "${UXSPEED_REMOTE_MACHINE:-}" ] || [ -z "${UXSPEED_REMOTE_WORKSPACE:-}" ]; then
+  echo "UXSPEED_REMOTE_MACHINE and UXSPEED_REMOTE_WORKSPACE must be set" >&2
+  exit 2
+fi
 SCRATCH=/tmp/i2-rig-home-$(date +%s)-$$
 NONCE="s45i2$(date +%s)"
 FLAG=$SCRATCH/read-errors
@@ -99,8 +103,8 @@ if [ "$READY" != "1" ]; then
   exit 3
 fi
 
-# ---- create the remote-agy row (the ensure mints agy on oc over the hop) ----
-"$BIN" server app terminal new --machine-key server-a --kind antigravity --cwd "$HOME" --title "$NONCE" > "$SCRATCH/new.out" 2>&1
+# ---- create the remote-agy row (the ensure mints agy on $UXSPEED_REMOTE_MACHINE over the hop) ----
+"$BIN" server app terminal new --machine-key "$UXSPEED_REMOTE_MACHINE" --kind antigravity --cwd "$UXSPEED_REMOTE_WORKSPACE" --title "$NONCE" > "$SCRATCH/new.out" 2>&1
 echo "terminal new: rc=$? out=$(head -c 200 "$SCRATCH/new.out" | tr '\n' ' ')"
 ROW=""
 for i in $(seq 1 45); do

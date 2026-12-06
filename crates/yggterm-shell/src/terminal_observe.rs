@@ -6252,9 +6252,9 @@ No session yet \u{2014} one will be created on your first message.";
 │ directory: ~                                │
 ╰─────────────────────────────────────────────╯
 
-› I want you to ssh server-a and setup PaddleOCR in ssh practice in
-  passthoguth for usage in practice container. Then I want you to setup
-  PaddleOCR in ssh practice in ~/gh/paddleocr and validate it.
+› Please inspect the build logs on server-a and verify the test runner
+  configuration in the staging container. Then update the widget fixture
+  in ~/projects/widgets and run the smoke suite.
 
   gpt-5.5 low · ~";
         assert!(terminal_chunk_has_current_codex_input_row(prompt));
@@ -6264,7 +6264,7 @@ No session yet \u{2014} one will be created on your first message.";
                 "session_path": "remote-session://dev/wrapped-prompt",
                 "text_sample": prompt,
                 "text_tail": prompt,
-                "cursor_line_text": "  PaddleOCR in ssh practice in ~/gh/paddleocr and validate it.",
+                "cursor_line_text": "  in ~/projects/widgets and run the smoke suite.",
                 "host_stdin_enabled": true,
                 "helper_textarea_focused": true,
                 "mounted_entry_host_connected": true,

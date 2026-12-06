@@ -1094,7 +1094,7 @@ mod tests {
         let cc_leaf = SessionNode {
             kind: SessionNodeKind::CodexSession,
             name: "cc-leaf".to_string(),
-            path: PathBuf::from("/home/user/.claude/projects/-home-pi/abc.jsonl"),
+            path: PathBuf::from("/home/user/.claude/projects/-home-user/abc.jsonl"),
             session_id: Some("cc-id".to_string()),
             cwd: Some("/home/user".to_string()),
             session_kind: Some(SessionKind::ClaudeCode),
@@ -1167,7 +1167,7 @@ mod tests {
         let cc_leaf = SessionNode {
             kind: SessionNodeKind::CodexSession,
             name: "cc".to_string(),
-            path: PathBuf::from("/home/user/.claude/projects/-home-pi/x.jsonl"),
+            path: PathBuf::from("/home/user/.claude/projects/-home-user/x.jsonl"),
             session_id: Some("cc-id".to_string()),
             cwd: Some("/home/user".to_string()),
             session_kind: Some(SessionKind::ClaudeCode),

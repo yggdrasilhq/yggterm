@@ -41551,7 +41551,7 @@ mod tests {
     /// the pure logic instead of the process-wide cache.
     #[test]
     fn canonicalize_machine_alias_hardcodes_no_hostname() {
-        for name in ["guihost", "jujo", "juju", "server-a", "chicago", "popo"] {
+        for name in ["guihost", "alpha", "beta", "server-a", "gamma", "delta"] {
             assert_eq!(
                 canonicalize_remote_machine_alias(name),
                 name,
@@ -46220,7 +46220,7 @@ mod tests {
     fn local_cc_current_session_id_prefers_row_id_with_transcript() {
         let dir = std::env::temp_dir().join(format!("ygg-cc-cur-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("mkdir");
-        let project = dir.join("-home-pi");
+        let project = dir.join("-home-user");
         std::fs::create_dir_all(&project).expect("mkdir");
         let foreign = "47919c4a-92f4-4edd-bc11-ab6a250d947f";
         let row = "a8fab1f2-e2bb-47a9-9cf3-7cdfadc51b95";
@@ -61437,8 +61437,8 @@ terminal_window_id: None,
     #[test]
     fn remote_cache_key_trims_prefix_noise() {
         assert_eq!(
-            remote_cache_key(" guihost ", Some("  sudo -u pi  ")),
-            remote_cache_key("guihost", Some("sudo -u pi"))
+            remote_cache_key(" guihost ", Some("  sudo -u user  ")),
+            remote_cache_key("guihost", Some("sudo -u user"))
         );
         assert_eq!(
             remote_cache_key("guihost", Some("   ")),

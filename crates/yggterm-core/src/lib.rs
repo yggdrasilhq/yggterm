@@ -3122,7 +3122,7 @@ pub fn local_cc_session_jsonl_path_in(projects_dir: &Path, session_id: &str) -> 
 /// Live-evidenced on guihost 2026-07-11: `20e56a8b-…` was BORN in
 /// `/home/user/gh/yggterm` (spawn cwd correct, transcript written under
 /// `-home-user-gh-yggterm`), but every relaunch from the start page spawned in
-/// `/home/user`, so CC looked in `-home-pi`, found nothing, and refused. The
+/// `/home/user`, so CC looked in `-home-user`, found nothing, and refused. The
 /// session was never lost — yggterm was knocking on the wrong door.
 ///
 /// Returns `None` when the session has no transcript at all (quit before its
@@ -4383,7 +4383,7 @@ mod tests {
     ///
     /// Regression lock for the guihost 2026-07-11 "No conversation found with session ID"
     /// bug: `20e56a8b-…` was born in `/home/user/gh/yggterm` but every relaunch spawned
-    /// `claude --resume` in `/home/user`, so CC resolved its project dir to `-home-pi`,
+    /// `claude --resume` in `/home/user`, so CC resolved its project dir to `-home-user`,
     /// looked for the transcript there, and refused a session that existed. CC keys its
     /// project dir on the process cwd, so resuming in the wrong dir is indistinguishable
     /// from the session not existing. The transcript records the true cwd — read it.

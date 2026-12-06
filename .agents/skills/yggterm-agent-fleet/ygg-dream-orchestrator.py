@@ -921,12 +921,13 @@ def cmd_supervise(cfg):
                 pf = watch.get("prompt_file")
                 chk, chk_out, _ = run(["ssh", cfg["queue"]["host"], f"test -f {pf} && echo YES || echo NO"], 15)
                 if "YES" in chk_out:
-                    default_ws = os.environ.get("YGG_UX_PARITY_WORKSPACE", str(Path.home() / "gh" / "zcode-tui--ux-sol-2"))
-                    remote = (f"cd {cfg["queue"]["repo"]} && {cfg["queue"]["cli"]} enqueue"
-                              f" --route {route} --prompt-file {pf}"
-                              f" --workspace {watch.get("workspace", default_ws)}"
-                              f" --title 'UX-PARITY continuous: opencode-indistinguishable TUI (autoclaw 24x7)'"
-                              f" --max-attempts 3")
+                    remote = build_ux_parity_enqueue_cmd(
+                        repo=cfg["queue"]["repo"],
+                        cli=cfg["queue"]["cli"],
+                        route=route,
+                        prompt_file=pf,
+                        workspace=watch.get("workspace"),
+                    )
                     rc3, out3, _ = run(["ssh", cfg["queue"]["host"], remote], 90)
                     if rc3 == 0:
                         ledger["notes"].append({"spawned": "ux-parity", "route": route})
@@ -1004,6 +1005,20 @@ def cmd_supervise(cfg):
         empire_index.build(SWCFG, load_cfg(), rows, None, idx_path)
     except Exception as e:
         print(f"orchestrator: empire index write failed: {e}", file=sys.stderr)
+
+
+def build_ux_parity_enqueue_cmd(repo, cli, route, prompt_file, workspace=None, env=None):
+    """Build the remote enqueue shell command for the UX-parity watch."""
+    env_map = os.environ if env is None else env
+    raw_ws = workspace if workspace is not None else env_map.get("YGG_UX_PARITY_WORKSPACE")
+    ws_arg = shlex.quote(raw_ws) if raw_ws else '"$HOME/gh/zcode-tui--ux-sol-2"'
+    return (
+        f"cd {repo} && {cli} enqueue"
+        f" --route {route} --prompt-file {prompt_file}"
+        f" --workspace {ws_arg}"
+        f" --title 'UX-PARITY continuous: opencode-indistinguishable TUI (autoclaw 24x7)'"
+        f" --max-attempts 3"
+    )
 
 
 def ux_watch_has_open_work(rows):

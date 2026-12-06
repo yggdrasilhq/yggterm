@@ -11151,10 +11151,10 @@ mod tests {
         // CC's layout is EXACTLY one project level — a deeper file is not a
         // session (this is what `*` rather than `**` buys).
         assert!(!claude.store_path_is_session_file(
-            "/home/user/.claude/projects/-home-pi/nested/68c12af2.jsonl"
+            "/home/user/.claude/projects/-home-user/nested/68c12af2.jsonl"
         ));
         assert!(
-            !claude.store_path_is_session_file("/home/user/.claude/projects/-home-pi/session.json")
+            !claude.store_path_is_session_file("/home/user/.claude/projects/-home-user/session.json")
         );
     }
 
@@ -11225,7 +11225,7 @@ mod tests {
             Some(SessionKind::CodexLiteLlm)
         );
         assert_eq!(
-            agent_cli_for_store_session_file("/home/user/.claude/projects/-home-pi/abc.jsonl")
+            agent_cli_for_store_session_file("/home/user/.claude/projects/-home-user/abc.jsonl")
                 .map(|d| d.kind),
             Some(SessionKind::ClaudeCode)
         );

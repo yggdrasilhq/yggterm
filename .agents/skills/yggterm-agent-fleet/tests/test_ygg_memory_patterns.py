@@ -90,7 +90,7 @@ def main(argv):
             "--statement and --scope"))
 
         created = ym.pattern_propose(
-            root, ns, "yggterm-* doors own -home-pi-gh-yggterm",
+            root, ns, "yggterm-* doors own -home-user-gh-yggterm",
             "hub-door routing", "observed-practice",
             uncertainty="medium", uncertainty_reason="small n on the hub family",
             episodes=episodes, no_counterexample_found="grepped all dev episodes",
@@ -100,7 +100,7 @@ def main(argv):
 
         # ── repetition folding: same episode identity re-proposed = dedup ──
         again = ym.pattern_propose(
-            root, ns, "yggterm-* doors own -home-pi-gh-yggterm",
+            root, ns, "yggterm-* doors own -home-user-gh-yggterm",
             "hub-door routing", "observed-practice",
             uncertainty="medium", uncertainty_reason="small n on the hub family",
             episodes=episodes, no_counterexample_found="grepped all dev episodes",
@@ -111,7 +111,7 @@ def main(argv):
         # a NEW distinct episode strengthens; a copied variant folds by eid
         fresh = dict(episodes[0]); fresh["ref"] = "f10c773d"; fresh["eid"] = "2222222222222222"
         strengthened = ym.pattern_propose(
-            root, ns, "yggterm-* doors own -home-pi-gh-yggterm",
+            root, ns, "yggterm-* doors own -home-user-gh-yggterm",
             "hub-door routing", "observed-practice",
             uncertainty="medium", uncertainty_reason="small n on the hub family",
             episodes=[fresh], no_counterexample_found="grepped all dev episodes",
@@ -121,7 +121,7 @@ def main(argv):
         copy = dict(episodes[0])  # same content, different ref-wrap → folds by eid
         copy["ref"] = "summary-copied"
         folded = ym.pattern_propose(
-            root, ns, "yggterm-* doors own -home-pi-gh-yggterm",
+            root, ns, "yggterm-* doors own -home-user-gh-yggterm",
             "hub-door routing", "observed-practice",
             uncertainty="medium", uncertainty_reason="small n on the hub family",
             episodes=[copy], no_counterexample_found="grepped all dev episodes",

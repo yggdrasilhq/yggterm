@@ -1531,9 +1531,10 @@ mod tests {
         best_effort_summary_from_context, best_effort_title_from_context,
         clear_copy_generation_pause, copy_generation_pause_remaining_ms,
         copy_generation_paused_error, error_is_endpoint_refusal, extract_tail_context,
-        heuristic_title_from_context, looks_like_generated_fallback_title,
-        looks_like_low_signal_generated_title, rate_limit_reset_epoch_seconds,
-        sanitize_generated_summary,
+        heuristic_title_from_context, load_title_hosts_from_path,
+        looks_like_generated_fallback_title, looks_like_low_signal_generated_title,
+        rate_limit_reset_epoch_seconds, sanitize_generated_summary,
+        themed_summary_from_context_with_hosts, themed_title_from_context_with_hosts,
     };
     use crate::AppSettings;
 
@@ -2242,8 +2243,51 @@ mod tests {
             "ASSISTANT: user@server-a:~$ ps -eo pid,%cpu,%mem,cmd --sort=-%cpu | head",
         ]
         .join("\n");
-        let title = best_effort_title_from_context(&context).expect("title");
-        assert_eq!(title, "Investigate Server A Slowness");
+        let unconfigured = themed_title_from_context_with_hosts(&context, &[]).expect("title");
+        assert_eq!(unconfigured, "Investigate System Slowness");
+
+        let dir = tempfile_test_dir("title-hosts");
+        let config_path = dir.join("title-hosts.json");
+        std::fs::write(
+            &config_path,
+            r#"{"server-a": "ssh-load-and-slowness", "alpha-host": "load"}"#,
+        )
+        .expect("write title-hosts.json");
+        let hosts = load_title_hosts_from_path(&config_path);
+        let configured = themed_title_from_context_with_hosts(&context, &hosts).expect("title");
+        assert_eq!(configured, "Investigate Server A Slowness");
+
+        let ssh_context = "USER: check ssh alpha-host right now";
+        assert_eq!(themed_title_from_context_with_hosts(ssh_context, &[]), None);
+        assert_eq!(
+            themed_title_from_context_with_hosts(ssh_context, &hosts).as_deref(),
+            Some("Diagnose System Load")
+        );
+        assert_eq!(
+            themed_summary_from_context_with_hosts(ssh_context, &[]),
+            None
+        );
+        assert_eq!(
+            themed_summary_from_context_with_hosts(ssh_context, &hosts).as_deref(),
+            Some(
+                "Diagnose which processes are driving laptop fan load and SSH-side CPU and RAM pressure."
+            )
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn tempfile_test_dir(prefix: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "yggterm-{}-{}-{}",
+            prefix,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        dir
     }
 
     #[test]
@@ -3047,32 +3091,102 @@ fn context_has_any(lower: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| lower.contains(needle))
 }
 
+fn load_title_hosts_from_path(path: &Path) -> Vec<(String, String)> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(map) = serde_json::from_str::<std::collections::BTreeMap<String, String>>(&raw) else {
+        return Vec::new();
+    };
+    map.into_iter()
+        .map(|(host, theme)| (host.trim().to_string(), theme.trim().to_ascii_lowercase()))
+        .filter(|(host, theme)| !host.is_empty() && !theme.is_empty())
+        .collect()
+}
+
+fn load_title_hosts_from_config() -> Vec<(String, String)> {
+    if let Ok(home) = crate::resolve_yggterm_home() {
+        let path = home.join("title-hosts.json");
+        if path.is_file() {
+            return load_title_hosts_from_path(&path);
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(dirs::config_dir)
+    {
+        let path = xdg.join("yggterm").join("title-hosts.json");
+        if path.is_file() {
+            return load_title_hosts_from_path(&path);
+        }
+    }
+    Vec::new()
+}
+
+fn title_case_host(host: &str) -> String {
+    host.split(|c: char| c == '-' || c == '_' || c.is_whitespace())
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn host_matches_load_theme(theme: &str) -> bool {
+    matches!(theme, "ssh-load-and-slowness" | "load")
+}
+
+fn host_matches_slowness_theme(theme: &str) -> bool {
+    matches!(theme, "ssh-load-and-slowness" | "slowness")
+}
+
 fn themed_title_from_context(context: &str) -> Option<String> {
+    let hosts = load_title_hosts_from_config();
+    themed_title_from_context_with_hosts(context, &hosts)
+}
+
+fn themed_title_from_context_with_hosts(
+    context: &str,
+    hosts: &[(String, String)],
+) -> Option<String> {
     let lower = context.to_ascii_lowercase();
-    if context_has_any(
+    let load_match = context_has_any(
         &lower,
-        &[
-            "fan spin hard",
-            "eating ram and cpu",
-            "cpu and ram in ssh",
-            "ssh server-a",
-        ],
-    ) {
+        &["fan spin hard", "eating ram and cpu", "cpu and ram in ssh"],
+    ) || hosts.iter().any(|(host, theme)| {
+        host_matches_load_theme(theme) && lower.contains(&format!("ssh {}", host.to_ascii_lowercase()))
+    });
+    if load_match {
         if lower.contains("fan") {
             return Some(String::from("Diagnose Laptop Fan Load"));
         }
         return Some(String::from("Diagnose System Load"));
     }
-    if context_has_any(
-        &lower,
-        &[
-            "sluggishly slow",
-            "sluggish and slow",
-            "why server-a is sluggishly slow",
-            "server-a is sluggish",
-        ],
-    ) {
-        return Some(String::from("Investigate Server A Slowness"));
+    let slowness_host = hosts.iter().find(|(host, theme)| {
+        if !host_matches_slowness_theme(theme) {
+            return false;
+        }
+        let host_lower = host.to_ascii_lowercase();
+        lower.contains(&format!("why {host_lower} is sluggishly slow"))
+            || lower.contains(&format!("{host_lower} is sluggish"))
+    });
+    if slowness_host.is_some()
+        || context_has_any(&lower, &["sluggishly slow", "sluggish and slow"])
+    {
+        if let Some((host, _)) = slowness_host.or_else(|| {
+            hosts.iter().find(|(host, theme)| {
+                host_matches_slowness_theme(theme) && lower.contains(&host.to_ascii_lowercase())
+            })
+        }) {
+            return Some(format!("Investigate {} Slowness", title_case_host(host)));
+        }
+        return Some(String::from("Investigate System Slowness"));
     }
     if context_has_any(
         &lower,
@@ -3148,16 +3262,22 @@ fn themed_title_from_context(context: &str) -> Option<String> {
 }
 
 fn themed_summary_from_context(context: &str) -> Option<String> {
+    let hosts = load_title_hosts_from_config();
+    themed_summary_from_context_with_hosts(context, &hosts)
+}
+
+fn themed_summary_from_context_with_hosts(
+    context: &str,
+    hosts: &[(String, String)],
+) -> Option<String> {
     let lower = context.to_ascii_lowercase();
-    if context_has_any(
+    let load_match = context_has_any(
         &lower,
-        &[
-            "fan spin hard",
-            "eating ram and cpu",
-            "cpu and ram in ssh",
-            "ssh server-a",
-        ],
-    ) {
+        &["fan spin hard", "eating ram and cpu", "cpu and ram in ssh"],
+    ) || hosts.iter().any(|(host, theme)| {
+        host_matches_load_theme(theme) && lower.contains(&format!("ssh {}", host.to_ascii_lowercase()))
+    });
+    if load_match {
         let summary = if lower.contains("ssh") {
             "Diagnose which processes are driving laptop fan load and SSH-side CPU and RAM pressure."
         } else {
