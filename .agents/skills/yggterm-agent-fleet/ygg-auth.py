@@ -158,6 +158,7 @@ import base64
 import contextlib
 import fcntl
 import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -3834,6 +3835,8 @@ def _observed_usage(windows, level=None, error=None, observed_at=None):
 
 
 def _bind_digest(secret, salt):
+    if salt == "juicehmac":
+        return hmac.new(str(secret).encode(), b"ygg-auth juice usage cache v1", hashlib.sha256).hexdigest()[:32]
     return hashlib.sha256(salt.encode() + b"\0" + str(secret).encode()).hexdigest()
 
 
@@ -3886,7 +3889,8 @@ def _clean_refresh_note(ref):
 def _clean_bind(b):
     return ({"salt": b["salt"], "digest": b["digest"]}
             if isinstance(b, dict) and isinstance(b.get("salt"), str) and isinstance(b.get("digest"), str)
-            and re.fullmatch(r"[0-9A-Za-z]{1,64}", b["salt"]) and re.fullmatch(r"[0-9a-f]{64}", b["digest"]) else None)
+            and re.fullmatch(r"[0-9A-Za-z]{1,64}", b["salt"])
+            and re.fullmatch(r"[0-9a-f]{32}" if b["salt"] == "juicehmac" else r"[0-9a-f]{64}", b["digest"]) else None)
 
 
 def _clean_observed_entry(e, clean_usage):
@@ -4057,6 +4061,7 @@ def _observer_cached(harness, slug, fetch, measure, good=None, bind=_UNBOUND, cu
     path = _usage_cache_file(harness)
     def usable(e):    # an entry of this credential whose reading does not carry that credential
         return (e is not None and _bind_matches(e, bind)
+                and (harness != "juice" or e.get("_bind", {}).get("salt") == "juicehmac")
                 and not (reject is not None and isinstance(e.get("usage"), dict) and reject(e["usage"], bind)))
     hit = _cache_entry(_read_observer_cache(path, harness), slug)
     hit = hit if usable(hit) else {}
@@ -4100,7 +4105,7 @@ def _observer_cached(harness, slug, fetch, measure, good=None, bind=_UNBOUND, cu
                 if base is not None and isinstance(base.get("_bind"), dict) and not ok:
                     entry["_bind"] = base["_bind"]
                 else:
-                    salt = os.urandom(8).hex()
+                    salt = "juicehmac" if harness == "juice" else os.urandom(8).hex()
                     entry["_bind"] = {"salt": salt, "digest": _bind_digest(bind, salt)}
             clean_usage = OBSERVED_USAGE_CLEANERS.get(harness)
             if clean_usage is not None:
@@ -4721,16 +4726,9 @@ def _clean_opencode_usage(u):
 
 
 def _juice_num(v):
-    """Non-negative finite number from a JSON number or decimal string, or None."""
-    if isinstance(v, (int, float)):
-        return _obs_num(v, 0)
-    if _decimal_text(v) is not None and not v.startswith("-"):
-        try:
-            f = float(v)
-        except ValueError:
-            return None
-        return f if math.isfinite(f) and 0 <= f <= OBSERVE_NUM_LIMIT else None
-    return None
+    """Accept only plausible non-negative JSON numbers."""
+    n = _obs_num(v, 0)
+    return n if n is not None and n < 10 ** 7 else None
 
 
 def _juice_money_text(v):
@@ -4750,7 +4748,7 @@ def _juice_limits(raw):
     out = {}
     for k, v in raw.items():
         if isinstance(k, str) and k in JUICE_LIMIT_KEYS:
-            num = _obs_num(v, 0)
+            num = _juice_num(v)
             if num is not None:
                 out[k] = num
     return out
@@ -5115,10 +5113,23 @@ def _juice_read_key():
     return key, None
 
 
-def _juice_fetch():
-    key, err = _juice_read_key()
-    if err is not None:
-        return _observed_failure(err)
+def _juice_echoed(value, key):
+    """Reject strings containing any case-insensitive 12-character key fragment."""
+    if isinstance(value, str):
+        secret, value = key.casefold(), value.casefold()
+        return any(secret[i:i + 12] in value for i in range(max(0, len(secret) - 11)))
+    if isinstance(value, dict):
+        return any(_juice_echoed(v, key) for v in value.values())
+    if isinstance(value, list):
+        return any(_juice_echoed(v, key) for v in value)
+    return False
+
+
+def _juice_fetch(key=None):
+    if key is None:
+        key, err = _juice_read_key()
+        if err is not None:
+            return _observed_failure(err)
     status, doc = observer_http("GET", f"{JUICE_BASE}/account", {"Authorization": f"Bearer {key}"})
     if status in (401, 403):
         return _observed_failure(f"auth_failed HTTP {status}: the API rejected this key")
@@ -5139,8 +5150,6 @@ def _juice_fetch():
     raw_jobs = doc.get("active_jobs")
     if type(raw_jobs) is int and 0 <= raw_jobs <= 10 ** 6:
         jobs = raw_jobs
-    elif isinstance(raw_jobs, list):
-        jobs = len(raw_jobs)
     else:
         jobs = None
     limits = _juice_limits(doc.get("limits"))
@@ -5168,7 +5177,7 @@ def _juice_fetch():
     })
     # Check the entire emitted reading, including numeric fields and metadata,
     # before it can reach either the caller or the persistent cache.
-    if key in json.dumps(usage, ensure_ascii=True):
+    if key in json.dumps(usage, ensure_ascii=True) or _juice_echoed(usage, key):
         return _observed_failure("unexpected_juice_shape")
     return usage
 
@@ -5177,7 +5186,12 @@ def observe_juice(measure=False, require=False):
     """Read Juice credit balance via Infisical CLI + GET /v1/account (cached when measure=False)."""
     if not require and not _juice_configured():
         return []
-    usage = _observer_cached("juice", "juice", _juice_fetch, measure, persist_failure=True)
+    key, err = _juice_read_key()
+    if err is not None:
+        usage = _observed_failure(err) if measure else {"measured": False}
+    else:
+        usage = _observer_cached("juice", "juice", lambda: _juice_fetch(key), measure, bind=key,
+                                 current_bind=lambda: _juice_read_key()[0], persist_failure=True)
     has_key = usage.get("error") not in ("infisical_unavailable", "infisical_failed", "no_usable_key")
     health = _key_health(usage, has_key=has_key)
     return [_observed_key_row("juice", "juice", "juice-api", usage, health)]

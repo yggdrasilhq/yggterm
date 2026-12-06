@@ -122,8 +122,8 @@ with tempfile.TemporaryDirectory() as d:
     # 1. Passive read before any measurement touches neither Infisical nor HTTP
     passive = m.local_accounts(("juice",), measure=False)
     check(
-        "juice: passive read touches neither Infisical nor HTTP",
-        not os.path.exists(INF_LOG) and not http_calls and passive["accounts"][0]["usage"]["measured"] is False,
+        "juice: passive read verifies credential without HTTP",
+        os.path.exists(INF_LOG) and not http_calls and passive["accounts"][0]["usage"]["measured"] is False,
         str(passive),
     )
 
@@ -161,7 +161,7 @@ with tempfile.TemporaryDirectory() as d:
     )
     check(
         "juice: Infisical invoked with --plain --silent --projectId via JUICE_INFISICAL_PROJECT",
-        len(inf_calls) == 1
+        len(inf_calls) >= 1
         and "--plain" in inf_calls[0]
         and "--projectId example-proj-id" in inf_calls[0]
         and FAKE_KEY not in inf_calls[0],
@@ -436,7 +436,8 @@ with tempfile.TemporaryDirectory() as d:
     with open(INF_MODE, "w") as f:
         f.write("ok")
     http_state["mode"] = "ok"
-    os.unlink(cache_path)
+    if os.path.exists(cache_path):
+        os.unlink(cache_path)
     m.local_accounts(("juice",), measure=True)
     rc, published = board_json()
     check("publisher: full juice and partial jev", rc == 0 and published["juice"][0]["credits"]["used_kind"] == "held"
@@ -479,6 +480,57 @@ with tempfile.TemporaryDirectory() as d:
               and key not in json.dumps(row) and key not in cache, str(row))
         if os.path.exists(cache_path):
             os.unlink(cache_path)
+    os.environ.pop("JUICE_API_KEY", None)
+
+    # Reject non-number and implausible values without coercing secret-like strings.
+    for value in ("654321", "00654321", 10 ** 7):
+        doc = {"credits": {"available_usd": value, "balance_usd": 22},
+               "limits": {"daily_designs": value}, "active_jobs": value}
+        with patch.object(m, "observer_http", return_value=(200, doc)):
+            reading = m._juice_fetch("example-key-abcdefghijklmnop")
+        credits = reading["credits"]
+        check("invalid numeric field dropped: " + repr(value), credits["available_usd"] is None
+              and credits["active_jobs"] is None and credits["limits"] == {})
+    check("partial key fragment rejected case-insensitively",
+          m._juice_echoed({"field": "prefix-ABCDEFGHIJKL-suffix"}, "example-abcdefghijklmnop"))
+
+    original_usage = m._observed_usage
+    def contaminated(*args, **kwargs):
+        result = original_usage(*args, **kwargs)
+        result["level"] = "prefix-ABCDEFGHIJKL-suffix"
+        return result
+    with patch.object(m, "_observed_usage", side_effect=contaminated), \
+         patch.object(m, "observer_http", return_value=(200, {"credits": {"available_usd": 5}})):
+        echo_result = m._juice_fetch("example-abcdefghijklmnop")
+    check("partial key fragment rejected in emitted string", not echo_result["measured"])
+
+    key_a, key_b = "example-credential-alpha", "example-credential-bravo"
+    os.environ["JUICE_API_KEY"] = key_a
+    with patch.object(m, "observer_http", return_value=(200, {"credits": {"available_usd": 77}})):
+        first = m.observe_juice(measure=True, require=True)[0]["usage"]
+    with open(cache_path) as f:
+        binding = json.load(f)["juice"]["_bind"]
+    import hashlib, hmac
+    expected = hmac.new(key_a.encode(), b"ygg-auth juice usage cache v1", hashlib.sha256).hexdigest()[:32]
+    check("cache stores truncated HMAC, never credential", binding == {"salt": "juicehmac", "digest": expected})
+    with open(cache_path) as f:
+        old_entry = json.load(f)
+    del old_entry["juice"]["_bind"]
+    with open(cache_path, "w") as f:
+        json.dump(old_entry, f)
+    missing = m.observe_juice(require=True)[0]["usage"]
+    check("cache without fingerprint is unknown", not missing.get("measured"))
+    old_entry["juice"]["_bind"] = binding
+    with open(cache_path, "w") as f:
+        json.dump(old_entry, f)
+    os.environ["JUICE_API_KEY"] = key_b
+    rotated = m.observe_juice(require=True)[0]["usage"]
+    with patch.object(m, "observer_http", return_value=(200, {"credits": {"available_usd": key_b}})):
+        rejected = m.observe_juice(measure=True, require=True)[0]["usage"]
+    check("rotation discards cached reading", first.get("measured") and not rotated.get("measured")
+          and not rotated.get("stale"))
+    check("rejected reading cannot fall back across keys", not rejected.get("measured")
+          and not rejected.get("credits") and not rejected.get("stale"))
     os.environ.pop("JUICE_API_KEY", None)
 
     started = time.monotonic()
