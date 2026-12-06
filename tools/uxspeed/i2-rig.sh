@@ -100,7 +100,7 @@ if [ "$READY" != "1" ]; then
 fi
 
 # ---- create the remote-agy row (the ensure mints agy on oc over the hop) ----
-"$BIN" server app terminal new --machine-key oc --kind antigravity --cwd /home/user --title "$NONCE" > "$SCRATCH/new.out" 2>&1
+"$BIN" server app terminal new --machine-key server-a --kind antigravity --cwd "$HOME" --title "$NONCE" > "$SCRATCH/new.out" 2>&1
 echo "terminal new: rc=$? out=$(head -c 200 "$SCRATCH/new.out" | tr '\n' ' ')"
 ROW=""
 for i in $(seq 1 45); do

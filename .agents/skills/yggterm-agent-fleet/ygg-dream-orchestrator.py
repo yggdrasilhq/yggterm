@@ -546,7 +546,7 @@ def enqueue(cfg, route, ns, kind, moderate, prompt):
     # shlex-quoted or a title with spaces shatters (measured 2026-10-24).
     # Measured 2026-10-25: "~" -> "$HOME" still fails — shlex.quote wraps the
     # path in SINGLE quotes and $HOME does not expand inside them. Expand to
-    # the absolute path locally (fleet convention: pi@/home/user everywhere).
+    # the absolute path locally (same user home convention across hosts).
     repo = q["repo"]
     if repo.startswith("~/"):
         repo = str(HOME) + repo[1:]
@@ -646,7 +646,7 @@ def cmd_topup(cfg):
             continue
         # the brief stays in pending until the executor consumes it — without a
         # sha guard every topup pass re-enqueued the SAME brief (measured:
-        # healthgraph/yggterm queued 2-3x each on 2026-10-24)
+        # health-store/yggterm queued 2-3x each on 2026-10-24)
         rc2, sha_out, _ = run(["ssh", cfg["queue"]["host"],
                                f"sha256sum {staged["brief"]} 2>/dev/null | cut -d\' \' -f1"], 20)
         brief_sha = (sha_out or "").strip()

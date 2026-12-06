@@ -56,14 +56,14 @@ pre-populated recommendations. Recorded here so no seat re-asks any of them.
 15. **Phone two-app split** — SPLIT: clean `yggterm` for the stores; sideload-only
     `yggterm-agent` with accessibility/SMS/overlay.
 16. **⛔ THE INTERFACE LLM MOVES — litellm is RETIRED.** The interface LLM points at the NEW
-    **llmproxy** at the same `llm.example.org`; interface-LLM work uses **gpt-6-luna-low**. The
+    **an LLM proxy** at `llm.example.invalid`; interface-LLM work uses **gpt-6-luna-low**. The
     owner has been burnt before (an interface LLM burned his whole usage meter through a wiring
-    bug), so: **BUILD the metered route system on llmproxy — `llm.example.org/metered/weekly/500k/`
+    bug), so: **BUILD the metered route system on the LLM proxy — `llm.example.invalid/metered/weekly/500k/`
     style URL routes that GATE usage by route — and make `/web` display per-metered-route
     usage.** Filed as work in pending-bugs.md.
 17. **Out-of-credits row** — no action, prune (per-row suspension already contains it).
 18. **CLI credentials** — opencode works WITHOUT sign-in; **agy sign-ins ride ygg-auth from the
-    already-authed hosts (hostc, dev, oc), exactly like codex**; **qwen-code stays unsigned-in**
+    already-authed hosts (laptop, server-a, server-b), exactly like codex**; **qwen-code stays unsigned-in**
     (its unmeasured-store question closes as accepted-unmeasured).
 19. **Android v3.2.0 Play publish** — HELD by owner ruling. Do not publish without a fresh word.
 20. **agy trust gate** — AUTO-ANSWER **EVERYWHERE** (spawn path AND interactive GUI opens; the

@@ -290,7 +290,7 @@ def main():
     (owner_bundle / "candidate.yaml").write_bytes(owner_bytes)
     env_owner = {
         "protocol_version": 1, "area": "config",
-        "change_id": owner_bundle.name, "origin_host": "hostc",
+        "change_id": owner_bundle.name, "origin_host": "laptop",
         "parent": {"authority_epoch": 1, "revision": 1, "canonical_hash": parent_hash4},
         "candidate_bytes_hash": hashlib.sha256(owner_bytes).hexdigest(),
         "claimed_principal": None, "authority_ref": None, "reason": "owner plane edit",
@@ -334,7 +334,7 @@ def main():
     late_bytes = sc.canonical_json(late_cfg)
     (late / "candidate.yaml").write_bytes(late_bytes)
     env_late = {"protocol_version": 1, "area": "config", "change_id": late.name,
-                "origin_host": "hostc",
+                "origin_host": "laptop",
                 "parent": {"authority_epoch": 1, "revision": 1, "canonical_hash": baseline_hash5},
                 "candidate_bytes_hash": hashlib.sha256(late_bytes).hexdigest(),
                 "claimed_principal": None, "authority_ref": None, "reason": "late owner edit",

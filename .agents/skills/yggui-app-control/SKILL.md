@@ -110,7 +110,7 @@ This skill is an agent's "human eye + keyboard/mouse" for a **Dioxus desktop UX*
 > agent-browser chromium trees (~1.1GB each, never terminated) exhausted
 > hostd's 512GB RAM; the kernel OOM-killed the host and the fleet lost SSH
 > (dev/practice/oc down at the banner). **Prefer ychrome** for web automation.
-> If agent-browser is praexamically required: the session is not done until
+> If agent-browser is actually required: the session is not done until
 > the browser is DEAD and VERIFIED — terminate, then `pgrep -c chromium` on
 > the host must return to its pre-session baseline. Full story: msggraph
 > `infra/meta` "TRAGEDY: agent-browser chromium leak OOM-killed hostd"

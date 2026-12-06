@@ -86,28 +86,28 @@ def transfer_release(src_state, dst_state):
 
 
 def scenario_10():
-    """Replica-originated convergence: owner edit on hostc while disconnected
+    """Replica-originated convergence: owner edit on laptop while disconnected
     beats a conflicting agent proposal on dev; chain distributes; repeated
     reconcile is idempotent."""
     dev = Path(tempfile.mkdtemp(prefix="s10-dev-"))
-    hostc = Path(tempfile.mkdtemp(prefix="s10-hostc-"))
-    ws = hostc / "workspace.yaml"
+    laptop = Path(tempfile.mkdtemp(prefix="s10-laptop-"))
+    ws = laptop / "workspace.yaml"
 
     # both hosts start at H (genesis); the owner key distributes to the
     # replica at bootstrap (local authority token; dev verifies signatures)
     sc.accept(GENESIS, proposed_by="owner", authority_class="owner", state_dir=dev)
     sl.init_state(dev, host="dev")
     sc.atomic_write(ws, GENESIS)
-    sl.init_state(hostc, workspace=ws, host="hostc")
-    (hostc / "control").mkdir(parents=True, exist_ok=True)
-    shutil.copy(dev / "control" / "owner.key", hostc / "control" / "owner.key")
-    transfer_release(dev, hostc)
+    sl.init_state(laptop, workspace=ws, host="laptop")
+    (laptop / "control").mkdir(parents=True, exist_ok=True)
+    shutil.copy(dev / "control" / "owner.key", laptop / "control" / "owner.key")
+    transfer_release(dev, laptop)
     base = sc.active_head(dev)["content_hash"]
     check("S10 both hosts at H",
-          sc.active_head(hostc)["content_hash"] == base
-          and sl.load_replica(hostc)["active_head"]["canonical_hash"] == base)
+          sc.active_head(laptop)["content_hash"] == base
+          and sl.load_replica(laptop)["active_head"]["canonical_hash"] == base)
 
-    # DISCONNECTED owner edit on hostc (planes flip; policy = owner authority)
+    # DISCONNECTED owner edit on laptop (planes flip; policy = owner authority)
     cfgH = json.loads(GENESIS.decode()) if False else None
     g = sc.parse_yaml_bytes(GENESIS)[0]
     import copy
@@ -115,9 +115,9 @@ def scenario_10():
     edited["planes"]["plane1"]["owner_policy"] = "draining"
     eb = sc.canonical_json(edited)
     sc.atomic_write(ws, eb)
-    cap = sl.capture(hostc, workspace=ws)
-    check("S10 hostc captures owner edit", cap["captured"] is True)
-    sl.endorse_outbox(hostc, "config", cap["change_id"])  # owner endorses on hostc
+    cap = sl.capture(laptop, workspace=ws)
+    check("S10 laptop captures owner edit", cap["captured"] is True)
+    sl.endorse_outbox(laptop, "config", cap["change_id"])  # owner endorses on laptop
 
     # conflicting AGENT proposal against H on dev (supply edit; agent-delegated)
     cfgA = copy.deepcopy(g)
@@ -135,8 +135,8 @@ def scenario_10():
     (dev_sync / "envelope.json").write_text(json.dumps(env, sort_keys=True))
 
     # RECONNECT: dev reconcile — capture-before-pull, frozen batch, owner wins
-    pulled = transfer_outbox(hostc, "hostc", dev)
-    check("S10 reconcile pulled hostc outbox", pulled == 1)
+    pulled = transfer_outbox(laptop, "laptop", dev)
+    check("S10 reconcile pulled laptop outbox", pulled == 1)
     verdicts = sl.adjudicate(dev)
     dec = {v["change_id"]: v["decision"] for v in verdicts}
     check("S10 owner proposal accepted (batch priority)",
@@ -147,21 +147,21 @@ def scenario_10():
           (dev_sync / "candidate.yaml").exists()
           and (dev / "sync" / "config" / "verdicts" / f"{dev_sync.name}.json").exists())
 
-    # distribution: hostc installs the accepted chain
-    inst = transfer_release(dev, hostc)
-    check("S10 hostc installed accepted chain", inst.get("installed") is True,
+    # distribution: laptop installs the accepted chain
+    inst = transfer_release(dev, laptop)
+    check("S10 laptop installed accepted chain", inst.get("installed") is True,
           json.dumps(inst))
     check("S10 both hosts converge to H2",
-          sc.active_head(dev)["content_hash"] == sc.active_head(hostc)["content_hash"])
-    lr = sc.load(state_dir=hostc)
-    check("S10 hostc load active at H2", lr["mode"] == "active"
+          sc.active_head(dev)["content_hash"] == sc.active_head(laptop)["content_hash"])
+    lr = sc.load(state_dir=laptop)
+    check("S10 laptop load active at H2", lr["mode"] == "active"
           and lr["revision"]["content_hash"] == sc.active_head(dev)["content_hash"])
-    check("S10 hostc workspace still dirty (never auto-overwritten)",
-          sl.load_replica(hostc)["workspace_base_bytes_hash"]
+    check("S10 laptop workspace still dirty (never auto-overwritten)",
+          sl.load_replica(laptop)["workspace_base_bytes_hash"]
           == hashlib.sha256(GENESIS).hexdigest())
 
     # idempotence: repeated reconcile captures nothing new, commits nothing new
-    cap2 = sl.capture(hostc, workspace=ws)
+    cap2 = sl.capture(laptop, workspace=ws)
     check("S10 repeat capture dedupes", cap2.get("deduped") is True
           and cap2.get("change_id") == cap["change_id"])
     journal_before = len(sl.journal_records(dev))
@@ -170,7 +170,7 @@ def scenario_10():
     check("S10 repeat adjudicate commits nothing (journal append-only, unchanged)",
           journal_after == journal_before, f"{journal_before} -> {journal_after}")
 
-    for p in (dev, hostc):
+    for p in (dev, laptop):
         shutil.rmtree(p, ignore_errors=True)
 
 

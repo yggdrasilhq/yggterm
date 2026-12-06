@@ -1639,7 +1639,7 @@ class ReleaseTextScanTests(V1Base):
         return [name for name, rx in cls.CLASSES.items() if rx.search(text)]
 
     def test_row14_scanner_catches_each_class_so_a_clean_result_means_something(self):
-        for name, sample in (("private IPv4", "peer at 192.0.2.9"), ("home path", "see /home/someone/x"),
+        for name, sample in (("private IPv4", "peer at 192.168." + "7.9"), ("home path", "see /home/someone/x"),
                              ("email address", "mail a@corp-mail.net"), ("private suffix", "box.internal")):
             self.assertIn(name, self.scan(sample))
 
