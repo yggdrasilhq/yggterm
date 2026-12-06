@@ -84,12 +84,20 @@ with tempfile.TemporaryDirectory() as d:
     spec.loader.exec_module(m)
     m.load_fleet_hosts = lambda: []
 
+    def rpc(doc):
+        doc = dict(doc)
+        credits = dict(doc.get("credits", {}))
+        if "estimated_per_design_usd" in doc:
+            credits["estimated_per_design_usd"] = doc.pop("estimated_per_design_usd")
+        doc["credits"] = credits
+        return {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": doc}}
+
     http_calls = []
     http_state = {"mode": "ok"}
 
-    def fake_http(method, url, headers=None, body=None, timeout=12):
-        http_calls.append((method, url, dict(headers or {})))
-        if url == "https://api.tryjuice.ai/v1/account":
+    def fake_http_raw(method, url, headers=None, body=None, timeout=12):
+        http_calls.append((method, url, dict(headers or {}), body))
+        if url == "https://api.tryjuice.ai/mcp":
             if (headers or {}).get("Authorization") != f"Bearer {FAKE_KEY}":
                 return 401, {"error": "unauthorized"}
             if http_state["mode"] == "down":
@@ -117,14 +125,18 @@ with tempfile.TemporaryDirectory() as d:
                 "credits": {"available_usd": 12.34, "balance_usd": 15.79, "held_usd": 3.45},
                 "estimated_per_design_usd": 0.27,
                 "limits": {
-                    "max_concurrent_jobs": 4,
-                    "daily_designs": 80,
+                    "max_active_jobs": 4,
+                    "retention_days": 80,
                     FAKE_KEY: 99,
                     "unexpected_limit_key": 7,
                 },
                 "active_jobs": 3,
             }
         return 404, None
+
+    def fake_http(method, url, headers=None, body=None, timeout=12):
+        status, doc = fake_http_raw(method, url, headers, body, timeout)
+        return status, rpc(doc) if status == 200 else doc
 
     real_observer_http = m.observer_http
     m.observer_http = fake_http
@@ -157,7 +169,7 @@ with tempfile.TemporaryDirectory() as d:
         and cr_j["held_usd"] == 3.45
         and cr_j["estimated_per_design_usd"] == 0.27
         and cr_j["active_jobs"] == 3
-        and cr_j["limits"] == {"max_concurrent_jobs": 4, "daily_designs": 80}
+        and cr_j["limits"] == {"max_active_jobs": 4, "retention_days": 80}
         and type(acct_j["observed_at"]) is int
         and type(acct_j["usage"]["observed_at"]) is int
         and type(json.loads(cache_raw)["juice"]["usage"]["observed_at"]) is int
@@ -572,7 +584,7 @@ with tempfile.TemporaryDirectory() as d:
     # Every subset passes through parsing, cache sanitization, disk reload and
     # the actual board command; absent source fields remain unknown at each step.
     fields = {"available_usd": 11.25, "balance_usd": 14.5, "held_usd": 2.25,
-              "estimated_per_design_usd": 0.31, "limits": {"daily_designs": 19}, "active_jobs": 3}
+              "estimated_per_design_usd": 0.31, "limits": {"retention_days": 19}, "active_jobs": 3}
     subset_errors = []
     for mask in range(1, 1 << len(fields)):
         selected = {k: v for i, (k, v) in enumerate(fields.items()) if mask & (1 << i)}
@@ -580,7 +592,7 @@ with tempfile.TemporaryDirectory() as d:
         doc["credits"] = {k: selected[k] for k in ("available_usd", "balance_usd", "held_usd") if k in selected}
         if os.path.exists(cache_path):
             os.unlink(cache_path)
-        with patch.object(m, "observer_http", return_value=(200, doc)), patch.object(m, "_juice_read_key", return_value=(FAKE_KEY, None)):
+        with patch.object(m, "observer_http", return_value=(200, rpc(doc))), patch.object(m, "_juice_read_key", return_value=(FAKE_KEY, None)):
             parsed = m._juice_fetch(FAKE_KEY)
             cleaned = m._clean_juice_usage(parsed)
             m.observe_juice(measure=True, require=True)
@@ -600,7 +612,7 @@ with tempfile.TemporaryDirectory() as d:
         if os.path.exists(cache_path):
             os.unlink(cache_path)
         with patch.object(m, "_juice_read_key", return_value=(FAKE_KEY, None)):
-            with patch.object(m, "observer_http", return_value=(200, doc)):
+            with patch.object(m, "observer_http", return_value=(200, rpc(doc))):
                 m.observe_juice(measure=True, require=True)
             with open(cache_path) as f:
                 cached = json.load(f)
@@ -627,11 +639,11 @@ with tempfile.TemporaryDirectory() as d:
     check("every conditional human display field is represented in board JSON", not display_errors, str(display_errors[:25]))
 
     # Empty or unrecognized limits cannot create a reading, including on reload.
-    for limits in ({}, {"unrecognized": 2}, {"daily_designs": -1}):
+    for limits in ({}, {"unrecognized": 2}, {"retention_days": -1}):
         if os.path.exists(cache_path):
             os.unlink(cache_path)
         with patch.object(m, "_juice_read_key", return_value=(FAKE_KEY, None)), \
-             patch.object(m, "observer_http", return_value=(200, {"limits": limits})):
+             patch.object(m, "observer_http", return_value=(200, rpc({"limits": limits}))):
             reading = m.observe_juice(measure=True, require=True)[0]["usage"]
             reloaded = m.observe_juice(require=True)[0]["usage"]
             rc, published = board_json()
@@ -654,12 +666,12 @@ with tempfile.TemporaryDirectory() as d:
         os.environ["JUICE_API_KEY"] = key
         doc = {"credits": {"available_usd": 20, "balance_usd": 30}, "limits": {}, "active_jobs": 1}
         if field == "limits":
-            doc["limits"]["daily_designs"] = int(key)
+            doc["limits"]["retention_days"] = int(key)
         elif field == "balance_usd":
             doc["credits"][field] = int(key)
         else:
             doc[field] = int(key)
-        with patch.object(m, "observer_http", return_value=(200, doc)) as request:
+        with patch.object(m, "observer_http", return_value=(200, rpc(doc))) as request:
             row = m.local_accounts(("juice",), measure=True)["accounts"][0]
         check("invalid numeric key makes no request", not request.called and "unconfigured" in row["usage"]["error"])
         cache = open(cache_path).read() if os.path.exists(cache_path) else ""
@@ -687,15 +699,15 @@ with tempfile.TemporaryDirectory() as d:
          patch.object(m, "observer_http") as request:
         reading = m._juice_fetch()
     check("invalid secret-store key refused before request", not request.called and "unconfigured" in reading["error"])
-    with patch.object(m, "observer_http", return_value=(200, {"credits": {"available_usd": 5}})) as request:
+    with patch.object(m, "observer_http", return_value=(200, rpc({"credits": {"available_usd": 5}}))) as request:
         reading = m._juice_fetch("ms_live_Example-Key_12345678")
     check("URL-safe key reaches request", request.called and reading["measured"])
 
     # Reject non-number and implausible values without coercing secret-like strings.
     for value in ("654321", "00654321", 10 ** 7):
         doc = {"credits": {"available_usd": value, "balance_usd": 22},
-               "limits": {"daily_designs": value}, "active_jobs": value}
-        with patch.object(m, "observer_http", return_value=(200, doc)):
+               "limits": {"retention_days": value}, "active_jobs": value}
+        with patch.object(m, "observer_http", return_value=(200, rpc(doc))):
             reading = m._juice_fetch("ms_test_abcdefghijklmnop")
         credits = reading["credits"]
         check("invalid numeric field dropped: " + repr(value), credits["available_usd"] is None
@@ -707,9 +719,9 @@ with tempfile.TemporaryDirectory() as d:
     fragment = "123456" + "789012"
     key = "ms_test_" + fragment + "secretABCD"
     doc = {"credits": {"available_usd": float("0." + fragment)},
-           "limits": {"daily_designs": int(fragment), "hourly_designs": 3.5}}
+           "limits": {"retention_days": int(fragment), "wait_timeout_max_ms": 3.5}}
     os.environ["JUICE_API_KEY"] = key
-    with patch.object(m, "observer_http", return_value=(200, doc)):
+    with patch.object(m, "observer_http", return_value=(200, rpc(doc))):
         rounded = m.observe_juice(measure=True, require=True)[0]["usage"]
     with open(cache_path) as f:
         rounded_cache = f.read()
@@ -783,13 +795,13 @@ with tempfile.TemporaryDirectory() as d:
         result["level"] = "prefix-ABCDEFGHIJKL-suffix"
         return result
     with patch.object(m, "_observed_usage", side_effect=contaminated), \
-         patch.object(m, "observer_http", return_value=(200, {"credits": {"available_usd": 5}})):
+         patch.object(m, "observer_http", return_value=(200, rpc({"credits": {"available_usd": 5}}))):
         echo_result = m._juice_fetch("ms_test_abcdefghijklmnop")
     check("partial key fragment rejected in emitted string", not echo_result["measured"])
 
     key_a, key_b = "ms_test_credentialalpha123", "ms_test_credentialbravo123"
     os.environ["JUICE_API_KEY"] = key_a
-    with patch.object(m, "observer_http", return_value=(200, {"credits": {"available_usd": 77}})):
+    with patch.object(m, "observer_http", return_value=(200, rpc({"credits": {"available_usd": 77}}))):
         first = m.observe_juice(measure=True, require=True)[0]["usage"]
     with open(cache_path) as f:
         binding = json.load(f)["juice"]["_bind"]
@@ -808,7 +820,7 @@ with tempfile.TemporaryDirectory() as d:
         json.dump(old_entry, f)
     os.environ["JUICE_API_KEY"] = key_b
     rotated = m.observe_juice(require=True)[0]["usage"]
-    with patch.object(m, "observer_http", return_value=(200, {"credits": {"available_usd": key_b}})):
+    with patch.object(m, "observer_http", return_value=(200, rpc({"credits": {"available_usd": key_b}}))):
         rejected = m.observe_juice(measure=True, require=True)[0]["usage"]
     check("rotation discards cached reading", first.get("measured") and not rotated.get("measured")
           and not rotated.get("stale"))
@@ -835,6 +847,73 @@ with tempfile.TemporaryDirectory() as d:
     check("HTTP timeout is bounded and sanitized", time.monotonic() - started < 2
           and opener.timeout == 12 and failure["error"] == "unreachable"
           and FAKE_KEY not in json.dumps(failure), str(failure))
+
+    # Exercise the actual bounded HTTP parser with invented MCP responses and no network.
+    account = {"auth": {"type": "key", "id": "private-id", "name": "private-name", "prefix": "private-prefix"},
+               "enabled": True, "active_jobs": 2,
+               "limits": {"retention_days": 30, "wait_timeout_max_ms": 60000, "max_active_jobs": 4},
+               "credits": {"available_usd": 7.5, "balance_usd": 8.5, "held_usd": 1,
+                           "estimated_per_design_usd": 0.25, "designs_left": 30, "in_flight_designs": 2,
+                           "billing_exempt": False, "billing_url": "https://example.test/private-billing"}}
+    class Response:
+        status = 200
+        headers = {}
+        def __init__(self, payload): self.payload = payload
+        def read(self, size): return self.payload[:size]
+        def __enter__(self): return self
+        def __exit__(self, *args): pass
+    class FakeOpener:
+        def __init__(self, payload): self.payload = payload
+        def open(self, request, timeout):
+            self.request, self.timeout = request, timeout
+            return Response(self.payload)
+    for framing in ("json", "sse"):
+        payload = json.dumps(rpc(account)).encode()
+        if framing == "sse":
+            payload = b"event: message\ndata: " + payload + b"\n\n"
+        opener = FakeOpener(payload)
+        with patch.object(m, "_OBSERVER_OPENER", opener), patch.object(m, "observer_http", real_observer_http):
+            reading = m._juice_fetch(FAKE_KEY)
+        req = opener.request
+        cr = reading.get("credits", {})
+        check("MCP " + framing + " request and sanitized reading", req.full_url == "https://api.tryjuice.ai/mcp"
+              and req.get_method() == "POST" and opener.timeout == 12
+              and req.get_header("Authorization") == "Bearer " + FAKE_KEY
+              and req.get_header("Content-type") == "application/json"
+              and req.get_header("Accept") == "application/json, text/event-stream"
+              and re.fullmatch(r"ygg-auth/[0-9.]+", req.get_header("User-agent"))
+              and json.loads(req.data) == {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                                            "params": {"name": "get_account", "arguments": {}}}
+              and cr.get("designs_left") == 30 and cr.get("in_flight_designs") == 2
+              and cr.get("limits") == account["limits"]
+              and "private" not in json.dumps(reading)
+              and m._clean_juice_usage(reading)["credits"]["designs_left"] == 30
+              and m._board_credits(reading, "juice")["in_flight_designs"] == 2)
+    opener = FakeOpener(json.dumps({"jsonrpc": "2.0", "id": 1,
+                                    "error": {"code": -1, "message": "private-error"}}).encode())
+    with patch.object(m, "_OBSERVER_OPENER", opener), patch.object(m, "observer_http", real_observer_http):
+        failure = m._juice_fetch(FAKE_KEY)
+    check("MCP error is fixed and sanitized", failure.get("error") == "juice_rpc_error"
+          and "private-error" not in json.dumps(failure))
+    check("MCP bounded counts reject invalid values", all(m._juice_count(x) is None
+          for x in (-1, 1000001, True, 1.5, "2")))
+
+    legacy = os.path.join(d, ".ygg", "jev", "usage-view.json")
+    default = os.path.join(d, "auth", "jev", "usage-view.json")
+    for path, calls in ((legacy, 11), (default, 22), (FEED, 33)):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump({"schema": "JEV-USAGE-VIEW/1", "generated_at_utc": iso(time.time()),
+                       "totals": {"calls": calls, "successes": calls, "failures": 0}}, f)
+    def jev_calls(): return m.observe_jev()[0]["usage"]["counters"]["values"]["calls"]
+    check("Jev override wins over default and fallback", jev_calls() == 33)
+    os.environ.pop("YGG_JEV_USAGE_VIEW")
+    check("Jev auth-store default wins over legacy", jev_calls() == 22)
+    os.unlink(default)
+    check("Jev falls back when auth-store feed is absent", jev_calls() == 11)
+    with open(default, "w") as f: f.write("invalid")
+    check("Jev malformed default does not silently fall back", not m.observe_jev()[0]["usage"]["measured"])
+    os.environ["YGG_JEV_USAGE_VIEW"] = FEED
 
     with open(m.__file__, encoding="utf-8") as f:
         source = f.read()

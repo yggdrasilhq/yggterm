@@ -3757,7 +3757,7 @@ _UNREAD = object()   # the body could not be read at all (truncated, reset, over
 _CONTENT_LENGTH_RE = re.compile(r"[0-9]{1,12}")
 
 
-def _observer_body(resp, reject_exponents=False):
+def _observer_body(resp, reject_exponents=False, allow_sse=False):
     """The bounded, parsed JSON body of a 2xx reply; None when it is empty or is not JSON; _UNREAD when the
     transport failed while reading it or the framing is malformed. No fault text survives either way."""
     try:
@@ -3776,6 +3776,8 @@ def _observer_body(resp, reject_exponents=False):
             return _UNREAD   # a short read is not an EOF the transport reports as an error, so check the framing here
     try:
         text = raw.decode("utf-8", "replace")
+        if allow_sse and text.lstrip().startswith(("data:", "event:", ":")):
+            text = "\n".join(line[5:].lstrip() for line in text.splitlines() if line.startswith("data:"))
         def parse_number(value):
             if "e" in value.lower():
                 raise ValueError("exponent not accepted")
@@ -3795,7 +3797,8 @@ def observer_http(method, url, headers=None, body=None, timeout=12, opener=None)
         req = urllib.request.Request(url, data=data, method=method, headers={"Accept": "application/json", **(headers or {}),
                                      **({"Content-Type": "application/json"} if data is not None else {})})
         with (opener or _OBSERVER_OPENER).open(req, timeout=timeout) as resp:
-            doc = _observer_body(resp, reject_exponents=url == f"{JUICE_BASE}/account")
+            doc = _observer_body(resp, reject_exponents=url == f"{JUICE_BASE}/mcp",
+                                 allow_sse=url == f"{JUICE_BASE}/mcp")
             if doc is _UNREAD:
                 return None, None
             return (resp.status, doc) if 200 <= resp.status < 300 else (resp.status, None)
@@ -4366,10 +4369,10 @@ HARNESSES.update({
                               "= {\"tier\": \"free|go\", \"key\": ...}); the service states no usage or balance, so only "
                               "identity and a reachability probe are reported. No switching."},
     "jev": {"auth_file": _NO_LIVE_FILE, "login": None,
-            "live_note": "OBSERVED: the cached usage-ledger feed ($YGG_JEV_USAGE_VIEW, default ~/.ygg/jev/usage-view.json); "
+            "live_note": "OBSERVED: the cached usage-ledger feed ($YGG_JEV_USAGE_VIEW, default <auth-store>/jev/usage-view.json, with ~/.ygg/jev/usage-view.json fallback); "
                          "whitelisted counts only, read locally with no network. No switching."},
     "juice": {"auth_file": _NO_LIVE_FILE, "login": None,
-              "live_note": "OBSERVED: Juice design-taste API (GET /v1/account); key read from $JUICE_API_KEY "
+              "live_note": "OBSERVED: Juice design-taste API (MCP get_account); key read from $JUICE_API_KEY "
                            "or Infisical CLI (secret JUICE_API_KEY, piped, never on argv). No switching."},
 })
 PROVIDERS.update({"vercel": "vercel", "opencode": "opencode", "jev": "jev", "juice": "juice"})
@@ -4386,21 +4389,14 @@ OPENCODE_CATALOGUE_URL = OPENCODE_BASES["free"] + "/models"   # the router's own
 OPENCODE_NO_QUOTA = "no quota endpoint exists for this service; reachability probe only"
 JEV_SCHEMA = "JEV-USAGE-VIEW/1"
 JEV_VIEW_ENV = "YGG_JEV_USAGE_VIEW"
-JUICE_BASE = "https://api.tryjuice.ai/v1"
+JUICE_BASE = "https://api.tryjuice.ai"
+JUICE_USER_AGENT = "ygg-auth/3.2.120"
 JUICE_SECRET_NAME = "JUICE_API_KEY"
 JUICE_API_KEY_ENV = "JUICE_API_KEY"
 JUICE_INFISICAL_BIN_ENV = "YGG_INFISICAL_BIN"
 JUICE_INFISICAL_PROJECT_ENV = "JUICE_INFISICAL_PROJECT"
 JUICE_INFISICAL_ENV_ENV = "JUICE_INFISICAL_ENV"
-JUICE_LIMIT_KEYS = frozenset({
-    "max_concurrent_jobs",
-    "daily_designs",
-    "hourly_designs",
-    "monthly_designs",
-    "max_designs_per_day",
-    "max_designs_per_hour",
-    "max_designs_per_month",
-})
+JUICE_LIMIT_KEYS = frozenset({"retention_days", "wait_timeout_max_ms", "max_active_jobs"})
 
 
 _OVER_BOUND = object()   # a label past the per-call read bound: named, never opened
@@ -4766,6 +4762,10 @@ def _juice_limits(raw):
     return out or None
 
 
+def _juice_count(value):
+    return value if type(value) is int and 0 <= value <= 10 ** 6 else None
+
+
 def _clean_juice_usage(u):
     """A stored juice reading rebuilt from its declared members: balance, unit cost, limits, active_jobs."""
     if not isinstance(u, dict) or u.get("measured") is not True or not _finite_number(u.get("observed_at")) or not 0 < u["observed_at"] < 10 ** 10:
@@ -4780,10 +4780,12 @@ def _clean_juice_usage(u):
     jobs = c.get("active_jobs")
     if jobs is not None and (isinstance(jobs, bool) or type(jobs) is not int or not 0 <= jobs <= 10 ** 6):
         return None
+    designs = _juice_count(c.get("designs_left"))
+    in_flight = _juice_count(c.get("in_flight_designs"))
     limits = _juice_limits(c.get("limits")) if c.get("limits") is not None else None
     if c.get("limits") is not None and not isinstance(c["limits"], dict):
         return None
-    if all(v is None for v in (avail, bal, held, est, jobs, limits)):
+    if all(v is None for v in (avail, bal, held, est, jobs, designs, in_flight, limits)):
         return None
     if held is not None:
         used_ref = held
@@ -4801,6 +4803,8 @@ def _clean_juice_usage(u):
         "used_text": _juice_money_text(used_ref) if used_ref is not None else None,
         "unit_cost_text": _juice_money_text(est) if est is not None else None,
         "active_jobs": jobs,
+        "designs_left": designs,
+        "in_flight_designs": in_flight,
         "limits": limits,
     }
     usage = _observed_usage([], observed_at=int(u["observed_at"]))
@@ -5068,9 +5072,18 @@ def _jev_clean(doc, now):
 def observe_jev(measure=False):
     """A local read: no network, so `measure` changes nothing. No feed means jev is not on this host (no row);
     a feed that fails the whitelist is a row with the named reason and no figures."""
-    path = os.environ.get(JEV_VIEW_ENV) or os.path.expanduser("~/.ygg/jev/usage-view.json")
+    override = os.environ.get(JEV_VIEW_ENV)
+    paths = [override] if override else [os.path.join(STORE_ROOT, "jev", "usage-view.json"),
+                                        os.path.expanduser("~/.ygg/jev/usage-view.json")]
     try:
-        gen, counters = _jev_clean(_jev_read(path), time.time())
+        for path in paths:
+            try:
+                doc = _jev_read(path)
+                break
+            except _JevRefused as exc:
+                if str(exc) != "feed_absent" or path == paths[-1]:
+                    raise
+        gen, counters = _jev_clean(doc, time.time())
     except _JevRefused as exc:
         if str(exc) == "feed_absent":
             return []
@@ -5184,28 +5197,38 @@ def _juice_fetch(key=None):
     error = _juice_key_error(key)
     if error:
         return _observed_failure(error)
-    status, doc = observer_http("GET", f"{JUICE_BASE}/account", {"Authorization": f"Bearer {key}"})
+    status, doc = observer_http("POST", f"{JUICE_BASE}/mcp",
+        {"Authorization": f"Bearer {key}", "Content-Type": "application/json",
+         "Accept": "application/json, text/event-stream", "User-Agent": JUICE_USER_AGENT},
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+         "params": {"name": "get_account", "arguments": {}}})
     if status in (401, 403):
         return _observed_failure(f"auth_failed HTTP {status}: the API rejected this key")
     if status is None or status >= 300:
         return _observed_failure(f"HTTP {status}" if status else "unreachable")
     if not isinstance(doc, dict):
         return _observed_failure("unexpected_juice_shape")
-    cobj = doc.get("credits") if isinstance(doc.get("credits"), dict) else doc
+    if "error" in doc:
+        return _observed_failure("juice_rpc_error")
+    result = doc.get("result")
+    doc = result.get("structuredContent") if isinstance(result, dict) else None
+    if not isinstance(doc, dict):
+        return _observed_failure("unexpected_juice_shape")
+    cobj = doc.get("credits") if isinstance(doc.get("credits"), dict) else {}
     avail = _juice_num(cobj.get("available_usd"))
     bal = _juice_num(cobj.get("balance_usd"))
     held = _juice_num(cobj.get("held_usd"))
-    est_raw = doc.get("estimated_per_design_usd")
-    if est_raw is None:
-        est_raw = cobj.get("estimated_per_design_usd")
+    est_raw = cobj.get("estimated_per_design_usd")
     est = _juice_num(est_raw)
     raw_jobs = doc.get("active_jobs")
     if type(raw_jobs) is int and 0 <= raw_jobs <= 10 ** 6:
         jobs = raw_jobs
     else:
         jobs = None
+    designs = _juice_count(cobj.get("designs_left"))
+    in_flight = _juice_count(cobj.get("in_flight_designs"))
     limits = _juice_limits(doc.get("limits"))
-    if all(v is None for v in (avail, bal, held, est, jobs, limits)):
+    if all(v is None for v in (avail, bal, held, est, jobs, designs, in_flight, limits)):
         return _observed_failure("unexpected_juice_shape")
     bal_text = _juice_money_text(avail) if avail is not None else None
     if held is not None:
@@ -5227,6 +5250,8 @@ def _juice_fetch(key=None):
         "used_text": used_text,
         "unit_cost_text": unit_text,
         "active_jobs": jobs,
+        "designs_left": designs,
+        "in_flight_designs": in_flight,
         "limits": limits,
     })
     # Check the entire emitted reading, including numeric fields and metadata,
@@ -5237,7 +5262,7 @@ def _juice_fetch(key=None):
 
 
 def observe_juice(measure=False, require=False):
-    """Read Juice credit balance via Infisical CLI + GET /v1/account (cached when measure=False)."""
+    """Read Juice credit balance via Infisical CLI + MCP get_account (cached when measure=False)."""
     if not require and not _juice_configured():
         return []
     key, err = _juice_read_key()
@@ -7130,13 +7155,15 @@ def _board_credits(usage, harness=None):
     jobs = c.get("active_jobs") if harness == "juice" else None
     jobs = jobs if type(jobs) is int and 0 <= jobs <= 10 ** 6 else None
     limits = _juice_limits(c.get("limits")) if harness == "juice" else None
-    if all(v is None for v in (bal, used, total, unit, jobs, limits)):
+    designs = _juice_count(c.get("designs_left")) if harness == "juice" else None
+    in_flight = _juice_count(c.get("in_flight_designs")) if harness == "juice" else None
+    if all(v is None for v in (bal, used, total, unit, jobs, designs, in_flight, limits)):
         return None
     out = {"kind": "balance", "balance_text": bal, "used_text": used}
     if harness == "juice":
         for key in ("available_usd", "balance_usd", "held_usd", "estimated_per_design_usd"):
             out[key] = _juice_num(c.get(key))
-        out.update(active_jobs=jobs, limits=limits)
+        out.update(active_jobs=jobs, designs_left=designs, in_flight_designs=in_flight, limits=limits)
         if unit is not None:
             out["unit_cost_text"] = unit
         out["used_kind"] = ("held" if _juice_num(c.get("held_usd")) is not None
@@ -7995,7 +8022,7 @@ def main(argv=None):
                 print(f"  {name:<20} {flag:<8} {', '.join(parts)} | {unit_s}{jobs_s} | as of {when}{err_s}")
         elif args.verb == "usage" and args.harness == "jev":
             if not out["accounts"]:
-                print("  jev: no usage feed (~/.ygg/jev/usage-view.json absent)")
+                print("  jev: no usage feed found")
             for acct in out["accounts"]:
                 u = acct["usage"]
                 name = acct["slug"]
