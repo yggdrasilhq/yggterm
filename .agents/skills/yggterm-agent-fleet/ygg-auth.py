@@ -167,6 +167,7 @@ import shlex
 import shutil
 import signal
 import socket
+import ssl
 import threading
 import stat
 import subprocess
@@ -3786,7 +3787,7 @@ def _observer_body(resp, reject_exponents=False):
         return None
 
 
-def _juice_mcp_body(resp, request_id, deadline):
+def _juice_mcp_body(resp, request_id, deadline, sock=None):
     """Read one matching MCP response, bounding both elapsed time and total bytes."""
     raw = bytearray()
     event = []
@@ -3804,7 +3805,6 @@ def _juice_mcp_body(resp, request_id, deadline):
         except (ValueError, RecursionError, UnicodeError):
             return None
 
-    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
     try:
         while True:
             remaining = deadline - time.monotonic()
@@ -3875,9 +3875,8 @@ def _observer_http_request(method, url, headers=None, body=None, timeout=12, ope
         req = urllib.request.Request(url, data=data, method=method, headers={"Accept": "application/json", **(headers or {}),
                                      **({"Content-Type": "application/json"} if data is not None else {})})
         with (opener or _OBSERVER_OPENER).open(req, timeout=timeout) as resp:
-            if watchdog is not None:
-                watchdog.register_socket(getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None))
-            doc = (_juice_mcp_body(resp, body.get("id"), deadline)
+            sock = watchdog.current_socket() if watchdog is not None else None
+            doc = (_juice_mcp_body(resp, body.get("id"), deadline, sock=sock)
                    if url == f"{JUICE_BASE}/mcp" and isinstance(body, dict)
                    else _observer_body(resp))
             if doc is _UNREAD:
@@ -3914,6 +3913,10 @@ class _JuiceWatchdog:
         if expired:
             self.interrupt()
 
+    def current_socket(self):
+        with self.lock:
+            return self.response_socket or getattr(self.connection, "sock", None)
+
     def interrupt(self):
         self.expired.set()
         with self.lock:
@@ -3932,28 +3935,36 @@ class _JuiceWatchdog:
 
 def _juice_opener(watchdog):
     class Connection(http.client.HTTPSConnection):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
+        def __init__(self, host, port=None, **kwargs):
+            self.ssl_context = kwargs.get("context") or ssl.create_default_context()
+            kwargs["context"] = self.ssl_context
+            super().__init__(host, port=port, **kwargs)
             watchdog.register(self)
 
         def connect(self):
             http.client.HTTPConnection.connect(self)
+            watchdog.register_socket(self.sock)
             if watchdog.expired.is_set():
                 watchdog.interrupt()
                 raise TimeoutError()
-            hostname = self._tunnel_host or self.host
-            self.sock = self._context.wrap_socket(self.sock, server_hostname=hostname,
-                                                  do_handshake_on_connect=False)
+            self.sock = self.ssl_context.wrap_socket(
+                self.sock, server_hostname=self.host, do_handshake_on_connect=False
+            )
+            watchdog.register_socket(self.sock)
             if watchdog.expired.is_set():
                 watchdog.interrupt()
                 raise TimeoutError()
             self.sock.do_handshake()
 
     class Handler(urllib.request.HTTPSHandler):
-        def https_open(self, req):
-            return self.do_open(Connection, req, context=self._context)
+        def __init__(self):
+            self.ssl_context = ssl.create_default_context()
+            super().__init__(context=self.ssl_context)
 
-    return urllib.request.build_opener(_RefuseRedirect, Handler)
+        def https_open(self, req):
+            return self.do_open(Connection, req, context=self.ssl_context)
+
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _RefuseRedirect, Handler)
 
 
 _ORIGINAL_OBSERVER_OPENER = _OBSERVER_OPENER

@@ -1100,6 +1100,58 @@ with tempfile.TemporaryDirectory() as d:
                 str(tls_reading),
             )
 
+            slow_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            slow_srv.bind(("127.0.0.1", 0))
+            slow_srv.listen(1)
+            slow_port = slow_srv.getsockname()[1]
+
+            def slow_tls_headers():
+                tls_sock = None
+                conn = None
+                try:
+                    conn, _ = slow_srv.accept()
+                    tls_sock = tls_ctx.wrap_socket(conn, server_side=True)
+                    tls_sock.settimeout(1.0)
+                    tls_sock.recv(4096)
+                    for byte in b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n":
+                        tls_sock.send(bytes([byte]))
+                        time.sleep(0.02)
+                except (OSError, ssl.SSLError):
+                    pass
+                finally:
+                    for s in (tls_sock, conn, slow_srv):
+                        if s is not None:
+                            try:
+                                s.close()
+                            except OSError:
+                                pass
+
+            slow_thread = threading.Thread(target=slow_tls_headers, daemon=True)
+            slow_thread.start()
+            os.environ["SSL_CERT_FILE"] = cert_path
+            try:
+                started = time.monotonic()
+                with patch.object(m, "JUICE_BASE", f"https://127.0.0.1:{slow_port}"):
+                    slow_status, slow_doc = real_observer_http(
+                        "POST",
+                        f"https://127.0.0.1:{slow_port}/mcp",
+                        body={"id": 1},
+                        timeout=0.15,
+                        opener=m._ORIGINAL_OBSERVER_OPENER,
+                    )
+                slow_elapsed = time.monotonic() - started
+            finally:
+                if prev_cert_file is None:
+                    os.environ.pop("SSL_CERT_FILE", None)
+                else:
+                    os.environ["SSL_CERT_FILE"] = prev_cert_file
+                slow_thread.join(timeout=1)
+            check(
+                "MCP real TLS opener slow headers obey absolute deadline",
+                slow_status is None and slow_doc is None and slow_elapsed < 0.45 and not slow_thread.is_alive(),
+                f"status={slow_status} elapsed={slow_elapsed}",
+            )
+
     legacy = os.path.join(d, ".ygg", "jev", "usage-view.json")
     default = os.path.join(d, "auth", "jev", "usage-view.json")
     for path, calls in ((legacy, 11), (default, 22), (FEED, 33)):
