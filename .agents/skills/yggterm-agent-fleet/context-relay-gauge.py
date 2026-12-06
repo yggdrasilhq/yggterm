@@ -34,8 +34,11 @@ looking at a screen.
   best with runway (~300k tokens on a 1M window). That is the protection wherever the
   CLI's native compaction is OFF (settings `autoCompactEnabled:false`, or DISABLE_AUTO_COMPACT
   / DISABLE_COMPACT in the environment): the handover messages apply there. Where native
-  compaction is configured ON, the gauge is advisory only — it reports and does not command
-  a relay (see `claude_compaction_policy`). An actual overflow is always shown as a HOLD.
+  compaction is configured ON, the gauge commands no relay; instead it asks for handover
+  notes at NOTICE and an in-place compaction at LAND (see `claude_compaction_policy` and
+  `autocompact_threshold`). Native compaction alone fires only near the end of a large
+  window, and the turn after it re-reads everything uncached, so the gauge must warn
+  early enough for the notes to be written first. An actual overflow is always a HOLD.
 
 Hook mode never fails a session. Explicit CLI --report failures must remain
 visible: the native Codex reader reports unknown/exit 3 rather than guessing
@@ -241,6 +244,43 @@ def claude_compaction_policy(settings=None, environ=None):
     return "unknown", "autoCompactEnabled absent"
 
 
+# Claude Code reads CLAUDE_AUTOCOMPACT_PCT_OVERRIDE (process environment or settings `env`) as
+# the percentage of the window at which it compacts on its own. Without it, native compaction
+# fires only near the end of a large window, and the first turn after it re-reads everything
+# uncached. The gauge names the configured value so the reader knows how much runway is left
+# before the compaction, and therefore how soon the handover notes must be written.
+AUTOCOMPACT_PCT_ENV = "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE"
+
+
+def autocompact_threshold(settings=None, environ=None):
+    """The configured auto-compaction percentage, or None when none is set or it is not a number."""
+    env = os.environ if environ is None else environ
+    if settings is None:
+        try:
+            settings = json.loads((HOME / ".claude" / "settings.json").read_text())
+        except Exception:
+            settings = {}
+    session_env = settings.get("env") if isinstance(settings, dict) and isinstance(
+        settings.get("env"), dict) else {}
+    for source in (env, session_env):
+        raw = str(source.get(AUTOCOMPACT_PCT_ENV, "")).strip()
+        if raw:
+            try:
+                value = float(raw)
+            except ValueError:
+                continue
+            if 0 < value <= 100:
+                return int(value) if value.is_integer() else value
+    return None
+
+
+def _threshold_clause():
+    pct = autocompact_threshold()
+    if pct is None:
+        return "; no early threshold is set, so it fires only near the end of the window"
+    return f"; {AUTOCOMPACT_PCT_ENV}={pct} asks it to compact at {pct}% of the window"
+
+
 def _policy_sentence(state, detail):
     """One honest line about native compaction. It names what was measured, and nothing more."""
     if state == "env-disabled":
@@ -252,33 +292,41 @@ def _policy_sentence(state, detail):
         # CONDITIONAL override: it applies because the setting reads true. Standing steer text
         # written before this gauge measured compaction still names a relay at 70%; while
         # compaction is configured on, that instruction is superseded by this line.
-        return ("Native auto-compaction is configured on (settings autoCompactEnabled:true); "
-                "this gauge does not measure the CLI's effective policy. This line OVERRIDES any "
-                "standing relay-at-70% nudge in steering text: while compaction is on, it "
-                "continues in place, and this gauge commands no relay.")
+        return ("Native auto-compaction is configured on (settings autoCompactEnabled:true"
+                + _threshold_clause() + "); this gauge does not measure the CLI's effective "
+                "policy. This line OVERRIDES any standing relay-at-70% nudge in steering text: "
+                "while compaction is on, the session continues in place after compacting, so this "
+                "gauge asks for handover notes and a compaction, not a successor session.")
     return ("Native auto-compaction is not set in settings (autoCompactEnabled absent); "
             "this gauge does not measure the CLI's effective policy. A standing relay-at-70% "
             "nudge is not applied here, because nothing measured says compaction is off, and this "
             "gauge commands no relay.")
 
 
-# Advisory wording for a session whose native compaction is configured on, or not measured.
-# Nothing here commands a relay, and nothing says that no compaction is armed.
+# Wording for a session whose native compaction is configured on, or not measured. Nothing here
+# commands a relay (a successor session); it asks for handover notes and an in-place compaction,
+# and nothing says that no compaction is armed.
 NATIVE_COMPACTION_MESSAGES = {
     "NOTICE": (
         "CONTEXT GAUGE — {pct}% of the {win} window used ({used:,} tokens). {policy}\n"
-        "No handover is commanded by this gauge at this level. Keep working the unit in flight."
+        "WRITE THE HANDOVER NOTES NOW, before the compaction does it for you: current state, open "
+        "threads, decisions taken and the next step, into the memory or ledger that owns them. "
+        "A compaction keeps only a summary, and anything not written down is lost with it. Then "
+        "keep working the unit in flight."
     ),
     "LAND": (
-        "CONTEXT GAUGE — {pct}% of the {win} window used ({used:,} tokens). {policy}\n"
-        "This gauge does NOT command a relay at this level. Keep reads bounded and check the real "
-        "figure with /context. A relay is an operator choice, not a gauge instruction."
+        "⚠ CONTEXT GAUGE — {pct}% of the {win} window used ({used:,} tokens). {policy}\n"
+        "COMPACT NOW. Finish the current tool step, update the handover notes, then ask the "
+        "operator to run /compact (or let the configured threshold fire). Every turn past this "
+        "point makes the eventual uncached re-read more expensive. No successor session is needed: "
+        "compaction continues this one in place."
     ),
     "CRITICAL": (
         "⚠ CONTEXT GAUGE — {pct}% of the {win} window used ({used:,} tokens). {policy}\n"
-        "The window is nearly full. This gauge does not claim whether compaction is running: check "
-        "/context and keep reads small. A turn that returns 'Prompt is too long' is a different "
-        "state, reported on its own as an overflow, and that is the one state where you HOLD."
+        "URGENT: the window is nearly full and compaction has not happened. Write the handover "
+        "notes in your next step and ask the operator to run /compact; start nothing new before "
+        "it. A turn that returns 'Prompt is too long' is a different state, reported on its own "
+        "as an overflow, and that is the one state where you HOLD."
     ),
 }
 
@@ -1181,6 +1229,9 @@ def main():
         "observed_max": observed_max,
         "pressure_band": band, "verdict": verdict_out, "dead": dead, "fault": fault,
         "action": action, "relay_recommended": relay,
+        "compact_recommended": (not dead and measured and not handover_policy
+                                and band in ("LAND", "CRITICAL")),
+        "autocompact_pct": autocompact_threshold(),
         "compaction": compaction[0] if compaction else None,
         "cwd": os.getcwd(),
     })
@@ -1190,7 +1241,7 @@ def main():
     elif report:
         if measured:
             tail = (f"OK; relay at {LAND}%." if handover_policy
-                    else f"OK; advisory only at {LAND}%.")
+                    else f"OK; handover notes at {NOTICE}%, compaction at {LAND}%.")
             print(f"CONTEXT GAUGE — {pct}% of the {win_label} window used "
                   f"({used:,} tokens) — model {model or '?'}, window known. {tail}")
         else:
