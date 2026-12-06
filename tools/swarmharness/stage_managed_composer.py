@@ -533,15 +533,18 @@ def _compute_package_digest(
     layout: dict[str, dict[str, Any]],
     modules: dict[str, dict[str, Any]],
     tick_sha256: str,
+    miner_sha256: str | None = None,
 ) -> str:
     """The canonical digest the external pin covers. It binds the managed tick
-    finder source hash, which executes before any module hash is trusted."""
-    payload = {
+    finder source hash and the lock-aware miner wrapper hash."""
+    payload: dict[str, Any] = {
         "schema_version": schema_version,
         "layout": layout,
         "modules": modules,
         "tick_sha256": tick_sha256,
     }
+    if miner_sha256 is not None:
+        payload["miner_sha256"] = miner_sha256
     return _sha256_hex(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     )
@@ -586,7 +589,12 @@ def build_manifest(
 
     layout_entry = _layout_manifest_entries()
     tick_sha256 = _sha256_hex(_read_tick_source_once())
-    package_digest = _compute_package_digest(SCHEMA_VERSION, layout_entry, modules_entry, tick_sha256)
+    miner_source = _read_miner_source_once()
+    _verify_miner_capability(miner_source)
+    miner_sha256 = _sha256_hex(miner_source)
+    package_digest = _compute_package_digest(
+        SCHEMA_VERSION, layout_entry, modules_entry, tick_sha256, miner_sha256
+    )
     rev = source_revision.strip() if source_revision else _detect_source_revision(pkg_src)
     if not rev:
         raise ManifestError("source_revision must be non-empty")
@@ -599,6 +607,7 @@ def build_manifest(
             "source_revision": rev,
             "asset_warnings": sorted(set(asset_warnings)),
             "tick_sha256": tick_sha256,
+            "miner_sha256": miner_sha256,
         },
         "layout": layout_entry,
         "package_digest": package_digest,
@@ -629,6 +638,8 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
         raise ManifestTickUnpinnedError("manifest does not pin the managed tick finder source")
     if not _is_valid_sha256(provenance["tick_sha256"]):
         raise ManifestError("Manifest provenance.tick_sha256 must be a lowercase-hex sha256")
+    if "miner_sha256" not in provenance or not _is_valid_sha256(provenance["miner_sha256"]):
+        raise ManifestError("Manifest provenance.miner_sha256 must be a lowercase-hex sha256")
 
     layout = manifest.get("layout")
     if not isinstance(layout, dict) or set(layout.keys()) != set(_LAYOUT_RELPATHS):
@@ -663,7 +674,7 @@ def validate_manifest(manifest: Any) -> dict[str, Any]:
             raise ManifestError(f"Invalid byte size in manifest for {filename}")
 
     expected_pkg_digest = _compute_package_digest(
-        SCHEMA_VERSION, layout, modules, provenance["tick_sha256"])
+        SCHEMA_VERSION, layout, modules, provenance["tick_sha256"], provenance["miner_sha256"])
     if manifest.get("package_digest") != expected_pkg_digest:
         raise ManifestError("Manifest package_digest does not match layout and module entries")
     return manifest
@@ -741,6 +752,45 @@ def verify_legacy_loader_intact(
 
 
 _TICK_FILENAME = "composer-managed-tick.py"
+_MINER_FILENAME = "composer-tick.py"
+EXPECTED_MINER_LOCK_PROTOCOL = 1
+
+
+def _verify_miner_capability(miner_source: bytes) -> None:
+    """Parse the miner wrapper source without importing it and require a
+    top-level ``OUTBOX_LOCK_PROTOCOL = 1`` capability marker."""
+    try:
+        text = miner_source.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ManifestError("Miner wrapper source is not valid UTF-8") from exc
+    try:
+        tree = ast.parse(text, filename=_MINER_FILENAME)
+    except SyntaxError as exc:
+        raise ManifestError("Miner wrapper source failed syntax parse") from exc
+    found: list[int] = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            if (
+                len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id == "OUTBOX_LOCK_PROTOCOL"
+                and isinstance(node.value, ast.Constant)
+                and type(node.value.value) is int
+            ):
+                found.append(node.value.value)
+        elif isinstance(node, ast.AnnAssign):
+            if (
+                isinstance(node.target, ast.Name)
+                and node.target.id == "OUTBOX_LOCK_PROTOCOL"
+                and node.value is not None
+                and isinstance(node.value, ast.Constant)
+                and type(node.value.value) is int
+            ):
+                found.append(node.value.value)
+    if len(found) != 1 or found[0] != EXPECTED_MINER_LOCK_PROTOCOL:
+        raise ManifestError(
+            f"Miner wrapper source must declare OUTBOX_LOCK_PROTOCOL = {EXPECTED_MINER_LOCK_PROTOCOL}"
+        )
 
 
 def _read_tick_source_once() -> bytes:
@@ -750,6 +800,15 @@ def _read_tick_source_once() -> bytes:
         return tick_path.read_bytes()
     except OSError as exc:
         raise SmokeTestError("Managed tick finder source unavailable for import smoke") from exc
+
+
+def _read_miner_source_once() -> bytes:
+    """The lock-aware miner wrapper source, read exactly once from the sibling file."""
+    miner_path = Path(__file__).resolve().with_name(_MINER_FILENAME)
+    try:
+        return miner_path.read_bytes()
+    except OSError as exc:
+        raise MissingInputError("Lock-aware miner wrapper source unavailable") from exc
 
 
 _SMOKE_CHILD = (
@@ -932,6 +991,11 @@ def verify_staged_generation(
         tick_source = _read_tick_source_once()
         if _sha256_hex(tick_source) != tick_pin:
             raise ByteMismatchError("Managed tick finder source does not match its manifest pin")
+        miner_pin = manifest["provenance"]["miner_sha256"]
+        miner_source = _read_miner_source_once()
+        if _sha256_hex(miner_source) != miner_pin:
+            raise ByteMismatchError("Lock-aware miner wrapper source does not match its manifest pin")
+        _verify_miner_capability(miner_source)
         run_import_smoke(generation_dir, verified_sources, tick_source)
 
     return manifest
@@ -1062,7 +1126,17 @@ def stage_managed_composer(
             verify_legacy_loader_intact(legacy_loader, legacy_baseline)
 
         _atomic_promote_noreplace(temp_stage_dir, final_gen_dir, generations_dir)
-        _fsync_dir(generations_dir)
+        abs_generations = Path(os.path.abspath(generations_dir))
+        _fsync_dir(abs_generations)
+        _fsync_dir(abs_generations.parent)
+        _fsync_dir(abs_generations.parent.parent)
+        for ancestor in abs_generations.parent.parent.parents:
+            try:
+                _fsync_dir(ancestor)
+            except OSError as exc:
+                if exc.errno in (errno.EACCES, errno.EPERM, errno.EINVAL):
+                    break
+                raise
     except BaseException:
         _rmtree_force(temp_stage_dir)
         raise
@@ -1137,9 +1211,9 @@ def install_bootstrap(
             last = index == len(rel.parts) - 1
             try:
                 os.mkdir(part, 0o700, dir_fd=fd)
-                os.fsync(fd)
             except FileExistsError:
                 pass
+            os.fsync(fd)
             nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = nxt

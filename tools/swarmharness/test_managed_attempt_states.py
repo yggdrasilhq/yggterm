@@ -62,10 +62,15 @@ class FakeLeaseStore:
             raise self.get_raises
         return self.row if self.row is not None and self.row.attempt_id == attempt_id else None
 
-    def release(self, attempt_id, *, terminal_ref=None, **_extra):
+    def release(self, attempt_id, *, terminal_ref=None, terminal_evidence=None,
+                expect_job_id=None, expect_binding_id=None):
         self.calls.append(("release", attempt_id, terminal_ref))
         if not self.release_works:
             return ReleaseReceipt(False, False)
+        if self.row is not None and (
+                (expect_job_id is not None and self.row.job_id != expect_job_id)
+                or (expect_binding_id is not None and self.row.binding_id != expect_binding_id)):
+            return ReleaseReceipt(False, False, lease=self.row)      # tuple condition
         if self.row is None:
             return ReleaseReceipt(False, False, cancelled=self.ack)
         if self.row.state in (LeaseState.RESERVED, LeaseState.STARTING):

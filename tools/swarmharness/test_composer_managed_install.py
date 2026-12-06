@@ -584,6 +584,123 @@ class ManagedComposerInstallTests(unittest.TestCase):
             check=True,
         )
 
+    def test_cycle15_staging_and_bootstrap_sync_parent_dirs_including_retry(self) -> None:
+        tmp_path = self._tempdir()
+        src_root = tmp_path / "src"
+        _populate_fake_source(src_root)
+        manifest = smc.build_manifest(src_root)
+        staging_root = tmp_path / "nested" / "staging"
+
+        real_fsync = os.fsync
+        synced = []
+
+        def recording_fsync(fd):
+            synced.append(os.readlink(f"/proc/self/fd/{fd}"))
+            return real_fsync(fd)
+
+        # 1. First-use staging must sync generations/, staging_root, and its parent.
+        with mock.patch.object(smc.os, "fsync", side_effect=recording_fsync):
+            res = smc.stage_managed_composer(
+                src_root, staging_root, manifest, generation_id="gen-c15-1"
+            )
+        self.assertEqual(res.generation_id, "gen-c15-1")
+        for expected in (
+            staging_root / "generations",
+            staging_root,
+            staging_root.parent,
+        ):
+            self.assertIn(str(expected), synced, f"missing fsync for {expected}")
+
+        # 2. Bootstrap installation must sync every parent directory on retry
+        #    after a failed mkdir fsync.
+        home = tmp_path / "home"
+        home.mkdir(mode=0o700)
+        tick_src = Path(smc.__file__).resolve().with_name(smc.BOOTSTRAP_NAME)
+        install_dir = home / "a" / "b" / "bin"
+        fail_once = [True]
+
+        def fail_first_dir_fsync(fd):
+            target = os.readlink(f"/proc/self/fd/{fd}")
+            if fail_once[0] and target == str(home):
+                fail_once[0] = False
+                raise OSError("injected mkdir fsync failure")
+            return real_fsync(fd)
+
+        with mock.patch.object(smc.os, "fsync", side_effect=fail_first_dir_fsync):
+            with self.assertRaises(OSError):
+                smc.install_bootstrap(tick_src, install_dir, home=home)
+
+        synced.clear()
+        with mock.patch.object(smc.os, "fsync", side_effect=recording_fsync):
+            installed = smc.install_bootstrap(tick_src, install_dir, home=home)
+        self.assertTrue(Path(installed["path"]).exists())
+        for expected in (home, home / "a", home / "a" / "b", install_dir):
+            self.assertIn(str(expected), synced, f"missing retry fsync for {expected}")
+
+    def test_cycle16_manifest_pins_lock_aware_miner_digest(self) -> None:
+        tmp_path = self._tempdir()
+        src_root = tmp_path / "src"
+        _populate_fake_source(src_root)
+        manifest = smc.build_manifest(src_root)
+        miner_bytes = Path(smc.__file__).resolve().with_name("composer-tick.py").read_bytes()
+        expected_miner_sha = smc._sha256_hex(miner_bytes)
+        self.assertEqual(manifest["provenance"].get("miner_sha256"), expected_miner_sha)
+
+        bad_manifest = copy.deepcopy(manifest)
+        del bad_manifest["provenance"]["miner_sha256"]
+        with self.assertRaises(smc.ManifestError):
+            smc.validate_manifest(bad_manifest)
+
+        staging_root = tmp_path / "staging"
+        result = smc.stage_managed_composer(
+            src_root, staging_root, manifest, generation_id="gen-c16-miner"
+        )
+        smc.verify_staged_generation(
+            result.generation_dir, expected_digest=manifest["package_digest"], run_smoke=True
+        )
+        with mock.patch.object(smc, "_read_miner_source_once", return_value=b"# old unlocked\n"):
+            with self.assertRaises(smc.ByteMismatchError):
+                smc.verify_staged_generation(
+                    result.generation_dir, expected_digest=manifest["package_digest"], run_smoke=True
+                )
+
+    def test_cycle17_old_miner_without_capability_marker_rejected_even_when_digest_recorded(self) -> None:
+        tmp_path = self._tempdir()
+        src_root = tmp_path / "src"
+        _populate_fake_source(src_root)
+
+        old_miner = b"#!/usr/bin/env python3\nraise RuntimeError('must not import')\n"
+        with mock.patch.object(smc, "_read_miner_source_once", return_value=old_miner):
+            with self.assertRaises(smc.ManifestError):
+                smc.build_manifest(src_root)
+
+        # Even if a manifest records the exact sha256 of the old miner, staging refuses it.
+        base_manifest = smc.build_manifest(src_root)
+        old_sha = smc._sha256_hex(old_miner)
+        crafted = copy.deepcopy(base_manifest)
+        crafted["provenance"]["miner_sha256"] = old_sha
+        crafted["package_digest"] = smc._compute_package_digest(
+            crafted["schema_version"],
+            crafted["layout"],
+            crafted["modules"],
+            crafted["provenance"]["tick_sha256"],
+            old_sha,
+        )
+        staging_root = tmp_path / "staging"
+        with mock.patch.object(smc, "_read_miner_source_once", return_value=old_miner):
+            with self.assertRaises(smc.ManifestError):
+                smc.stage_managed_composer(
+                    src_root, staging_root, crafted, generation_id="gen-c17-old-miner"
+                )
+
+        for bad_marker in (
+            b"OUTBOX_LOCK_PROTOCOL = 2\n",
+            b"OUTBOX_LOCK_PROTOCOL = True\n",
+        ):
+            with mock.patch.object(smc, "_read_miner_source_once", return_value=bad_marker):
+                with self.assertRaises(smc.ManifestError):
+                    smc.build_manifest(src_root)
+
 
 if __name__ == "__main__":
     unittest.main()

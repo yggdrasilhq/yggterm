@@ -22,6 +22,7 @@ KERNEL_DIR = Path.home() / ".yggterm/swarm/composer/kernel"
 MANIFEST = Path.home() / ".yggterm/config/swarm/composer-sources.json"
 STATE = Path.home() / ".yggterm/swarm/composer"
 LOG = Path.home() / ".yggterm/log/composer-tick.jsonl"
+OUTBOX_LOCK_PROTOCOL = 1
 
 sys.path.insert(0, str(KERNEL_DIR))
 import composer  # noqa: E402
@@ -46,6 +47,24 @@ def enrolled_sources(sources):
 
 
 def main():
+    import fcntl
+    import os
+
+    STATE.mkdir(parents=True, exist_ok=True)
+    gen_lock_fd = os.open(
+        STATE / "miner-generation.lock",
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+        0o600,
+    )
+    try:
+        fcntl.flock(gen_lock_fd, fcntl.LOCK_SH)
+        os.pwrite(gen_lock_fd, f"{OUTBOX_LOCK_PROTOCOL}\n".encode("ascii"), 0)
+        return _run_miner_tick(fcntl, os)
+    finally:
+        os.close(gen_lock_fd)
+
+
+def _run_miner_tick(fcntl, os):
     m = json.loads(MANIFEST.read_text())
     bounds = m.get("bounds", {})
     # Directory discovery adapter (observed-bug repair proposal): fulfill
@@ -54,12 +73,21 @@ def main():
     # keeps its strict regular-file census; it never sees a directory.
     expanded, discovery = composer_discovery.expand_enrollments(
         m.get("sources"), state_dir=str(STATE), bounds=bounds)
-    rep = composer.tick(
-        enrolled_sources(expanded), state_dir=str(STATE),
-        max_bytes_per_source=bounds.get("max_bytes_per_source", 262144),
-        claim_cap=bounds.get("claim_cap", 5),
-        max_pages=bounds.get("max_pages", 10),
-        max_outbox=bounds.get("max_outbox", 200))
+    # The kernel appends proposals to the outbox; it runs under the outbox-writer
+    # lock the composer review holds from its final basis check until its acceptance
+    # commits, so no proposal lands between them (gate 6, item 3). The kernel file
+    # itself stays byte-identical; the lock lives at this wrapper boundary.
+    outbox_lock = os.open(STATE / "outbox.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(outbox_lock, fcntl.LOCK_EX)
+        rep = composer.tick(
+            enrolled_sources(expanded), state_dir=str(STATE),
+            max_bytes_per_source=bounds.get("max_bytes_per_source", 262144),
+            claim_cap=bounds.get("claim_cap", 5),
+            max_pages=bounds.get("max_pages", 10),
+            max_outbox=bounds.get("max_outbox", 200))
+    finally:
+        os.close(outbox_lock)
     rep["discovery"] = discovery
     rep["enrolled_by"] = "owner directive 2026-10-26"
     LOG.parent.mkdir(parents=True, exist_ok=True)

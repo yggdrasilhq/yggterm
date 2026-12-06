@@ -714,6 +714,109 @@ class AcceptanceBindingItems2And3(_RealAcceptedWorld):
                 md.write_bytes(original_md)
                 cr.MARKER.write_text(json.dumps(marker))
 
+    def test_cycle16_a_transient_artifact_read_error_is_retryable(self):
+        # gate-6 item 2: an artifact READ error is never "missing": retryable on every
+        # path; only confirmed absence stays a non-acceptance
+        marker = self.accepted()
+        binding = {"operation_id": marker["acceptance"]["operation_id"],
+                   "job_id": marker["acceptance"]["job_id"],
+                   "attempt_id": marker["acceptance"]["attempt_id"],
+                   "lease_binding_id": marker["acceptance"]["lease_binding_id"],
+                   "intent_sha256": marker["acceptance"]["request_sha256"]}
+        args = (marker["batch"], binding, self.built.receipt_authority,
+                marker["acceptance"]["terminal_digest"])
+        real = cr._read_exact
+
+        def eio(path, cap, **kw):
+            if Path(path).name == "verdict.md":
+                raise OSError(errno.EIO, "invented transient read error")
+            return real(path, cap, **kw)
+        with mock.patch.object(cr, "_read_exact", side_effect=eio):
+            self.assertIs(cr._accepted_durably(*args), cr.ACCEPTANCE_UNVERIFIABLE)
+            with self.assertRaises(OSError):
+                cr.read_managed_artifact("verdict.md", state_root=cr.STATE,
+                                         receipt_authority=self.built.receipt_authority)
+            rc, last = self.replay()
+            self.assertEqual(last.get("status"), "hold:storage-failure")
+        self.assertTrue(cr._accepted_durably(*args))                     # recovers
+        md = self._attempt_dir(marker) / "verdict.md"
+        saved = md.read_bytes()
+        md.unlink()                                                      # confirmed absent
+        self.assertIs(cr._accepted_durably(*args), False)
+        md.write_bytes(saved)
+
+    def test_cycle17_a_transient_stream_read_error_is_retryable(self):
+        # delta-16 item 2: EIO on the captured stdout or stderr is unverifiable
+        # (the intent is kept, recovery pending), and the retry verifies
+        marker = self.accepted()
+        args = (marker["batch"], {
+            "operation_id": marker["acceptance"]["operation_id"],
+            "job_id": marker["acceptance"]["job_id"],
+            "attempt_id": marker["acceptance"]["attempt_id"],
+            "lease_binding_id": marker["acceptance"]["lease_binding_id"],
+            "intent_sha256": marker["acceptance"]["request_sha256"]},
+            self.built.receipt_authority, marker["acceptance"]["terminal_digest"])
+        real = cr._read_exact
+        for stream in ("stdout", "stderr"):
+            with self.subTest(stream=stream):
+                def eio(path, cap, **kw):
+                    if Path(path).name == stream:
+                        raise OSError(errno.EIO, "invented transient stream read")
+                    return real(path, cap, **kw)
+                with mock.patch.object(cr, "_read_exact", side_effect=eio):
+                    self.assertIs(cr._accepted_durably(*args), cr.ACCEPTANCE_UNVERIFIABLE)
+                self.assertTrue(cr._accepted_durably(*args))             # the retry
+
+    def test_cycle18_first_terminal_stream_eio_surfaces_pending_hold_and_recovers(self):
+        # delta-17 item 8 (N1): persistent stream EIO during the FIRST terminal
+        # verification surfaces hold:managed-recovery-pending on every tick (never
+        # a successful noop on empty/absent outbox), and recovers once EIO clears.
+        # Simulate a crash right before clearing the intent so recovery must
+        # verify the terminal evidence on the next tick.
+        marker = self.accepted(
+            live_patch=mock.patch.object(cr, "_clear_managed_intent", return_value=None)
+        )
+        batch_dir = cr.REVIEWS / f"batch-{marker['batch']}"
+        self.assertTrue((batch_dir / cr._MANAGED_INTENT).exists())
+        real = cr._read_exact
+
+        def eio(path, cap, **kw):
+            if Path(path).name == "stdout":
+                raise OSError(errno.EIO, "invented persistent stream error")
+            return real(path, cap, **kw)
+
+        # Tick 1 (absent outbox) and Tick 2 (empty outbox) while EIO persists.
+        cr.OUTBOX.unlink(missing_ok=True)
+        with mock.patch.object(cr, "_read_exact", side_effect=eio):
+            cr._emit.reset_mock()
+            rc1 = cr.main(managed_review=self.built.runner,
+                          receipt_authority=self.built.receipt_authority)
+            emitted1 = [c.args[0] for c in cr._emit.call_args_list]
+            self.assertNotEqual(rc1, 0)
+            self.assertEqual(emitted1[-1].get("status"), "hold:managed-recovery-pending")
+            self.assertFalse(any(e.get("review") == "noop" for e in emitted1), emitted1)
+
+            cr.OUTBOX.write_text("", encoding="utf-8")
+            cr._emit.reset_mock()
+            rc2 = cr.main(managed_review=self.built.runner,
+                          receipt_authority=self.built.receipt_authority)
+            emitted2 = [c.args[0] for c in cr._emit.call_args_list]
+            self.assertNotEqual(rc2, 0)
+            self.assertEqual(emitted2[-1].get("status"), "hold:managed-recovery-pending")
+            self.assertFalse(any(e.get("review") == "noop" for e in emitted2), emitted2)
+
+        # Tick 3: EIO cleared -> recovery succeeds and clears the intent.
+        cr._emit.reset_mock()
+        rc3 = cr.main(managed_review=self.built.runner,
+                      receipt_authority=self.built.receipt_authority)
+        emitted3 = [c.args[0] for c in cr._emit.call_args_list]
+        self.assertEqual(rc3, 0)
+        self.assertTrue(any(
+            e.get("review") == "recovered" and e.get("outcome") == "released"
+            for e in emitted3
+        ), emitted3)
+        self.assertFalse((batch_dir / cr._MANAGED_INTENT).exists())
+
     def test_the_live_path_runs_the_full_verifier_before_committing(self):
         # cycle 6 item 3: advisory-ok is published, and the intent cleared, only after
         # THE SAME full acceptance verifier passes on what was actually written
@@ -1033,6 +1136,33 @@ class ConfigPredecessorItem7(unittest.TestCase):
             self.assertEqual(sc.accept(_genesis(), proposed_by="owner",
                                        state_dir=self.sd)["decision"], "accepted")
         self.assertIn(releases, synced)
+
+    def test_cycle15_already_active_syncs_release_and_pointer_and_parents(self):
+        # cycle 15 item 5: retry hitting already_active must fsync the verified
+        # release, active pointer, and their parent directories before acking.
+        r1 = sc.accept(_genesis(), proposed_by="owner", state_dir=self.sd)
+        self.assertEqual(r1["decision"], "accepted")
+        h = r1["content_hash"]
+        P = sc._paths(self.sd)
+        real = os.fsync
+        synced = []
+
+        def recording(fd):
+            synced.append(os.readlink(f"/proc/self/fd/{fd}"))
+            return real(fd)
+
+        with mock.patch.object(sc.os, "fsync", side_effect=recording):
+            r2 = sc.accept(_genesis(), proposed_by="owner", state_dir=self.sd)
+        self.assertEqual(r2["decision"], "already_active")
+        for expected in (
+            P["releases"] / h / "release.json",
+            P["releases"] / h,
+            P["releases"],
+            P["active"],
+            P["active"].parent,
+            P["active"].parent.parent,
+        ):
+            self.assertIn(str(expected), synced, f"missing fsync for {expected}")
 
     def test_a_release_lookup_error_is_never_a_fallback(self):
         h = self._found()
@@ -2296,7 +2426,7 @@ class CutoverBindsOnlyUnambiguouslyCycle9(_AttemptWorld):
     def test_item10_the_cutover_hold_names_the_file_and_the_error_class(self):
         self._journal("op-legacy-1")
         (self.root / "ops" / "op-broken-1").mkdir(mode=0o700)
-        (self.root / "ops" / "op-broken-1" / "journal.jsonl").write_bytes(b"torn{")
+        (self.root / "ops" / "op-broken-1" / "journal.jsonl").write_bytes(b"torn{\n")   # a COMPLETE corrupt row (cycle 15: a torn tail is repaired)
         rc, _deferred = cr._recover_pending_managed_intents(self.authority)
         self.assertNotIn(rc, (None, 0))
         detail = self.emitted.call_args[0][0]["detail"]
@@ -2374,6 +2504,265 @@ class CutoverBindsOnlyUnambiguouslyCycle9(_AttemptWorld):
             self.assertEqual(bound, saved["markers"][self._marker(kind).name], kind)
             self.assertEqual(bound["attempt_id"], None, kind)  # bound to no attempt
         self.assertEqual(self.derive(), cr.ST_UNOPENED_CANCELLABLE)
+
+
+
+class Gate6Cycle15(_AttemptWorld):
+    """cycle 15 (gate 6, items 1, 2, 3, 4, 9, 10, 12): every identity invented."""
+
+    def _journal(self, op, **attested):
+        d = self.root / "ops" / op
+        d.mkdir(mode=0o700, exist_ok=True)
+        j = bwa.Journal(d / "journal.jsonl")
+        j.append("opened")
+        j.append("native_attested", session="s", **attested)
+        return d / "journal.jsonl"
+
+    def _cutover(self):
+        getattr(cr, "_format_cutover", lambda _a: None)(self.authority)
+
+    def test_cycle15_a_torn_journal_tail_is_repaired_before_cutover(self):
+        torn = self._journal("op-legacy-1")
+        with torn.open("ab") as f:
+            f.write(b'{"seq": 2, "prev": "')                   # a post-launch crash
+        self._cutover()                                         # no hold, no retry loop
+        self.assertEqual(cr._format_cutover_record(self.root)["legacy_operations"],
+                         ["op-legacy-1"])
+        self.assertTrue(torn.read_bytes().endswith(b"\n"))
+
+    def test_cycle15_a_complete_corrupt_row_is_preserved_for_reconciliation(self):
+        corrupt = self._journal("op-broken-1")
+        with corrupt.open("ab") as f:
+            f.write(b"not a journal row\n")
+        before = corrupt.read_bytes()
+        with self.assertRaises(OSError):
+            self._cutover()
+        self.assertEqual(corrupt.read_bytes(), before)          # never cut
+
+    def test_cycle15_a_transient_acceptance_read_error_is_not_released_unaccepted(self):
+        from types import SimpleNamespace
+        from .test_managed_attempt_states import DIGEST
+        self.bound("opened", "child_started", "outcome",
+                   outcome={"result_status": "ok", "exit": 0},
+                   row=_lease(LeaseState.RELEASED, terminal_ref=DIGEST))
+        (self.op_dir / cr._TERMINAL_EVIDENCE).write_text("{}")
+        term = SimpleNamespace(terminal_digest=DIGEST)
+        with mock.patch.object(cr, "_verified_terminal", return_value=(term, None)), \
+                mock.patch.object(cr, "_verify_attempt_evidence_detail",
+                                  side_effect=OSError(errno.EIO, "invented artifact read")):
+            result = self.recover()
+        self.assertEqual(result[0], "hold:managed-recovery-pending")   # ends the tick
+        outcomes = [e["outcome"] for e in self.ledger()]
+        self.assertFalse([o for o in outcomes if "unaccepted" in o], outcomes)
+        self.assertTrue(self.intent_present())
+
+    def test_cycle15_another_batchs_acceptance_marker_is_never_replaced(self):
+        cr.MARKER.write_text(json.dumps({"protocol": cr.REVIEW_PROTOCOL, "batch": "b-other-1",
+                                         "status": "advisory-ok",
+                                         "acceptance": {"attempt_id": "other-attempt"}}))
+        other = cr.REVIEWS / "batch-b-other-1"
+        other.mkdir(mode=0o700)
+        cr._publish_intent(other, json.dumps({"request_sha256": "c" * 64,
+                                              "intent_id": "other-intent",
+                                              "binding": True}).encode())
+        cr.OUTBOX.write_text(json.dumps({"kind": "claim_proposal",
+                                         "pattern_id": "example-c15",
+                                         "hypothesis": "invented"}) + "\n")
+        before = cr.MARKER.read_bytes()
+        with mock.patch.object(cr, "_recover_pending_managed_intents", return_value=(None, {})):
+            rc = cr._dispatch_run("example-host", managed_review=lambda request: None,
+                                  receipt_authority=self.authority)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(self.emitted.call_args[0][0]["status"],
+                         "hold:managed-acceptance-recovery-pending")
+        self.assertEqual(cr.MARKER.read_bytes(), before)
+
+    def test_cycle15_outbox_writers_are_excluded_until_the_acceptance_commits(self):
+        # the miner runs through composer-tick.py, whose kernel call holds the outbox
+        # lock; the kernel (composer.py) is byte-pinned, so its tick is stubbed with
+        # an append and the INSTALLED wrapper's main() is driven
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("c15_miner", HERE / "composer-tick.py")
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        miner = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(miner)
+        lock = getattr(cr, "_lock_outbox_writers", lambda: True)
+        release = getattr(cr, "_release_outbox_writers", lambda: None)
+        manifest = cr.STATE / "manifest.json"
+        manifest.write_text(json.dumps({"sources": {}, "bounds": {}}))
+
+        def kernel_tick(*a, **k):
+            with cr.OUTBOX.open("a") as f:
+                f.write(json.dumps({"id": "late"}) + "\n")
+            return {}
+        self.assertTrue(lock())
+        done = threading.Event()
+
+        def run_miner():
+            with mock.patch.object(miner, "MANIFEST", manifest), \
+                    mock.patch.object(miner, "STATE", cr.STATE), \
+                    mock.patch.object(miner, "LOG", cr.STATE / "miner.log"), \
+                    mock.patch.object(miner.composer, "tick", side_effect=kernel_tick), \
+                    mock.patch.object(miner.composer_discovery, "expand_enrollments",
+                                      return_value=({}, {"files_known_total": 0,
+                                                         "files_enrolled_total": 0,
+                                                         "newly_discovered_total": 0,
+                                                         "coverage": 0})), \
+                    mock.patch.dict(sys.modules, {"composer_review": mock.Mock(
+                        main=mock.Mock(return_value=0))}):
+                miner.main()
+            done.set()
+        writer = threading.Thread(target=run_miner)
+        writer.start()
+        try:
+            self.assertFalse(done.wait(0.5), "the miner wrote during the commit window")
+        finally:
+            release()
+            writer.join(5)
+        self.assertTrue(done.is_set())
+        source = (HERE / "composer_review.py").read_text()
+        run = source[source.index("def _dispatch_run("):]
+        self.assertLess(run.index("_lock_outbox_writers()"),
+                        run.index("changed = (hashlib.sha256(OUTBOX.read_bytes())"))
+
+    def test_cycle15_settlement_rests_on_a_synced_exact_journal_outcome(self):
+        self.bound("opened", "child_started", "outcome",
+                   outcome={"result_status": "failed", "exit": 1},
+                   row=_lease(LeaseState.STARTING))
+        loads = []
+        real = cr._journal_load
+
+        def spy(path, **kw):
+            loads.append(kw.get("durable", False))
+            return real(path, **kw)
+        persisted = []
+        real_persist = cr._persist_kept
+        with mock.patch.object(cr, "_journal_load", side_effect=spy), \
+                mock.patch.object(cr, "_persist_kept",
+                                  side_effect=lambda *a, **k: (persisted.append(list(loads)),
+                                                               real_persist(*a, **k))[1]), \
+                mock.patch.object(cr, "record_failure"):
+            self.recover()
+        self.assertTrue(loads and all(loads), loads)            # every journal read synced
+        self.assertTrue(persisted and persisted[0].count(True) >= 2)   # re-validated first
+
+    def test_cycle15_cancellation_is_conditional_on_the_exact_tuple(self):
+        from .auth_run_lease import LeaseStore
+        store = LeaseStore(self.root / "lease.sqlite3", clock=lambda: 1000)
+        store.initialize(1, 1)
+        # a DIFFERENT tuple's reservation arrived under this attempt id
+        store.reserve("attempt-example-1", "another-job", provider="openai",
+                      pool_id="pool-a", host_id="h1", slot_id="s1",
+                      binding_id="another-binding", evidence_digest="e" * 64,
+                      valid_until=1060, policy_revision=1, stop_generation=1)
+        authority = SimpleNamespace(dispatch_root=self.root, lease_store=store)
+        self.intent()
+        self.binding()
+        facts = {"batch": "b-example-1", "batch_dir": self.batch_dir, "authority": authority,
+                 "root": self.root, "intent_sha256": "a" * 64, "intent_id": "intent-example-1",
+                 "binding": json.loads(cr._batch_file(self.root, "binding",
+                                                      "b-example-1").read_text())}
+        cr._act_cancel_and_clear(cr.ST_UNOPENED_CANCELLABLE)(facts)
+        self.assertEqual(store.get_lease("attempt-example-1").state, LeaseState.RESERVED)
+
+    def test_cycle15_a_lease_mismatch_holds_before_any_journal_mutation(self):
+        self.bound("opened", "child_started",
+                   row=_lease(LeaseState.STARTING, job_id="another-job"))
+        with self.journal.open("ab") as f:
+            f.write(b'{"seq": 3, "prev"')                        # torn tail
+        before = self.journal.read_bytes()
+        self.assertNotEqual(self.derive(), cr.ST_JOURNAL_MALFORMED)
+        with mock.patch.object(cr, "_recovery_dispatcher",
+                               side_effect=AssertionError("dispatcher reached")):
+            result = self.recover()
+        self.assertEqual(result[0], "hold:managed-reconciliation")
+        self.assertEqual(self.journal.read_bytes(), before)
+
+    def test_cycle15_review_artifacts_need_a_private_state_ancestry(self):
+        ensure = getattr(cr, "_ensure_private_review_ancestry", None)
+        self.assertIsNotNone(ensure)
+        self.addCleanup(getattr(cr, "_release_review_dirs", lambda: None))
+        os.chmod(cr.STATE, 0o755)
+        ensure(cr.REVIEWS / "batch-b-example-2")
+        for d in (cr.STATE, cr.REVIEWS, cr.REVIEWS / "batch-b-example-2"):
+            self.assertEqual(os.stat(d).st_mode & 0o077, 0, d)
+        outside = Path(tempfile.mkdtemp(prefix="c15-outside-"))
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(outside)]))
+        (cr.REVIEWS / "batch-b-linked").symlink_to(outside)
+        with self.assertRaises(OSError):
+            ensure(cr.REVIEWS / "batch-b-linked")
+        source = (HERE / "composer_review.py").read_text()
+        run = source[source.index("def _dispatch_run("):]
+        self.assertLess(run.index("_ensure_private_review_ancestry(batch_dir)"),
+                        run.index("digest = stage_snapshot("))
+
+
+
+class PinnedReviewAncestryCycle16(_AttemptWorld):
+    """cycle 16 (gate-6 item 12): the review directory is reached and written BY
+    DESCRIPTOR from /, with every ancestor above STATE non-replaceable."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(getattr(cr, "_release_review_dirs", lambda: None))
+
+    def test_cycle16_a_replaceable_ancestor_above_state_is_refused(self):
+        parent = cr.STATE.parent
+        mode = os.stat(parent).st_mode & 0o7777
+        os.chmod(parent, 0o777)                    # group/other-writable, not sticky
+        self.addCleanup(os.chmod, parent, mode)
+        with self.assertRaises(OSError):
+            cr._ensure_private_review_ancestry(cr.REVIEWS / "batch-b-example-3")
+
+    def test_cycle17_an_earlier_ancestor_sharing_states_name_is_validated(self):
+        # delta-16 item 16: the exemption is by POSITION (STATE itself), not by name
+        unsafe = cr.STATE.parent / "composer-ancestor" / "composer"
+        unsafe.mkdir(parents=True)
+        os.chmod(unsafe, 0o777)                    # replaceable, same basename as STATE
+        self.addCleanup(os.chmod, unsafe, 0o700)
+        state = unsafe / "inner" / "composer"
+        state.mkdir(parents=True, mode=0o700)
+        with mock.patch.multiple(cr, STATE=state, REVIEWS=state / "reviews"):
+            with self.assertRaises(OSError):
+                cr._ensure_private_review_ancestry(state / "reviews" / "batch-b-example-4")
+
+    def test_cycle16_artifacts_are_written_through_the_held_directory(self):
+        batch = cr.REVIEWS / "batch-b-example-3"
+        wdir = cr._ensure_private_review_ancestry(batch)
+        self.assertIsNotNone(wdir)
+        moved = cr.REVIEWS / "batch-b-example-3.moved"
+        os.rename(batch, moved)                    # the checked path is swapped
+        batch.mkdir(mode=0o700)
+        cr.durable_write_text(wdir / "brief.md", "invented brief\n", private=True)
+        cr._write_private_attempt_artifact(wdir, "attempt-example-1", "verdict.md", "v\n")
+        self.assertTrue((moved / "brief.md").exists())
+        self.assertTrue((moved / "private-evidence" / "attempts" / "attempt-example-1"
+                         / "verdict.md").exists())
+        self.assertEqual(list(batch.iterdir()), [])  # nothing reached the replacement
+
+
+class RemoteConditionalCancelCycle15(tala.Fixture):
+    """cycle 15 (gate 6, item 9, REMOTE path): the authority client forwards the
+    exact tuple and the authority checks it inside its own mutation transaction."""
+
+    def test_cycle15_remote_cancel_never_touches_another_tuple(self):
+        remote = self.remote(tala.InProcessTransport(self.config))
+        # another tuple's reservation under the same attempt id
+        self.reserve(remote, attempt="attempt", job="another-job",
+                     binding_id="another-binding")
+        binding = {"attempt_id": "attempt", "job_id": "job-example-1",
+                   "lease_binding_id": "lease-binding-example-1"}
+        receipt = cr._cancel_exact_tuple(remote, binding)
+        self.assertIsNotNone(receipt, "the remote client offers no conditional cancel")
+        self.assertFalse(receipt.released)
+        self.assertEqual(remote.get_lease("attempt").state, LeaseState.RESERVED)
+        # the exact tuple still cancels
+        receipt = cr._cancel_exact_tuple(remote, {"attempt_id": "attempt",
+                                                  "job_id": "another-job",
+                                                  "lease_binding_id": "another-binding"})
+        self.assertTrue(receipt.ok and receipt.released)
+        self.assertEqual(remote.get_lease("attempt").state, LeaseState.RELEASED)
 
 
 if __name__ == "__main__":

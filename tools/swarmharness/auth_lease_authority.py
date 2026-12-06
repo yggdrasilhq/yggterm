@@ -226,7 +226,10 @@ _OPS: dict[str, _Op] = {
     "begin": _Op(True, ("attempt_id", "policy_revision", "stop_generation", "evidence_digest",
                         "expected_reservation", "activation_challenge",
                         "activation_valid_until", "activation_evidence")),
-    "release": _Op(True, ("attempt_id",), ("terminal_ref", "terminal_evidence")),
+    # expect_job_id / expect_binding_id: the cancellation (or release) applies ONLY to
+    # this exact tuple, checked inside the store's mutation transaction (gate 6, item 9)
+    "release": _Op(True, ("attempt_id",), ("terminal_ref", "terminal_evidence",
+                                            "expect_job_id", "expect_binding_id")),
     "expire_if_due": _Op(True, ("attempt_id", "observed_at")),
     # Reads.
     "get_lease": _Op(False, ("attempt_id",)),
@@ -251,7 +254,7 @@ _ENVELOPE_KEYS = frozenset({"v", "op", "args", "authority_id", "db_identity", "c
 _ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}")
 _CHALLENGE_RE = re.compile(r"[A-Za-z0-9._:-]{1,256}")
 _ID_KEYS = frozenset({"attempt_id", "job_id", "provider", "pool_id", "host_id", "slot_id",
-                      "binding_id", "producer_code"})
+                      "binding_id", "producer_code", "expect_job_id", "expect_binding_id"})
 _SHA256_KEYS = frozenset({"evidence_digest", "terminal_ref", "producer_instance_id"})
 
 
@@ -328,6 +331,10 @@ def _validate_nested(op: str, args: dict[str, Any]) -> None:
         ref = args.get("terminal_ref")
         if ref is not None and (type(ref) is not str or _SHA256_RE.fullmatch(ref) is None):
             raise ValueError("terminal_ref")
+        for key in ("expect_job_id", "expect_binding_id"):
+            val = args.get(key)
+            if val is not None and (type(val) is not str or _ID_RE.fullmatch(val) is None):
+                raise ValueError("expected_tuple")
         ev = args.get("terminal_evidence")
         if ev is None:
             return
@@ -919,7 +926,7 @@ class LeaseAuthorityServer:
                 # The RESERVED deadline is checked: an expired reservation is not a
                 # recovered success, whatever the lost reply said.
                 expired = self._store.expire_if_due(attempt, observed_at=now,
-                                                    op_id=row.op_id)
+                                                    op_id=_op_key(row.op_id))
                 return {"ok": True, "result": {
                     "ok": False, "created": True, "launch_granted": False,
                     "lease": encode_lease(expired),
@@ -1004,6 +1011,13 @@ class LeaseAuthorityServer:
                         "launch_granted": False, "lease": current,
                         "hold": {"cause": HoldCause.INVALID_STATE.value,
                                  "detail": f"state_{current['state']}"}}
+            meta = self._store.get_metadata()
+            if (current["policy_revision"], current["stop_generation"]) != (
+                    meta.policy_revision, meta.stop_generation):
+                return {"ok": False, "created": result.get("created", False),
+                        "launch_granted": False, "lease": current,
+                        "hold": {"cause": HoldCause.STALE_FENCE.value,
+                                 "detail": "fence_mismatch"}}
         return result
 
     def _mutate(self, echo: str, op: str, op_id: str, raw_args: Any, spec: "_Op") -> bytes:
@@ -1126,8 +1140,11 @@ class LeaseAuthorityServer:
         if op == "release" and args.get("terminal_evidence") is not None:
             stored = self._store.get_lease(args["attempt_id"])
             ev = args["terminal_evidence"]
+            ref = args.get("terminal_ref")
             return (stored is None or ev["attempt_id"] != stored.attempt_id
-                    or ev["job_id"] != stored.job_id or ev["binding_id"] != stored.binding_id)
+                    or ev["job_id"] != stored.job_id or ev["binding_id"] != stored.binding_id
+                    or type(ref) is not str
+                    or not hmac.compare_digest(ev["terminal_digest"], ref))
         return False
 
     @contextmanager
@@ -1193,6 +1210,7 @@ class LeaseAuthorityServer:
     def _execute(self, op: str, a: dict[str, Any], token: str | None = None,
                  op_id: str | None = None) -> dict[str, Any]:
         s = self._store
+        store_op_id = _op_key(op_id)
         if op == "reserve":
             if (_INSTANCE_DIGEST_RE.fullmatch(a["producer_instance_id"]) is None
                     or not a["producer_code"]):
@@ -1207,7 +1225,7 @@ class LeaseAuthorityServer:
                 evidence_digest=a["evidence_digest"], valid_until=a["valid_until"],
                 policy_revision=a["policy_revision"], stop_generation=a["stop_generation"],
                 producer_code=a["producer_code"],
-                producer_instance_id=a["producer_instance_id"], op_id=op_id)
+                producer_instance_id=a["producer_instance_id"], op_id=store_op_id)
             return {"ok": r.ok, "created": r.created, "launch_granted": r.launch_granted,
                     "lease": encode_lease(r.lease), "hold": _encode_hold(r.hold)}
         if op == "begin":
@@ -1224,7 +1242,7 @@ class LeaseAuthorityServer:
                 a["attempt_id"], policy_revision=a["policy_revision"],
                 stop_generation=a["stop_generation"], evidence_digest=a["evidence_digest"],
                 expected_reservation=exp, activation_challenge=a["activation_challenge"],
-                activation_valid_until=a["activation_valid_until"], op_id=op_id)
+                activation_valid_until=a["activation_valid_until"], op_id=store_op_id)
             # STARTING is committed by now. The fresh single-use token is handed out
             # only with a grant, and only by this first successful begin.
             return {"ok": r.ok, "launch_granted": r.launch_granted,
@@ -1232,7 +1250,9 @@ class LeaseAuthorityServer:
                     "already_started": False,
                     "launch_token": token if r.launch_granted else None}
         if op == "release":
-            r = s.release(a["attempt_id"], terminal_ref=a.get("terminal_ref"), op_id=op_id)
+            r = s.release(a["attempt_id"], terminal_ref=a.get("terminal_ref"), op_id=store_op_id,
+                          expect_job_id=a.get("expect_job_id"),
+                          expect_binding_id=a.get("expect_binding_id"))
             cancelled = False
             if a.get("terminal_ref") is None and (
                 r.ok or (r.hold is not None and r.hold.cause == HoldCause.NOT_FOUND)
@@ -1251,7 +1271,7 @@ class LeaseAuthorityServer:
         if op == "expire_if_due":
             return {"lease": encode_lease(s.expire_if_due(a["attempt_id"],
                                                           observed_at=a["observed_at"],
-                                                          op_id=op_id))}
+                                                          op_id=store_op_id))}
         if op == "get_lease":
             return {"lease": encode_lease(s.get_lease(a["attempt_id"]))}
         if op == "get_metadata":
@@ -1747,8 +1767,13 @@ class RemoteLeaseStore:
         return receipt
 
     def release(self, attempt_id: str, *, terminal_ref: str | None = None,
-                terminal_evidence: dict | None = None) -> ReleaseReceipt:
+                terminal_evidence: dict | None = None, expect_job_id: str | None = None,
+                expect_binding_id: str | None = None) -> ReleaseReceipt:
         args: dict[str, Any] = {"attempt_id": attempt_id}
+        if expect_job_id is not None:
+            args["expect_job_id"] = expect_job_id
+        if expect_binding_id is not None:
+            args["expect_binding_id"] = expect_binding_id
         if terminal_ref is not None:
             args["terminal_ref"] = terminal_ref
         if terminal_evidence is not None:

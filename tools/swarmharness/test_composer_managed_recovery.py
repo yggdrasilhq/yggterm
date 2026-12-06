@@ -254,7 +254,10 @@ class CrashWindowTests(_TickBase):
             def get_lease(self, attempt_id: str):
                 return real_store.get_lease(attempt_id)
 
-            def release(self, attempt_id: str, **_kwargs):
+            # the real authority's release signature, incl. the exact-tuple condition
+            # recovery now always passes (gate 6, item 9)
+            def release(self, attempt_id: str, *, terminal_ref=None, terminal_evidence=None,
+                        expect_job_id=None, expect_binding_id=None):
                 return ReleaseReceipt(False, False, None, Hold(HoldCause.CONFLICT, "authority_unavailable"))
 
         fake_authority = cr.ManagedReceiptAuthority(self.dispatch_root, _FailedReleaseAuthority())

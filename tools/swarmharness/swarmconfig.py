@@ -265,6 +265,23 @@ def atomic_write_json(path: Path, obj):
     atomic_write(path, canonical_json(obj) + b"\n")
 
 
+def _fsync_file(path: Path):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _fsync_dir(path: Path):
+    dfd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
 def _flatten(prefix, obj, out):
     if isinstance(obj, dict):
         for k, v in obj.items():
@@ -2091,6 +2108,18 @@ def _accept_locked(cfg_or_bytes, *, proposed_by, authority_class="owner",
                 "code": "invariant_violation",
                 "detail": "agent-class accept requires a verified principal"})
             return finish("rejected_unauthorized")
+        rdir = P["releases"] / h
+        _fsync_file(rdir / "release.json")
+        try:
+            _fsync_file(rdir / "release.yaml")
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                raise
+        _fsync_dir(rdir)
+        _fsync_dir(P["releases"])
+        _fsync_file(P["active"])
+        _fsync_dir(P["active"].parent)
+        _fsync_dir(P["active"].parent.parent)
         return finish("already_active")
 
     parent = (cfg.get("identity") or {}).get("parent_hash") or GENESIS_HASH

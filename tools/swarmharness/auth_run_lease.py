@@ -692,7 +692,8 @@ class LeaseStore:
             yield
 
     def release(self, attempt_id: str, *, terminal_ref: str | None = None,
-                op_id: str | None = None) -> ReleaseReceipt:
+                op_id: str | None = None, expect_job_id: str | None = None,
+                expect_binding_id: str | None = None) -> ReleaseReceipt:
         """Cancel a reservation or release a verified terminal attempt.
 
         A trusted controller verifier binds the terminal digest to the immutable
@@ -719,6 +720,11 @@ class LeaseStore:
             if row is None:
                 return ReleaseReceipt(False, False, hold=Hold(HoldCause.NOT_FOUND))
             rec = self._row_to_lease(row)
+            if ((expect_job_id is not None and rec.job_id != expect_job_id)
+                    or (expect_binding_id is not None and rec.binding_id != expect_binding_id)):
+                # conditional on the exact tuple INSIDE this transaction: another
+                # tuple's row under the same attempt id is never touched
+                return ReleaseReceipt(False, False, rec, Hold(HoldCause.CONFLICT, "tuple_mismatch"))
             if rec.state == LeaseState.RELEASED:
                 if terminal_ref == rec.terminal_ref:
                     return ReleaseReceipt(True, False, rec)

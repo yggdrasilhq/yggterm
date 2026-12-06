@@ -94,12 +94,15 @@ ALLOWLIST = {
     ("composer_managed_runner.py", "_terminal_evidence_digest"): (1, "verifier"),
     ("composer_managed_runner.py", "run"): (1, "hold"),
     ("composer_review.py", "_derive_attempt_state"): (1, "hold"),
-    ("composer_review.py", "_dispatch_run"): (5, "hold"),
+    ("composer_review.py", "_dispatch_run"): (6, "hold"),   # + another batch's pending acceptance lookup error holds
     ("composer_review.py", "_journal_rows"): (1, "verifier"),
     ("composer_review.py", "_legacy_lock_held"): (1, "contain"),
     ("composer_review.py", "_managed_presence_check"): (1, "contain"),   # probe-lock open error reads as legacy ACTIVE
     ("composer_review.py", "_legacy_timer_marked"): (1, "contain"),
     ("composer_review.py", "_main"): (2, "hold"),
+    ("composer_review.py", "_act_settled_not_ok"): (1, "hold"),
+    ("composer_review.py", "_accepted_durably"): (1, "hold"),   # a marker lookup error is unverifiable (pending), never non-acceptance   # a journal that cannot be synced holds pending
+    ("composer_review.py", "_lock_outbox_writers"): (1, "hold"),  # an unopenable outbox lock holds (outbox-busy)
     ("composer_review.py", "_marker_durable_at"): (1, "verifier"),
     ("composer_review.py", "_marker_published"): (1, "verifier"),
     ("composer_review.py", "_read_capped"): (1, "verifier"),
@@ -108,7 +111,7 @@ ALLOWLIST = {
     ("composer_review.py", "_request_covers"): (1, "verifier"),   # an unresolvable root only drops a candidate
     ("composer_review.py", "_recover_pending_managed_intents"): (1, "hold"),
     ("composer_review.py", "_retract_marker"): (2, "best_effort"),
-    ("composer_review.py", "_verify_attempt_evidence_detail"): (2, "verifier"),
+    ("composer_review.py", "_verify_attempt_evidence_detail_inner"): (2, "verifier"),
     ("composer_review.py", "attempts_ledger_usable"): (1, "hold"),
     ("composer_review.py", "load_outbox"): (1, "report"),
     ("composer_review.py", "managed_enrolled"): (1, "contain"),

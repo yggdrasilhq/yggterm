@@ -37,6 +37,35 @@ absolute ``ExecStart`` (see the spec).
 ``COMPOSER_MANAGED_CONFIG`` is REMOVED: if it is set, the tick refuses
 ``config-env-removed`` rather than silently falling back to the default pin file;
 pass the config with ``--config``.
+
+Miner-upgrade sequence:
+1. Stage a new generation with ``stage_managed_composer.py``, which verifies that
+   ``composer-tick.py`` declares ``OUTBOX_LOCK_PROTOCOL = 1`` and pins its
+   ``miner_sha256`` inside ``MANIFEST.json`` and the ``package_digest``.
+2. Atomically replace ``~/.local/bin/composer-tick.py`` with the new miner and
+   update the trusted config's ``generation_dir`` and ``expected_digest`` to the
+   newly staged generation.
+3. Wait for any in-flight legacy miner process (not holding the shared
+   ``miner-generation.lock``) to exit; until then managed startup returns
+   ``managed-tick-held:legacy-miner-running``. Once none remain, managed startup
+   accepts the staged, pinned new miner.
+
+Fence ordering (why an old unlocked miner cannot race acceptance):
+1. (a) Verify the installed miner matches the lock-aware pinned digest and
+   record its ``(st_dev, st_ino, digest)``.
+2. (b) Scan ``/proc`` for any running miner not holding the shared
+   ``miner-generation.lock``.
+3. (c) Re-verify the installed miner still has the exact same
+   ``(st_dev, st_ino, digest)``, holding with
+   ``managed-tick-held:legacy-miner-changed`` if it changed.
+4. Re-run the shared ``miner-generation.lock`` / ``/proc`` check after (c),
+   and re-run it once more immediately before the acceptance commit inside
+   ``outbox.lock``.
+
+Any new miner launched after (a) can only execute the bytes installed at that
+moment (which (a)..(c) proved are the lock-aware pinned version), so an old
+unlocked miner must have started before (a) and is therefore visible to (b) or
+the final scan inside ``outbox.lock``.
 """
 from __future__ import annotations
 
@@ -46,6 +75,8 @@ if __name__ == "__main__" and not sys.flags.isolated:
     sys.stderr.write("managed-tick-refused:not-isolated\n")
     raise SystemExit(4)
 
+import errno
+import fcntl
 import hashlib
 import importlib
 import importlib.abc
@@ -70,8 +101,17 @@ DIAG_NOT_ISOLATED = "managed-tick-refused:not-isolated"
 DIAG_BOOTSTRAP_UNTRUSTED = "managed-tick-refused:bootstrap-untrusted"
 DIAG_CONFIG_ENV_REMOVED = "managed-tick-refused:config-env-removed"
 DIAG_LEGACY_WRAPPER_STALE = "managed-tick-refused:legacy-wrapper-stale"
+DIAG_LEGACY_MINER_STALE = "managed-tick-refused:legacy-miner-stale"
+DIAG_LEGACY_MINER_RUNNING = "managed-tick-held:legacy-miner-running"
+DIAG_LEGACY_MINER_CHANGED = "managed-tick-held:legacy-miner-changed"
 REMOVED_CONFIG_ENV = "COMPOSER_MANAGED_CONFIG"
 LEGACY_REVIEW_INSTALL = ".local/bin/composer_review.py"
+LEGACY_MINER_INSTALL = ".local/bin/composer-tick.py"
+_PROC_ROOT = "/proc"
+_MINER_STATE_REL = ".yggterm/swarm/composer"
+_MINER_GEN_LOCK_NAME = "miner-generation.lock"
+_MINER_SCRIPT_NAME = b"composer-tick.py"
+EXPECTED_MINER_LOCK_PROTOCOL = 1
 
 CONFIG_SCHEMA = "composer-managed-callsite-config-v1"
 _CONFIG_KEYS = frozenset({"config_schema", "generation_dir", "expected_digest", "enrollment_path"})
@@ -288,11 +328,17 @@ def load_config(config_path) -> dict:
 # Verify-before-load (items 1, 2, 4)
 # --------------------------------------------------------------------------
 
-def _compute_package_digest(layout, modules, tick_sha256) -> str:
+def _compute_package_digest(layout, modules, tick_sha256, miner_sha256=None) -> str:
     # the digest the external pin covers binds this bootstrap's own source hash
+    # and the lock-aware miner wrapper hash
     payload = {"schema_version": 1, "layout": layout, "modules": modules,
                "tick_sha256": tick_sha256}
+    if miner_sha256 is not None:
+        payload["miner_sha256"] = miner_sha256
     return _sha256_hex(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+
+
+_VERIFIED_MINER_SHA256: str | None = None
 
 
 def _read_regular_at(dirfd: int, name: str, limit: int) -> bytes:
@@ -328,6 +374,8 @@ def verify_generation(generation_dir, expected_digest: str) -> dict:
     canonical, closed 22-module layout. Nothing is read twice, so nothing that
     is executed can differ from what was verified.
     """
+    global _VERIFIED_MINER_SHA256
+    _VERIFIED_MINER_SHA256 = None
     if type(generation_dir) is not str or not generation_dir.startswith("/"):
         raise Refusal(DIAG_CONFIG_INVALID)
     try:
@@ -365,8 +413,9 @@ def _verify_generation(generation_dir: str, expected_digest: str) -> dict:
                 raise Refusal(DIAG_PIN_MISMATCH)
         provenance = manifest.get("provenance")
         tick_pin = provenance.get("tick_sha256") if type(provenance) is dict else None
-        if not _is_sha256(tick_pin):
-            # a manifest that does not pin this bootstrap inside its digest
+        miner_pin = provenance.get("miner_sha256") if type(provenance) is dict else None
+        if not _is_sha256(tick_pin) or not _is_sha256(miner_pin):
+            # a manifest that does not pin this bootstrap and miner inside its digest
             raise Refusal(DIAG_GENERATION_UNVERIFIED)
         own_file = globals().get("__file__")
         if type(own_file) is str and own_file.startswith("/"):
@@ -377,7 +426,7 @@ def _verify_generation(generation_dir: str, expected_digest: str) -> dict:
                 os.close(own_dir)
             if _sha256_hex(own) != tick_pin:
                 raise Refusal(DIAG_PIN_MISMATCH)
-        recomputed = _compute_package_digest(layout, modules, tick_pin)
+        recomputed = _compute_package_digest(layout, modules, tick_pin, miner_pin)
         if manifest.get("package_digest") != recomputed or recomputed != expected_digest:
             raise Refusal(DIAG_PIN_MISMATCH)
 
@@ -404,6 +453,8 @@ def _verify_generation(generation_dir: str, expected_digest: str) -> dict:
             if len(data) != meta["size"] or _sha256_hex(data) != meta["sha256"]:
                 raise Refusal(DIAG_PIN_MISMATCH)
             verified["tools.swarmharness." + name[:-3]] = (data, False)
+        global _VERIFIED_MINER_SHA256
+        _VERIFIED_MINER_SHA256 = miner_pin
         return verified
     finally:
         for fd in open_fds:
@@ -460,24 +511,213 @@ def install_verified_finder(sources: dict) -> VerifiedFinder:
     return finder
 
 
-def _legacy_wrapper_current(sources: dict) -> bool:
-    """The installed legacy review copy (``~/.local/bin/composer_review.py``), if
-    any, must be byte-identical to the verified generation's composer_review: a
-    stale copy lacks the enrollment guard and would let the legacy timer run the
-    direct review beside the managed one. No installed copy means nothing to guard."""
+def _read_installed_legacy_with_stat(
+    relpath: str,
+) -> tuple[bool, tuple[bytes, int, int] | None]:
+    """Read an installed legacy script under ``$HOME`` using strict ``lstat``.
+
+    Returns ``(True, None)`` only on ``ENOENT`` (absent),
+    ``(True, (bytes, st_dev, st_ino))`` when a regular non-symlink file is read,
+    and ``(False, None)`` on any error.
+    """
     home = _home_dir()
-    path = os.path.join(home, LEGACY_REVIEW_INSTALL)
-    if not os.path.lexists(path):
-        return True
+    path = os.path.join(home, relpath)
+    try:
+        os.lstat(path)
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return True, None
+        return False, None
+    except ValueError:
+        return False, None
     try:
         dirfd = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | _O_FLAGS)
         try:
-            data = _read_regular_at(dirfd, os.path.basename(path), _MAX_MODULE_BYTES)
+            leaf = os.open(
+                os.path.basename(path), os.O_RDONLY | os.O_NOFOLLOW | _O_FLAGS, dir_fd=dirfd
+            )
+            try:
+                st = os.fstat(leaf)
+                if not stat.S_ISREG(st.st_mode):
+                    return False, None
+                if st.st_size > _MAX_MODULE_BYTES:
+                    return False, None
+                chunks = []
+                remaining = _MAX_MODULE_BYTES + 1
+                while remaining > 0:
+                    chunk = os.read(leaf, min(65536, remaining))
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    remaining -= len(chunk)
+                data = b"".join(chunks)
+                if len(data) > _MAX_MODULE_BYTES:
+                    return False, None
+                return True, (data, st.st_dev, st.st_ino)
+            finally:
+                os.close(leaf)
         finally:
             os.close(dirfd)
     except (OSError, ValueError):
+        return False, None
+
+
+def _read_installed_legacy(relpath: str) -> tuple[bool, bytes | None]:
+    """Read an installed legacy script under ``$HOME`` using strict ``lstat``."""
+    ok, info = _read_installed_legacy_with_stat(relpath)
+    if not ok:
+        return False, None
+    return True, None if info is None else info[0]
+
+
+def _installed_miner_snapshot() -> tuple[bool, tuple[int, int, str] | None]:
+    """Return ``(True, (st_dev, st_ino, sha256))`` or ``(True, None)`` on ENOENT."""
+    ok, info = _read_installed_legacy_with_stat(LEGACY_MINER_INSTALL)
+    if not ok:
+        return False, None
+    if info is None:
+        return True, None
+    data, st_dev, st_ino = info
+    return True, (st_dev, st_ino, _sha256_hex(data))
+
+
+def _legacy_miner_current(sources: dict, expected_sha256: str | None = None) -> bool:
+    """The installed miner/outbox writer (``~/.local/bin/composer-tick.py``), if
+    any, must match the lock-aware writer digest pinned by the verified
+    generation. An older unlocked miner would append to the outbox without
+    taking ``outbox.lock``. Only ``ENOENT`` means absent."""
+    ok, data = _read_installed_legacy(LEGACY_MINER_INSTALL)
+    if not ok:
         return False
-    return data == sources["tools.swarmharness.composer_review"][0]
+    if data is None:
+        return True
+    pin = expected_sha256 if expected_sha256 is not None else _VERIFIED_MINER_SHA256
+    return _is_sha256(pin) and _sha256_hex(data) == pin
+
+
+def _legacy_wrapper_current(sources: dict) -> bool:
+    """The installed legacy review copy (``~/.local/bin/composer_review.py``), if
+    any, must be byte-identical to the verified generation's composer_review,
+    and any installed miner (``~/.local/bin/composer-tick.py``) must match the
+    verified lock-aware writer digest."""
+    ok, data = _read_installed_legacy(LEGACY_REVIEW_INSTALL)
+    if not ok:
+        return False
+    if data is not None and data != sources["tools.swarmharness.composer_review"][0]:
+        return False
+    if not _legacy_miner_current(sources):
+        raise Refusal(DIAG_LEGACY_MINER_STALE, EXIT_LEGACY_ACTIVE)
+    return True
+
+
+def _read_proc_cmdline(proc_root: str, pid_entry: str) -> tuple[bool, bytes | None]:
+    """Strictly read ``/proc/<pid>/cmdline``; only ESRCH/ENOENT means gone."""
+    path = os.path.join(proc_root, pid_entry, "cmdline")
+    try:
+        fd = os.open(path, os.O_RDONLY | _O_FLAGS)
+    except OSError as exc:
+        if exc.errno in (errno.ESRCH, errno.ENOENT):
+            return True, None
+        return False, None
+    try:
+        data = os.read(fd, 65536)
+    except OSError as exc:
+        if exc.errno in (errno.ESRCH, errno.ENOENT):
+            return True, None
+        return False, None
+    finally:
+        os.close(fd)
+    return True, data
+
+
+def _miner_generation_lock_info(state_dir: str) -> tuple[tuple[int, int] | None, bool]:
+    """Return ``((dev, ino), True)`` iff the generation lock is stamped with
+    ``EXPECTED_MINER_LOCK_PROTOCOL`` and actively held with ``LOCK_SH``."""
+    lock_path = os.path.join(state_dir, _MINER_GEN_LOCK_NAME)
+    try:
+        fd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | _O_FLAGS)
+    except OSError:
+        return None, False
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None, False
+        raw = os.read(fd, 64)
+        try:
+            proto = int(raw.decode("ascii").strip())
+        except (UnicodeDecodeError, ValueError):
+            return None, False
+        if proto != EXPECTED_MINER_LOCK_PROTOCOL:
+            return None, False
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                return (st.st_dev, st.st_ino), True
+            return None, False
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return None, False
+    except OSError:
+        return None, False
+    finally:
+        os.close(fd)
+
+
+def _pid_holds_miner_lock(
+    proc_root: str, pid_entry: str, lock_dev_ino: tuple[int, int] | None
+) -> tuple[bool, bool]:
+    """Verify via ``/proc/<pid>/fd`` that ``pid_entry`` holds ``lock_dev_ino``."""
+    if lock_dev_ino is None:
+        return True, False
+    fd_dir = os.path.join(proc_root, pid_entry, "fd")
+    try:
+        entries = os.listdir(fd_dir)
+    except OSError as exc:
+        if exc.errno in (errno.ESRCH, errno.ENOENT):
+            return True, True
+        return False, False
+    for fd_name in entries:
+        try:
+            st = os.stat(os.path.join(fd_dir, fd_name))
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == lock_dev_ino:
+            return True, True
+    return True, False
+
+
+def _legacy_miner_running(
+    proc_root: str | None = None, state_dir: str | None = None
+) -> bool:
+    """Fail-closed check for any running miner not holding the new generation lock."""
+    root = _PROC_ROOT if proc_root is None else proc_root
+    sdir = os.path.join(_home_dir(), _MINER_STATE_REL) if state_dir is None else state_dir
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return True
+    self_pid = os.getpid()
+    lock_info: tuple[tuple[int, int] | None, bool] | None = None
+    for entry in entries:
+        if not entry.isdigit() or int(entry) == self_pid:
+            continue
+        ok, cmdline = _read_proc_cmdline(root, entry)
+        if not ok:
+            return True
+        if not cmdline:
+            continue
+        args = [arg for arg in cmdline.split(b"\x00") if arg]
+        if not any(os.path.basename(arg) == _MINER_SCRIPT_NAME for arg in args):
+            continue
+        if lock_info is None:
+            lock_info = _miner_generation_lock_info(sdir)
+        lock_dev_ino, lock_active = lock_info
+        if not lock_active:
+            return True
+        fd_ok, holds = _pid_holds_miner_lock(root, entry, lock_dev_ino)
+        if not fd_ok or not holds:
+            return True
+    return False
 
 
 def run_managed_tick(config: dict) -> int:
@@ -489,6 +729,19 @@ def run_managed_tick(config: dict) -> int:
     sources = verify_generation(config.get("generation_dir"), expected_digest)
     if not _legacy_wrapper_current(sources):
         raise Refusal(DIAG_LEGACY_WRAPPER_STALE, EXIT_LEGACY_ACTIVE)
+    ok_a, miner_snap_a = _installed_miner_snapshot()
+    if not ok_a:
+        raise Refusal(DIAG_LEGACY_MINER_STALE, EXIT_LEGACY_ACTIVE)
+    if miner_snap_a is not None and _is_sha256(_VERIFIED_MINER_SHA256):
+        if miner_snap_a[2] != _VERIFIED_MINER_SHA256:
+            raise Refusal(DIAG_LEGACY_MINER_STALE, EXIT_LEGACY_ACTIVE)
+    if _legacy_miner_running():
+        raise Refusal(DIAG_LEGACY_MINER_RUNNING, EXIT_LEGACY_ACTIVE)
+    ok_c, miner_snap_c = _installed_miner_snapshot()
+    if not ok_c or miner_snap_c != miner_snap_a:
+        raise Refusal(DIAG_LEGACY_MINER_CHANGED, EXIT_LEGACY_ACTIVE)
+    if _legacy_miner_running():
+        raise Refusal(DIAG_LEGACY_MINER_RUNNING, EXIT_LEGACY_ACTIVE)
     install_verified_finder(sources)
     try:
         cr = importlib.import_module("tools.swarmharness.composer_review")
@@ -505,7 +758,8 @@ def run_managed_tick(config: dict) -> int:
     return int(cr.main(
         dispatch_factory=lambda: cme.build_managed_dispatch(
             {"enrollment_path": config.get("enrollment_path")}
-        )
+        ),
+        legacy_miner_check=_legacy_miner_running,
     ))
 
 

@@ -409,7 +409,8 @@ class BootstrapVerifyBeforeLoadTests(_CallsiteBase):
         manifest = json.loads((gen / "MANIFEST.json").read_text())
         del manifest["modules"]["worker_entry.py"]
         manifest["package_digest"] = tick_mod._compute_package_digest(
-            manifest["layout"], manifest["modules"], manifest["provenance"]["tick_sha256"])
+            manifest["layout"], manifest["modules"], manifest["provenance"]["tick_sha256"],
+            manifest["provenance"]["miner_sha256"])
         os.chmod(gen, 0o755)
         os.chmod(gen / "MANIFEST.json", 0o644)
         (gen / "MANIFEST.json").write_text(json.dumps(manifest))
@@ -2497,6 +2498,394 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         self.assertEqual(self.lease_store.get_lease(att_id).state, self.arl.LeaseState.STARTING)
         self.assertTrue((self.batch_dir / cr._MANAGED_INTENT).exists())
         self.assertEqual(runner.calls, 0)
+
+
+class Cycle15ManagedTickTests(unittest.TestCase):
+    def test_cycle15_legacy_wrapper_check_uses_strict_lstat(self) -> None:
+        import errno
+        tick = _load_managed_tick_module()
+        sources = {"tools.swarmharness.composer_review": (b"expected-bytes", False)}
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            with mock.patch.dict(os.environ, {"HOME": str(home)}):
+                with mock.patch.object(
+                    tick.os, "lstat", side_effect=PermissionError(errno.EACCES, "denied")
+                ):
+                    self.assertFalse(tick._legacy_wrapper_current(sources))
+                with mock.patch.object(
+                    tick.os, "lstat", side_effect=OSError(errno.EIO, "io error")
+                ):
+                    self.assertFalse(tick._legacy_wrapper_current(sources))
+                with mock.patch.object(
+                    tick.os, "lstat", side_effect=FileNotFoundError(errno.ENOENT, "absent")
+                ):
+                    self.assertTrue(tick._legacy_wrapper_current(sources))
+
+
+class Cycle16MinerPinTests(_CallsiteBase):
+    def _managed_config(self) -> dict:
+        staged = self._stage_generation()
+        return {
+            "expected_digest": staged.package_digest,
+            "generation_dir": str(staged.generation_dir),
+            "enrollment_path": str(self.enrollment_path),
+        }
+
+    def test_cycle16_old_unlocked_miner_refuses_managed_startup(self) -> None:
+        tick = _load_managed_tick_module()
+        cfg = self._managed_config()
+        legacy_bin = self.home / ".local/bin"
+        legacy_bin.mkdir(parents=True, exist_ok=True)
+        (legacy_bin / "composer-tick.py").write_text(
+            "#!/usr/bin/env python3\n# legacy unlocked miner\n", encoding="utf-8"
+        )
+        with self.assertRaises(tick.Refusal) as caught:
+            tick.run_managed_tick(cfg)
+        self.assertEqual(caught.exception.diagnostic, "managed-tick-refused:legacy-miner-stale")
+        self.assertEqual(caught.exception.code, tick.EXIT_LEGACY_ACTIVE)
+
+    def test_cycle16_lock_aware_miner_allows_managed_startup(self) -> None:
+        tick = _load_managed_tick_module()
+        cfg = self._managed_config()
+        legacy_bin = self.home / ".local/bin"
+        legacy_bin.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(
+            REPO_ROOT / "tools/swarmharness/composer-tick.py",
+            legacy_bin / "composer-tick.py",
+        )
+        orig_meta_path = list(sys.meta_path)
+        orig_tools_modules = {k: v for k, v in sys.modules.items()
+                              if k == "tools" or k.startswith("tools.")}
+        def _restore_import_state() -> None:
+            sys.meta_path[:] = orig_meta_path
+            for k in list(sys.modules):
+                if k == "tools" or k.startswith("tools."):
+                    del sys.modules[k]
+            sys.modules.update(orig_tools_modules)
+        self.addCleanup(_restore_import_state)
+        # Reaches review stage (returns non-zero hold when unenrolled, never a miner refusal).
+        rc = tick.run_managed_tick(cfg)
+        self.assertEqual(rc, 2)
+
+    def test_cycle16_unreadable_miner_refuses_managed_startup(self) -> None:
+        import errno
+        tick = _load_managed_tick_module()
+        cfg = self._managed_config()
+        legacy_bin = self.home / ".local/bin"
+        legacy_bin.mkdir(parents=True, exist_ok=True)
+        miner = legacy_bin / "composer-tick.py"
+        shutil.copyfile(REPO_ROOT / "tools/swarmharness/composer-tick.py", miner)
+        miner.chmod(0o000)
+        self.addCleanup(lambda: miner.chmod(0o600) if miner.exists() else None)
+        with self.assertRaises(tick.Refusal) as caught:
+            tick.run_managed_tick(cfg)
+        self.assertEqual(caught.exception.diagnostic, "managed-tick-refused:legacy-miner-stale")
+        self.assertEqual(caught.exception.code, tick.EXIT_LEGACY_ACTIVE)
+
+        # Strict lstat: any non-ENOENT error (e.g. EACCES, EIO) refuses; only ENOENT is absent.
+        with mock.patch.object(
+            tick.os, "lstat", side_effect=PermissionError(errno.EACCES, "denied")
+        ):
+            self.assertFalse(tick._legacy_miner_current({}))
+        with mock.patch.object(
+            tick.os, "lstat", side_effect=OSError(errno.EIO, "io error")
+        ):
+            self.assertFalse(tick._legacy_miner_current({}))
+        with mock.patch.object(
+            tick.os, "lstat", side_effect=FileNotFoundError(errno.ENOENT, "absent")
+        ):
+            self.assertTrue(tick._legacy_miner_current({}))
+
+
+class Cycle17MinerUpgradeAndRunningTests(_CallsiteBase):
+    def _restore_imports(self) -> None:
+        orig_meta_path = list(sys.meta_path)
+        orig_tools_modules = {
+            k: v for k, v in sys.modules.items() if k == "tools" or k.startswith("tools.")
+        }
+
+        def _restore() -> None:
+            sys.meta_path[:] = orig_meta_path
+            for k in list(sys.modules):
+                if k == "tools" or k.startswith("tools."):
+                    del sys.modules[k]
+            sys.modules.update(orig_tools_modules)
+
+        self.addCleanup(_restore)
+
+    def test_cycle17_fake_proc_old_miner_holds_new_miner_proceeds_unreadable_holds(self) -> None:
+        import fcntl
+
+        tick = _load_managed_tick_module()
+        staged = self._stage_generation()
+        cfg = {
+            "expected_digest": staged.package_digest,
+            "generation_dir": str(staged.generation_dir),
+            "enrollment_path": str(self.enrollment_path),
+        }
+        legacy_bin = self.home / ".local/bin"
+        legacy_bin.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(
+            REPO_ROOT / "tools/swarmharness/composer-tick.py",
+            legacy_bin / "composer-tick.py",
+        )
+        self._restore_imports()
+
+        fake_proc = self.home / "fake_proc"
+        pid_dir = fake_proc / "4242"
+        (pid_dir / "fd").mkdir(parents=True)
+        (pid_dir / "cmdline").write_bytes(
+            b"/usr/bin/python3\x00/home/user/.local/bin/composer-tick.py\x00"
+        )
+
+        # 1. Old miner running (no generation flock) -> named hold.
+        with mock.patch.object(tick, "_PROC_ROOT", str(fake_proc)):
+            with self.assertRaises(tick.Refusal) as caught:
+                tick.run_managed_tick(cfg)
+            self.assertEqual(caught.exception.diagnostic, "managed-tick-held:legacy-miner-running")
+            self.assertEqual(caught.exception.code, tick.EXIT_LEGACY_ACTIVE)
+
+        # 2. New miner running (holds shared generation flock stamped with protocol 1) -> proceed.
+        state_dir = self.home / ".yggterm/swarm/composer"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        gen_lock = state_dir / "miner-generation.lock"
+        lock_fd = os.open(gen_lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        self.addCleanup(lambda: os.close(lock_fd))
+        fcntl.flock(lock_fd, fcntl.LOCK_SH)
+        os.pwrite(lock_fd, b"1\n", 0)
+        (pid_dir / "fd" / "3").symlink_to(gen_lock)
+
+        with mock.patch.object(tick, "_PROC_ROOT", str(fake_proc)):
+            rc = tick.run_managed_tick(cfg)
+            self.assertEqual(rc, 2)
+
+        # 3. Unreadable /proc/<pid>/cmdline entry -> fail-closed hold.
+        bad_pid = fake_proc / "9999"
+        bad_pid.mkdir()
+        bad_cmd = bad_pid / "cmdline"
+        bad_cmd.write_bytes(b"")
+        bad_cmd.chmod(0o000)
+        self.addCleanup(lambda: bad_cmd.chmod(0o600) if bad_cmd.exists() else None)
+        with mock.patch.object(tick, "_PROC_ROOT", str(fake_proc)):
+            with self.assertRaises(tick.Refusal) as caught:
+                tick.run_managed_tick(cfg)
+            self.assertEqual(caught.exception.diagnostic, "managed-tick-held:legacy-miner-running")
+            self.assertEqual(caught.exception.code, tick.EXIT_LEGACY_ACTIVE)
+
+    def test_cycle17_staged_pinned_new_miner_upgrade_accepted(self) -> None:
+        from tools.swarmharness import stage_managed_composer as smc
+
+        tick = _load_managed_tick_module()
+        self.assertIn("Miner-upgrade sequence", tick.__doc__ or "")
+        self.assertIn("OUTBOX_LOCK_PROTOCOL", tick.__doc__ or "")
+
+        staged_v1 = self._stage_generation()
+        cfg_v1 = {
+            "expected_digest": staged_v1.package_digest,
+            "generation_dir": str(staged_v1.generation_dir),
+            "enrollment_path": str(self.enrollment_path),
+        }
+        upgraded_miner = (
+            REPO_ROOT / "tools/swarmharness/composer-tick.py"
+        ).read_bytes() + b"\n# upgraded lock-aware miner v2\n"
+        legacy_bin = self.home / ".local/bin"
+        legacy_bin.mkdir(parents=True, exist_ok=True)
+        (legacy_bin / "composer-tick.py").write_bytes(upgraded_miner)
+
+        # Old generation refuses the upgraded miner until a matching generation is staged.
+        with self.assertRaises(tick.Refusal) as caught:
+            tick.run_managed_tick(cfg_v1)
+        self.assertEqual(caught.exception.diagnostic, "managed-tick-refused:legacy-miner-stale")
+
+        # Stage and pin the new generation with the upgraded miner, then startup accepts it.
+        self._restore_imports()
+        with mock.patch.object(smc, "_read_miner_source_once", return_value=upgraded_miner):
+            manifest_v2 = smc.build_manifest(REPO_ROOT / "tools/swarmharness")
+            staged_v2 = smc.stage_managed_composer(
+                REPO_ROOT / "tools/swarmharness",
+                self.home / "staging-v2",
+                manifest_v2,
+                generation_id="gen-c17-v2",
+            )
+        cfg_v2 = {
+            "expected_digest": staged_v2.package_digest,
+            "generation_dir": str(staged_v2.generation_dir),
+            "enrollment_path": str(self.enrollment_path),
+        }
+        with mock.patch.object(tick, "_PROC_ROOT", str(self.home / "empty_proc")):
+            (self.home / "empty_proc").mkdir(exist_ok=True)
+            rc = tick.run_managed_tick(cfg_v2)
+            self.assertEqual(rc, 2)
+
+    def test_cycle17_miner_holds_shared_generation_flock_during_run(self) -> None:
+        import fcntl
+
+        fake_home = self.home / "miner_home"
+        kernel_dir = fake_home / ".yggterm/swarm/composer/kernel"
+        cfg_dir = fake_home / ".yggterm/config/swarm"
+        state_dir = fake_home / ".yggterm/swarm/composer"
+        kernel_dir.mkdir(parents=True)
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "composer-sources.json").write_text("{}", encoding="utf-8")
+        (kernel_dir / "composer_discovery.py").write_text(
+            "def expand_enrollments(sources, state_dir=None, bounds=None):\n"
+            "    return {}, {'files_known_total': 0, 'files_enrolled_total': 0,\n"
+            "                'newly_discovered_total': 0, 'coverage': 1.0, 'roots': []}\n",
+            encoding="utf-8",
+        )
+        (kernel_dir / "composer.py").write_text(
+            "import fcntl, os\n"
+            "from pathlib import Path\n"
+            "def tick(*args, state_dir=None, **kwargs):\n"
+            "    lock_path = Path(state_dir) / 'miner-generation.lock'\n"
+            "    assert lock_path.read_text(encoding='utf-8').strip() == '1'\n"
+            "    fd = os.open(lock_path, os.O_RDONLY)\n"
+            "    try:\n"
+            "        try:\n"
+            "            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+            "        except BlockingIOError:\n"
+            "            return {'notes': []}\n"
+            "        raise AssertionError('miner-generation.lock was not held during run')\n"
+            "    finally:\n"
+            "        os.close(fd)\n",
+            encoding="utf-8",
+        )
+        (kernel_dir / "composer_review.py").write_text(
+            "def main():\n    return 0\n", encoding="utf-8"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", str(REPO_ROOT / "tools/swarmharness/composer-tick.py")],
+            env={"HOME": str(fake_home), "PATH": os.environ.get("PATH", "")},
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        fd = os.open(state_dir / "miner-generation.lock", os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+class Cycle18MinerFenceTests(_ManagedRunBase):
+    def _restore_imports(self) -> None:
+        orig_meta_path = list(sys.meta_path)
+        orig_tools_modules = {
+            k: v for k, v in sys.modules.items() if k == "tools" or k.startswith("tools.")
+        }
+
+        def _restore() -> None:
+            sys.meta_path[:] = orig_meta_path
+            for k in list(sys.modules):
+                if k == "tools" or k.startswith("tools."):
+                    del sys.modules[k]
+            sys.modules.update(orig_tools_modules)
+
+        self.addCleanup(_restore)
+
+    def _setup_tick_and_cfg(self):
+        tick = _load_managed_tick_module()
+        staged = self._stage_generation()
+        cfg = {
+            "expected_digest": staged.package_digest,
+            "generation_dir": str(staged.generation_dir),
+            "enrollment_path": str(self.enrollment_path),
+        }
+        legacy_bin = self.home / ".local/bin"
+        legacy_bin.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(
+            REPO_ROOT / "tools/swarmharness/composer-tick.py",
+            legacy_bin / "composer-tick.py",
+        )
+        self._restore_imports()
+        return tick, cfg, legacy_bin / "composer-tick.py"
+
+    def test_cycle18_installed_miner_swapped_between_a_and_c_holds(self) -> None:
+        tick, cfg, miner_path = self._setup_tick_and_cfg()
+
+        def swap_during_scan(*_a, **_kw) -> bool:
+            tmp = miner_path.with_suffix(".tmp")
+            tmp.write_text("#!/usr/bin/env python3\n# swapped old miner\n", encoding="utf-8")
+            os.replace(tmp, miner_path)
+            return False
+
+        with mock.patch.object(tick, "_legacy_miner_running", side_effect=swap_during_scan):
+            with self.assertRaises(tick.Refusal) as caught:
+                tick.run_managed_tick(cfg)
+        self.assertEqual(caught.exception.diagnostic, "managed-tick-held:legacy-miner-changed")
+        self.assertEqual(caught.exception.code, tick.EXIT_LEGACY_ACTIVE)
+
+    def _run_with_commit_hook(self, tick, cfg, *, spawn_old_miner_during_review: bool):
+        fake_proc = self.home / "fake_proc"
+        fake_proc.mkdir(parents=True, exist_ok=True)
+        state = self.home / "state"
+        state.mkdir(parents=True, exist_ok=True)
+        fields = {
+            "STATE": state, "OUTBOX": state / "outbox.jsonl", "MARKER": state / "dispatch.json",
+            "REVIEWS": state / "reviews", "LOCK": state / "lock", "ATTEMPTS": state / "attempts.json",
+            "HOLDS": state / "holds.jsonl", "LEDGER": state / "route.json",
+            "OBSERVATIONS": state / "observations.jsonl", "NEEDS": state / "needs.json",
+            "CURSORS": state / "cursors.json",
+        }
+        (state / "outbox.jsonl").write_bytes(json.dumps(self.proposal).encode("utf-8") + b"\n")
+        inner_runner = self._stub_runner()
+
+        def hooked_runner(request):
+            if spawn_old_miner_during_review:
+                pid_dir = fake_proc / "4242"
+                (pid_dir / "fd").mkdir(parents=True, exist_ok=True)
+                (pid_dir / "cmdline").write_bytes(
+                    b"/usr/bin/python3\x00/home/user/.local/bin/composer-tick.py\x00"
+                )
+            return inner_runner(request)
+
+        pinned = dispatch_tests._PinnedFixtureRunner(hooked_runner)
+        authority = dispatch_tests._FixtureAuthority(pinned)
+        fake_entry = mock.Mock()
+        fake_entry.build_managed_dispatch.return_value = mock.Mock(
+            runner=pinned,
+            receipt_authority=authority,
+            quota_source_factory=None,
+        )
+        real_import = tick.importlib.import_module
+        emitted = []
+        with dispatch_tests.fixture_publication_barrier(), \
+             mock.patch.object(tick, "_PROC_ROOT", str(fake_proc)), \
+             mock.patch.object(tick, "install_verified_finder", return_value=None), \
+             mock.patch.object(tick.importlib, "import_module", side_effect=lambda n: (
+                 cr if n.endswith("composer_review") else
+                 fake_entry if n.endswith("composer_managed_entry") else real_import(n))), \
+             mock.patch.multiple(cr, **fields), \
+             mock.patch.object(cr, "host_id", return_value="example-host"), \
+             mock.patch.object(cr, "select_route", return_value=(self.selection, {}, 1)), \
+             mock.patch.object(cr, "post_board", return_value="fixture"), \
+             mock.patch.object(cr, "_emit", side_effect=emitted.append), \
+             mock.patch.object(cr, "_managed_presence_check", return_value=False), \
+             mock.patch.object(cr, "resolve_transport", side_effect=AssertionError("direct")):
+            rc = tick.run_managed_tick(cfg)
+        return rc, emitted, state
+
+    def test_cycle18_old_miner_between_scan_and_commit_holds(self) -> None:
+        tick, cfg, _ = self._setup_tick_and_cfg()
+        rc, emitted, state = self._run_with_commit_hook(
+            tick, cfg, spawn_old_miner_during_review=True
+        )
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(emitted[-1]["status"], "hold:legacy-miner-running")
+        self.assertFalse((state / "dispatch.json").exists())
+
+    def test_cycle18_clean_miner_fence_proceeds(self) -> None:
+        # Control: clean path with pinned lock-aware miner and no old miner proceeds.
+        tick, cfg, _ = self._setup_tick_and_cfg()
+        rc, emitted, state = self._run_with_commit_hook(
+            tick, cfg, spawn_old_miner_during_review=False
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(emitted[-1]["review"], "advisory-ok")
+        self.assertTrue((state / "dispatch.json").exists())
 
 
 if __name__ == "__main__":

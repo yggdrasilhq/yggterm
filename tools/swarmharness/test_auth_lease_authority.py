@@ -648,10 +648,10 @@ class IdempotencyAndRecovery(Fixture):
         args, attempt, job = self.reserve_args()
         reserve = self.req("reserve", dict(args, attempt_id=attempt, job_id=job), "op-" + "1" * 19 + "a")
         reserved = self.run_server(reserve)["result"]["lease"]
-        self.assertEqual(self.local.get_op_id(attempt), "op-" + "1" * 19 + "a")
+        self.assertEqual(self.local.get_op_id(attempt), ala._op_key("op-" + "1" * 19 + "a"))
         lease = ala.decode_lease(reserved)
         self.run_server(self.begin_raw(lease, "2"))
-        self.assertEqual(self.local.get_op_id(attempt), "op-" + "2" * 20)
+        self.assertEqual(self.local.get_op_id(attempt), ala._op_key("op-" + "2" * 20))
         # A reservation cancelled through the authority is stamped by the release op;
         # a direct (unstamped) store write names no writer at all.
         args2, attempt2, job2 = self.reserve_args(attempt="attempt-2", job="job-2",
@@ -659,7 +659,7 @@ class IdempotencyAndRecovery(Fixture):
         self.run_server(self.req("reserve", dict(args2, attempt_id=attempt2, job_id=job2),
                                  "op-" + "4" * 19 + "b"))
         self.run_server(self.req("release", {"attempt_id": attempt2}, "op-" + "3" * 20))
-        self.assertEqual(self.local.get_op_id(attempt2), "op-" + "3" * 20)
+        self.assertEqual(self.local.get_op_id(attempt2), ala._op_key("op-" + "3" * 20))
         self.assertIsNone(self.local.get_op_id("no-such-attempt"))
         args3, attempt3, job3 = self.reserve_args(attempt="attempt-3", job="job-3",
                                                   pool="pool-3", host="host-3", slot="slot-3")
@@ -720,7 +720,7 @@ class IdempotencyAndRecovery(Fixture):
         with mock.patch.object(ala._Ledger, "finish", side_effect=Crash()):
             with self.assertRaises(Crash):
                 serve_one(raw, self.config, clock=lambda: float(late))
-        self.assertEqual(self.local.get_op_id("attempt"), "op-" + "9" * 20)
+        self.assertEqual(self.local.get_op_id("attempt"), ala._op_key("op-" + "9" * 20))
         replay = self.run_server(raw, clock=lambda: float(late))
         self.assertTrue(replay["ok"], replay)
         self.assertEqual(replay["result"]["lease"]["state"], "expired")
@@ -729,7 +729,7 @@ class IdempotencyAndRecovery(Fixture):
         args, attempt, job = self.reserve_args()
         raw = self.req("reserve", dict(args, attempt_id=attempt, job_id=job), "op-" + "8" * 20)
         self._crash_after_commit(raw)
-        self.assertEqual(self.local.get_op_id(attempt), "op-" + "8" * 20)
+        self.assertEqual(self.local.get_op_id(attempt), ala._op_key("op-" + "8" * 20))
         replay = self.run_server(raw)
         self.assertTrue(replay["ok"] and replay["result"]["ok"], replay)
 
@@ -1830,6 +1830,166 @@ class ManagedEnrollmentOverRemote(_CallsiteBase):
         )
         self.assertFalse(late2.ok)
         self.assertEqual(late2.hold.detail, "attempt_cancelled")
+
+
+class Cycle15AuthLeaseAuthorityTests(Fixture):
+    def _remote(self, *, clock=time.time):
+        transport = InProcessTransport(self.config, clock=clock)
+        return RemoteLeaseStore(
+            transport, self.authority_id, expected_identity=self.identity,
+            controller_id=CONTROLLER, sleep=NO_SLEEP,
+        )
+
+    def _call_op(self, authority, op, op_id, args):
+        return json.loads(authority.handle(self.req(op, args, op_id=op_id)))
+
+    def test_cycle15_cached_and_recovered_reserve_enforce_current_fence(self):
+        now = 1_700_000_000
+        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        args, attempt, job = self.reserve_args(now=now)
+        reserve_args = dict(args, attempt_id=attempt, job_id=job)
+
+        # 1. Cached reserve: reserve succeeds at (1, 0), fence advances to (2, 0),
+        #    replay of the same op_id must be rejected with stale_fence.
+        r1 = self._call_op(authority, "reserve", "op-c15-cached-0001", reserve_args)
+        self.assertTrue(r1["ok"] and r1["result"]["ok"], r1)
+        adv1 = self.local.advance_fence(
+            expected_policy_revision=1, expected_stop_generation=0,
+            policy_revision=2, stop_generation=0,
+        )
+        self.assertTrue(adv1.ok)
+        r1_replay = self._call_op(authority, "reserve", "op-c15-cached-0001", reserve_args)
+        self.assertTrue(r1_replay["ok"] and r1_replay["replayed"])
+        self.assertFalse(r1_replay["result"]["ok"])
+        self.assertEqual(r1_replay["result"]["hold"]["cause"], "stale_fence")
+        self.assertEqual(r1_replay["result"]["hold"]["detail"], "fence_mismatch")
+
+        # 2. Recovered reserve: reserve committed to store with pending ledger row
+        #    at (2, 0), fence advances to (3, 0), replay recovers via _derive_outcome
+        #    and must also enforce the current fence.
+        args2, attempt2, job2 = self.reserve_args(
+            attempt="attempt-2", job="job-2", pool="pool-2", host="host-2", slot="slot-2", now=now
+        )
+        args2["policy_revision"] = 2
+        reserve_args2 = dict(args2, attempt_id=attempt2, job_id=job2)
+        op2 = "op-c15-recovered-2"
+        digest2 = hashlib.sha256(ala._dumps(["reserve", reserve_args2])).hexdigest()
+        req2 = ala._ledger_projection("reserve", reserve_args2, reserve_args2, None).decode("ascii")
+        authority._bind_ledger()
+        authority._ledger.begin(op2, digest2, now, "reserve", attempt2, None, req2, None)
+        res2 = authority._store.reserve(
+            attempt2, job2, provider=args2["provider"], pool_id=args2["pool_id"],
+            host_id=args2["host_id"], slot_id=args2["slot_id"],
+            binding_id=args2["binding_id"], evidence_digest=args2["evidence_digest"],
+            valid_until=args2["valid_until"], policy_revision=2, stop_generation=0,
+            producer_code=args2["producer_code"],
+            producer_instance_id=args2["producer_instance_id"],
+            op_id=ala._op_key(op2),
+        )
+        self.assertTrue(res2.ok)
+        adv2 = self.local.advance_fence(
+            expected_policy_revision=2, expected_stop_generation=0,
+            policy_revision=3, stop_generation=0,
+        )
+        self.assertTrue(adv2.ok)
+        r2_replay = self._call_op(authority, "reserve", op2, reserve_args2)
+        self.assertTrue(r2_replay["ok"] and r2_replay["replayed"])
+        self.assertFalse(r2_replay["result"]["ok"])
+        self.assertEqual(r2_replay["result"]["hold"]["cause"], "stale_fence")
+        self.assertEqual(r2_replay["result"]["hold"]["detail"], "fence_mismatch")
+
+    def test_cycle15_idempotent_release_validates_terminal_digest_binding(self):
+        remote = self._remote()
+        args, attempt, job = self.reserve_args()
+        lease = remote.reserve(attempt, job, **args).lease
+        remote.begin(
+            attempt, policy_revision=1, stop_generation=0,
+            evidence_digest=DIGEST, expected_reservation=lease,
+            activation_challenge=lease.activation_challenge,
+            activation_valid_until=lease.valid_until,
+            activation_evidence=self.evidence_fields(lease),
+        )
+        digest1 = "11" * 32
+        digest2 = "22" * 32
+        ev_ok = {
+            "attempt_id": attempt, "job_id": job,
+            "binding_id": lease.binding_id, "terminal_digest": digest1,
+        }
+        rel1 = remote.release(attempt, terminal_ref=digest1, terminal_evidence=ev_ok)
+        self.assertTrue(rel1.ok and rel1.released)
+
+        # Idempotent release on the already-released row with matching IDs and
+        # matching terminal_ref, but inconsistent terminal_digest in evidence.
+        ev_bad = {
+            "attempt_id": attempt, "job_id": job,
+            "binding_id": lease.binding_id, "terminal_digest": digest2,
+        }
+        rel2 = remote.release(attempt, terminal_ref=digest1, terminal_evidence=ev_bad)
+        self.assertFalse(rel2.ok)
+        self.assertFalse(rel2.released)
+        self.assertEqual(rel2.hold.cause, HoldCause.TERMINAL_UNVERIFIED)
+        self.assertEqual(rel2.hold.detail, "terminal_binding_mismatch")
+
+    def test_cycle15_store_mutations_stamp_op_digest_key_and_read_legacy(self):
+        now = 1_700_000_000
+        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        args, attempt, job = self.reserve_args(now=now)
+        op_res = "op-caller-secret-res-1"
+        r_res = self._call_op(authority, "reserve", op_res, dict(args, attempt_id=attempt, job_id=job))
+        self.assertTrue(r_res["ok"] and r_res["result"]["ok"])
+        stamp_res = authority._store.get_op_id(attempt)
+        self.assertEqual(stamp_res, ala._op_key(op_res))
+        self.assertNotEqual(stamp_res, op_res)
+
+        lease = ala.decode_lease(r_res["result"]["lease"])
+        op_beg = "op-caller-secret-beg-2"
+        r_beg = self._call_op(authority, "begin", op_beg, {
+            "attempt_id": attempt,
+            "policy_revision": 1,
+            "stop_generation": 0,
+            "evidence_digest": DIGEST,
+            "expected_reservation": r_res["result"]["lease"],
+            "activation_challenge": lease.activation_challenge,
+            "activation_valid_until": lease.valid_until,
+            "activation_evidence": ala.activation_wire(self.evidence_fields(lease)),
+        })
+        self.assertTrue(r_beg["ok"] and r_beg["result"]["launch_granted"])
+        self.assertEqual(authority._store.get_op_id(attempt), ala._op_key(op_beg))
+
+        op_rel = "op-caller-secret-rel-3"
+        digest = "33" * 32
+        r_rel = self._call_op(authority, "release", op_rel, {
+            "attempt_id": attempt,
+            "terminal_ref": digest,
+            "terminal_evidence": {
+                "attempt_id": attempt, "job_id": job,
+                "binding_id": lease.binding_id, "terminal_digest": digest,
+            },
+        })
+        self.assertTrue(r_rel["ok"] and r_rel["result"]["released"])
+        self.assertEqual(authority._store.get_op_id(attempt), ala._op_key(op_rel))
+
+        # Legacy raw op_id stamped in the lease database still recovers.
+        args2, attempt2, job2 = self.reserve_args(
+            attempt="attempt-2", job="job-2", pool="pool-2", host="host-2", slot="slot-2", now=now
+        )
+        raw_legacy_op = "op-legacy-raw-unhashed"
+        req2 = dict(args2, attempt_id=attempt2, job_id=job2)
+        digest2 = hashlib.sha256(ala._dumps(["reserve", req2])).hexdigest()
+        proj2 = ala._ledger_projection("reserve", req2, req2, None).decode("ascii")
+        authority._ledger.begin(raw_legacy_op, digest2, now, "reserve", attempt2, None, proj2, None)
+        res2 = authority._store.reserve(
+            attempt2, job2, provider=args2["provider"], pool_id=args2["pool_id"],
+            host_id=args2["host_id"], slot_id=args2["slot_id"],
+            binding_id=args2["binding_id"], evidence_digest=args2["evidence_digest"],
+            valid_until=args2["valid_until"], policy_revision=1, stop_generation=0,
+            producer_code=args2["producer_code"],
+            producer_instance_id=args2["producer_instance_id"],
+            op_id=raw_legacy_op,
+        )
+        self.assertTrue(res2.ok)
+        r_leg = self._call_op(authority, "reserve", raw_legacy_op, req2)
+        self.assertTrue(r_leg["ok"] and r_leg["replayed"] and r_leg["result"]["ok"])
 
 
 if __name__ == "__main__":
