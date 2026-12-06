@@ -526,6 +526,8 @@ def main():
     if args.cmd == "install":
         if args.fleet or args.hosts:
             cmd_install(args)
+        elif args.remote:
+            die("--remote requires --hosts or --fleet")
         else:
             install_local(args)
     else:

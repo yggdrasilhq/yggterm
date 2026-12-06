@@ -30,7 +30,7 @@ def run(*args, env_extra=None):
     env = dict(os.environ)
     env.update(env_extra or {})
     return subprocess.run([sys.executable, str(DISPERSE), *args],
-                          capture_output=True, text=True, env=env)
+                          capture_output=True, text=True, env=env, timeout=15)
 
 
 def sandbox():
@@ -158,6 +158,12 @@ def main():
     (bin_dir / "__pycache__" / "junk.pyc").write_text("x")
     r = run("verify", env_extra=env)
     check("verify ignores __pycache__", r.returncode == 0, r.stdout[:300])
+
+    # 11. install --remote without --hosts or --fleet exits non-zero with a clear message
+    r = run("install", "--remote", env_extra=env)
+    check("install --remote without target exits non-zero", r.returncode != 0)
+    check("install --remote error mentions --hosts or --fleet",
+          "--hosts" in r.stderr and "--fleet" in r.stderr, r.stderr[:300])
 
     print()
     if FAILURES:

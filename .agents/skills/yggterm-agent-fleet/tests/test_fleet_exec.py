@@ -207,12 +207,32 @@ class FleetSentence(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn('requested directory unavailable', result.stderr)
 
+            empty = fleet.remote_command('', [str(binpath)], False)
+            result = subprocess.run(['/bin/sh', '-c', empty], text=True, capture_output=True,
+                                    env=env, cwd=str(sub), timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), str(Path(tmp)))
+            self.assertIn('requested directory unavailable', result.stderr)
+
     def test_ssh_alias_bootstrap_matching_local_hostname_uses_remote_ssh(self):
         import socket
         local_alias = socket.gethostname().split('.')[0].lower() or 'buildbox'
         with tempfile.TemporaryDirectory(dir=_scratch_dir()) as tmp:
-            log = Path(tmp) / 'ssh.log'
-            ssh = Path(tmp) / 'ssh'
+            tmp_path = Path(tmp)
+            home = tmp_path / 'home'
+            home.mkdir()
+            xdg_config = tmp_path / 'xdg_config'
+            xdg_data = tmp_path / 'xdg_data'
+            xdg_state = tmp_path / 'xdg_state'
+            xdg_cache = tmp_path / 'xdg_cache'
+            ygg_root = tmp_path / 'ygg_root'
+            disperse_yggterm = tmp_path / 'disperse_yggterm'
+            disperse_bin = tmp_path / 'disperse_bin'
+            disperse_manifest = tmp_path / 'disperse_manifest' / 'manifest.json'
+            disperse_localbin = tmp_path / 'disperse_localbin'
+
+            log = tmp_path / 'ssh.log'
+            ssh = tmp_path / 'ssh'
             ssh.write_text(
                 '#!/usr/bin/env python3\n'
                 'import json, os, sys\n'
@@ -227,11 +247,32 @@ class FleetSentence(unittest.TestCase):
                 'sys.exit(0)\n'
             )
             ssh.chmod(0o755)
+            scp = tmp_path / 'scp'
+            scp.write_text(
+                '#!/usr/bin/env python3\n'
+                'import json, os, sys\n'
+                'with open(os.environ["FAKE_SSH_LOG"], "a") as f:\n'
+                '    f.write(json.dumps(["scp"] + sys.argv[1:]) + "\\n")\n'
+                'sys.exit(0)\n'
+            )
+            scp.chmod(0o755)
             env = {
                 'PATH': tmp + os.pathsep + os.environ['PATH'],
                 'FAKE_SSH_LOG': str(log),
+                'HOME': str(home),
+                'XDG_CONFIG_HOME': str(xdg_config),
+                'XDG_DATA_HOME': str(xdg_data),
+                'XDG_STATE_HOME': str(xdg_state),
+                'XDG_CACHE_HOME': str(xdg_cache),
+                'YGG_ROOT': str(ygg_root),
+                'YGG_DISPERSE': str(SKILL / 'ygg-disperse.py'),
+                'YGG_DISPERSE_YGGTERM': str(disperse_yggterm),
+                'YGG_DISPERSE_BIN': str(disperse_bin),
+                'YGG_DISPERSE_MANIFEST': str(disperse_manifest),
+                'YGG_DISPERSE_LOCALBIN': str(disperse_localbin),
             }
             with mock.patch.dict(os.environ, env):
+                os.environ.pop('YGG_RELEASE_BUNDLE', None)
                 rc, _, err = self.invoke([local_alias, 'dream', 'ls'],
                                          local_names={local_alias}, aliases={local_alias})
             self.assertEqual(rc, 0, err)
@@ -240,6 +281,12 @@ class FleetSentence(unittest.TestCase):
             self.assertGreaterEqual(len(calls), 4, f'expected remote bootstrap over ssh, got: {calls}')
             self.assertTrue(any('tar' in ' '.join(c) for c in calls), calls)
             self.assertTrue(any('finalize' in ' '.join(c) for c in calls), calls)
+            # Remote route must not install anything locally.
+            self.assertEqual(list(home.iterdir()), [])
+            for local_path in (disperse_yggterm, disperse_bin, disperse_manifest,
+                               disperse_localbin, xdg_config, xdg_data, xdg_state,
+                               xdg_cache, ygg_root):
+                self.assertFalse(local_path.exists(), f'unexpected local install artifact: {local_path}')
 
     def test_signal_exit_mapped_to_128_plus_signal_local_and_ssh(self):
         with tempfile.TemporaryDirectory(dir=_scratch_dir()) as tmp:

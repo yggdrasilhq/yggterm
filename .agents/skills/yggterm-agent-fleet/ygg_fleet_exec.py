@@ -20,7 +20,7 @@ case "$requested" in
   '~') requested=$HOME ;;
   '~/'*) requested="$HOME/${requested#"~/"}" ;;
 esac
-if cd -- "$requested" 2>/dev/null; then
+if [ -n "$requested" ] && cd -- "$requested" 2>/dev/null; then
   printf 'ygg fleet: working directory: %s\n' "$PWD" >&2
 else
   cd "$HOME" || exit 1
