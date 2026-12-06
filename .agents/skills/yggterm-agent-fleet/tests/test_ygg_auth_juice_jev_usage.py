@@ -523,30 +523,73 @@ with tempfile.TemporaryDirectory() as d:
             m.main(["--harness", harness, "usage"])
         with contextlib.redirect_stdout(board_out):
             m.main(["board", "--harness", harness])
-        human = usage_out.getvalue() + board_out.getvalue()
         row = feed_rows[harness][0]
+        c = row["credits"] if harness == "juice" else row["counters"]
+        # Each rule consumes one rendered field and checks its corresponding
+        # export. Unconsumed text fails: adding a display field requires adding
+        # its export comparison, rather than silently skipping a new marker.
+        rules = [
+            (r"as of (\S+)", lambda x: iso(row["observed_at"]) == x),
+            (r"(ok|partial|stale)(?=\s+\$|\s+\d+ calls)",
+             lambda x: row["reading"] == ("stale" if x == "stale" else "current")),
+        ]
         if harness == "juice":
-            c = row["credits"]
-            probes = {"available": ("$12.34 available", c.get("available_usd") == 12.34),
-                      "balance": ("balance $15.79", c.get("balance_usd") == 15.79),
-                      "held": ("held $3.45", c.get("held_usd") == 3.45),
-                      "unit": ("$0.27/design", c.get("unit_cost_text") == "0.27"),
-                      "jobs": ("3 active", c.get("active_jobs") == 3)}
+            rules += [
+                (r"\$(\d+\.\d+) available", lambda x: float(x) == c.get("available_usd")),
+                (r"balance \$(\d+\.\d+)", lambda x: float(x) == c.get("balance_usd")),
+                (r"held \$(\d+\.\d+)", lambda x: float(x) == c.get("held_usd")),
+                (r"\$(\d+\.\d+)/design", lambda x: x == c.get("unit_cost_text")),
+                (r"(\d+) active", lambda x: int(x) == c.get("active_jobs")),
+                (r"\$(\d+\.\d+) left", lambda x: float(x) == float(c["balance_text"])),
+                (r"\$(\d+\.\d+) held", lambda x: float(x) == float(c["used_text"]) and c.get("used_kind") == "held"),
+                (r"total \$(\d+\.\d+)", lambda x: float(x) == float(c["total_text"])),
+            ]
         else:
-            c = row["counters"]; values = c["values"]
-            probes = {"calls": ("17 calls", values.get("calls") == 17),
-                      "successes": ("14 ok", values.get("successes") == 14),
-                      "failures": ("3 fail", values.get("failures") == 3),
-                      "cost": ("est $0.0345", c.get("estimated_cost_text") == "0.0345"),
-                      "rate": ("$0.089/1M input tok", c.get("rate_usd_per_1m_input_text") == "0.089"),
-                      "period": ("2026-11-01..2026-11-07", c.get("period", {}).get("since") == "2026-11-01" and c.get("period", {}).get("until") == "2026-11-07"),
-                      "scope": ("recorded_period_monthly_aggregate", c.get("period", {}).get("scope") == "recorded_period_monthly_aggregate"),
-                      "coverage": ("partial (local_observations_only)", c.get("complete") is False and c.get("partial_reasons") == ["local_observations_only"])}
-        shown = {name for name, (marker, _) in probes.items() if marker in human}
-        published_fields = {name for name, (_, present) in probes.items() if present}
-        if shown != set(probes) or shown != published_fields:
-            display_errors.append((harness, shown, published_fields))
-    check("human display fields equal board JSON fields for Juice and Jev", rc == 0 and not display_errors, str(display_errors))
+            rules += [
+                (r"(\d+) calls", lambda x: int(x) == c["values"].get("calls")),
+                (r"calls (\d+)", lambda x: int(x) == c["values"].get("calls")),
+                (r"(\d+) ok", lambda x: int(x) == c["values"].get("successes")),
+                (r"(\d+) fail", lambda x: int(x) == c["values"].get("failures")),
+                (r"est \$([\d.]+)", lambda x: x == c.get("estimated_cost_text")),
+                (r"\$([\d.]+)/1M input tok", lambda x: x == c.get("rate_usd_per_1m_input_text")),
+                (r"partial \(([^)]+)\)", lambda x: c.get("complete") is False and x.split(", ") == c.get("partial_reasons")),
+                (r"(?:period )?(\d{4}-\d{2}-\d{2}\.\.\d{4}-\d{2}-\d{2})",
+                 lambda x: x.split("..") == [c["period"].get("since"), c["period"].get("until")]),
+                (r"(recorded_period_monthly_aggregate)\)", lambda x: x == c["period"].get("scope")),
+            ]
+        usage_lines = usage_out.getvalue().splitlines()
+        board_lines = board_out.getvalue().splitlines()
+        # Strip only the fixed account/section framing, not field content.
+        if len(usage_lines) != 1 or len(board_lines) < 3 or board_lines[0] != harness.upper():
+            display_errors.append((harness, "unexpected framing", usage_lines, board_lines))
+            continue
+        usage_text = re.sub(r"^\s*\S+\s+", "", usage_lines[0], count=1)
+        try:
+            section_end = board_lines.index("", 2)
+        except ValueError:
+            display_errors.append((harness, "missing board section boundary", board_lines))
+            continue
+        if not re.fullmatch(r"\s*[○●]\s+" + re.escape(row["label"]) + r"\s*", board_lines[1]):
+            display_errors.append((harness, "unrecognized account header", board_lines[1]))
+        board_text = " ".join(board_lines[2:section_end]).strip()
+        if harness == "juice":
+            board_text = re.sub(r"^credits\s+", "", board_text, count=1)
+        for surface, text in (("usage", usage_text), ("board", board_text)):
+            while text:
+                text = text.lstrip(" ,|·()")
+                if not text:
+                    break
+                for pattern, exported in rules:
+                    match = re.match(pattern, text)
+                    if match:
+                        if not exported(match.group(1)):
+                            display_errors.append((harness, surface, match.group(0), "not exported"))
+                        text = text[match.end():]
+                        break
+                else:
+                    display_errors.append((harness, surface, "unrecognized displayed field", text))
+                    break
+    check("every human display field is represented in board JSON", rc == 0 and not display_errors, str(display_errors))
 
     os.unlink(FEED)
     os.unlink(cache_path)
