@@ -27,7 +27,10 @@ def check(name, ok, detail=""):
 
 
 def run(*args, env_extra=None):
-    env = dict(os.environ)
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith("YGG_DISPERSE_") and not k.startswith("XDG_")
+    }
     env.update(env_extra or {})
     return subprocess.run([sys.executable, str(DISPERSE), *args],
                           capture_output=True, text=True, env=env, timeout=15)
@@ -35,8 +38,17 @@ def run(*args, env_extra=None):
 
 def sandbox():
     root = Path(tempfile.mkdtemp(prefix="ygg-disperse-test-"))
+    home = root / "home"
+    home.mkdir()
     env = {
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(root / "xdg_config"),
+        "XDG_DATA_HOME": str(root / "xdg_data"),
+        "XDG_STATE_HOME": str(root / "xdg_state"),
+        "XDG_CACHE_HOME": str(root / "xdg_cache"),
         "YGG_DISPERSE_YGGTERM": str(root / "yggterm"),
+        "YGG_DISPERSE_BIN": str(root / "yggterm" / "bin" / "ygg"),
+        "YGG_DISPERSE_MANIFEST": str(root / "yggterm" / "config" / "ygg-verbs" / "manifest.json"),
         "YGG_DISPERSE_LOCALBIN": str(root / "localbin"),
     }
     return root, env
@@ -164,6 +176,12 @@ def main():
     check("install --remote without target exits non-zero", r.returncode != 0)
     check("install --remote error mentions --hosts or --fleet",
           "--hosts" in r.stderr and "--fleet" in r.stderr, r.stderr[:300])
+
+    # 12. install --remote --hosts , (empty resolved host list) exits non-zero with a clear message
+    r = run("install", "--remote", "--hosts", ",", env_extra=env)
+    check("install --remote --hosts , exits non-zero", r.returncode != 0)
+    check("install --remote --hosts , error mentions no target hosts",
+          "no target" in r.stderr, r.stderr[:300])
 
     print()
     if FAILURES:

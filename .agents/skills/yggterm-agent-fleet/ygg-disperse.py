@@ -381,6 +381,8 @@ def fleet_hosts(explicit):
 
 def cmd_install(args):
     hosts = fleet_hosts(args.hosts) if (args.fleet or args.hosts) else [hostname()]
+    if not hosts:
+        die("no target hosts resolved")
     me = hostname()
     remote_only = getattr(args, "remote", False)
     ssot = resolve_ssot(args.repo) if (remote_only or any(h != me for h in hosts)) else None

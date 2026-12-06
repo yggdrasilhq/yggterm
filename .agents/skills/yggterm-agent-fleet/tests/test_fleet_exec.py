@@ -214,6 +214,15 @@ class FleetSentence(unittest.TestCase):
             self.assertEqual(result.stdout.strip(), str(Path(tmp)))
             self.assertIn('requested directory unavailable', result.stderr)
 
+            literal_user = Path(tmp) / '~root' / 'x'
+            literal_user.mkdir(parents=True)
+            tilde_user = fleet.remote_command('~root/x', [str(binpath)], False)
+            result = subprocess.run(['/bin/sh', '-c', tilde_user], text=True, capture_output=True,
+                                    env=env, cwd=tmp, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), str(literal_user.resolve()))
+            self.assertNotIn('requested directory unavailable', result.stderr)
+
     def test_ssh_alias_bootstrap_matching_local_hostname_uses_remote_ssh(self):
         import socket
         local_alias = socket.gethostname().split('.')[0].lower() or 'buildbox'
