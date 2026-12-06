@@ -2149,6 +2149,15 @@ def _accept_locked(cfg_or_bytes, *, proposed_by, authority_class="owner",
     if raw is not None:
         atomic_write(rdir / "release.yaml", raw)
     atomic_write_json(rdir / "release.json", cfg)
+    # The release's OWN directory entry lives in config/releases (and releases/ in
+    # config/): both are synced before the seal is acknowledged or activated, on
+    # every call, so a retry over an already-present directory syncs it too.
+    for directory in (P["releases"], P["releases"].parent):
+        dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
     if commit_point == "seal-only":
         return finish("accepted", {"sealed": True, "revision": {
             "epoch": (cfg.get("identity") or {}).get("authority_epoch"),

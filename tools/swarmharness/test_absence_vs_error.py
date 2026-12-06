@@ -88,6 +88,7 @@ ALLOWLIST = {
     ("composer_managed_assembly.py", "_snapshot_identity"): (2, "verifier"),
     ("composer_managed_entry.py", "_executable_identity"): (1, "verifier"),
     ("composer_managed_entry.py", "matches_path"): (1, "verifier"),
+    ("composer_managed_entry.py", "reconcile_main"): (1, "hold"),   # an unopenable review lock refuses the reconcile (rc 2)
     ("composer_managed_runner.py", "_authorize"): (2, "verifier"),   # + resolve error refuses the grant
     ("composer_managed_runner.py", "_require_dispatch_bound"): (1, "hold"),
     ("composer_managed_runner.py", "_terminal_evidence_digest"): (1, "verifier"),
@@ -102,7 +103,8 @@ ALLOWLIST = {
     ("composer_review.py", "_marker_durable_at"): (1, "verifier"),
     ("composer_review.py", "_marker_published"): (1, "verifier"),
     ("composer_review.py", "_read_capped"): (1, "verifier"),
-    ("composer_review.py", "_read_attempt_artifacts"): (1, "verifier"),   # unresolvable dir refuses
+    ("composer_review.py", "_persist_refusal"): (1, "hold"),   # unreadable binding/intent: refusal unpersisted -> hold
+    ("composer_review.py", "_read_attempt_artifacts"): (2, "verifier"),   # unresolvable dir refuses; legacy session lookup error refuses
     ("composer_review.py", "_request_covers"): (1, "verifier"),   # an unresolvable root only drops a candidate
     ("composer_review.py", "_recover_pending_managed_intents"): (1, "hold"),
     ("composer_review.py", "_retract_marker"): (2, "best_effort"),

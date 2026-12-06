@@ -792,7 +792,10 @@ def build_managed_dispatch(
             "lease_ino": lease_authority.ino,
         })
     except (OSError, UnicodeError):
-        return _hold("managed_not_enrolled", "enrollment_marker_unwritable")
+        # the pinned receipt authority is KEPT on this hold: the tick still runs
+        # recovery (settles pending intents) before it reports the hold
+        return _hold("managed_not_enrolled", "enrollment_marker_unwritable",
+                     receipt_authority=receipt_authority)
 
     return ManagedDispatch(
         runner=runner, receipt_authority=receipt_authority,
@@ -809,3 +812,54 @@ def build_managed_runner(
     ``build_managed_dispatch`` and pass the authority to ``composer_review.main``."""
     built = build_managed_dispatch(config, dependencies=dependencies)
     return built.runner if isinstance(built, ManagedDispatch) else built
+
+
+def reconcile_main(argv) -> int:
+    """``python3 -m tools.swarmharness.composer_managed_entry reconcile --enrollment
+    PATH --batch B --settle keep|release --reason TEXT``: the operator path for
+    ``hold:managed-legacy-decision-unidentified`` (cycle 10). Runs under the review
+    lock against the ENROLLED receipt authority; the settlement and its reason are
+    journaled in the recovery ledger (``cr.reconcile_legacy_decision``)."""
+    import argparse
+    import fcntl
+    import os
+    parser = argparse.ArgumentParser(prog="composer_managed_entry reconcile")
+    parser.add_argument("--enrollment", required=True)
+    parser.add_argument("--batch", required=True)
+    parser.add_argument("--settle", required=True, choices=("keep", "release"))
+    parser.add_argument("--reason", required=True)
+    args = parser.parse_args(argv)
+    built = build_managed_dispatch({"enrollment_path": args.enrollment})
+    authority = getattr(built, "receipt_authority", None)
+    if not isinstance(authority, cr.ManagedReceiptAuthority):
+        cr._emit({"review": "reconcile-refused", "why": "managed authority unavailable"})
+        return 2
+    try:
+        fd = os.open(cr.LOCK, os.O_RDWR | os.O_NOFOLLOW)    # never creates state
+    except OSError:
+        cr._emit({"review": "reconcile-refused", "why": "review lock unavailable"})
+        return 2
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            cr._emit({"review": "busy", "why": "another dispatch holds the review lock"})
+            return 3
+        try:
+            outcome = cr.reconcile_legacy_decision(authority, args.batch, args.settle,
+                                                   args.reason)
+        except ValueError:
+            cr._emit({"review": "reconcile-refused", "why": "no such unidentified decision"
+                      " or invalid request"})
+            return 2
+    finally:
+        os.close(fd)
+    cr._emit({"review": "reconciled", "outcome": outcome, "batch": args.batch})
+    return 0
+
+
+if __name__ == "__main__":
+    import sys
+    if sys.argv[1:2] == ["reconcile"]:
+        sys.exit(reconcile_main(sys.argv[2:]))
+    sys.exit(2)

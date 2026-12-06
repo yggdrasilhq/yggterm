@@ -980,6 +980,9 @@ class ManagedComposerRunner:
                         attestation_sha256=attestation_sha256,
                         terminal_digest=terminal_digest,
                         store_root=str(store.root),
+                        # the artifact format is a JOURNAL fact (cycle 8): legacy
+                        # acceptance provenance never rests on the marker
+                        artifacts_format=cr.JOURNAL_ARTIFACTS_FORMAT,
                     )
                 except (OSError, bwa.Hold):
                     raise ManagedRunnerHold("lease_release_failed", reason="native_journal_append_failed") from None

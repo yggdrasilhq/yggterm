@@ -49,6 +49,7 @@ All paths $HOME-relative: runs on any host with a composer install.
 """
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
+import base64
 import errno
 import fcntl
 import hashlib
@@ -199,7 +200,9 @@ def load_outbox_bytes(data):
     except UnicodeDecodeError as e:
         return [], [{"line": 0, "fault": "undecodable-outbox",
                      "detail": str(e)[:120]}]
-    for ln, line in enumerate(text.splitlines(), 1):
+    # Records are delimited by "\n" ONLY (str.splitlines would also split on U+2028,
+    # U+2029, U+0085 and others, which canonical JSON writes literally inside a row).
+    for ln, line in enumerate(text.split("\n"), 1):
         if not line.strip():
             continue
         try:
@@ -921,7 +924,7 @@ def parse_verdict(stdout, expected_ids, expected_batch):
     WHOLE response, not only above the footer: permitted trailing
     commentary must never conceal an unknown, duplicate, contradictory or
     malformed verdict line."""
-    raw = [l.strip() for l in (stdout or "").splitlines() if l.strip()]
+    raw = [l.strip() for l in (stdout or "").split("\n") if l.strip()]   # "\n" framing
     # markdown fence lines (``` or ```lang) are wrapping, never content
     lines = [l for l in raw if not l.startswith("```")]
     if not lines:
@@ -1557,7 +1560,10 @@ def _journal_rows(path, *, durable=False):
 def _journal_parse(raw):
     rows, previous = [], _JOURNAL_ZERO
     try:
-        for index, line in enumerate(raw.splitlines()):
+        lines = raw.split(b"\n") if isinstance(raw, bytes) else raw.split("\n")
+        if lines and not lines[-1]:
+            lines.pop()                       # the terminating newline, not a record
+        for index, line in enumerate(lines):
             record = json.loads(line)
             if (record["seq"] != index or record["prev"] != previous
                     or record["record_hash"] != hashlib.sha256(_journal_canonical(record["row"])).hexdigest()):
@@ -1998,11 +2004,17 @@ def _verify_accepted_attempt(state_root, binding, req_set):
             return False, "acceptance_request_inputs_mismatch", None
     # Every artifact is read ONCE; that buffer is checked against the marker AND (in
     # production) the VERIFIED terminal evidence, and that buffer is what is served.
-    bad, buffers = _read_attempt_artifacts(state_root, marker, info.get("payload"),
-                                           info.get("native_attested"), verified=verified)
+    bad, buffers = _read_attempt_artifacts(
+        state_root, marker, info.get("payload"), info.get("native_attested"),
+        verified=verified,
+        legacy_eligible=verified and _legacy_operation(
+            authority, acceptance["operation_id"], info.get("native_attested")))
     if bad is not None:
         return False, bad, None
     info["artifact_buffers"] = buffers
+    if verified:
+        info["acceptance_format"] = ("current" if "native-session.json" in buffers
+                                     else LEGACY_ACCEPTANCE_FORMAT)
     if "artifact" in req_set:
         name = binding.get("artifact_filename")
         if name not in buffers:
@@ -2011,7 +2023,18 @@ def _verify_accepted_attempt(state_root, binding, req_set):
     return ok, reason, info
 
 
-def _read_attempt_artifacts(state_root, marker, payload, native_attested, *, verified):
+# Marker artifact formats (cycle 7 item 14). Version 2 (written since cycle 7) always
+# names the native session. A marker WITHOUT a version and WITHOUT a native-session
+# digest is the explicit legacy format 1 (accepted before native sessions were
+# recorded as artifacts): it is accepted only through the full terminal verifier (the
+# journal attests the session), only when no native-session artifact exists for the
+# attempt (a stripped version-2 marker is refused), and it is reported by name.
+ARTIFACTS_VERSION = 2
+LEGACY_ACCEPTANCE_FORMAT = "legacy-v1"
+
+
+def _read_attempt_artifacts(state_root, marker, payload, native_attested, *, verified,
+                            legacy_eligible=False):
     """``(None, {name: bytes})`` or ``(reason, None)``. Each attempt artifact the
     marker names is read exactly ONCE; that buffer must match the marker's digest and,
     when ``verified``, what the verified terminal evidence implies:
@@ -2039,7 +2062,27 @@ def _read_attempt_artifacts(state_root, marker, payload, native_attested, *, ver
     except OSError:
         return "marker_review_dir_outside_state", None
     names = ["verdict.md", "verdict.json"]
-    if artifacts.get("native_session_sha256") is not None:
+    version = artifacts.get("version")
+    legacy = (version is None and artifacts.get("native_session_sha256") is None
+              and verified)
+    if version is not None and (type(version) is not int or version != ARTIFACTS_VERSION):
+        return "marker_unknown_artifacts_version", None
+    if legacy and not legacy_eligible:
+        # no positive legacy provenance: a current attempt's marker stripped of its
+        # version and session digest (and its session file deleted) is refused
+        return "legacy_provenance_unverified", None
+    if legacy:
+        session_path = (directory / "private-evidence" / "attempts" / attempt
+                        / "native-session.json")
+        try:
+            if _lookup(session_path) is not None:
+                # a session artifact exists: this attempt was recorded in format 2
+                return "legacy_marker_with_session_artifact", None
+        except OSError:
+            return "artifact_missing_or_oversize", None
+    elif verified or artifacts.get("native_session_sha256") is not None:
+        # a managed acceptance ALWAYS names and carries its native session (cycle 6):
+        # no digest, a missing or a corrupt file is no acceptance
         names.append("native-session.json")
     buffers = {}
     for name in names:
@@ -2068,8 +2111,10 @@ def _read_attempt_artifacts(state_root, marker, payload, native_attested, *, ver
                  if _is_sha256_hex(request_sha) else None)
     if route_raw is None or hashlib.sha256(route_raw).hexdigest() != payload.get("route_sha256"):
         return "artifact_not_the_verified_route", None
-    if "native-session.json" in buffers and buffers["native-session.json"] != (
+    if not legacy and buffers.get("native-session.json") != (
             json.dumps({"session": native_attested.get("session")}) + "\n").encode("utf-8"):
+        return "artifact_not_the_verified_session", None
+    if legacy and not native_session_valid(native_attested.get("session")):
         return "artifact_not_the_verified_session", None
     snapshot = _read_capped(directory / SNAPSHOT_NAME, _MANAGED_SERIALIZED_CAP, durable=True)
     if snapshot is None or hashlib.sha256(snapshot).hexdigest() != payload.get("snapshot_sha256"):
@@ -2329,12 +2374,16 @@ def _batch_file(evidence_root, kind: str, batch: str) -> Path:
 def _write_recovery_file(evidence_root, name: str, payload: dict) -> None:
     """Durably write one small JSON record into the recovery directory (exclusive
     temp, fsync, atomic rename, directory fsync)."""
+    _write_recovery_bytes(evidence_root, name, json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8") + b"\n")
+
+
+def _write_recovery_bytes(evidence_root, name: str, raw: bytes) -> None:
+    """``_write_recovery_file`` for exact bytes (a restored original)."""
     directory = _recovery_dir(evidence_root)
-    raw = json.dumps(payload, sort_keys=True, separators=(",", ":"),
-                     allow_nan=False).encode("utf-8") + b"\n"
     dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        tmp = f".{name}.{uuid.uuid4().hex}.tmp"
+        tmp = f".{name}.{secrets.token_hex(8)}.tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
         try:
             try:
@@ -2374,20 +2423,389 @@ def _evidence_root_of(receipt_authority):
 _KEPT_KINDS = ("refused", "unresolved")
 
 
-def _persist_kept(evidence_root, kind: str, batch: str, intent_sha256) -> None:
+def _persist_kept(evidence_root, kind: str, batch: str, intent_sha256, *,
+                  intent_id=None, attempt_id=None) -> None:
     """Durably record a preserved decision (file fsync, rename, directory fsync, and the
-    evidence root synced). Raises OSError when it cannot be made durable."""
+    evidence root synced), BOUND to the intent and attempt it decides. Raises OSError
+    when it cannot be made durable."""
     _write_recovery_file(evidence_root, _batch_file(evidence_root, kind, batch).name,
-                         {"schema": 1, "batch": batch, "intent_sha256": intent_sha256})
+                         {"schema": 1, "batch": batch, "intent_sha256": intent_sha256,
+                          "intent_id": intent_id, "attempt_id": attempt_id})
 
 
-def _kept_marker(evidence_root, batch: str) -> str | None:
-    """The preserved decision for ``batch`` (``refused``/``unresolved``) or None when
-    BOTH are confirmed absent. A lookup error raises: it is never "no decision"."""
+def _kept_marker(evidence_root, batch: str, intent_sha256=None, intent_id=None) -> str | None:
+    """The preserved decision for the CURRENT intent of ``batch`` (``refused``/
+    ``unresolved``), or None. Only a marker BOUND to this intent id and attempt id
+    decides (cycle 8: no file timestamp is ever consulted). Markers written before
+    markers were bound were bound once, by ``_format_cutover``, to the attempt that
+    was current at the upgrade; any marker that is still unbound, or unparseable,
+    carries no attempt identity and is ignored: the attempt's own journal decides.
+    A lookup error raises: never "no decision"."""
     for kind in _KEPT_KINDS:
-        if _present(_batch_file(evidence_root, kind, batch)):
-            return kind
+        path = _batch_file(evidence_root, kind, batch)
+        if not _present(path):              # strict: a lookup error raises
+            continue
+        raw = _read_exact(path, 65536)
+        if raw is None:
+            continue
+        try:
+            record = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(record, dict) or type(record.get("intent_id")) is not str:
+            continue
+        if record.get("intent_id") != intent_id or record.get("intent_sha256") != intent_sha256:
+            continue
+        binding = _read_exact(_batch_file(evidence_root, "binding", batch), 65536)
+        try:
+            attempt = json.loads(binding.decode("utf-8")).get("attempt_id") if binding else None
+        except (ValueError, UnicodeError, AttributeError):
+            attempt = None
+        if record.get("attempt_id") == attempt:
+            return _UNIDENTIFIED_PREFIX + kind if record.get("unidentified") is True else kind
     return None
+
+
+# ---- the one-time format cutover (cycle 8) ------------------------------------------
+# Written ONCE per evidence root, before the first tick of this version recovers or
+# dispatches anything. It records facts POSITIVELY so nothing later is inferred from a
+# timestamp or from a missing field:
+#   - every kept marker written before markers were bound is bound to the attempt that
+#     was current for its batch at the upgrade (same request digest), or explicitly
+#     to no attempt; from then on only bound markers decide;
+#   - ``legacy_operations``: the operations whose journal attestation predates the
+#     artifact format (no ``artifacts_format``). Only those may ever take the legacy
+#     acceptance path; every later attempt journals ``artifacts_format`` itself.
+_FORMAT_CUTOVER_NAME = "format-cutover.json"
+_UNBOUND_AT_CUTOVER = "unbound-at-cutover"
+JOURNAL_ARTIFACTS_FORMAT = 2
+
+
+def _format_cutover_record(evidence_root):
+    """The cutover record (dict), or None when it is confirmed absent. A lookup or
+    parse error raises OSError (never "no cutover")."""
+    raw = _read_exact(Path(evidence_root) / _RECOVERY_DIR / _FORMAT_CUTOVER_NAME, 1 << 20)
+    if raw is None:
+        return None
+    try:
+        record = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        raise OSError(errno.EINVAL, "format cutover record unreadable") from None
+    if (not isinstance(record, dict) or record.get("schema") != 1
+            or record.get("artifacts_format") != JOURNAL_ARTIFACTS_FORMAT
+            or not isinstance(record.get("legacy_operations"), list)):
+        raise OSError(errno.EINVAL, "format cutover record invalid")
+    return record
+
+
+_FORMAT_CUTOVER_PENDING_NAME = "format-cutover.pending.json"
+_UNIDENTIFIED_PREFIX = "unidentified-"
+RECONCILE_COMMAND = ("python3 -m tools.swarmharness.composer_managed_entry reconcile --enrollment <path> "
+                     "--batch {batch} --settle keep|release --reason <text>")
+
+
+class _CutoverIncomplete(OSError):
+    """The cutover could not read every record it must decide from: it is NOT
+    finalized, recovery holds by name (naming the file, relative to the evidence
+    root, and the error class) and the next tick retries it."""
+
+    where = "?"          # the file, relative to the evidence root (set by _incomplete)
+    error = "error"      # the error class
+
+
+def _incomplete(where, error) -> "_CutoverIncomplete":
+    """A ``_CutoverIncomplete`` whose ONLY variable parts are the relative file name
+    and the error class (attributes, never exception text)."""
+    exc = _CutoverIncomplete(errno.EIO, "format cutover incomplete")
+    exc.where, exc.error = where, error
+    return exc
+
+
+class _CutoverReader:
+    """Every read the cutover plan depends on goes through here, so the plan can
+    carry a digest of exactly the inputs it was computed from."""
+
+    def __init__(self, root):
+        self.root, self.inputs = Path(root), {}
+
+    def _rel(self, path):
+        path = Path(path)
+        for base, prefix in ((self.root, ""), (STATE, "state/")):
+            try:
+                return prefix + str(path.relative_to(base))
+            except ValueError:
+                continue
+        return path.name
+
+    def read(self, path, cap):
+        rel = self._rel(path)
+        try:
+            raw = _read_exact(path, cap)
+        except OSError as exc:
+            raise _incomplete(rel, type(exc).__name__ + (
+                f":{errno.errorcode.get(exc.errno, exc.errno)}" if exc.errno else "")) from None
+        self.inputs[rel] = hashlib.sha256(raw).hexdigest() if raw is not None else None
+        return raw
+
+    def malformed(self, path):
+        return _incomplete(self._rel(path), "malformed")
+
+    def digest(self, substitute=None):
+        inputs = dict(self.inputs, **(substitute or {}))
+        return hashlib.sha256(json.dumps(sorted(inputs.items())).encode()).hexdigest()
+
+
+def _kept_attempts_in_ledger(reader, batch, digest) -> set:
+    """Attempts of THIS batch and request digest that recovery recorded as KEPT
+    (a bound ledger row whose outcome is a kept decision)."""
+    attempts = set()
+    path = reader.root / _RECOVERY_DIR / _RECOVERY_LEDGER_NAME
+    for line in (reader.read(path, 1 << 26) or b"").split(b"\n"):
+        if not line:
+            continue
+        try:
+            row = json.loads(line.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            raise reader.malformed(path) from None
+        binding = row.get("binding") if isinstance(row, dict) else None
+        if (isinstance(binding, dict) and row.get("batch") == batch
+                and row.get("intent_sha256") == digest
+                and str(row.get("outcome", "")).endswith("_kept")
+                and binding.get("attempt_id")):
+            attempts.add(binding["attempt_id"])
+    return attempts
+
+
+def _attempt_accepted(reader, attempt) -> bool:
+    """This attempt's own acceptance: the dispatch marker is ``advisory-ok`` and its
+    acceptance names THIS attempt. An accepted attempt was not refused, so no legacy
+    marker and no earlier ``*_kept`` ledger row (a transient verification failure)
+    can hold it (cycle 14). Recovery still clears it only through the FULL acceptance
+    verifier (``_accepted_durably``); this only decides that the marker is not its
+    decision."""
+    if attempt is None:
+        return False
+    raw_marker = reader.read(MARKER, 1 << 20)
+    try:
+        marker = json.loads(raw_marker.decode("utf-8")) if raw_marker else None
+    except (ValueError, UnicodeError):
+        marker = None
+    acceptance = marker.get("acceptance") if isinstance(marker, dict) else None
+    return (isinstance(acceptance, dict) and marker.get("status") == "advisory-ok"
+            and acceptance.get("attempt_id") == attempt)
+
+
+def _attempt_reached_a_decision(reader, ops_root, binding, lease_store, *,
+                                refusal=False) -> bool:
+    """True when a kept decision about the CURRENT attempt may exist and nothing has
+    settled it: the attempt's own journal has an outcome (a refusal is made only about
+    a returned result, an unresolved decision only after settlement) AND the attempt
+    has neither a terminal record nor a RELEASED lease (cycle 12). A same-digest
+    legacy marker beside such an attempt may be its refusal or unresolved decision and
+    becomes the named dependent hold. An attempt with terminal evidence or a released
+    lease settles through its own records as always (an unaccepted terminal result is
+    still kept by that path, never cleared)."""
+    operation = binding.get("operation_id") if isinstance(binding, dict) else None
+    attempt = binding.get("attempt_id") if isinstance(binding, dict) else None
+    if type(operation) is not str or not operation or "/" in operation or operation in (".", ".."):
+        return False
+    path = Path(ops_root) / operation / "journal.jsonl"
+    raw = reader.read(path, _JOURNAL_CAP)
+    if raw is None:
+        return False
+    rows = _journal_parse(raw)
+    if rows is None:
+        raise reader.malformed(path)
+    if not any(isinstance(r, dict) and r.get("event") == "outcome" for r in rows):
+        return False
+    if refusal:
+        # cycle 13: terminal evidence and the lease release come BEFORE the verdict is
+        # judged, so they never settle a REFUSAL; only this attempt's own acceptance
+        # (checked by the caller, ``_attempt_accepted``) shows it was not refused
+        return True
+    if reader.read(Path(ops_root) / operation / _TERMINAL_EVIDENCE, 1 << 20) is not None:
+        return False                                   # settled by terminal evidence
+    try:
+        row = lease_store.get_lease(attempt)
+    except Exception:  # noqa: BLE001 - an outage is never "not released"
+        raise _incomplete("lease authority", "unreachable") from None
+    state = getattr(getattr(row, "state", None), "value", None)
+    reader.inputs[f"lease:{attempt}"] = state          # part of the plan's inputs
+    return state != "released"
+
+
+def _plan_format_cutover(receipt_authority, root) -> dict:
+    """The complete cutover, computed from reads only, with the digest of its inputs.
+
+    A pre-binding marker carries no attempt identity, so it can never be PROVEN to
+    belong to any attempt: it binds to NO attempt and the attempt's own records
+    decide. The one exception is a current attempt whose settlement already DEPENDS
+    on such a decision: recovery recorded that very attempt as kept (a bound ledger
+    row of this batch and digest), or the marker names no request at all. That marker
+    becomes the named unidentified-decision hold: never cleared or settled
+    automatically, resolved only by the operator command."""
+    reader = _CutoverReader(root)
+    directory = _recovery_dir(root)
+    ops_root = Path(receipt_authority.ops_root)
+    markers, originals = {}, {}
+    for name in sorted(os.listdir(directory)):
+        kind, _, rest = name.partition("-")
+        if kind not in _KEPT_KINDS or not rest.endswith(".json"):
+            continue
+        batch = rest[:-len(".json")]
+        raw = reader.read(directory / name, 65536)
+        try:
+            record = json.loads(raw.decode("utf-8")) if raw is not None else None
+        except (ValueError, UnicodeError):
+            record = None
+        if isinstance(record, dict) and type(record.get("intent_id")) is str:
+            continue                                   # already bound
+        intent_raw = (reader.read(REVIEWS / f"batch-{batch}" / _MANAGED_INTENT, 16384)
+                      if _is_dir_strict(REVIEWS) else None)
+        try:
+            intent = json.loads(intent_raw.decode("utf-8")) if intent_raw else None
+        except (ValueError, UnicodeError):
+            intent = None
+        binding_raw = reader.read(_batch_file(root, "binding", batch), 65536)
+        try:
+            binding = json.loads(binding_raw.decode("utf-8")) if binding_raw else None
+        except (ValueError, UnicodeError):
+            binding = None
+        intent_id = (intent.get("intent_id") if isinstance(intent, dict)
+                     and type(intent.get("intent_id")) is str and intent["intent_id"] else None)
+        attempt = binding.get("attempt_id") if isinstance(binding, dict) else None
+        sha = record.get("intent_sha256") if isinstance(record, dict) else None
+        bound = {"schema": 1, "batch": batch, "intent_sha256": sha,
+                 "intent_id": _UNBOUND_AT_CUTOVER, "attempt_id": None,
+                 "bound_at_cutover": True}
+        dependent = intent_id is not None and (
+            not _is_sha256_hex(sha)
+            or (intent.get("request_sha256") == sha and attempt is not None
+                and not _attempt_accepted(reader, attempt)        # cycle 14: first
+                and (attempt in _kept_attempts_in_ledger(reader, batch, sha)
+                     or _attempt_reached_a_decision(reader, ops_root, binding,
+                                                    receipt_authority.lease_store,
+                                                    refusal=(kind == "refused")))))
+        if dependent:
+            bound.update(intent_id=intent_id, attempt_id=attempt,
+                         intent_sha256=intent.get("request_sha256"), unidentified=True)
+        markers[name] = bound
+        originals[name] = base64.b64encode(raw).decode("ascii") if raw is not None else None
+    legacy = []
+    if _is_dir_strict(ops_root):
+        for op in sorted(os.listdir(ops_root)):
+            path = ops_root / op / "journal.jsonl"
+            raw = reader.read(path, _JOURNAL_CAP)
+            if raw is None:
+                continue
+            rows = _journal_parse(raw)
+            if rows is None:
+                raise reader.malformed(path)
+            attested = [r for r in rows if isinstance(r, dict)
+                        and r.get("event") == "native_attested"]
+            if attested and "artifacts_format" not in attested[-1]:
+                legacy.append(op)
+    return {"schema": 1, "artifacts_format": JOURNAL_ARTIFACTS_FORMAT,
+            "legacy_operations": legacy, "markers": markers, "originals": originals,
+            "inputs_sha256": reader.digest()}
+
+
+def _format_cutover(receipt_authority) -> None:
+    """Perform the one-time cutover if it has not happened. Raises
+    ``_CutoverIncomplete`` (naming the file and error class) on any failure.
+
+    RESUMABLE and REVALIDATED: the plan (with the digest of its inputs and the
+    original bytes of every marker it rewrites) is written FIRST, the marker
+    rewrites follow, the final record is written LAST. A re-run first recomputes the
+    plan from the CURRENT records, counting a marker already rewritten exactly as
+    planned as its original. Unchanged inputs: the saved plan is applied. Changed
+    inputs: the saved plan's rewrites are undone (original bytes restored) and the
+    recomputed plan is written and applied instead.
+
+    Documented limits (D20, N-class): (1) artifacts written by the undeployed
+    cycle-7 build carry version 2 in the marker but no journal format, so the cutover
+    would list them as legacy; no deployed version wrote that state. (2) A process
+    with write access to this evidence root that deletes or rewrites the cutover
+    record, or rewrites and re-hashes a journal (the chain has no independently
+    anchored head), can enrol an operation as legacy; that is same-UID tampering."""
+    try:
+        _format_cutover_steps(receipt_authority)
+    except _CutoverIncomplete:
+        raise
+    except OSError as exc:      # any other read or write failure: not finalized, retried
+        raise _incomplete(_RECOVERY_DIR, type(exc).__name__) from None
+
+
+def _load_cutover_plan(root):
+    path = Path(root) / _RECOVERY_DIR / _FORMAT_CUTOVER_PENDING_NAME
+    raw = _read_exact(path, 1 << 22)
+    if raw is None:
+        return None
+    try:
+        plan = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeError):
+        plan = None
+    if not (isinstance(plan, dict) and isinstance(plan.get("markers"), dict)
+            and isinstance(plan.get("originals"), dict)
+            and isinstance(plan.get("legacy_operations"), list)
+            and _is_sha256_hex(plan.get("inputs_sha256"))):
+        raise _incomplete(f"{_RECOVERY_DIR}/{_FORMAT_CUTOVER_PENDING_NAME}", "malformed")
+    return plan
+
+
+def _marker_bytes(payload):
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode("utf-8") + b"\n"
+
+
+def _format_cutover_steps(receipt_authority) -> None:
+    root = _evidence_root_of(receipt_authority)
+    if root is None or _format_cutover_record(root) is not None:
+        return
+    pending_path = Path(root) / _RECOVERY_DIR / _FORMAT_CUTOVER_PENDING_NAME
+    saved = _load_cutover_plan(root)
+    if saved is not None:
+        # which markers did the interrupted run already rewrite exactly as planned?
+        rewritten = {}
+        for name, bound in saved["markers"].items():
+            current = _read_exact(Path(root) / _RECOVERY_DIR / name, 65536)
+            if current is not None and current == _marker_bytes(bound):
+                rewritten[name] = saved["originals"].get(name)
+        if rewritten:
+            # re-plan as if those rewrites had not happened (originals in place)
+            for name, original in rewritten.items():
+                if original is not None:
+                    _write_recovery_bytes(root, name, base64.b64decode(original))
+        fresh = _plan_format_cutover(receipt_authority, root)
+        plan = saved if fresh["inputs_sha256"] == saved["inputs_sha256"] else fresh
+        if plan is fresh:
+            _write_recovery_file(root, _FORMAT_CUTOVER_PENDING_NAME, plan)   # replaces
+    else:
+        plan = _plan_format_cutover(receipt_authority, root)
+        _write_recovery_file(root, _FORMAT_CUTOVER_PENDING_NAME, plan)     # FIRST
+    for name, bound in sorted(plan["markers"].items()):
+        _write_recovery_file(root, name, bound)
+    _write_recovery_file(root, _FORMAT_CUTOVER_NAME,                       # LAST
+                         {"schema": 1, "artifacts_format": JOURNAL_ARTIFACTS_FORMAT,
+                          "legacy_operations": plan["legacy_operations"]})
+    pending_path.unlink()
+    _fsync_directory(pending_path.parent)
+
+
+def _legacy_operation(receipt_authority, operation_id, native_attested) -> bool:
+    """True only for an operation the cutover recorded as pre-format AND whose
+    journal attestation carries no format: legacy provenance comes from the journal
+    and the cutover record, never from the marker or a missing session file."""
+    if not isinstance(native_attested, dict) or "artifacts_format" in native_attested:
+        return False
+    root = _evidence_root_of(receipt_authority)
+    if root is None:
+        return False
+    try:
+        record = _format_cutover_record(root)
+    except OSError:
+        return False
+    return record is not None and operation_id in record["legacy_operations"]
 
 
 def _clear_managed_intent(batch_dir: Path, evidence_root=None) -> None:
@@ -2611,7 +3029,9 @@ def _repair_recovery_ledger_tail(fd: int, directory: Path) -> None:
             _write_all(rfd, event[:half])
             _recovery_repair_checkpoint("mid_repair_record")
             _write_all(rfd, event[half:])
-            os.fsync(rfd)
+        # ALWAYS synced before the main ledger is cut, even when the cut id is already
+        # present: a prior attempt may have written the entry and then failed its sync
+        os.fsync(rfd)
     finally:
         os.close(rfd)
     _sync_dir_path(directory)
@@ -2900,7 +3320,8 @@ def _accepted_durably(batch: str, binding, receipt_authority=None,
     receipt, capture seal or authority) is not an acceptance."""
     if not isinstance(binding, dict) or not _is_sha256_hex(terminal_digest):
         return False
-    return verify_attempt_evidence(
+    try:
+        ok, _reason, info = _verify_attempt_evidence_detail(
         STATE,
         {
             "marker_path": MARKER,
@@ -2914,7 +3335,13 @@ def _accepted_durably(batch: str, binding, receipt_authority=None,
             "receipt_authority": receipt_authority,
         },
         require=("accepted_attempt",),
-    )
+        )
+    except Exception:  # noqa: BLE001 - a verifier error is never an acceptance
+        return False
+    if not ok:
+        return False
+    # truthy: the acceptance format, so a legacy acceptance is never a silent pass
+    return (info or {}).get("acceptance_format") or "current"
 
 
 def _finish_terminal(batch_dir, root, batch, intent_sha256, binding, operation_id, outcome,
@@ -2924,8 +3351,11 @@ def _finish_terminal(batch_dir, root, batch, intent_sha256, binding, operation_i
     intent. A completed result that was never accepted (a refusal not yet recorded, a
     crash between the release and the marker) is preserved: recovery cannot tell
     which, so it never re-dispatches silently."""
-    if _accepted_durably(batch, binding, receipt_authority, terminal_digest):
-        _record_recovery_decision(root, batch, intent_sha256, binding, outcome, state=state)
+    accepted = _accepted_durably(batch, binding, receipt_authority, terminal_digest)
+    if accepted:
+        _record_recovery_decision(
+            root, batch, intent_sha256, binding, outcome, state=state,
+            detail=("legacy_v1_acceptance" if accepted == LEGACY_ACCEPTANCE_FORMAT else None))
         _clear_managed_intent(batch_dir, root)
         _emit({"review": "recovered", "outcome": "released",
                "batch": batch, "operation_id": operation_id})
@@ -3056,7 +3486,7 @@ def _derive_attempt_state(batch_dir: Path, receipt_authority):
             if type(intent.get("intent_id")) is str and intent["intent_id"]:
                 facts["intent_id"] = intent["intent_id"]
             facts["promises_binding"] = intent.get("binding") is True
-        kept = _kept_marker(root, batch)
+        kept = _kept_marker(root, batch, facts.get("intent_sha256"), facts.get("intent_id"))
         if kept is not None:
             facts["kept"] = kept
             return ST_KEPT, facts
@@ -3174,6 +3604,13 @@ def _act_none(f):
 
 
 def _act_kept(f):
+    if f["kept"].startswith(_UNIDENTIFIED_PREFIX):
+        # a pre-binding decision for this attempt that names no request: never
+        # cleared or settled automatically, and never mistaken for any other hold
+        return _decide(f, f"{f['kept']}_kept", "hold:managed-legacy-decision-unidentified",
+                       _Fixed("a legacy managed decision cannot be tied to this attempt; "
+                              "run: " + RECONCILE_COMMAND.format(batch=f["batch"])),
+                       ST_KEPT, binding=False)
     return _decide(f, f"{f['kept']}_kept", "hold:managed-reconciliation",
                    f"a {f['kept']} managed result requires reconciliation", ST_KEPT,
                    binding=False)
@@ -3267,13 +3704,33 @@ def _act_settle(state):
     return act
 
 
+_SETTLED_STATUSES = frozenset({"not_accepted", "unresolved", "failed", "crashed"})
+
+
+def _settled_code(body) -> str:
+    """A FIXED code for a settled journal outcome: the journal's own text never
+    reaches output or the ledger. A schema-invalid outcome (unknown status, a
+    non-integer exit, an "ok" with a failing exit) is ``invalid_outcome``."""
+    if not isinstance(body, dict):
+        return "invalid_outcome"
+    status, code = body.get("result_status"), body.get("exit")
+    if code is not None and (type(code) is not int or isinstance(code, bool)):
+        return "invalid_outcome"
+    if status in _SETTLED_STATUSES:
+        return status
+    if status == "ok":
+        return "ok_failed_exit"
+    return "invalid_outcome"
+
+
 def _act_settled_not_ok(f):
     """A crashed or non-successful attempt: settled in the journal, its failure counted
     ONCE for the retry policy, and PRESERVED (decision marker + intent + binding) until
     an operator reconciles it with its lease. Never cleared as "recovered"."""
-    status = f["outcome_body"].get("result_status")
+    status = _settled_code(f["outcome_body"])
     try:
-        _persist_kept(f["root"], "unresolved", f["batch"], f["intent_sha256"])
+        _persist_kept(f["root"], "unresolved", f["batch"], f["intent_sha256"],
+                      intent_id=f.get("intent_id"), attempt_id=f["binding"].get("attempt_id"))
     except OSError:
         return _decide(f, "unresolved_unpersisted", "hold:managed-reconciliation",
                        "managed attempt unresolved; decision not persisted", ST_SETTLED_NOT_OK)
@@ -3459,6 +3916,18 @@ def _recover_one_managed_intent(batch_dir: Path, receipt_authority: ManagedRecei
                          "managed recovery did not converge", batch_dir.name[len("batch-"):])
 
 
+def _pending_managed_intents_present() -> bool:
+    """True when any batch holds a managed intent (strict: a lookup error raises)."""
+    if not _is_dir_strict(REVIEWS):
+        return False
+    for name in sorted(os.listdir(REVIEWS)):
+        entry = REVIEWS / name
+        if (name.startswith("batch-") and _is_dir_strict(entry)
+                and _present(entry / _MANAGED_INTENT)):
+            return True
+    return False
+
+
 def _recover_pending_managed_intents(receipt_authority: ManagedReceiptAuthority):
     """Settle every stale managed intent from its binding, before any new work.
     Returns ``(rc, deferred)``: ``rc`` is an exit code when the tick must end on a
@@ -3473,6 +3942,17 @@ def _recover_pending_managed_intents(receipt_authority: ManagedReceiptAuthority)
     try:
         if root is not None:
             _sweep_orphan_records(root)       # finish any cleanup a crash interrupted
+            _finish_pending_reconciles(root)     # an interrupted operator reconcile
+            try:
+                _format_cutover(receipt_authority)   # once: bind legacy facts positively
+            except _CutoverIncomplete as incomplete:
+                # names the file (relative to the evidence root) and the error class,
+                # so an operator can repair it; nothing else of the error is emitted
+                return _hold_exit("hold:managed-format-cutover-pending", _Fixed(
+                    f"format cutover incomplete: {incomplete.where} ({incomplete.error});"
+                    " repair: restore that file from the evidence snapshot, or move it"
+                    f" aside to {incomplete.where}.corrupt (a moved-aside journal is not"
+                    " legacy, a moved-aside marker is no decision); retried next tick")), deferred
         if not _is_dir_strict(REVIEWS):
             return None, deferred
         batches = []
@@ -3494,7 +3974,7 @@ def _recover_pending_managed_intents(receipt_authority: ManagedReceiptAuthority)
     return None, deferred
 
 
-def _persist_refusal(runner, receipt_authority, batch, intent_sha256) -> bool:
+def _persist_refusal(runner, receipt_authority, batch, intent_sha256, intent_id=None) -> bool:
     """Make a refusal durable BEFORE it is reported: True when it is recorded (or the
     runner makes no binding, so recovery would hold its intent anyway), False when
     it could not be made durable."""
@@ -3504,7 +3984,24 @@ def _persist_refusal(runner, receipt_authority, batch, intent_sha256) -> bool:
     if root is None:
         return False
     try:
-        _persist_kept(root, "refused", batch, intent_sha256)
+        binding = _read_exact(_batch_file(root, "binding", batch), 65536)
+        attempt = None
+        if binding is not None:
+            try:
+                attempt = json.loads(binding.decode("utf-8")).get("attempt_id")
+            except (ValueError, UnicodeError, AttributeError):
+                attempt = None
+        if intent_id is None:
+            # the refusal binds to the intent ON DISK for this batch (the caller may
+            # hold a request object that predates the intent id)
+            raw_intent = _read_exact(REVIEWS / f"batch-{batch}" / _MANAGED_INTENT, 65536)
+            try:
+                intent_id = (json.loads(raw_intent.decode("utf-8")).get("intent_id")
+                             if raw_intent is not None else None)
+            except (ValueError, UnicodeError, AttributeError):
+                intent_id = None
+        _persist_kept(root, "refused", batch, intent_sha256, intent_id=intent_id,
+                      attempt_id=attempt)
     except OSError:
         return False
     return True
@@ -3751,6 +4248,19 @@ def _dispatch(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None):
         _MANAGED_REDACT = previous
 
 
+def _typed_runner_hold(managed_review) -> bool:
+    return (type(managed_review) is ManagedHoldRunner
+            and managed_review.hold_code in _TYPED_RUNNER_HOLDS)
+
+
+def _runner_hold_exit(managed_review, batch):
+    """The typed runner's own named hold (fixed reason text only), nonzero."""
+    reason = managed_review.reason
+    if type(reason) is not str or reason not in _FIXED_HOLD_REASONS:
+        reason = "refused_before_dispatch"
+    return _hold_exit(f"hold:{managed_review.hold_code}", _Fixed("reason=" + reason), batch)
+
+
 def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None):
     deferred = {}
     if managed_review is not _DIRECT_REVIEW:
@@ -3766,11 +4276,26 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
             rec_rc, deferred = _recover_pending_managed_intents(receipt_authority)
             if rec_rc is not None:
                 return rec_rc
+        else:
+            # No usable receipt authority: pending managed intents cannot be settled.
+            # Work that cannot be checked is a recovery HOLD, never a successful noop
+            # (an absent outbox below would otherwise report success).
+            try:
+                pending = _pending_managed_intents_present()
+            except OSError:
+                pending = True
+            if pending:
+                return _hold_exit("hold:managed-recovery-pending",
+                                  _Fixed("pending managed work cannot be checked"))
     try:
         outbox_absent = _lookup(OUTBOX, follow=True) is None
     except OSError:
         return _hold_exit("hold:outbox-unreadable", _Fixed("outbox lookup failed"))
     if outbox_absent:
+        if _typed_runner_hold(managed_review):
+            # an unavailable-authority or enrollment hold is never masked as a
+            # successful noop when there is nothing to review (cycle 7 item 15)
+            return _runner_hold_exit(managed_review, None)
         _emit({"review": "noop", "why": "outbox-absent"})
         return 0
     # ONE raw read binds parse and basis: rows, faults and outbox_bytes_digest
@@ -3787,6 +4312,8 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
                           f"{len(faults)} malformed/partial outbox line(s): "
                           + json.dumps(faults[:3]))
     if not rows:
+        if _typed_runner_hold(managed_review):
+            return _runner_hold_exit(managed_review, None)
         _emit({"review": "noop", "why": "outbox-empty"})
         return 0
     batch, entries = build_batch(rows)
@@ -3845,7 +4372,10 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
                                       "lease authority unreachable during replay", batch)
                 return _hold_exit("hold:managed-reconciliation",
                                   "managed marker or artifact verification failed", batch)
-            _emit({"review": "noop", "why": "already-reviewed", "batch": batch})
+            replayed = {"review": "noop", "why": "already-reviewed", "batch": batch}
+            if (_replay or {}).get("acceptance_format") == LEGACY_ACCEPTANCE_FORMAT:
+                replayed["acceptance_format"] = LEGACY_ACCEPTANCE_FORMAT
+            _emit(replayed)
             return 0
     if managed_review is not _DIRECT_REVIEW and not callable(managed_review):
         return _hold_exit("hold:managed-runner-unqualified", "invalid managed runner", batch)
@@ -3857,14 +4387,11 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
         return _hold_exit("hold:managed-receipt-authority-unpinned",
                           "journal and lease authorities must be pinned independently of the runner", batch)
 
-    if type(managed_review) is ManagedHoldRunner and managed_review.hold_code in _TYPED_RUNNER_HOLDS:
+    if _typed_runner_hold(managed_review):
         # A runner that can only refuse has nothing to route: its named hold (the
         # enrollment's own diagnosis) is reported as it is, never masked by a route
         # hold that comes from selecting a brain it will never dispatch to.
-        reason = managed_review.reason
-        if type(reason) is not str or reason not in _FIXED_HOLD_REASONS:
-            reason = "refused_before_dispatch"
-        return _hold_exit(f"hold:{managed_review.hold_code}", _Fixed("reason=" + reason), batch)
+        return _runner_hold_exit(managed_review, batch)
 
     ledger_fault = attempts_ledger_usable()
     if ledger_fault:
@@ -4174,7 +4701,7 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
                       or verified_intent_id
                       or uuid.uuid4().hex)
             )
-            artifacts = {"attempt_id": attempt_id}
+            artifacts = {"attempt_id": attempt_id, "version": ARTIFACTS_VERSION}
             if raw_native_session is not None:
                 native_sess_text = json.dumps({"session": raw_native_session}) + "\n"
                 artifacts["native_session_sha256"] = hashlib.sha256(native_sess_text.encode("utf-8")).hexdigest()
@@ -4223,6 +4750,23 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
         record_failure("storage-write: managed storage failure" if managed else f"storage-write: {e}", batch)
         return _hold_exit("hold:storage-failure",
                           "verdict/marker write failed" if managed else f"verdict/marker write failed: {e}", batch)
+    if managed and type(managed_review) is not ManagedHoldRunner:
+        # THE SAME full acceptance verifier that replay, the artifact reader and
+        # recovery run, over what was actually written, BEFORE acceptance is recorded,
+        # counted, the intent cleared or advisory-ok reported. A failure retracts the
+        # marker and keeps the intent (recovery reconciles it).
+        try:
+            live_ok, _live_reason, _live = _verify_attempt_evidence_detail(
+                STATE, {"batch": batch, "outbox_sha256": outbox_bytes_digest,
+                        "marker_path": MARKER, "receipt_authority": receipt_authority},
+                require=("accepted_attempt",))
+        except Exception:
+            live_ok = False
+        if not live_ok:
+            _retract_marker(batch)
+            record_failure("managed-terminal-unverified", batch)
+            return _hold_exit("hold:managed-terminal-unverified",
+                              "published acceptance failed the full verifier", batch)
     if managed:
         try:
             # The forward path's acceptance decision is made durable in the recovery
@@ -4358,6 +4902,16 @@ def legacy_review_active():
 
 MANAGED_PROBE_LOCK_NAME = "review-presence-probe.lock"
 _PROBE_WAIT_S = 5.0
+# Truthy (so a caller that only tests truth still refuses to proceed), but distinct
+# from True: another managed tick held the probe lock past the bound (cycle 7 item 10).
+PRESENCE_BUSY = "busy"
+
+
+def _busy_exit(why: str = "another managed tick holds the presence probe") -> int:
+    """The busy outcome (rc 3): contention is serialization working, never debt and
+    never a legacy reviewer."""
+    _emit({"review": "busy", "why": why})
+    return 3
 
 
 def _managed_presence_check():
@@ -4366,8 +4920,9 @@ def _managed_presence_check():
     managed ticks probing at once would each read the other's probe as a legacy
     reviewer (``legacy-review-active`` where the truth is ``busy``). Managed ticks
     therefore probe one at a time under their own probe lock; legacy runs never
-    take it. Failing to obtain the probe lock within the bound reads as active
-    (fail closed, N1: a misreport, never an effect)."""
+    take it. Returns ``PRESENCE_BUSY`` when another managed tick holds the probe lock
+    past the bound (contention is busy, never legacy-active: cycle 7 item 10), True
+    for an active legacy reviewer or any probe error (fail closed), else False."""
     try:
         fd = os.open(STATE / MANAGED_PROBE_LOCK_NAME,
                      os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | _O_CLOEXEC, 0o600)
@@ -4383,7 +4938,7 @@ def _managed_presence_check():
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    return True
+                    return PRESENCE_BUSY
                 time.sleep(0.01)
             except OSError:
                 return True
@@ -4396,6 +4951,136 @@ def _managed_presence_check():
                 pass
     finally:
         os.close(fd)
+
+
+_RECONCILE_SETTLEMENTS = ("keep", "release")
+
+
+def _reconcile_pending_name(batch: str) -> str:
+    return _batch_file(Path("."), "reconcile", batch).name      # validates the batch
+
+
+def _ledger_has(root, reconcile_id: str, outcome: str) -> bool:
+    raw = _read_exact(Path(root) / _RECOVERY_DIR / _RECOVERY_LEDGER_NAME, 1 << 26)
+    for line in (raw or b"").split(b"\n"):
+        try:
+            row = json.loads(line.decode("utf-8")) if line else None
+        except (ValueError, UnicodeError):
+            continue                       # a torn tail is repaired by the next append
+        if (isinstance(row, dict) and row.get("outcome") == outcome
+                and row.get("state") == f"OPERATOR:{reconcile_id}"):
+            return True
+    return False
+
+
+def _finish_reconcile(root, pending: dict) -> str:
+    """Roll a recorded reconcile FORWARD, idempotently: intent row, marker effect,
+    completion row, then the pending record removed. Every step is skipped when it is
+    already durable, so a crash anywhere is finished by the next run."""
+    batch, settle, rid = pending["batch"], pending["settle"], pending["reconcile_id"]
+    path = Path(root) / _RECOVERY_DIR / pending["marker"]
+    binding = pending.get("binding")
+    if not _ledger_has(root, rid, "operator_reconcile_intent"):
+        _record_recovery_decision(root, batch, pending.get("intent_sha256"), binding,
+                                  "operator_reconcile_intent", detail=pending["reason"],
+                                  state=f"OPERATOR:{rid}")
+    _sync_recovery_ledger(root)        # a row found present may never have been synced
+    _write_recovery_file(root, path.name, pending["settled"])             # the effect
+    outcome = f"operator_reconciled_{settle}"
+    if not _ledger_has(root, rid, outcome):
+        _record_recovery_decision(root, batch, pending.get("intent_sha256"), binding,
+                                  outcome, detail=pending["reason"], state=f"OPERATOR:{rid}")
+    # cycle 12: ALWAYS make the completion durable before the request is removed,
+    # whether it was appended now or found present after a failed fsync
+    _sync_recovery_ledger(root)
+    pending_path = Path(root) / _RECOVERY_DIR / _reconcile_pending_name(batch)
+    pending_path.unlink()
+    _fsync_directory(pending_path.parent)
+    return outcome
+
+
+def _sync_recovery_ledger(root) -> None:
+    """fsync the recovery ledger file and its directory (raises OSError)."""
+    directory = Path(root) / _RECOVERY_DIR
+    fd = os.open(directory / _RECOVERY_LEDGER_NAME, os.O_RDONLY | os.O_NOFOLLOW | _O_CLOEXEC)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _fsync_directory(directory)
+
+
+def _finish_pending_reconciles(root) -> None:
+    """Every reconcile a crash interrupted is finished before recovery decides."""
+    directory = Path(root) / _RECOVERY_DIR
+    if not _is_dir_strict(directory):
+        return
+    for name in sorted(os.listdir(directory)):
+        if not (name.startswith("reconcile-") and name.endswith(".json")):
+            continue
+        raw = _read_exact(directory / name, 65536)
+        try:
+            pending = json.loads(raw.decode("utf-8")) if raw is not None else None
+        except (ValueError, UnicodeError):
+            pending = None
+        if not (isinstance(pending, dict) and pending.get("settle") in _RECONCILE_SETTLEMENTS
+                and isinstance(pending.get("settled"), dict)
+                and type(pending.get("reconcile_id")) is str):
+            raise OSError(errno.EINVAL, "reconcile record unreadable")
+        _finish_reconcile(root, pending)
+
+
+def reconcile_legacy_decision(receipt_authority, batch: str, settle: str, reason: str) -> str:
+    """The operator's resolution of a ``hold:managed-legacy-decision-unidentified``.
+    ``keep``: the decision is confirmed as THIS attempt's (an ordinary bound kept
+    decision: still a reconciliation hold, never cleared). ``release``: it is ruled
+    not to bind this attempt (bound to no attempt; the journal decides next tick).
+
+    Crash-safe (cycle 11): the complete request is recorded FIRST
+    (``reconcile-<batch>.json``), then the ledger intent row, then the marker effect,
+    then the ``operator_reconciled_*`` completion row; the request is removed last. A
+    completion is therefore journaled only after its effect is durable, and an
+    interrupted reconcile is rolled forward by the next run or tick
+    (``_finish_pending_reconciles``). Returns the completion outcome; ValueError for an
+    invalid request, OSError on a storage failure; the caller holds the review lock."""
+    if settle not in _RECONCILE_SETTLEMENTS:
+        raise ValueError("settle must be keep or release")
+    if type(reason) is not str or not reason.strip():
+        raise ValueError("a reason is required")
+    root = _evidence_root_of(receipt_authority)
+    if root is None:
+        raise ValueError("no enrolled evidence root")
+    _finish_pending_reconciles(root)
+    for kind in _KEPT_KINDS:
+        path = _batch_file(root, kind, batch)
+        raw = _read_exact(path, 65536)
+        if raw is None:
+            continue
+        try:
+            record = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            continue
+        if not (isinstance(record, dict) and record.get("unidentified") is True):
+            continue
+        settled = {k: v for k, v in record.items() if k != "unidentified"}
+        if settle == "release":
+            settled.update(intent_id=_UNBOUND_AT_CUTOVER, attempt_id=None)
+        settled["reconciled"] = settle
+        binding_raw = _read_exact(_batch_file(root, "binding", batch), 65536)
+        try:
+            binding = json.loads(binding_raw.decode("utf-8")) if binding_raw else None
+        except (ValueError, UnicodeError):
+            binding = None
+        pending = {"schema": 1, "batch": batch, "settle": settle,
+                   "reconcile_id": secrets.token_hex(8), "marker": path.name,
+                   "reason": reason.strip()[:200], "settled": settled,
+                   "intent_sha256": record.get("intent_sha256"),
+                   "binding": ({k: binding.get(k) for k in ("operation_id", "job_id",
+                                                             "attempt_id", "lease_binding_id")}
+                               if isinstance(binding, dict) else None)}
+        _write_recovery_file(root, _reconcile_pending_name(batch), pending)    # FIRST
+        return _finish_reconcile(root, pending)
+    raise ValueError("no unidentified legacy decision for this batch")
 
 
 def main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None, quota_source_factory=None,
@@ -4423,9 +5108,13 @@ def _main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None, dispatch_fac
         if managed_enrolled():
             return _hold_exit("hold:managed-enrolled-legacy-refused",
                               "managed review owns this state")
-    elif _managed_presence_check():
-        return _hold_exit("hold:legacy-review-active",
-                          "legacy review is active for this state")
+    else:
+        presence = _managed_presence_check()
+        if presence is PRESENCE_BUSY:
+            return _busy_exit()
+        if presence:
+            return _hold_exit("hold:legacy-review-active",
+                              "legacy review is active for this state")
     try:
         STATE.mkdir(parents=True, exist_ok=True)
         lockf = open(LOCK, "a+")

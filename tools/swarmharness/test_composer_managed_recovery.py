@@ -362,10 +362,13 @@ class CrashWindowTests(_TickBase):
         self.assertEqual(hashlib.sha256(output).hexdigest(), evidence["native_stdout_sha256"])
         route = json.loads((batch_dir / "private-evidence" / cr._route_evidence_name(
             binding["intent_sha256"])).read_bytes())      # recorded by the tick pre-launch
+        attested = bwa.Journal(op_dir / "journal.jsonl").last("native_attested")
         artifacts = dispatch_tests.verified_artifacts(
-            output, (batch_dir / cr.SNAPSHOT_NAME).read_bytes(), outbox_sha, route)
+            output, (batch_dir / cr.SNAPSHOT_NAME).read_bytes(), outbox_sha, route,
+            session=attested["session"])
         for name, key in (("verdict.md", "verdict_md_sha256"),
-                          ("verdict.json", "verdict_json_sha256")):
+                          ("verdict.json", "verdict_json_sha256"),
+                          ("native-session.json", "native_session_sha256")):
             data = artifacts[name]
             (art_dir / name).write_bytes(data)
             digests[key] = hashlib.sha256(data).hexdigest()
@@ -397,6 +400,59 @@ class CrashWindowTests(_TickBase):
         self.assertIn("terminal_already_released", self._ledger())
         self.assertFalse(self._intent().exists())
         self.assertFalse(self._record("binding").exists())
+
+
+class AuthorityUnavailableRestartItem2(_TickBase):
+    def test_a_restart_without_outbox_or_authority_holds_never_noops(self):
+        # cycle 6 item 2, through the installed entry point: a crash left an intent,
+        # the outbox is then removed and the lease authority is unavailable
+        cfg = self._config()
+        self.ssh_kill.write_text("release")
+        crashed = self._run_real_tick(cfg)
+        self.assertEqual(crashed.returncode, -signal.SIGKILL, crashed.stdout + crashed.stderr)
+        intent = self._intent()
+        self.assertTrue(intent.exists())
+        cr.OUTBOX.unlink()
+        os.rename(self.store_path, self.store_path + ".unavailable")
+        tick = self._run_real_tick(cfg)
+        last = self._emitted(tick.stdout)[-1]
+        self.assertNotEqual(tick.returncode, 0, tick.stdout + tick.stderr)
+        self.assertNotEqual(last.get("why"), "outbox-absent")
+        self.assertEqual(last.get("status"), "hold:managed-recovery-pending")
+        self.assertTrue(intent.exists())
+
+
+class HoldWithoutOutboxOrIntentItem15(_TickBase):
+    """cycle 7 item 15 (N1): an unavailable-authority or enrollment hold with NO
+    pending intent and NO outbox returns its named nonzero hold through the
+    installed tick, never a successful outbox-absent noop."""
+
+    def _assert_named_hold(self, tick, code):
+        last = self._emitted(tick.stdout)[-1]
+        self.assertNotEqual(tick.returncode, 0, tick.stdout + tick.stderr)
+        self.assertNotEqual(last.get("review"), "noop")
+        self.assertEqual(last.get("status"), code)
+        self.assertEqual(list(cr.REVIEWS.glob("batch-*/" + cr._MANAGED_INTENT))
+                         if cr.REVIEWS.exists() else [], [])
+
+    def test_an_unavailable_authority_without_outbox_holds_by_name(self):
+        cfg = self._config()
+        cr.OUTBOX.unlink()
+        os.rename(self.store_path, self.store_path + ".unavailable")
+        self._assert_named_hold(self._run_real_tick(cfg), "hold:managed_not_enrolled")
+        self.assertIn("lease_authority", self._emitted(self._run_real_tick(cfg).stdout)[-1]["detail"])
+
+    def test_an_enrollment_hold_without_outbox_holds_by_name(self):
+        cfg = self._config()
+        cr.OUTBOX.unlink()
+        enrollment = json.loads(self.enrollment_path.read_text())
+        enrollment["enabled"] = False
+        self.enrollment_path.write_text(json.dumps(enrollment))
+        tick = self._run_real_tick(cfg)
+        self.assertNotEqual(tick.returncode, 0, tick.stdout + tick.stderr)
+        last = self._emitted(tick.stdout)[-1]
+        self.assertNotEqual(last.get("review"), "noop")
+        self.assertTrue(str(last.get("status", "")).startswith("hold:managed_"), last)
 
 
 class RealKillTests(_TickBase):

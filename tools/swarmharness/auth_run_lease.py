@@ -455,6 +455,17 @@ class LeaseStore:
                                (op_id,)).fetchone()
             return None if row is None else row["attempt_id"]
 
+    def attempt_for_op_key(self, key: str, keyfn) -> str | None:
+        """The attempt whose row carries an op stamp with ``keyfn(stamp) == key``
+        (the authority ledger keeps only a digest of an op id)."""
+        with self._tx(immediate=False) as conn:
+            self._read_meta(conn)
+            for row in conn.execute("SELECT attempt_id, op_id FROM leases "
+                                    "WHERE op_id IS NOT NULL").fetchall():
+                if keyfn(row["op_id"]) == keyfn(key):
+                    return row["attempt_id"]
+        return None
+
     def get_op_id(self, attempt_id: str) -> str | None:
         """The operation id stamped on the lease row by the mutation that last wrote
         it (None when the last writer stamped none, e.g. a direct store call or a lazy

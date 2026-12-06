@@ -137,7 +137,7 @@ def fixture_accept_marker(state, *, attempt_id="fixture-attempt"):
 
 
 def verified_artifacts(verdict_md: bytes, snapshot: bytes, outbox_sha256: str,
-                       route: dict) -> dict:
+                       route: dict, session: str | None = None) -> dict:
     """Attempt artifacts consistent with VERIFIED terminal evidence (cycle 5c/5d): the
     attested output as verdict.md and the CANONICAL verdict.json derived from it, the
     snapshot and the request's route. ``{name: bytes}``."""
@@ -148,7 +148,11 @@ def verified_artifacts(verdict_md: bytes, snapshot: bytes, outbox_sha256: str,
     verdict_json = cr._canonical_verdict_json(
         batch, hashlib.sha256(snapshot).hexdigest(), outbox_sha256, ids, verdicts, counts,
         route)
-    return {"verdict.md": verdict_md, "verdict.json": verdict_json.encode("utf-8")}
+    out = {"verdict.md": verdict_md, "verdict.json": verdict_json.encode("utf-8")}
+    if session is not None:
+        # (cycle 6) the native session, exactly as journal-attested and serialised
+        out["native-session.json"] = (json.dumps({"session": session}) + "\n").encode("utf-8")
+    return out
 
 
 @contextmanager
@@ -448,6 +452,11 @@ class ManagedComposerTests(TestCase):
                 start_receipt_sha256=job_state["attempt"]["receipt_sha256"],
                 invocation_sha256=reaped_exit["invocation_sha256"],
                 request_sha256=request.digest,
+                # (cycle 6) the request's input digests, as the real runner records
+                snapshot_sha256=request.snapshot_sha256,
+                brief_sha256=hashlib.sha256(request.brief).hexdigest(),
+                route_sha256=hashlib.sha256(request.route).hexdigest(),
+                outbox_sha256=request.outbox_sha256,
                 stdout_sha256=hashlib.sha256(data).hexdigest(),
                 native_stdout_sha256=hashlib.sha256(data.split(b"\n", 1)[1]).hexdigest(),
                 exit_code=outcome.exit,

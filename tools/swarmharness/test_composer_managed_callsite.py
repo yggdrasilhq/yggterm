@@ -255,9 +255,7 @@ class BootstrapVerifyBeforeLoadTests(_CallsiteBase):
         staged = self._stage_generation()
         cfg = self._write_config(staged)
         proc = self._run_tick(cfg)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertNotIn("managed-tick-refused:", proc.stderr)
-        self.assertEqual(json.loads(proc.stdout.strip())["review"], "noop")
+        self.assertTrue(_held_by_name(proc), proc.stdout + proc.stderr)   # cycle 7 item 15
         self.assertFalse((staged.generation_dir / "tools" / "__pycache__").exists())
 
         # outbox row + no enrollment -> typed managed_not_enrolled hold, never the direct path
@@ -275,7 +273,7 @@ class BootstrapVerifyBeforeLoadTests(_CallsiteBase):
         self._write_enrollment()
         cfg = self._write_config(staged)
         proc = self._run_tick(cfg)
-        self.assertEqual(proc.returncode, 0, proc.stderr)  # empty outbox is a noop
+        self.assertTrue(_held_by_name(proc), proc.stdout + proc.stderr)  # held by name (item 15)
         # production dispatch is unavailable: the legacy-blocking marker is NOT published
         self.assertFalse((self.composer_state / cr.MANAGED_ENROLLED_MARKER_NAME).exists())
 
@@ -293,7 +291,7 @@ class BootstrapVerifyBeforeLoadTests(_CallsiteBase):
         staged = self._stage_generation()
         tick_mod = _load_managed_tick_module()
         good = self._write_config(staged)
-        self.assertEqual(self._run_tick(good).returncode, 0)
+        self.assertTrue(_held_by_name(self._run_tick(good)))
 
         def refused(proc) -> bool:
             return (proc.returncode == tick_mod.EXIT_PIN_ERROR
@@ -371,7 +369,7 @@ class BootstrapVerifyBeforeLoadTests(_CallsiteBase):
         (poison / "brain_observations.py").write_text(body)
         (poison / "composer_review.py").write_text(body)
         proc = self._run_tick(cfg, extra_env={"PYTHONPATH": str(poison)}, cwd=poison)
-        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(_held_by_name(proc), proc.stdout + proc.stderr)
         self.assertFalse(sentinel.exists(), "ambient code executed")
 
     def test_extra_missing_or_altered_module_holds_before_any_import(self) -> None:
@@ -449,6 +447,18 @@ class BootstrapVerifyBeforeLoadTests(_CallsiteBase):
             self.assertEqual(len(result.stderr.strip().splitlines()), 1)
 
 
+def _held_by_name(proc) -> bool:
+    """The installed tick ran to the review stage and reported the enrollment's own
+    named hold. Since cycle 7 (item 15) an unavailable or unenrolled managed dispatch
+    with nothing to review is that nonzero hold, never a successful noop."""
+    lines = [line for line in proc.stdout.splitlines() if line.startswith("{")]
+    last = json.loads(lines[-1]) if lines else {}
+    return (proc.returncode == 2 and "managed-tick-refused:" not in proc.stderr
+            and last.get("review") == "hold"
+            and last.get("status") in ("hold:managed_not_enrolled",
+                                       "hold:managed_dispatch_unavailable"))
+
+
 class LegacyCoexistenceTests(_CallsiteBase):
     def test_managed_tick_refuses_while_a_legacy_lock_holder_is_active(self) -> None:
         staged = self._stage_generation()
@@ -460,7 +470,7 @@ class LegacyCoexistenceTests(_CallsiteBase):
         self.assertEqual((proc.returncode, proc.stderr.strip()),
                          (tick_mod.EXIT_LEGACY_ACTIVE, tick_mod.DIAG_LEGACY_ACTIVE))
         self.assertFalse((self.composer_state / cr.MANAGED_ENROLLED_MARKER_NAME).exists())
-        self.assertEqual(self._run_tick(cfg).returncode, 0)
+        self.assertTrue(_held_by_name(self._run_tick(cfg)))
 
     def test_managed_tick_refuses_while_the_legacy_timer_marker_exists(self) -> None:
         staged = self._stage_generation()
@@ -1270,7 +1280,7 @@ class BootstrapTrustTests(_CallsiteBase):
             proc = self._run_tick(cfg, extra_env=extra)
             self.assertEqual((proc.returncode, proc.stderr.strip()),
                              (4, "managed-tick-refused:config-env-removed"), extra)
-        self.assertEqual(self._run_tick(cfg).returncode, 0)
+        self.assertTrue(_held_by_name(self._run_tick(cfg)))
 
     def test_stale_installed_legacy_copy_refuses_the_managed_tick(self) -> None:
         staged = self._stage_generation()
@@ -1279,7 +1289,7 @@ class BootstrapTrustTests(_CallsiteBase):
         legacy.mkdir(parents=True)
         installed = legacy / "composer_review.py"
         shutil.copyfile(REPO_ROOT / "tools/swarmharness/composer_review.py", installed)
-        self.assertEqual(self._run_tick(cfg).returncode, 0, "current legacy copy is accepted")
+        self.assertTrue(_held_by_name(self._run_tick(cfg)), "current legacy copy is accepted")
         installed.write_text("# stale copy without the managed-enrollment guard\n")
         proc = self._run_tick(cfg)
         self.assertEqual((proc.returncode, proc.stderr.strip()),
@@ -1866,9 +1876,11 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         art_dir.mkdir(parents=True, mode=0o700)
         digests = {}
         # (cycle 5c) the artifacts are the ones the verified evidence implies
-        artifacts = dispatch_tests.verified_artifacts(stdout_bytes, snapshot, inp, route)
+        artifacts = dispatch_tests.verified_artifacts(stdout_bytes, snapshot, inp, route,
+                                                      session="sess-1")
         for name, key in (("verdict.md", "verdict_md_sha256"),
-                          ("verdict.json", "verdict_json_sha256")):
+                          ("verdict.json", "verdict_json_sha256"),
+                          ("native-session.json", "native_session_sha256")):
             data = artifacts[name]
             (art_dir / name).write_bytes(data)
             digests[key] = hashlib.sha256(data).hexdigest()
@@ -2383,7 +2395,9 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
             with self.subTest(kind=kind):
                 for p in (self.dispatch_root / "recovery").glob("*.json"):
                     p.unlink()
-                cr._persist_kept(self.dispatch_root, kind, self.batch, digest)
+                # a decision BOUND to the current intent (cycle 10: an unbound legacy
+                # marker proves no attempt and is not what this test is about)
+                cr._persist_kept(self.dispatch_root, kind, self.batch, digest, intent_id="i-cur")
                 runner = self._fresh()
                 rc, emitted = self._run_managed(runner)
                 self.assertEqual(rc, 2)

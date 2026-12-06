@@ -243,7 +243,8 @@ class EveryStateHasOneDerivationAndOneAction(_World):
 
     def test_kept_decision_is_never_cleared(self):
         self.bound(row=lease(LeaseState.RESERVED))
-        cr._persist_kept(self.root, "refused", BATCH, SHA)
+        cr._persist_kept(self.root, "refused", BATCH, SHA,
+                         intent_id="intent-example-1", attempt_id="attempt-example-1")
         result = self.drive(cr.ST_KEPT)
         self.assert_preserved(result, "hold:managed-reconciliation", "refused_kept")
         self.assertTrue(self.binding_present())
@@ -532,7 +533,10 @@ class DispatcherAuthorityStateItem15(unittest.TestCase):
         os.chmod(self.root, 0o700)
         os.chmod(self.root / "ops", 0o700)
         self.journal = bwa.Journal(self.root / "ops" / self.OP / "journal.jsonl")
-        self.journal.append("opened", requested={}, fingerprint="f" * 64)
+        self.op_ids = {"intent": "op-intent-example", "authorize": "op-authorize-example",
+                       "start": "op-start-example"}
+        self.journal.append("opened", requested={}, fingerprint="f" * 64,
+                            operation_ids=self.op_ids)
         self.dispatcher = bwa.Dispatcher.for_recovery(self.root)
 
     def _recover(self, authority_state):
@@ -543,10 +547,16 @@ class DispatcherAuthorityStateItem15(unittest.TestCase):
         return [r["event"] for r in self.journal.read()]
 
     def _broker_record(self, pid, token):
+        # (cycle 6) a broker record is joined to this operation through its plan
+        from . import review_jobs as jobs
         root = Path(self.dispatcher.broker.storage.root)
         root.mkdir(parents=True, exist_ok=True)
+        plan = {"job_id": "job-example-1", "attempt_id": "attempt-example-1",
+                "operation_ids": self.op_ids}
+        (root / "intent.json").write_bytes(jobs._bytes(plan))
         (root / "broker.json").write_text(json.dumps(
-            {"broker_pid": pid, "process_start_token": token}))
+            {"invocation_digest": jobs.digest(plan), "broker_pid": pid,
+             "process_start_token": token}))
 
     def test_item15_a_lease_that_never_left_reserved_is_a_confirmed_pre_grant_cut(self):
         for state in ("absent", "reserved", "cancelled"):

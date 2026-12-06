@@ -474,6 +474,16 @@ def load_authority_config(path: str) -> AuthorityConfig:
                            data["routing_path"])
 
 
+def _op_key(op_id: str | None) -> str | None:
+    """The ledger's key for a caller's operation id: its digest, never the id itself
+    (the id is caller-supplied and may be token-shaped text). Idempotent on a key."""
+    if op_id is None:
+        return None
+    if op_id.startswith("op:") and len(op_id) == 67:
+        return op_id
+    return "op:" + hashlib.sha256(op_id.encode("utf-8")).hexdigest()
+
+
 class _LedgerMismatch(Exception):
     """The ledger belongs to a different database incarnation (or is incomplete)."""
 
@@ -561,8 +571,10 @@ class _Ledger:
     def get(self, op_id: str) -> _LedgerRow | None:
         conn = self._conn()
         try:
-            row = conn.execute(f"SELECT {self._COLS} FROM ops WHERE op_id = ?",
-                               (op_id,)).fetchone()
+            # keyed by the DIGEST of the op id; a raw-keyed row from an older ledger is
+            # still found, so an upgrade can never re-execute a recorded operation
+            row = conn.execute(f"SELECT {self._COLS} FROM ops WHERE op_id IN (?, ?)",
+                               (_op_key(op_id), op_id)).fetchone()
         finally:
             conn.close()
         return None if row is None else self._row(row)
@@ -593,7 +605,7 @@ class _Ledger:
             conn.execute(
                 "INSERT INTO ops (op_id, req_digest, state, outcome, created_at, op, attempt_id, "
                 "pre, request, token_digest) VALUES (?, ?, 'pending', NULL, ?, ?, ?, ?, ?, ?)",
-                (op_id, digest, now, op, attempt_id, pre, request, token_digest))
+                (_op_key(op_id), digest, now, op, attempt_id, pre, request, token_digest))
         finally:
             conn.close()
 
@@ -606,8 +618,8 @@ class _Ledger:
             conn.execute(
                 "INSERT INTO ops (op_id, req_digest, state, outcome, created_at, op, attempt_id) "
                 "VALUES (?, ?, 'done', ?, ?, ?, ?)",
-                (op_id, digest, _dumps({"ok": False, "code": code}).decode("ascii"), now, op,
-                 attempt_id))
+                (_op_key(op_id), digest, _dumps({"ok": False, "code": code}).decode("ascii"),
+                 now, op, attempt_id))
         finally:
             conn.close()
 
@@ -621,7 +633,7 @@ class _Ledger:
             conn.execute(
                 "INSERT INTO ops (op_id, req_digest, state, outcome, created_at, op, attempt_id) "
                 "VALUES (?, ?, 'done', ?, ?, ?, ?)",
-                (op_id, digest, _dumps(_skeleton(outcome)).decode("ascii"), now, op,
+                (_op_key(op_id), digest, _dumps(_skeleton(outcome)).decode("ascii"), now, op,
                  attempt_key))
         finally:
             conn.close()
@@ -630,8 +642,8 @@ class _Ledger:
         conn = self._conn()
         try:
             conn.execute("UPDATE ops SET state = 'done', outcome = ? "
-                         "WHERE op_id = ? AND state = 'pending'",
-                         (_dumps(_skeleton(outcome)).decode("ascii"), op_id))
+                         "WHERE op_id IN (?, ?) AND state = 'pending'",
+                         (_dumps(_skeleton(outcome)).decode("ascii"), _op_key(op_id), op_id))
         finally:
             conn.close()
 
@@ -639,8 +651,8 @@ class _Ledger:
         """The outcome cannot be derived from durable state: hold the id forever."""
         conn = self._conn()
         try:
-            conn.execute("UPDATE ops SET state = 'unknown' WHERE op_id = ? AND state = 'pending'",
-                         (op_id,))
+            conn.execute("UPDATE ops SET state = 'unknown' WHERE op_id IN (?, ?) "
+                         "AND state = 'pending'", (_op_key(op_id), op_id))
         finally:
             conn.close()
 
@@ -883,7 +895,7 @@ class LeaseAuthorityServer:
         if attempt.startswith("sha256:"):
             # an unverified attempt id was recorded only as a digest: find the row the
             # operation stamped, and accept it only when its id has that digest
-            attempt = self._store.attempt_for_op(row.op_id)
+            attempt = self._store.attempt_for_op_key(row.op_id, _op_key)
             if attempt is None or _fd(attempt) != row.attempt_id:
                 return None
         post = self._snapshot(attempt)
@@ -893,7 +905,8 @@ class LeaseAuthorityServer:
         # this operation. Matching fields alone are not evidence (an out-of-band write
         # can produce an identical row), so an unstamped or differently stamped row is
         # not attributed: the operation stays held as unknown.
-        if self._store.get_op_id(attempt) != row.op_id:
+        stamp = self._store.get_op_id(attempt)
+        if stamp is None or _op_key(stamp) != _op_key(row.op_id):
             return None
         if row.op == "reserve":
             parts = (post["activation_challenge"] or "").split(":")
@@ -1057,6 +1070,16 @@ class LeaseAuthorityServer:
                 # never verified, so none is persisted; only op id -> request digest
                 # is bound (with the digest-skeleton refusal), so the id can never be
                 # reused with other arguments.
+                if op == "release":
+                    # a terminal binding that does not match the stored lease is
+                    # refused and recorded HERE, never handed to the store (which
+                    # answers an idempotent re-release with ok=True, released=False)
+                    result = {"ok": False, "released": False, "lease": self._snapshot(attempt_id),
+                              "hold": {"cause": HoldCause.TERMINAL_UNVERIFIED.value,
+                                       "detail": "terminal_binding_mismatch"}}
+                    self._ledger.refuse_result(op_id, digest, int(self._clock()), op,
+                                               attempt_key, {"ok": True, "result": result})
+                    return self._envelope(echo, ok=True, replayed=False, result=result)
                 self._evidence = args.get("terminal_evidence")
                 try:
                     result = self._execute(op, args, None, op_id)

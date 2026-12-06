@@ -428,8 +428,9 @@ class IdempotencyAndRecovery(Fixture):
     def ledger_row(self, op_id):
         conn = sqlite3.connect(self.store_path + ".ops.sqlite3")
         try:
+            # (cycle 6) the ledger is keyed by the DIGEST of the op id
             return conn.execute("SELECT state, outcome, request, pre FROM ops WHERE op_id = ?",
-                                (op_id,)).fetchone()
+                                (ala._op_key(op_id),)).fetchone()
         finally:
             conn.close()
 
@@ -507,7 +508,7 @@ class IdempotencyAndRecovery(Fixture):
         self.assertEqual(self.local.get_lease("attempt").state, LeaseState.STARTING)
         pending = self.ledger().pending()
         self.assertEqual([(r.op_id, r.op, r.attempt_id) for r in pending],
-                         [(op_id, "begin", "attempt")])      # an attempt reference exists
+                         [(ala._op_key(op_id), "begin", "attempt")])  # an attempt reference exists
         state, outcome, request, pre = self.ledger_row(op_id)
         self.assertEqual((state, outcome), ("pending", None))     # request recorded, outcome not
         self.assertEqual(json.loads(request)["activation_challenge"],
@@ -935,7 +936,7 @@ class LedgerBinding(Fixture):
         self.assertEqual((replay["ok"], replay["code"]), (False, "op_expired"))
         conn = sqlite3.connect(self.store_path + ".ops.sqlite3")
         row = conn.execute("SELECT state, outcome, pre FROM ops WHERE op_id = ?",
-                           ("op-" + "d" * 20,)).fetchone()
+                           (ala._op_key("op-" + "d" * 20),)).fetchone()
         conn.close()
         self.assertEqual(row, ("expired", None, None))
 

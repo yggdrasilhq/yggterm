@@ -918,6 +918,33 @@ class Dispatcher:
                                wait_timeout=wait_timeout, record_exit=record_exit,
                                native_effect='RELEASED')
 
+    def _broker_record_bound(self, meta, opened, store):
+        """True when ``broker.json`` belongs to THIS operation: its invocation digest
+        is the digest of the broker's recorded plan (``intent.json``), that plan names
+        the operation ids this journal opened with, and (when the job store is given)
+        its job and attempt are the store's current ones. Anything else is stale."""
+        if not isinstance(meta, dict) or not isinstance(opened, dict):
+            return False
+        ids, digest = opened.get('operation_ids'), meta.get('invocation_digest')
+        if not isinstance(ids, dict) or type(digest) is not str:
+            return False
+        plan_path = self.broker.storage.root / 'intent.json'
+        if _lookup_strict(plan_path) is None:
+            return False
+        try:
+            plan = json.loads(plan_path.read_bytes())
+        except ValueError:
+            return False
+        if (not isinstance(plan, dict) or jobs.digest(plan) != digest
+                or plan.get('operation_ids') != ids):
+            return False
+        if store is not None:
+            state = store.get().state
+            if (plan.get('job_id') != state.get('job_id')
+                    or plan.get('attempt_id') != (state.get('attempt') or {}).get('attempt_id')):
+                return False
+        return True
+
     def _broker_storage_used(self):
         try:
             names = {p.name for p in self.broker.storage.root.iterdir()}
@@ -1733,6 +1760,17 @@ class Dispatcher:
                         for key in ('boot_id', 'process_group'):
                             if key in meta:
                                 child[key] = meta[key]
+                    if authority_state is not None:
+                        # the record decides liveness only once it is proven to be THIS
+                        # launch's: identity fields well formed (else unverifiable),
+                        # then its invocation digest joined to this operation
+                        if not _identity_fields_valid(dict(
+                                child, pgid=child.get('process_group', child.get('pid')))) \
+                                or child.get('starttime') is None:
+                            raise Hold('launch_identity_unverifiable')
+                        if not self._broker_record_bound(meta, rows[0], store):
+                            raise Hold('broker_record_stale',
+                                       operation='broker_worker_adapter:redacted_operation')
                     if (authority_state is not None
                             and _launch_liveness(child) == 'running'):
                         raise Hold('launch_child_live', operation='broker_worker_adapter:redacted_operation')

@@ -495,7 +495,12 @@ def run_managed_tick(config: dict) -> int:
         cme = importlib.import_module("tools.swarmharness.composer_managed_entry")
     except ImportError:
         raise Refusal(DIAG_GENERATION_UNVERIFIED) from None
-    if cr.legacy_review_active():
+    # the ONE serialized presence check (managed ticks probe one at a time), so an
+    # overlapping managed tick reads as busy, never as a legacy reviewer
+    presence = cr._managed_presence_check()
+    if presence is cr.PRESENCE_BUSY:
+        return int(cr._busy_exit())       # probe contention past the bound: busy
+    if presence:
         raise Refusal(DIAG_LEGACY_ACTIVE, EXIT_LEGACY_ACTIVE)
     return int(cr.main(
         dispatch_factory=lambda: cme.build_managed_dispatch(
