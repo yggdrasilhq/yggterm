@@ -163,6 +163,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import socket
 import stat
@@ -1512,7 +1513,7 @@ def capabilities(harness):
     observed = harness in OBSERVED_HARNESSES
     return {"capture": not observed, "switch": not observed, "rotate": not observed, "fallback": not observed,
             "oauth_refresh": harness in ("codex", "claude"),
-            "quota_measurement": harness in ("codex", "claude", "zcode", "agy", "vercel", "jev", "autoclaw"),
+            "quota_measurement": harness in ("codex", "claude", "zcode", "agy", "vercel", "jev", "juice", "autoclaw"),
             "login": harness in ("codex", "claude"), "native_exec": not observed,
             "native_health_verification": False,
             "host_keyring_migration": False}
@@ -3589,7 +3590,7 @@ def _router_policy_section(harnesses):
 ACCOUNTS_SCHEMA = "YGG-AUTH-ACCOUNTS/1"
 FLEET_SCHEMA = "YGG-AUTH-FLEET/1"
 CODEX_MEASURE_EVERY_S = 600
-ACCOUNT_HARNESSES = ("claude", "codex", "zcode", "agy", "vercel", "opencode", "jev", "autoclaw")
+ACCOUNT_HARNESSES = ("claude", "codex", "zcode", "agy", "vercel", "opencode", "jev", "juice", "autoclaw")
 
 
 def _window_view(w):
@@ -3935,7 +3936,12 @@ def _read_observer_cache(path, harness=None, strict=False):
     if not isinstance(cache, dict):
         return {}
     clean_usage = OBSERVED_USAGE_CLEANERS.get(harness)
-    label_re = re.compile(re.escape(harness) + r"-[0-9a-f]{8}", re.ASCII) if clean_usage is not None else None
+    if clean_usage is not None and harness in LABELLED_HARNESSES:
+        label_re = re.compile(re.escape(harness) + r"-[0-9a-f]{8}", re.ASCII)
+    elif clean_usage is not None:
+        label_re = re.compile(re.escape(harness), re.ASCII)
+    else:
+        label_re = None
     out = {}
     for k in cache:
         if not isinstance(k, str) or (label_re is not None and not label_re.fullmatch(k)) or (e := _cache_entry(cache, k)) is None:
@@ -4334,7 +4340,7 @@ OBSERVERS = {"agy": observe_agy, "zcode": observe_zcode, "autoclaw": observe_aut
 #   usage.credits   {kind:"balance", balance_text, used_text}                (a balance; text, never floats)
 #   usage.counters  {kind:"counts", values:{name:int}, period, ...}          (counts over a period)
 #   usage.probe     {reachable, http, models, observed_at, key_checked}      (reachability only)
-OBSERVED_HARNESSES = ("agy", "vercel", "opencode", "jev")
+OBSERVED_HARNESSES = ("agy", "vercel", "opencode", "jev", "juice")
 _NO_LIVE_FILE = lambda harness: None   # observed: there is no live file, so there is no path to look up, parse or print
 HARNESSES.update({
     "vercel": {"auth_file": _NO_LIVE_FILE, "login": None,
@@ -4347,8 +4353,11 @@ HARNESSES.update({
     "jev": {"auth_file": _NO_LIVE_FILE, "login": None,
             "live_note": "OBSERVED: the cached usage-ledger feed ($YGG_JEV_USAGE_VIEW, default ~/.ygg/jev/usage-view.json); "
                          "whitelisted counts only, read locally with no network. No switching."},
+    "juice": {"auth_file": _NO_LIVE_FILE, "login": None,
+              "live_note": "OBSERVED: Juice design-taste API (GET /v1/account); key read via Infisical CLI "
+                           "(project ai-services, secret JUICE_API_KEY, piped, never on argv). No switching."},
 })
-PROVIDERS.update({"vercel": "vercel", "opencode": "opencode", "jev": "jev"})
+PROVIDERS.update({"vercel": "vercel", "opencode": "opencode", "jev": "jev", "juice": "juice"})
 
 OBSERVE_MAX_KEYS = 8             # credential records OPENED (and so credentialed probes made) per `accounts` call, across every credential-store observer
 OBSERVE_MAX_LABELS = 256         # admitted labels LISTED per harness; the rest are summarised in one row
@@ -4362,6 +4371,11 @@ OPENCODE_CATALOGUE_URL = OPENCODE_BASES["free"] + "/models"   # the router's own
 OPENCODE_NO_QUOTA = "no quota endpoint exists for this service; reachability probe only"
 JEV_SCHEMA = "JEV-USAGE-VIEW/1"
 JEV_VIEW_ENV = "YGG_JEV_USAGE_VIEW"
+JUICE_BASE = "https://api.tryjuice.ai/v1"
+JUICE_SECRET_NAME = "JUICE_API_KEY"
+JUICE_INFISICAL_BIN_ENV = "YGG_INFISICAL_BIN"
+JUICE_INFISICAL_PROJECT_ENV = "YGG_JUICE_INFISICAL_PROJECT"
+JUICE_INFISICAL_ENV_ENV = "YGG_JUICE_INFISICAL_ENV"
 
 
 _OVER_BOUND = object()   # a label past the per-call read bound: named, never opened
@@ -4419,7 +4433,7 @@ class _StoreEntry:
 OBSERVE_KEY_RE = re.compile(r"^[\x21-\x7e]{1,512}$")   # printable ASCII, no space: a bearer token, never a header injection
 KEY_STORE_HARNESSES = ("vercel", "opencode")           # observed key stores: a directory of <stem>.json records, never switched
 LABELLED_HARNESSES = KEY_STORE_HARNESSES               # every harness whose store holds a credential per file name
-NO_PROFILE_HARNESSES = ("jev",)                        # observed, with no profiles at all: its store holds a feed, never an OAuth record
+NO_PROFILE_HARNESSES = ("jev", "juice")              # observed, with no profiles at all: never parsed as OAuth records
 # Observed harnesses own no roster and no rotation policy: every sidecar of the OAuth machinery (policy, forgotten,
 # provenance, health, cooldown) is skipped for them, so nothing a stray file there says can reach a document.
 NO_ROSTER_HARNESSES = KEY_STORE_HARNESSES + NO_PROFILE_HARNESSES
@@ -4696,7 +4710,80 @@ def _clean_opencode_usage(u):
     return usage
 
 
-OBSERVED_USAGE_CLEANERS = {"vercel": _clean_vercel_usage, "opencode": _clean_opencode_usage}
+def _juice_num(v):
+    """Non-negative finite number from a JSON number or decimal string, or None."""
+    if isinstance(v, (int, float)):
+        return _obs_num(v, 0)
+    if _decimal_text(v) is not None and not v.startswith("-"):
+        try:
+            f = float(v)
+        except ValueError:
+            return None
+        return f if math.isfinite(f) and 0 <= f <= OBSERVE_NUM_LIMIT else None
+    return None
+
+
+def _juice_money_text(v):
+    """Canonical non-negative decimal text for a Juice USD amount."""
+    num = _juice_num(v)
+    if num is None:
+        return None
+    if isinstance(num, int):
+        return str(num)
+    text = f"{num:.6f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _juice_limits(raw):
+    if not isinstance(raw, dict):
+        return None
+    out = {}
+    for k, v in raw.items():
+        if isinstance(k, str) and 1 <= len(k) <= 48:
+            num = _obs_num(v, 0)
+            if num is not None:
+                out[k] = num
+    return out
+
+
+def _clean_juice_usage(u):
+    """A stored juice reading rebuilt from its declared members: balance, unit cost, limits, active_jobs."""
+    if not isinstance(u, dict) or u.get("measured") is not True or not _finite_number(u.get("observed_at")):
+        return None
+    c = u.get("credits")
+    if not isinstance(c, dict) or c.get("kind") != "balance":
+        return None
+    avail = _juice_num(c.get("available_usd"))
+    if avail is None:
+        return None
+    bal = _juice_num(c.get("balance_usd"))
+    held = _juice_num(c.get("held_usd"))
+    est = _juice_num(c.get("estimated_per_design_usd"))
+    jobs = c.get("active_jobs")
+    if jobs is not None and (isinstance(jobs, bool) or type(jobs) is not int or not 0 <= jobs <= 10 ** 6):
+        return None
+    limits = _juice_limits(c.get("limits")) if c.get("limits") is not None else None
+    if c.get("limits") is not None and limits is None:
+        return None
+    used_ref = held if held is not None else (max(0.0, bal - avail) if bal is not None and bal >= avail else 0)
+    credits = {
+        "kind": "balance",
+        "available_usd": avail,
+        "balance_usd": bal,
+        "held_usd": held,
+        "estimated_per_design_usd": est,
+        "balance_text": _juice_money_text(avail),
+        "used_text": _juice_money_text(used_ref),
+        "unit_cost_text": _juice_money_text(est) if est is not None else None,
+        "active_jobs": jobs,
+        "limits": limits,
+    }
+    usage = _observed_usage([], observed_at=u["observed_at"])
+    usage.update(measured=True, credits=credits)
+    return usage
+
+
+OBSERVED_USAGE_CLEANERS = {"vercel": _clean_vercel_usage, "opencode": _clean_opencode_usage, "juice": _clean_juice_usage}
 
 
 def _opencode_bind(rec):
@@ -4972,7 +5059,105 @@ def observe_jev(measure=False):
     return [_observed_key_row("jev", "jev", "jev-usage-ledger", usage, health)]
 
 
-OBSERVERS.update({"vercel": observe_vercel, "opencode": observe_opencode, "jev": observe_jev})
+def _juice_infisical_bin():
+    return os.environ.get(JUICE_INFISICAL_BIN_ENV) or "infisical"
+
+
+def _juice_configured():
+    if os.environ.get(JUICE_INFISICAL_BIN_ENV) or os.environ.get(JUICE_INFISICAL_PROJECT_ENV):
+        return True
+    if os.path.exists(os.path.expanduser("~/.infisical.json")) or os.path.isdir(os.path.expanduser("~/.infisical")):
+        return True
+    return os.path.isdir(store_dir("juice"))
+
+
+def _juice_read_key():
+    """Read JUICE_API_KEY via Infisical CLI with stdout piped; never put the secret on argv."""
+    bin_path = _juice_infisical_bin()
+    cmd = [bin_path, "secrets", "get", JUICE_SECRET_NAME, "--plain", "--silent"]
+    proj = os.environ.get(JUICE_INFISICAL_PROJECT_ENV)
+    if proj:
+        cmd.extend(["--projectId", proj])
+    env_name = os.environ.get(JUICE_INFISICAL_ENV_ENV)
+    if env_name:
+        cmd.extend(["--env", env_name])
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10, check=False)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None, "infisical_unavailable"
+    if proc.returncode != 0:
+        return None, "infisical_failed"
+    key = (proc.stdout or "").strip()
+    if not key or not OBSERVE_KEY_RE.match(key):
+        return None, "no_usable_key"
+    return key, None
+
+
+def _juice_fetch():
+    key, err = _juice_read_key()
+    if err is not None:
+        return _observed_failure(err)
+    status, doc = observer_http("GET", f"{JUICE_BASE}/account", {"Authorization": f"Bearer {key}"})
+    if status in (401, 403):
+        return _observed_failure(f"auth_failed HTTP {status}: the API rejected this key")
+    if status is None or status >= 300:
+        return _observed_failure(f"HTTP {status}" if status else "unreachable")
+    if not isinstance(doc, dict):
+        return _observed_failure("unexpected_juice_shape")
+    cobj = doc.get("credits") if isinstance(doc.get("credits"), dict) else doc
+    avail = _juice_num(cobj.get("available_usd"))
+    bal = _juice_num(cobj.get("balance_usd"))
+    held = _juice_num(cobj.get("held_usd"))
+    if avail is None:
+        avail = bal
+    if avail is None:
+        return _observed_failure("unexpected_juice_shape")
+    est_raw = doc.get("estimated_per_design_usd")
+    if est_raw is None:
+        est_raw = cobj.get("estimated_per_design_usd")
+    est = _juice_num(est_raw)
+    raw_jobs = doc.get("active_jobs")
+    if type(raw_jobs) is int and 0 <= raw_jobs <= 10 ** 6:
+        jobs = raw_jobs
+    elif isinstance(raw_jobs, list):
+        jobs = len(raw_jobs)
+    else:
+        jobs = None
+    limits = _juice_limits(doc.get("limits"))
+    bal_text = _juice_money_text(avail)
+    used_ref = held if held is not None else (max(0.0, bal - avail) if bal is not None and bal >= avail else 0)
+    used_text = _juice_money_text(used_ref)
+    unit_text = _juice_money_text(est) if est is not None else None
+    for part in (bal_text, used_text, unit_text):
+        if part and key in part:
+            return _observed_failure("unexpected_juice_shape")
+    usage = _observed_usage([])
+    usage.update(measured=True, credits={
+        "kind": "balance",
+        "available_usd": avail,
+        "balance_usd": bal,
+        "held_usd": held,
+        "estimated_per_design_usd": est,
+        "balance_text": bal_text,
+        "used_text": used_text,
+        "unit_cost_text": unit_text,
+        "active_jobs": jobs,
+        "limits": limits,
+    })
+    return usage
+
+
+def observe_juice(measure=False, require=False):
+    """Read Juice credit balance via Infisical CLI + GET /v1/account (cached when measure=False)."""
+    if not require and not _juice_configured():
+        return []
+    usage = _observer_cached("juice", "juice", _juice_fetch, measure, persist_failure=True)
+    has_key = usage.get("error") not in ("infisical_unavailable", "infisical_failed", "no_usable_key")
+    health = _key_health(usage, has_key=has_key)
+    return [_observed_key_row("juice", "juice", "juice-api", usage, health)]
+
+
+OBSERVERS.update({"vercel": observe_vercel, "opencode": observe_opencode, "jev": observe_jev, "juice": observe_juice})
 
 
 def local_accounts(harnesses=ACCOUNT_HARNESSES, measure=False):
@@ -5446,9 +5631,23 @@ def cmd_redeem(args):
 
 
 def cmd_usage(args):
-    require_token_harness(require_harness(args.harness), "usage", allow=("codex", "claude"))
+    require_token_harness(require_harness(args.harness), "usage", allow=("codex", "claude", "jev", "juice"))
 
     harness = require_harness(args.harness)
+    if harness in ("jev", "juice"):
+        rows = observe_juice(measure=True, require=True) if harness == "juice" else observe_jev(measure=True)
+        out = []
+        for r in rows:
+            slug = r.get("slug") or harness
+            if args.slug and slug != args.slug:
+                continue
+            u = r.get("usage") or {}
+            out.append({"slug": slug, "live": bool(r.get("live")), "access_expired": False,
+                        "auth_health": r.get("auth_health") or "unknown",
+                        "observed_at": u.get("observed_at"), "usage": u})
+        if args.slug and not out:
+            raise AuthError(6, f"no stored profile {args.slug!r} for {harness}")
+        return {"harness": harness, "accounts": out}
     profiles = stored_profiles(harness)
     targets = []
     if args.slug:
@@ -7618,6 +7817,53 @@ def main(argv=None):
                 print(json.dumps(out["payload"], indent=2))
             else:
                 print(f"feed {'ok' if out.get('ok') else 'FAILED'} ({out.get('accounts', 0)} accounts)")
+        elif args.verb == "usage" and args.harness == "juice":
+            if not out["accounts"]:
+                print("  juice: no quota reading available")
+            for acct in out["accounts"]:
+                u = acct["usage"]
+                name = acct["slug"]
+                obs = u.get("observed_at")
+                when = datetime.fromtimestamp(obs, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if isinstance(obs, (int, float)) else "?"
+                if not u.get("measured") and not u.get("credits"):
+                    oneline = " ".join((u.get("error") or "unmeasured").split())
+                    print(f"  {name:<20} ⛔ {oneline[:90]} (at {when})")
+                    continue
+                c = u.get("credits") or {}
+                flag = "stale" if u.get("stale") else "ok"
+                avail = c.get("available_usd")
+                bal = c.get("balance_usd")
+                held = c.get("held_usd")
+                est = c.get("estimated_per_design_usd")
+                parts = [f"${avail:.2f} available" if isinstance(avail, (int, float)) else f"${c.get('balance_text', '?')} available"]
+                if isinstance(bal, (int, float)):
+                    parts.append(f"balance ${bal:.2f}")
+                if isinstance(held, (int, float)) and held > 0:
+                    parts.append(f"held ${held:.2f}")
+                unit_s = f"${_juice_money_text(est)}/design" if est is not None else "unit cost ?"
+                jobs_s = f" | {c['active_jobs']} active" if c.get("active_jobs") is not None else ""
+                err_s = f" ({u['error']})" if u.get("stale") and u.get("error") else ""
+                print(f"  {name:<20} {flag:<8} {', '.join(parts)} | {unit_s}{jobs_s} | as of {when}{err_s}")
+        elif args.verb == "usage" and args.harness == "jev":
+            if not out["accounts"]:
+                print("  jev: no usage feed (~/.ygg/jev/usage-view.json absent)")
+            for acct in out["accounts"]:
+                u = acct["usage"]
+                name = acct["slug"]
+                obs = u.get("observed_at")
+                when = datetime.fromtimestamp(obs, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if isinstance(obs, (int, float)) else "?"
+                if not u.get("measured"):
+                    oneline = " ".join((u.get("error") or "unmeasured").split())
+                    print(f"  {name:<20} ⛔ {oneline[:90]} (at {when})")
+                    continue
+                c = u.get("counters") or {}
+                vals = c.get("values") or {}
+                calls = vals.get("calls", 0)
+                ok_c = vals.get("successes", 0)
+                bad_c = vals.get("failures", 0)
+                est_s = f"est ${c['estimated_cost_text']}" if c.get("estimated_cost_text") else "est $?"
+                rate_s = f"${c['rate_usd_per_1m_input_text']}/1M input tok" if c.get("rate_usd_per_1m_input_text") else "rate ?"
+                print(f"  {name:<20} ok       {calls} calls ({ok_c} ok, {bad_c} fail) | {est_s} | {rate_s} | as of {when}")
         elif args.verb == "usage" and args.harness == "claude":
             def cw(w):
                 if not w:

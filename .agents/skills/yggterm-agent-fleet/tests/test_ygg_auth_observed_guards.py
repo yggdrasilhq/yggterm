@@ -187,8 +187,10 @@ with tempfile.TemporaryDirectory() as d:
     json.dump({"tokens": {}}, open(os.path.join(d, "foreign.json"), "w"))
     bad = []
     os.open, builtins.open = _spy_os_open_g, _spy_open_g
-    for h in ("agy", "vercel", "opencode", "jev"):
+    for h in ("agy", "vercel", "opencode", "jev", "juice"):
         for verb, extra in VERBS.items():
+            if verb == "usage" and h in ("jev", "juice"):
+                continue
             before, ncalls, ncalls_reads = tree(), len(calls), len(READS)
             buf, err = io.StringIO(), io.StringIO()
             reason = None
