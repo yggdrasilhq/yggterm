@@ -2221,7 +2221,7 @@ mod tests {
             "RECENT SUBSTANTIVE TURNS:",
             "USER: Can you figure out what processes are making my laptop fan spin hard?",
             "ASSISTANT: I’ll check the current highest CPU and memory consumers right now.",
-            "USER: okay and waht is eating ram and cpu in ssh hostd",
+            "USER: okay and waht is eating ram and cpu in ssh server-a",
             "ASSISTANT: In this snapshot, the RAM/CPU pressure is not from SSH itself.",
         ]
         .join("\n");
@@ -2233,17 +2233,17 @@ mod tests {
     fn best_effort_title_prefers_theme_over_shell_noise() {
         let context = [
             "PRIMARY USER GOALS:",
-            "- Can you check why hostd is sluggishly slow now?",
+            "- Can you check why server-a is sluggishly slow now?",
             "",
             "RECENT SUBSTANTIVE TURNS:",
-            "USER: guihost is this machine. hostd is what I asked you for.",
-            "USER: Can you check why hostd is sluggishly slow now?",
+            "USER: workstation is this machine. server-a is what I asked you for.",
+            "USER: Can you check why server-a is sluggishly slow now?",
             "ASSISTANT: I’ve identified two confirmed hogs and I’m taking one more disk-I/O sample.",
-            "ASSISTANT: pi@hostd:~$ ps -eo pid,%cpu,%mem,cmd --sort=-%cpu | head",
+            "ASSISTANT: user@server-a:~$ ps -eo pid,%cpu,%mem,cmd --sort=-%cpu | head",
         ]
         .join("\n");
         let title = best_effort_title_from_context(&context).expect("title");
-        assert_eq!(title, "Investigate Hostd Slowness");
+        assert_eq!(title, "Investigate Server A Slowness");
     }
 
     #[test]
@@ -2354,7 +2354,7 @@ mod tests {
             },
             Fixture {
                 name: "fan load",
-                context: "RECENT SUBSTANTIVE TURNS:\nUSER: Can you figure out what processes are making my laptop fan spin hard?\nASSISTANT: I’ll check the current highest CPU and memory consumers right now.\nUSER: okay and waht is eating ram and cpu in ssh hostd\nASSISTANT: In this snapshot, the RAM/CPU pressure is not from SSH itself.",
+                context: "RECENT SUBSTANTIVE TURNS:\nUSER: Can you figure out what processes are making my laptop fan spin hard?\nASSISTANT: I’ll check the current highest CPU and memory consumers right now.\nUSER: okay and waht is eating ram and cpu in ssh server-a\nASSISTANT: In this snapshot, the RAM/CPU pressure is not from SSH itself.",
                 title_keywords: &["Diagnose", "Load"],
                 title_forbidden: &["Asked", "You", "Snapshot"],
                 summary_keywords: &["cpu", "ram", "ssh"],
@@ -3055,7 +3055,7 @@ fn themed_title_from_context(context: &str) -> Option<String> {
             "fan spin hard",
             "eating ram and cpu",
             "cpu and ram in ssh",
-            "ssh hostd",
+            "ssh server-a",
         ],
     ) {
         if lower.contains("fan") {
@@ -3068,11 +3068,11 @@ fn themed_title_from_context(context: &str) -> Option<String> {
         &[
             "sluggishly slow",
             "sluggish and slow",
-            "why hostd is sluggishly slow",
-            "hostd is sluggish",
+            "why server-a is sluggishly slow",
+            "server-a is sluggish",
         ],
     ) {
-        return Some(String::from("Investigate Hostd Slowness"));
+        return Some(String::from("Investigate Server A Slowness"));
     }
     if context_has_any(
         &lower,
@@ -3155,7 +3155,7 @@ fn themed_summary_from_context(context: &str) -> Option<String> {
             "fan spin hard",
             "eating ram and cpu",
             "cpu and ram in ssh",
-            "ssh hostd",
+            "ssh server-a",
         ],
     ) {
         let summary = if lower.contains("ssh") {

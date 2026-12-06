@@ -41551,7 +41551,7 @@ mod tests {
     /// the pure logic instead of the process-wide cache.
     #[test]
     fn canonicalize_machine_alias_hardcodes_no_hostname() {
-        for name in ["guihost", "jujo", "juju", "hostd", "chicago", "popo"] {
+        for name in ["guihost", "jujo", "juju", "server-a", "chicago", "popo"] {
             assert_eq!(
                 canonicalize_remote_machine_alias(name),
                 name,
@@ -52357,7 +52357,7 @@ terminal_window_id: None,
                         timestamp: "Mar 20, 2026 10:40 AM UTC+0530".to_string(),
                         tone: PreviewTone::User,
                         folded: false,
-                        lines: vec!["Investigate the boot delay on hostd.".to_string()],
+                        lines: vec!["Investigate the boot delay on server-a.".to_string()],
                         kind: PreviewBlockKind::Message,
                         activity: None,
                     },
@@ -52380,7 +52380,7 @@ terminal_window_id: None,
         );
         assert_eq!(
             session.preview.blocks[0].lines,
-            vec!["Investigate the boot delay on hostd.".to_string()]
+            vec!["Investigate the boot delay on server-a.".to_string()]
         );
     }
 

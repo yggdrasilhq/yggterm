@@ -45,19 +45,19 @@ catalog:
       credential_ref: keyring/agy-jio
       permitted_hosts:
       - dev
-      - hostc
+      - laptop
       provider: google
     openai-sol:
       credential_ref: keyring/codex-primary
       permitted_hosts:
       - dev
-      - hostc
+      - laptop
       provider: openai
     zai-primary:
       credential_ref: keyring/zai-coding-plan
       permitted_hosts:
       - dev
-      - hostc
+      - laptop
       provider: zai
   bindings:
     autoclaw-chat:
@@ -256,7 +256,7 @@ fleet:
   hosts:
   - dev
   - oc
-  - hostc
+  - laptop
   - practice
 identity:
   authority_epoch: 1
@@ -318,7 +318,7 @@ maintenance:
     poll_seconds: 30
     replica_hosts:
     - oc
-    - hostc
+    - laptop
     - practice
     restart_limit:
       attempts: 3

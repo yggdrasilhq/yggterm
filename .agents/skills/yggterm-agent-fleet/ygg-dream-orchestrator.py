@@ -24,7 +24,7 @@ exits 0 silently (units install fleet-wide, arming happens once).
 Owner law baked in: banked resets are NEVER consumed by any automated path;
 quota exhaustion means hold/reroute, never a reset.
 """
-import fcntl, json, random, shlex, subprocess, sys, time, uuid
+import fcntl, json, os, random, shlex, subprocess, sys, time, uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -921,9 +921,10 @@ def cmd_supervise(cfg):
                 pf = watch.get("prompt_file")
                 chk, chk_out, _ = run(["ssh", cfg["queue"]["host"], f"test -f {pf} && echo YES || echo NO"], 15)
                 if "YES" in chk_out:
+                    default_ws = os.environ.get("YGG_UX_PARITY_WORKSPACE", str(Path.home() / "gh" / "zcode-tui--ux-sol-2"))
                     remote = (f"cd {cfg["queue"]["repo"]} && {cfg["queue"]["cli"]} enqueue"
                               f" --route {route} --prompt-file {pf}"
-                              f" --workspace {watch.get("workspace", "/home/user/gh/zcode-tui--ux-sol-2")}"
+                              f" --workspace {watch.get("workspace", default_ws)}"
                               f" --title 'UX-PARITY continuous: opencode-indistinguishable TUI (autoclaw 24x7)'"
                               f" --max-attempts 3")
                     rc3, out3, _ = run(["ssh", cfg["queue"]["host"], remote], 90)

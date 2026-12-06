@@ -6,13 +6,13 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=pi
-WorkingDirectory=/home/user/gh/yggterm/.agents/skills/yggterm-agent-fleet
-ExecStart=/usr/bin/python3 /home/user/gh/yggterm/.agents/skills/yggterm-agent-fleet/ygg-ci.py watch --interval 300
+WorkingDirectory=%h/gh/yggterm/.agents/skills/yggterm-agent-fleet
+ExecStart=/usr/bin/python3 %h/gh/yggterm/.agents/skills/yggterm-agent-fleet/ygg-ci.py watch --interval 300
 Restart=on-failure
 RestartSec=30
-Environment=HOME=/home/user
-Environment=PATH=/home/user/.local/bin:/home/user/.cargo/bin:/usr/local/bin:/usr/bin:/bin
-Environment=SCCACHE_BASEDIR=/home/user
+Environment=HOME=%h
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SCCACHE_BASEDIR=%h
 Environment=SCCACHE_CACHE_SIZE=200G
 # Single-instance is enforced by ygg-ci itself ([11.227]: pidfile + live /proc
 # belt — a subscribe that finds this unit's watcher alive adopts it, never

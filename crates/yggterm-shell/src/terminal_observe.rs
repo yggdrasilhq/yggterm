@@ -6252,7 +6252,7 @@ No session yet \u{2014} one will be created on your first message.";
 │ directory: ~                                │
 ╰─────────────────────────────────────────────╯
 
-› I want you to ssh hostd and setup PaddleOCR in ssh practice in
+› I want you to ssh server-a and setup PaddleOCR in ssh practice in
   passthoguth for usage in practice container. Then I want you to setup
   PaddleOCR in ssh practice in ~/gh/paddleocr and validate it.
 

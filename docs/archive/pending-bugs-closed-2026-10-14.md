@@ -61,7 +61,7 @@ retention was never a verb's concern. Lands:
   (3 same-version cycles → 1 fetch + 0 staging residue; wiped state → 0
   re-fetch; dry run deletes nothing; live generation untouched; impossible
   floor → honest numeric refusal; keep-set honored).
-- (d) ygg-memory — runner dfe71ead hand-pinned on dev/hostc/oc ×
+- (d) ygg-memory — runner dfe71ead hand-pinned on dev/laptop/oc ×
   {~/.local/bin,~/.yggterm/bin} (read back identical; stable across mesh
   ticks — the tick REVERTED mid-pin until every host's source copy was new;
   that is the [11.236] read-back law biting again). backup_native_file:
@@ -79,13 +79,13 @@ LIVE PROOF (effect level):
   scratchpad 19G→25K, generations 23G→3.3G (keep-set held), cache
   14G→2.0G (cap); claude 2.1.299 / codex 0.162.1 / opencode v2.0.28 /
   ychrome 0.2.2 all exec clean after the sweep.
-- hostc (muse-lab host): 8.0 GB / 37,355 files reclaimed — scratchpad
+- laptop (local host): 8.0 GB / 37,355 files reclaimed — scratchpad
   983M→25K, generations 5.2G→2.8G; codex/claude/opencode exec clean.
-- memory-backups on hostc: 24M→1.9M (23 legacy trees, 12 over-kept
+- memory-backups on laptop: 24M→1.9M (23 legacy trees, 12 over-kept
   copies, zero ambiguous); digest copies FLAT (34→34) through a 59-door
   churn sync-harness.
 
 REMAINder (not defects, watched): the installed manager is the exe-proofed
 lane build until the release train ships a release-built binary; the
-30-day falsifier windows are standing observations; hostc /tmp at 94% is
+30-day falsifier windows are standing observations; laptop /tmp at 94% is
 stale mac-kvm rig residue (routed infra/meta ACK-295378a94f, not F9).
