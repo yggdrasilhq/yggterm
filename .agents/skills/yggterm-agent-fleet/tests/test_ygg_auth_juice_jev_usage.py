@@ -9,6 +9,9 @@ import json
 import os
 import re
 import subprocess
+import socket
+import threading
+import http.client
 import sys
 import tempfile
 import time
@@ -902,6 +905,50 @@ with tempfile.TemporaryDirectory() as d:
     with patch.object(m, "_OBSERVER_OPENER", FakeOpener(payload)), patch.object(m, "observer_http", real_observer_http):
         reading = m._juice_fetch(FAKE_KEY)
     check("MCP SSE skips progress and heartbeats", reading.get("measured") is True)
+
+    for label, payload in (
+        ("CR-only", b"data: " + json.dumps(rpc(account)).encode() + b"\r\r"),
+        ("mixed", b": heartbeat\r\ndata: " + json.dumps(rpc(account)).encode() + b"\r\n\r"),
+    ):
+        # Deliver single bytes so CRLF pairs can cross read boundaries.
+        class ByteResponse(Response):
+            def read1(self, size): return self.payload.read(1)
+        class ByteOpener(FakeOpener):
+            def open(self, request, timeout): return ByteResponse(self.payload)
+        with patch.object(m, "_OBSERVER_OPENER", ByteOpener(payload)), patch.object(m, "observer_http", real_observer_http):
+            reading = m._juice_fetch(FAKE_KEY)
+        check("MCP SSE " + label + " line endings", reading.get("measured") is True)
+
+    client, server = socket.socketpair()
+    server.settimeout(1)
+    class SocketConnection:
+        sock = client
+    class SlowHeaderOpener:
+        def __init__(self, watchdog): watchdog.register(SocketConnection())
+        def open(self, request, timeout):
+            response = http.client.HTTPResponse(client)
+            response.begin()
+            return response
+    def slow_headers():
+        try:
+            for byte in b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n":
+                server.send(bytes([byte]))
+                time.sleep(0.02)
+        except OSError:
+            pass
+        finally:
+            server.close()
+    sender = threading.Thread(target=slow_headers, daemon=True)
+    sender.start()
+    started = time.monotonic()
+    with patch.object(m, "_juice_opener", side_effect=SlowHeaderOpener):
+        status, document = real_observer_http("POST", m.JUICE_BASE + "/mcp", body={"id": 1}, timeout=0.15,
+                                               opener=m._ORIGINAL_OBSERVER_OPENER)
+    elapsed = time.monotonic() - started
+    sender.join(timeout=1)
+    client.close()
+    check("MCP slow headers obey absolute deadline", status is None and document is None
+          and elapsed < 0.45 and not sender.is_alive(), str(elapsed))
 
     class Heartbeats(Response):
         def read1(self, size): return b": heartbeat\n\n"

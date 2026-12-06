@@ -3792,6 +3792,7 @@ def _juice_mcp_body(resp, request_id, deadline):
     event = []
     mode = None
     scan = 0
+    skip_lf = False
 
     def parse(payload):
         def number(value):
@@ -3804,16 +3805,6 @@ def _juice_mcp_body(resp, request_id, deadline):
             return None
 
     sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
-    timer = None
-    if sock is not None:
-        def interrupt_read():
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-        timer = threading.Timer(max(0, deadline - time.monotonic()), interrupt_read)
-        timer.daemon = True
-        timer.start()
     try:
         while True:
             remaining = deadline - time.monotonic()
@@ -3845,11 +3836,20 @@ def _juice_mcp_body(resp, request_id, deadline):
             if mode != "sse":
                 continue
             while True:
-                end = raw.find(b"\n", scan)
-                if end < 0:
+                if skip_lf:
+                    if scan == len(raw):
+                        break
+                    if raw[scan] == 10:
+                        scan += 1
+                    skip_lf = False
+                end = scan
+                while end < len(raw) and raw[end] not in (10, 13):
+                    end += 1
+                if end == len(raw):
                     break
-                line = bytes(raw[scan:end]).removesuffix(b"\r")
+                line = bytes(raw[scan:end])
                 scan = end + 1
+                skip_lf = raw[end] == 13
                 if not line:
                     if event:
                         doc = parse(b"\n".join(event))
@@ -3862,22 +3862,21 @@ def _juice_mcp_body(resp, request_id, deadline):
                     event.append(value[1:] if value.startswith(b" ") else value)
     except (OSError, http.client.HTTPException, ValueError):
         return _UNREAD
-    finally:
-        if timer is not None:
-            timer.cancel()
 
 
-def observer_http(method, url, headers=None, body=None, timeout=12, opener=None):
+def _observer_http_request(method, url, headers=None, body=None, timeout=12, opener=None, deadline=None, watchdog=None):
     """(status, parsed-json|None). Replaceable in tests. The ONE transport every observer shares, defensive once:
     it never raises, never follows a redirect, never reads more than a bounded body, never echoes anything the
     transport said about a failure, and returns a body ONLY for a 2xx reply. A non-2xx reply (a refused redirect
     included) is its numeric status and nothing else, so no observer can copy remote text from a failure."""
     data = json.dumps(body).encode() if body is not None else None
-    deadline = time.monotonic() + timeout
+    deadline = deadline if deadline is not None else time.monotonic() + timeout
     try:
         req = urllib.request.Request(url, data=data, method=method, headers={"Accept": "application/json", **(headers or {}),
                                      **({"Content-Type": "application/json"} if data is not None else {})})
         with (opener or _OBSERVER_OPENER).open(req, timeout=timeout) as resp:
+            if watchdog is not None:
+                watchdog.register_socket(getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None))
             doc = (_juice_mcp_body(resp, body.get("id"), deadline)
                    if url == f"{JUICE_BASE}/mcp" and isinstance(body, dict)
                    else _observer_body(resp))
@@ -3891,6 +3890,108 @@ def observer_http(method, url, headers=None, body=None, timeout=12, opener=None)
             exc.close()
     except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException):
         return None, None
+
+
+class _JuiceWatchdog:
+    """Interrupt an in-flight connection and wake the caller at the absolute deadline."""
+    def __init__(self):
+        self.connection = None
+        self.response_socket = None
+        self.expired = threading.Event()
+        self.lock = threading.Lock()
+
+    def register(self, connection):
+        with self.lock:
+            self.connection = connection
+            expired = self.expired.is_set()
+        if expired:
+            self.interrupt()
+
+    def register_socket(self, sock):
+        with self.lock:
+            self.response_socket = sock
+            expired = self.expired.is_set()
+        if expired:
+            self.interrupt()
+
+    def interrupt(self):
+        self.expired.set()
+        with self.lock:
+            connection = self.connection
+            sock = self.response_socket or getattr(connection, "sock", None)
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def _juice_opener(watchdog):
+    class Connection(http.client.HTTPSConnection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            watchdog.register(self)
+
+        def connect(self):
+            http.client.HTTPConnection.connect(self)
+            if watchdog.expired.is_set():
+                watchdog.interrupt()
+                raise TimeoutError()
+            hostname = self._tunnel_host or self.host
+            self.sock = self._context.wrap_socket(self.sock, server_hostname=hostname,
+                                                  do_handshake_on_connect=False)
+            if watchdog.expired.is_set():
+                watchdog.interrupt()
+                raise TimeoutError()
+            self.sock.do_handshake()
+
+    class Handler(urllib.request.HTTPSHandler):
+        def https_open(self, req):
+            return self.do_open(Connection, req, context=self._context, check_hostname=self._check_hostname)
+
+    return urllib.request.build_opener(_RefuseRedirect, Handler)
+
+
+_ORIGINAL_OBSERVER_OPENER = _OBSERVER_OPENER
+
+
+def observer_http(method, url, headers=None, body=None, timeout=12, opener=None):
+    if url != f"{JUICE_BASE}/mcp" or not isinstance(body, dict):
+        return _observer_http_request(method, url, headers, body, timeout, opener)
+    deadline = time.monotonic() + timeout
+    watchdog = _JuiceWatchdog()
+    done = threading.Event()
+    result = []
+    selected = opener or _OBSERVER_OPENER
+    if selected is _ORIGINAL_OBSERVER_OPENER:
+        selected = _juice_opener(watchdog)
+
+    def request():
+        try:
+            result.append(_observer_http_request(method, url, headers, body, timeout, selected, deadline, watchdog))
+        finally:
+            done.set()
+
+    def expire():
+        watchdog.interrupt()
+        done.set()
+
+    timer = threading.Timer(max(0, deadline - time.monotonic()), expire)
+    timer.daemon = True
+    timer.start()
+    worker = threading.Thread(target=request, daemon=True)
+    worker.start()
+    try:
+        done.wait()
+        if watchdog.expired.is_set() or time.monotonic() >= deadline or not result:
+            return None, None
+        return result[0]
+    finally:
+        timer.cancel()
 
 
 OBSERVE_NUM_LIMIT = 10 ** 15      # beyond this a JSON number is not a reading (and not exactly representable as a float)
