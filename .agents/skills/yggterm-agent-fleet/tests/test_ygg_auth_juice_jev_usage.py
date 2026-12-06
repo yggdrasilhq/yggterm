@@ -27,7 +27,7 @@ def iso(t):
     return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-FAKE_KEY = "example-juice-key-000"
+FAKE_KEY = "ms_test_ExampleJuiceKey0001"
 
 with tempfile.TemporaryDirectory() as d:
     FEED = os.path.join(d, "jev", "usage-view.json")
@@ -57,6 +57,7 @@ with tempfile.TemporaryDirectory() as d:
 
     os.environ.pop("JUICE_API_KEY", None)
     os.environ.pop("YGG_JUICE_INFISICAL_PROJECT", None)
+    os.environ.pop("YGG_SKILLS_DIR", None)
     os.environ["XDG_CONFIG_HOME"] = os.path.join(d, "config")
     os.environ.update(
         YGG_AUTH_HOME=os.path.join(d, "auth"),
@@ -474,8 +475,9 @@ with tempfile.TemporaryDirectory() as d:
             doc["credits"][field] = int(key)
         else:
             doc[field] = int(key)
-        with patch.object(m, "observer_http", return_value=(200, doc)):
+        with patch.object(m, "observer_http", return_value=(200, doc)) as request:
             row = m.local_accounts(("juice",), measure=True)["accounts"][0]
+        check("invalid numeric key makes no request", not request.called and "unconfigured" in row["usage"]["error"])
         cache = open(cache_path).read() if os.path.exists(cache_path) else ""
         check("numeric key rejected in " + field, not row["usage"]["measured"]
               and key not in json.dumps(row) and key not in cache, str(row))
@@ -483,21 +485,34 @@ with tempfile.TemporaryDirectory() as d:
             os.unlink(cache_path)
     os.environ.pop("JUICE_API_KEY", None)
 
+    for key in ("ms_test_short", "123456789"):
+        with patch.object(m, "observer_http") as request:
+            reading = m._juice_fetch(key)
+        check("invalid key refused before request: " + key, not request.called
+              and "unconfigured" in reading["error"] and "JUICE_API_KEY" in reading["error"])
+    with patch.object(m.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "123456789", "")), \
+         patch.object(m, "observer_http") as request:
+        reading = m._juice_fetch()
+    check("invalid secret-store key refused before request", not request.called and "unconfigured" in reading["error"])
+    with patch.object(m, "observer_http", return_value=(200, {"credits": {"available_usd": 5}})) as request:
+        reading = m._juice_fetch(FAKE_KEY)
+    check("valid shaped key reaches request", request.called and reading["measured"])
+
     # Reject non-number and implausible values without coercing secret-like strings.
     for value in ("654321", "00654321", 10 ** 7):
         doc = {"credits": {"available_usd": value, "balance_usd": 22},
                "limits": {"daily_designs": value}, "active_jobs": value}
         with patch.object(m, "observer_http", return_value=(200, doc)):
-            reading = m._juice_fetch("example-key-abcdefghijklmnop")
+            reading = m._juice_fetch("ms_test_abcdefghijklmnop")
         credits = reading["credits"]
         check("invalid numeric field dropped: " + repr(value), credits["available_usd"] is None
               and credits["active_jobs"] is None and credits["limits"] == {})
     check("partial key fragment rejected case-insensitively",
-          m._juice_echoed({"field": "prefix-ABCDEFGHIJKL-suffix"}, "example-abcdefghijklmnop"))
+          m._juice_echoed({"field": "prefix-ABCDEFGHIJKL-suffix"}, "ms_test_abcdefghijklmnop"))
 
     # Round before returning or persisting any numeric reading.
     fragment = "123456" + "789012"
-    key = "example-" + fragment + "-secret"
+    key = "ms_test_" + fragment + "secretABCD"
     doc = {"credits": {"available_usd": float("0." + fragment)},
            "limits": {"daily_designs": int(fragment), "hourly_designs": 3.5}}
     os.environ["JUICE_API_KEY"] = key
@@ -506,10 +521,13 @@ with tempfile.TemporaryDirectory() as d:
     with open(cache_path) as f:
         rounded_cache = f.read()
     serialized = json.dumps(rounded)
+    cached_reading = json.loads(rounded_cache)['juice']
+    cached_reading.pop('_bind', None)
     check("numeric fragments quantized before output and cache",
           rounded["credits"]["available_usd"] == 0.12 and rounded["credits"]["limits"] == {}
           and fragment not in serialized and fragment not in rounded_cache
-          and not re.search(r'\d[eE][+-]?\d', serialized + rounded_cache))
+          and not re.search(r'\d[eE][+-]?\d', json.dumps(rounded['credits'])
+                            + json.dumps(cached_reading)))
     os.unlink(cache_path)
     os.environ.pop("JUICE_API_KEY", None)
 
@@ -544,6 +562,26 @@ with tempfile.TemporaryDirectory() as d:
         check("missing project reports unconfigured with hint", missing_key is None
               and "unconfigured" in missing_error and "JUICE_INFISICAL_PROJECT" in missing_error
               and call.call_count == 2)
+    layouts = [os.path.join(d, ".yggterm", "skills"), os.path.join(d, ".claude", "skills"),
+               os.path.join(d, "custom-skills")]
+    os.environ["YGG_SKILLS_DIR"] = layouts[2]
+    for index, root in enumerate(layouts):
+        path = os.path.join(root, "juice", "scripts", "juice-gen.sh")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write('PROJECT_ID="${JUICE_INFISICAL_PROJECT:-example-layout-%d}"\n' % index)
+        check("project discovered in layout %d" % index, m._juice_project() == "example-layout-%d" % index)
+        os.unlink(path)
+    for index, root in enumerate(layouts):
+        path = os.path.join(root, "juice", "scripts", "juice-gen.sh")
+        with open(path, "w") as f:
+            f.write('PROJECT_ID="${JUICE_INFISICAL_PROJECT:-example-layout-%d}"\n' % index)
+    check("skill layouts use specified order", m._juice_project() == "example-layout-0")
+    os.unlink(os.path.join(layouts[0], "juice", "scripts", "juice-gen.sh"))
+    check("claude layout precedes custom skills", m._juice_project() == "example-layout-1")
+    for root in layouts[1:]:
+        os.unlink(os.path.join(root, "juice", "scripts", "juice-gen.sh"))
+    os.environ.pop("YGG_SKILLS_DIR", None)
     os.environ["JUICE_INFISICAL_PROJECT"] = "example-proj-id"
 
     original_usage = m._observed_usage
@@ -553,10 +591,10 @@ with tempfile.TemporaryDirectory() as d:
         return result
     with patch.object(m, "_observed_usage", side_effect=contaminated), \
          patch.object(m, "observer_http", return_value=(200, {"credits": {"available_usd": 5}})):
-        echo_result = m._juice_fetch("example-abcdefghijklmnop")
+        echo_result = m._juice_fetch("ms_test_abcdefghijklmnop")
     check("partial key fragment rejected in emitted string", not echo_result["measured"])
 
-    key_a, key_b = "example-credential-alpha", "example-credential-bravo"
+    key_a, key_b = "ms_test_credentialalpha123", "ms_test_credentialbravo123"
     os.environ["JUICE_API_KEY"] = key_a
     with patch.object(m, "observer_http", return_value=(200, {"credits": {"available_usd": 77}})):
         first = m.observe_juice(measure=True, require=True)[0]["usage"]

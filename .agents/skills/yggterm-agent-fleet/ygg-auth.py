@@ -5091,8 +5091,11 @@ def _juice_project():
     if value:
         return value
     config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
-    paths = (os.path.join(config, "ygg", "juice.env"),
-             os.path.expanduser("~/.claude/skills/juice/scripts/juice-gen.sh"))
+    paths = [os.path.join(config, "ygg", "juice.env"),
+             os.path.expanduser("~/.yggterm/skills/juice/scripts/juice-gen.sh"),
+             os.path.expanduser("~/.claude/skills/juice/scripts/juice-gen.sh")]
+    if os.environ.get("YGG_SKILLS_DIR"):
+        paths.append(os.path.join(os.environ["YGG_SKILLS_DIR"], "juice/scripts/juice-gen.sh"))
     for index, path in enumerate(paths):
         try:
             with open(path, encoding="utf-8") as f:
@@ -5119,13 +5122,19 @@ def _juice_configured():
     return os.path.isdir(store_dir("juice"))
 
 
+def _juice_key_error(key):
+    # A valid token has letters and a prefix, so no bounded number can represent it.
+    if not isinstance(key, str) or not re.fullmatch(r"ms_(?:live|test)_[A-Za-z0-9]{16,}", key):
+        return "juice unconfigured: set a valid JUICE_API_KEY (ms_live_ or ms_test_ plus at least 16 alphanumeric characters)"
+    return None
+
+
 def _juice_read_key():
     """Read JUICE_API_KEY from env or via Infisical CLI with stdout piped; never put the secret on argv."""
     env_key = (os.environ.get(JUICE_API_KEY_ENV) or "").strip()
     if env_key:
-        if not OBSERVE_KEY_RE.match(env_key):
-            return None, "no_usable_key"
-        return env_key, None
+        error = _juice_key_error(env_key)
+        return (None, error) if error else (env_key, None)
     bin_path = _juice_infisical_bin()
     cmd = [bin_path, "secrets", "get", JUICE_SECRET_NAME, "--plain", "--silent"]
     proj = _juice_project()
@@ -5143,9 +5152,8 @@ def _juice_read_key():
         return None, "infisical_failed"
     lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
     key = lines[-1] if lines else ""
-    if not key or not OBSERVE_KEY_RE.match(key):
-        return None, "no_usable_key"
-    return key, None
+    error = _juice_key_error(key)
+    return (None, error) if error else (key, None)
 
 
 def _juice_echoed(value, key):
@@ -5165,6 +5173,9 @@ def _juice_fetch(key=None):
         key, err = _juice_read_key()
         if err is not None:
             return _observed_failure(err)
+    error = _juice_key_error(key)
+    if error:
+        return _observed_failure(error)
     status, doc = observer_http("GET", f"{JUICE_BASE}/account", {"Authorization": f"Bearer {key}"})
     if status in (401, 403):
         return _observed_failure(f"auth_failed HTTP {status}: the API rejected this key")
