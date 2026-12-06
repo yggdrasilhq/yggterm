@@ -450,9 +450,8 @@ process are gone; a successful removal response alone is not proof.
 
 Any probe that changes what the viewport shows — `app open`, view switches,
 search, session inspection — MUST run against a **shadow view client**, not the
-user's GUI. The user reported the foreground-driving probes directly ("can't
-you use the agent control client mode — we built it for exactly this") and the
-answer is yes, it works end-to-end.
+user's GUI. Foreground-driving probes were flagged as disruptive when the agent-control client mode already exists for this purpose, and the shadow client
+works end-to-end.
 
 **The shadow is a FIRST-CLASS tool (user ruling 2026-07-23):**
 pixels-of-a-non-active-view is the most load-bearing bug-bash instrument that
@@ -1029,8 +1028,8 @@ depending on which surface it started on:
 threshold, so this is still a CLICK: it paints no dim and accepts no drop
 target. `dragging: true` = the live gesture, and it is exactly the flag that
 draws the row's dim. **A non-null `app_pane_row_drag` with no mouse button held
-is a bug** — the gesture must not outlive the button. That was the "rail rows
-look lighter for no reason, and then reorder themselves" report: nothing ended
+is a bug** — the gesture must not outlive the button. That caused the
+symptom where rail rows remained dimmed and then reordered themselves: nothing ended
 a drag released outside a row, so the row stayed dimmed and the next pointer
 move re-armed a drop target.
 
@@ -1428,8 +1427,8 @@ ssh "$LIVE_HOST" "~/.local/bin/yggterm server app terminal probe-type --mode xte
 ## Driving + monitoring user-granted sessions (end-user testing)
 
 The user may explicitly **grant** specific live sessions for the agent to drive and
-monitor as a production end-user test (e.g. "I give you access to my erome systemd
-and samplenotes sessions"). Only drive sessions the user has explicitly granted in the
+monitor as a production end-user test (for example, granting access to specific
+named sessions). Only drive sessions the user has explicitly granted in the
 current conversation.
 
 ### ⭐ TYPING INTO THE SHELL'S OWN CHROME — `server app chrome type` (3.0.116)
@@ -1546,7 +1545,7 @@ observability surface is currently UNRELIABLE and the readings contradict each o
   shows empty.
 This inconsistency is itself a tracked bug (see the convergent root cause:
 client viewport not reliably live-attached/repainting for retained remote sessions —
-the same root as the user-visible "muffled rendering until I press Esc"). Until it's
+the same root cause as muffled rendering that only clears after pressing Esc). Until it's
 fixed, cross-check at least two surfaces and treat a single read as low-confidence.
 
 ### Rapid-frame capture of loading artifacting
