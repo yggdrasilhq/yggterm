@@ -57,6 +57,7 @@ with tempfile.TemporaryDirectory() as d:
 
     os.environ.pop("JUICE_API_KEY", None)
     os.environ.pop("YGG_JUICE_INFISICAL_PROJECT", None)
+    os.environ["XDG_CONFIG_HOME"] = os.path.join(d, "config")
     os.environ.update(
         YGG_AUTH_HOME=os.path.join(d, "auth"),
         HOME=d,
@@ -493,6 +494,57 @@ with tempfile.TemporaryDirectory() as d:
               and credits["active_jobs"] is None and credits["limits"] == {})
     check("partial key fragment rejected case-insensitively",
           m._juice_echoed({"field": "prefix-ABCDEFGHIJKL-suffix"}, "example-abcdefghijklmnop"))
+
+    # Round before returning or persisting any numeric reading.
+    fragment = "123456" + "789012"
+    key = "example-" + fragment + "-secret"
+    doc = {"credits": {"available_usd": float("0." + fragment)},
+           "limits": {"daily_designs": int(fragment), "hourly_designs": 3.5}}
+    os.environ["JUICE_API_KEY"] = key
+    with patch.object(m, "observer_http", return_value=(200, doc)):
+        rounded = m.observe_juice(measure=True, require=True)[0]["usage"]
+    with open(cache_path) as f:
+        rounded_cache = f.read()
+    serialized = json.dumps(rounded)
+    check("numeric fragments quantized before output and cache",
+          rounded["credits"]["available_usd"] == 0.12 and rounded["credits"]["limits"] == {}
+          and fragment not in serialized and fragment not in rounded_cache
+          and not re.search(r'\d[eE][+-]?\d', serialized + rounded_cache))
+    os.unlink(cache_path)
+    os.environ.pop("JUICE_API_KEY", None)
+
+    class Body:
+        headers = {}
+        def __init__(self, data): self.data = data
+        def read(self, size): return self.data
+    check("juice JSON rejects exponent forms and non-finite numbers",
+          m._observer_body(Body(b'{"available_usd":1e-2}'), reject_exponents=True) is None
+          and m._juice_num(float("nan")) is None and m._juice_num(float("inf")) is None)
+
+    # Resolution reads private files as data, and preserves the stated precedence.
+    os.environ.pop("JUICE_INFISICAL_PROJECT", None)
+    config_path = os.path.join(d, "config", "ygg", "juice.env")
+    script_path = os.path.join(d, ".claude", "skills", "juice", "scripts", "juice-gen.sh")
+    os.makedirs(os.path.dirname(config_path), exist_ok=True)
+    os.makedirs(os.path.dirname(script_path), exist_ok=True)
+    with open(script_path, "w") as f:
+        f.write('PROJECT_ID="${JUICE_INFISICAL_PROJECT:-example-script-project}"\n')
+    with open(config_path, "w") as f:
+        f.write('JUICE_INFISICAL_PROJECT=example-file-project\n')
+    with patch.object(m.subprocess, "run") as call:
+        call.return_value = subprocess.CompletedProcess([], 0, FAKE_KEY, "")
+        m._juice_read_key()
+        check("private env file takes precedence over skill script",
+              call.call_args.args[0][-1] == "example-file-project" and call.call_args.kwargs["timeout"] == 10)
+        os.unlink(config_path)
+        m._juice_read_key()
+        check("installed skill default supplies project", call.call_args.args[0][-1] == "example-script-project")
+        os.unlink(script_path)
+        missing_key, missing_error = m._juice_read_key()
+        check("missing project reports unconfigured with hint", missing_key is None
+              and "unconfigured" in missing_error and "JUICE_INFISICAL_PROJECT" in missing_error
+              and call.call_count == 2)
+    os.environ["JUICE_INFISICAL_PROJECT"] = "example-proj-id"
 
     original_usage = m._observed_usage
     def contaminated(*args, **kwargs):

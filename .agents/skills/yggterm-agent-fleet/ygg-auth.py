@@ -3757,7 +3757,7 @@ _UNREAD = object()   # the body could not be read at all (truncated, reset, over
 _CONTENT_LENGTH_RE = re.compile(r"[0-9]{1,12}")
 
 
-def _observer_body(resp):
+def _observer_body(resp, reject_exponents=False):
     """The bounded, parsed JSON body of a 2xx reply; None when it is empty or is not JSON; _UNREAD when the
     transport failed while reading it or the framing is malformed. No fault text survives either way."""
     try:
@@ -3776,7 +3776,11 @@ def _observer_body(resp):
             return _UNREAD   # a short read is not an EOF the transport reports as an error, so check the framing here
     try:
         text = raw.decode("utf-8", "replace")
-        return json.loads(text) if text.strip() else None
+        def parse_number(value):
+            if "e" in value.lower():
+                raise ValueError("exponent not accepted")
+            return float(value)
+        return json.loads(text, **({"parse_float": parse_number} if reject_exponents else {})) if text.strip() else None
     except (ValueError, RecursionError):
         return None
 
@@ -3791,7 +3795,7 @@ def observer_http(method, url, headers=None, body=None, timeout=12, opener=None)
         req = urllib.request.Request(url, data=data, method=method, headers={"Accept": "application/json", **(headers or {}),
                                      **({"Content-Type": "application/json"} if data is not None else {})})
         with (opener or _OBSERVER_OPENER).open(req, timeout=timeout) as resp:
-            doc = _observer_body(resp)
+            doc = _observer_body(resp, reject_exponents=url == f"{JUICE_BASE}/account")
             if doc is _UNREAD:
                 return None, None
             return (resp.status, doc) if 200 <= resp.status < 300 else (resp.status, None)
@@ -4726,9 +4730,12 @@ def _clean_opencode_usage(u):
 
 
 def _juice_num(v):
-    """Accept only plausible non-negative JSON numbers."""
+    """Keep only bounded money rounded to cents before it leaves this boundary."""
     n = _obs_num(v, 0)
-    return n if n is not None and n < 10 ** 7 else None
+    if n is None or n >= 10 ** 7:
+        return None
+    n = round(n, 2)
+    return n if n < 10 ** 7 else None
 
 
 def _juice_money_text(v):
@@ -4738,7 +4745,7 @@ def _juice_money_text(v):
         return None
     if isinstance(num, int):
         return str(num)
-    text = f"{num:.6f}".rstrip("0").rstrip(".")
+    text = f"{num:.2f}".rstrip("0").rstrip(".")
     return text or "0"
 
 
@@ -4748,9 +4755,8 @@ def _juice_limits(raw):
     out = {}
     for k, v in raw.items():
         if isinstance(k, str) and k in JUICE_LIMIT_KEYS:
-            num = _juice_num(v)
-            if num is not None:
-                out[k] = num
+            if type(v) is int and 0 <= v < 10 ** 7:
+                out[k] = v
     return out
 
 
@@ -5076,9 +5082,37 @@ def _juice_infisical_bin():
     return os.environ.get(JUICE_INFISICAL_BIN_ENV) or "infisical"
 
 
+def _juice_project():
+    """Resolve the private project setting without executing either configuration file."""
+    def valid(value):
+        return value if value and re.fullmatch(r"[A-Za-z0-9_-]{1,128}", value) else None
+
+    value = valid(os.environ.get(JUICE_INFISICAL_PROJECT_ENV))
+    if value:
+        return value
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    paths = (os.path.join(config, "ygg", "juice.env"),
+             os.path.expanduser("~/.claude/skills/juice/scripts/juice-gen.sh"))
+    for index, path in enumerate(paths):
+        try:
+            with open(path, encoding="utf-8") as f:
+                content = f.read(65537)
+            if len(content) > 65536:
+                continue
+        except (OSError, UnicodeError):
+            continue
+        pattern = (r'^\s*JUICE_INFISICAL_PROJECT\s*=\s*["\']?([A-Za-z0-9_-]+)["\']?\s*$'
+                   if index == 0 else
+                   r'^\s*PROJECT_ID="\$\{JUICE_INFISICAL_PROJECT:-([A-Za-z0-9_-]+)\}"\s*$')
+        match = re.search(pattern, content, re.MULTILINE)
+        if match and valid(match.group(1)):
+            return match.group(1)
+    return None
+
+
 def _juice_configured():
     if (os.environ.get(JUICE_API_KEY_ENV) or os.environ.get(JUICE_INFISICAL_BIN_ENV)
-            or os.environ.get(JUICE_INFISICAL_PROJECT_ENV) or os.environ.get("YGG_JUICE_INFISICAL_PROJECT")):
+            or _juice_project()):
         return True
     if os.path.exists(os.path.expanduser("~/.infisical.json")) or os.path.isdir(os.path.expanduser("~/.infisical")):
         return True
@@ -5094,9 +5128,10 @@ def _juice_read_key():
         return env_key, None
     bin_path = _juice_infisical_bin()
     cmd = [bin_path, "secrets", "get", JUICE_SECRET_NAME, "--plain", "--silent"]
-    proj = os.environ.get(JUICE_INFISICAL_PROJECT_ENV) or os.environ.get("YGG_JUICE_INFISICAL_PROJECT")
-    if proj:
-        cmd.extend(["--projectId", proj])
+    proj = _juice_project()
+    if not proj:
+        return None, "juice unconfigured: set JUICE_INFISICAL_PROJECT or configure ygg/juice.env"
+    cmd.extend(["--projectId", proj])
     env_name = os.environ.get(JUICE_INFISICAL_ENV_ENV) or os.environ.get("YGG_JUICE_INFISICAL_ENV")
     if env_name:
         cmd.extend(["--env", env_name])
@@ -5188,11 +5223,11 @@ def observe_juice(measure=False, require=False):
         return []
     key, err = _juice_read_key()
     if err is not None:
-        usage = _observed_failure(err) if measure else {"measured": False}
+        usage = _observed_failure(err) if measure or err.startswith("juice unconfigured:") else {"measured": False}
     else:
         usage = _observer_cached("juice", "juice", lambda: _juice_fetch(key), measure, bind=key,
                                  current_bind=lambda: _juice_read_key()[0], persist_failure=True)
-    has_key = usage.get("error") not in ("infisical_unavailable", "infisical_failed", "no_usable_key")
+    has_key = err is None
     health = _key_health(usage, has_key=has_key)
     return [_observed_key_row("juice", "juice", "juice-api", usage, health)]
 
