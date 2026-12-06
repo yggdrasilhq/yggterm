@@ -1739,14 +1739,14 @@ mod tests {
     #[test]
     fn low_signal_copy_rejects_ansi_shell_prompt_text() {
         assert!(crate::looks_like_low_signal_generated_copy(
-            "\u{1b}[32;1mpi@guihost\u{1b}[m:\u{1b}[34;1m~\u{1b}[m$"
+            "\u{1b}[32;1muser@example-host\u{1b}[m:\u{1b}[34;1m~\u{1b}[m$"
         ));
     }
 
     #[test]
     fn low_signal_copy_rejects_plain_shell_prompt_text() {
         assert!(crate::looks_like_low_signal_generated_copy(
-            "pi@guihost:~/gh/yggterm$"
+            "user@example-host:~/gh/yggterm$"
         ));
     }
 
@@ -1985,9 +1985,9 @@ mod tests {
     #[test]
     fn heuristic_title_uses_shell_prompt_command_context() {
         let context = [
-            "pi@dev:~$ echo 'Live local shell title generation proof'",
+            "user@example-host:~$ echo 'Live local shell title generation proof'",
             "Live local shell title generation proof",
-            "pi@dev:~$",
+            "user@example-host:~$",
         ]
         .join("\n");
         assert_eq!(

@@ -4799,7 +4799,7 @@ Caused by:\n\
     #[test]
     fn terminal_host_problem_accepts_prompt_ready_generic_codex_idle_surface() {
         let host = json!({
-            "text_sample": "pi@dev:/home/user$ codex\n╭────────────────────────────────────────────╮\n│ >_ OpenAI Codex (v0.120.0)                 │\n│                                            │\n│ model:     gpt-5.4 high   /model to change │\n│ directory: /home/user                        │\n╰────────────────────────────────────────────╯\n\n  Tip: New Use /fast to enable our fastest inference at 2X plan usage.\n\n\n› Implement {feature}\n\n  gpt-5.4 high · /home/user",
+            "text_sample": "user@example-host:/home/user$ codex\n╭────────────────────────────────────────────╮\n│ >_ OpenAI Codex (v0.120.0)                 │\n│                                            │\n│ model:     gpt-5.4 high   /model to change │\n│ directory: /home/user                        │\n╰────────────────────────────────────────────╯\n\n  Tip: New Use /fast to enable our fastest inference at 2X plan usage.\n\n\n› Implement {feature}\n\n  gpt-5.4 high · /home/user",
             "cursor_line_text": "› Implement {feature}",
             "host_stdin_enabled": true,
             "helper_textarea_focused": true,
@@ -4944,7 +4944,7 @@ tGPT
     #[test]
     fn terminal_host_problem_accepts_basic_snapshot_codex_prompt_row_text() {
         let host = json!({
-            "text_sample": "pi@guihost:~$ codex\n╭───────────────────────────────────────────╮\n│ >_ OpenAI Codex (v0.124.0)                │\n│                                           │\n│ model:     gpt-5.4 low   /model to change │\n│ directory: ~                              │\n╰───────────────────────────────────────────╯\n\n› Summarize recent commits\n\n  gpt-5.4 low · ~",
+            "text_sample": "user@example-host:~$ codex\n╭───────────────────────────────────────────╮\n│ >_ OpenAI Codex (v0.124.0)                │\n│                                           │\n│ model:     gpt-5.4 low   /model to change │\n│ directory: ~                              │\n╰───────────────────────────────────────────╯\n\n› Summarize recent commits\n\n  gpt-5.4 low · ~",
             "cursor_row_text": "› Summarize recent commits",
             "host_stdin_enabled": true,
             "helper_textarea_focused": true,
@@ -6386,8 +6386,8 @@ No session yet \u{2014} one will be created on your first message.";
     fn terminal_host_problem_accepts_fresh_local_shell_prompt_before_input_is_enabled() {
         let host = json!({
             "session_path": "local://fresh-shell",
-            "text_sample": "pi@guihost:~$",
-            "cursor_line_text": "pi@guihost:~$",
+            "text_sample": "user@example-host:~$",
+            "cursor_line_text": "user@example-host:~$",
             "host_stdin_enabled": false,
             "helper_textarea_focused": false,
             "cursor_node_count": 0,
@@ -6960,8 +6960,8 @@ No session yet \u{2014} one will be created on your first message.";
     fn terminal_host_problem_keeps_remote_prompt_only_surface_recovering_until_ready() {
         let host = json!({
             "session_path": "remote-session://dev/fresh-shell",
-            "text_sample": "pi@dev:~$",
-            "cursor_line_text": "pi@dev:~$",
+            "text_sample": "user@example-host:~$",
+            "cursor_line_text": "user@example-host:~$",
             "host_stdin_enabled": false,
             "helper_textarea_focused": false,
             "cursor_node_count": 0,
@@ -6991,8 +6991,8 @@ No session yet \u{2014} one will be created on your first message.";
     fn terminal_host_problem_allows_live_ssh_plain_prompt_when_unfocused() {
         let host = json!({
             "session_path": "live::practice-shell",
-            "text_sample": "pi@practice:~$",
-            "cursor_line_text": "pi@practice:~$ ",
+            "text_sample": "user@example-host:~$",
+            "cursor_line_text": "user@example-host:~$ ",
             "host_stdin_enabled": false,
             "helper_textarea_focused": false,
             "host_has_active_element": false,
@@ -7024,7 +7024,7 @@ No session yet \u{2014} one will be created on your first message.";
         let host = json!({
             "session_path": "live::practice-shell",
             "text_sample": "normal terminal output",
-            "cursor_line_text": "pi@practice:~$ ",
+            "cursor_line_text": "user@example-host:~$ ",
             "host_stdin_enabled": true,
             "effective_input_focus": false,
             "helper_textarea_focused": false,
@@ -7060,7 +7060,7 @@ No session yet \u{2014} one will be created on your first message.";
         let host = json!({
             "session_path": "live::practice-shell",
             "text_sample": "normal terminal output",
-            "cursor_line_text": "pi@practice:~$ ",
+            "cursor_line_text": "user@example-host:~$ ",
             "host_stdin_enabled": true,
             "effective_input_focus": true,
             "helper_textarea_focused": true,
@@ -8522,7 +8522,7 @@ Weekly limit:                21% left
     fn terminal_host_problem_accepts_canvas_prompt_from_buffer_when_dom_rows_absent() {
         let host = json!({
             "text_sample": "",
-            "cursor_line_text": "pi@guihost:~$",
+            "cursor_line_text": "user@example-host:~$",
             "host_stdin_enabled": true,
             "helper_textarea_focused": true,
             "xterm_present": true,
@@ -8548,8 +8548,8 @@ Weekly limit:                21% left
     #[test]
     fn terminal_host_problem_accepts_visually_hidden_offscreen_helper_textarea() {
         let host = json!({
-            "text_sample": "pi@dev:~$",
-            "cursor_line_text": "pi@dev:~$",
+            "text_sample": "user@example-host:~$",
+            "cursor_line_text": "user@example-host:~$",
             "host_stdin_enabled": true,
             "helper_textarea_focused": true,
             "helper_textarea_present": true,
@@ -8584,8 +8584,8 @@ Weekly limit:                21% left
     #[test]
     fn terminal_host_problem_rejects_hidden_helper_textarea_anchored_inside_host() {
         let host = json!({
-            "text_sample": "pi@dev:~$",
-            "cursor_line_text": "pi@dev:~$",
+            "text_sample": "user@example-host:~$",
+            "cursor_line_text": "user@example-host:~$",
             "host_stdin_enabled": true,
             "helper_textarea_focused": true,
             "helper_textarea_present": true,
@@ -8625,8 +8625,8 @@ Weekly limit:                21% left
     #[test]
     fn terminal_host_problem_rejects_visibly_mounted_helper_textarea() {
         let host = json!({
-            "text_sample": "pi@dev:~$",
-            "cursor_line_text": "pi@dev:~$",
+            "text_sample": "user@example-host:~$",
+            "cursor_line_text": "user@example-host:~$",
             "host_stdin_enabled": true,
             "helper_textarea_focused": true,
             "helper_textarea_present": true,

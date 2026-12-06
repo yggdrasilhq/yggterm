@@ -55,11 +55,11 @@ pre-populated recommendations. Recorded here so no seat re-asks any of them.
     open-working. The render unit is unblocked (discovery half was already done).
 15. **Phone two-app split** — SPLIT: clean `yggterm` for the stores; sideload-only
     `yggterm-agent` with accessibility/SMS/overlay.
-16. **⛔ THE INTERFACE LLM MOVES — litellm is RETIRED.** The interface LLM points at the NEW
-    **an LLM proxy** at `llm.example.invalid`; interface-LLM work uses **gpt-6-luna-low**. The
+16. **⛔ THE INTERFACE LLM MOVES — litellm is RETIRED.** The interface LLM points at a new
+    **LLM proxy** (endpoint redacted); interface-LLM work uses **gpt-6-luna-low**. The
     owner has been burnt before (an interface LLM burned his whole usage meter through a wiring
-    bug), so: **BUILD the metered route system on the LLM proxy — `llm.example.invalid/metered/weekly/500k/`
-    style URL routes that GATE usage by route — and make `/web` display per-metered-route
+    bug), so: **BUILD the metered route system on the LLM proxy — example `/metered/weekly/500k/`
+    URL routes that GATE usage by route — and make `/web` display per-metered-route
     usage.** Filed as work in pending-bugs.md.
 17. **Out-of-credits row** — no action, prune (per-row suspension already contains it).
 18. **CLI credentials** — opencode works WITHOUT sign-in; **agy sign-ins ride ygg-auth from the

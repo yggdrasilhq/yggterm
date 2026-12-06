@@ -28530,7 +28530,7 @@ console.log('ok');
                 apps: Vec::new(),
                 machine_key: "guihost".to_string(),
                 label: "guihost".to_string(),
-                ssh_target: "pi@guihost".to_string(),
+                ssh_target: "user@example-host".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -32988,7 +32988,7 @@ console.log('ok');
                 apps: Vec::new(),
                 machine_key: "dev".to_string(),
                 label: "dev".to_string(),
-                ssh_target: "pi@dev".to_string(),
+                ssh_target: "user@example-host".to_string(),
                 prefix: Some("cd /srv".to_string()),
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -33021,7 +33021,7 @@ console.log('ok');
                 cwd,
                 title_hint,
             } => {
-                assert_eq!(ssh_target, "pi@dev");
+                assert_eq!(ssh_target, "user@example-host");
                 assert_eq!(prefix.as_deref(), Some("cd /srv"));
                 assert_eq!(cwd.as_deref(), Some("/home/user/gh/yggterm"));
                 // ⛔ NO HINT AT ALL, and that is the fix. The birth name is
@@ -33190,7 +33190,7 @@ console.log('ok');
         live_session.kind = SessionKind::Codex;
         live_session.host_label = "dev".to_string();
         live_session.source = SessionSource::LiveSsh;
-        live_session.ssh_target = Some("pi@dev".to_string());
+        live_session.ssh_target = Some("user@example-host".to_string());
         live_session.ssh_prefix = Some("cd /srv".to_string());
         live_session.metadata = vec![SessionMetadataEntry {
             label: "Cwd",
@@ -33206,7 +33206,7 @@ console.log('ok');
                 apps: Vec::new(),
                 machine_key: "dev".to_string(),
                 label: "dev".to_string(),
-                ssh_target: "pi@dev".to_string(),
+                ssh_target: "user@example-host".to_string(),
                 prefix: Some("cd /srv".to_string()),
                 remote_binary_expr: Some("$HOME/.yggterm/bin/yggterm".to_string()),
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -33231,7 +33231,7 @@ console.log('ok');
                 cwd,
                 title_hint,
             } => {
-                assert_eq!(ssh_target, "pi@dev");
+                assert_eq!(ssh_target, "user@example-host");
                 assert_eq!(prefix.as_deref(), Some("cd /srv"));
                 assert_eq!(cwd.as_deref(), Some("/home/user/git/samplenotes"));
                 // ⛔ The exact defect: the anchor row is titled "Samplenotes
@@ -35294,12 +35294,12 @@ console.log('ok');
             launch_phase: yggterm_server::TerminalLaunchPhase::Running,
             remote_deploy_state: yggterm_server::RemoteDeployState::NotRequired,
             launch_command: String::new(),
-            status_line: "pi@dev:~/gh/yggterm$".to_string(),
+            status_line: "user@example-host:~/gh/yggterm$".to_string(),
             terminal_lines: vec![
                 "printf '\033[?1049h\033[?25lhc'; sleep 1; printf '\033[?25h\033[?1049l'"
                     .to_string(),
                 "bash: rintf: command not found".to_string(),
-                "pi@dev:~/gh/yggterm$".to_string(),
+                "user@example-host:~/gh/yggterm$".to_string(),
             ],
             rendered_sections: vec![],
             preview: Arc::new(yggterm_server::SessionPreview {
@@ -36658,17 +36658,17 @@ Waiting for the remote terminal to paint...\n";
     #[test]
     fn remote_codex_resume_snapshot_replay_rejects_generic_shell_prompt() {
         assert!(remote_resume_snapshot_is_replayable_for_session(
-            "pi@dev:~/gh/yggterm$ ",
+            "user@example-host:~/gh/yggterm$ ",
             false,
             false
         ));
         assert!(!remote_resume_snapshot_is_replayable_for_session(
-            "pi@dev:~/gh/yggterm$ ",
+            "user@example-host:~/gh/yggterm$ ",
             false,
             true
         ));
         assert!(!remote_resume_snapshot_is_replayable_for_session(
-            "pi@dev:~/gh/yggterm$ ",
+            "user@example-host:~/gh/yggterm$ ",
             true,
             true
         ));
@@ -45553,8 +45553,8 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             launch_phase: yggterm_server::TerminalLaunchPhase::Running,
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: String::new(),
-            status_line: "pi@dev:~$".to_string(),
-            terminal_lines: vec!["pi@dev:~$".to_string()],
+            status_line: "user@example-host:~$".to_string(),
+            terminal_lines: vec!["user@example-host:~$".to_string()],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
                 older_available: false,
@@ -47164,7 +47164,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: String::new(),
             status_line: String::new(),
-            terminal_lines: vec!["pi@dev:~/gh/yggterm$".to_string()],
+            terminal_lines: vec!["user@example-host:~/gh/yggterm$".to_string()],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
                 older_available: false,
@@ -48016,7 +48016,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                 apps: Vec::new(),
                 machine_key: "guihost".to_string(),
                 label: "guihost".to_string(),
-                ssh_target: "pi@guihost".to_string(),
+                ssh_target: "user@example-host".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -48063,7 +48063,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             ssh_targets: vec![SshConnectTarget {
                 label: "guihost".to_string(),
                 kind: SessionKind::Codex,
-                ssh_target: "pi@guihost".to_string(),
+                ssh_target: "user@example-host".to_string(),
                 prefix: None,
                 cwd: None,
             }],
@@ -48128,7 +48128,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: String::new(),
             status_line: String::new(),
-            terminal_lines: vec!["pi@dev:~/gh/yggterm$".to_string()],
+            terminal_lines: vec!["user@example-host:~/gh/yggterm$".to_string()],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
                 older_available: false,
@@ -48202,7 +48202,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: String::new(),
             status_line: String::new(),
-            terminal_lines: vec!["pi@dev:~/gh/yggterm$".to_string()],
+            terminal_lines: vec!["user@example-host:~/gh/yggterm$".to_string()],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
                 older_available: false,
@@ -48257,7 +48257,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: String::new(),
             status_line: String::new(),
-            terminal_lines: vec!["pi@dev:~/gh/yggterm$ sleep 8".to_string()],
+            terminal_lines: vec!["user@example-host:~/gh/yggterm$ sleep 8".to_string()],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
                 older_available: false,
@@ -48499,7 +48499,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: String::new(),
             status_line: String::new(),
-            terminal_lines: vec!["pi@dev:~/gh/yggterm$".to_string()],
+            terminal_lines: vec!["user@example-host:~/gh/yggterm$".to_string()],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
                 older_available: false,
@@ -49223,7 +49223,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             launch_command: String::new(),
             status_line: String::new(),
             terminal_lines: vec![
-                "pi@dev:~/gh/yggterm$ sleep 10".to_string(),
+                "user@example-host:~/gh/yggterm$ sleep 10".to_string(),
                 "working...".to_string(),
             ],
             rendered_sections: Vec::new(),
@@ -49391,7 +49391,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             last_tree_debug: String::new(),
             active_title: Some("Dev Yggterm".to_string()),
             active_precis: None,
-            active_summary: Some("pi@dev:~/gh/yggterm$ >.".to_string()),
+            active_summary: Some("user@example-host:~/gh/yggterm$ >.".to_string()),
             active_summary_timeline: Vec::new(),
             drag_paths: Vec::new(),
             drag_hover_target: None,
@@ -50059,7 +50059,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
         live_session.kind = SessionKind::Shell;
         live_session.launch_phase = yggterm_server::TerminalLaunchPhase::Running;
         // Prompt text that the screen-idle heuristic would read as idle.
-        live_session.terminal_lines = vec!["pi@guihost:~$ sleep 90".to_string()];
+        live_session.terminal_lines = vec!["user@example-host:~$ sleep 90".to_string()];
         for (verdict, expect_busy) in [(Some(true), true), (Some(false), false)] {
             live_session.working = verdict;
             shell.server.apply_snapshot(ServerUiSnapshot {
@@ -50489,7 +50489,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: String::new(),
             status_line: String::new(),
-            terminal_lines: vec!["pi@dev:~/gh/yggterm$ sleep 10".to_string()],
+            terminal_lines: vec!["user@example-host:~/gh/yggterm$ sleep 10".to_string()],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
                 older_available: false,
@@ -50532,7 +50532,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: String::new(),
             status_line: String::new(),
-            terminal_lines: vec!["pi@dev:~/gh/yggterm$".to_string()],
+            terminal_lines: vec!["user@example-host:~/gh/yggterm$".to_string()],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
                 older_available: false,
@@ -50698,7 +50698,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             last_tree_debug: String::new(),
             active_title: Some("Active".to_string()),
             active_precis: None,
-            active_summary: Some("pi@dev:~/gh/yggterm$ >.".to_string()),
+            active_summary: Some("user@example-host:~/gh/yggterm$ >.".to_string()),
             active_summary_timeline: Vec::new(),
             drag_paths: Vec::new(),
             drag_hover_target: None,
@@ -51616,7 +51616,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: String::new(),
             status_line: String::new(),
-            terminal_lines: vec!["pi@dev:~/gh/yggterm$ sleep 10".to_string()],
+            terminal_lines: vec!["user@example-host:~/gh/yggterm$ sleep 10".to_string()],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
                 older_available: false,
@@ -51782,7 +51782,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             last_tree_debug: String::new(),
             active_title: Some("Active".to_string()),
             active_precis: None,
-            active_summary: Some("pi@dev:~/gh/yggterm$ >.".to_string()),
+            active_summary: Some("user@example-host:~/gh/yggterm$ >.".to_string()),
             active_summary_timeline: Vec::new(),
             drag_paths: Vec::new(),
             drag_hover_target: None,
@@ -51996,7 +51996,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             last_tree_debug: String::new(),
             active_title: Some("Active".to_string()),
             active_precis: None,
-            active_summary: Some("pi@dev:~/gh/yggterm$ >.".to_string()),
+            active_summary: Some("user@example-host:~/gh/yggterm$ >.".to_string()),
             active_summary_timeline: Vec::new(),
             drag_paths: Vec::new(),
             drag_hover_target: None,
@@ -52044,7 +52044,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: String::new(),
             status_line: String::new(),
-            terminal_lines: vec!["pi@guihost:~$".to_string()],
+            terminal_lines: vec!["user@example-host:~$".to_string()],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
                 older_available: false,
@@ -52087,7 +52087,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: String::new(),
             status_line: String::new(),
-            terminal_lines: vec!["pi@dev:~/gh/yggterm$".to_string()],
+            terminal_lines: vec!["user@example-host:~/gh/yggterm$".to_string()],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
                 older_available: false,
@@ -52253,7 +52253,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             last_tree_debug: String::new(),
             active_title: Some("Active".to_string()),
             active_precis: None,
-            active_summary: Some("pi@dev:~/gh/yggterm$ >.".to_string()),
+            active_summary: Some("user@example-host:~/gh/yggterm$ >.".to_string()),
             active_summary_timeline: Vec::new(),
             drag_paths: Vec::new(),
             drag_hover_target: None,
@@ -52302,8 +52302,8 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             launch_command: String::new(),
             status_line: String::new(),
             terminal_lines: vec![
-                "pi@dev:~/gh/yggterm$ sleep 3".to_string(),
-                "pi@dev:~/gh/yggterm$".to_string(),
+                "user@example-host:~/gh/yggterm$ sleep 3".to_string(),
+                "user@example-host:~/gh/yggterm$".to_string(),
             ],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
@@ -52470,7 +52470,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             last_tree_debug: String::new(),
             active_title: Some("Active".to_string()),
             active_precis: None,
-            active_summary: Some("pi@dev:~/gh/yggterm$ >.".to_string()),
+            active_summary: Some("user@example-host:~/gh/yggterm$ >.".to_string()),
             active_summary_timeline: Vec::new(),
             drag_paths: Vec::new(),
             drag_hover_target: None,
@@ -52562,7 +52562,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: String::new(),
             status_line: String::new(),
-            terminal_lines: vec!["pi@dev:~/gh/yggterm$".to_string()],
+            terminal_lines: vec!["user@example-host:~/gh/yggterm$".to_string()],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
                 older_available: false,
@@ -53654,7 +53654,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                 apps: Vec::new(),
                 machine_key: "dev".to_string(),
                 label: "dev".to_string(),
-                ssh_target: "pi@dev".to_string(),
+                ssh_target: "user@example-host".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -53830,7 +53830,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                 apps: Vec::new(),
                 machine_key: "dev".to_string(),
                 label: "dev".to_string(),
-                ssh_target: "pi@dev".to_string(),
+                ssh_target: "user@example-host".to_string(),
                 prefix: Some("cd /srv".to_string()),
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -53911,7 +53911,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                     apps: Vec::new(),
                     machine_key: "dev".to_string(),
                     label: "dev".to_string(),
-                    ssh_target: "pi@dev".to_string(),
+                    ssh_target: "user@example-host".to_string(),
                     prefix: None,
                     remote_binary_expr: None,
                     remote_deploy_state: RemoteDeployState::Ready,
@@ -54038,7 +54038,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                     apps: Vec::new(),
                     machine_key: "dev".to_string(),
                     label: "dev".to_string(),
-                    ssh_target: "pi@dev".to_string(),
+                    ssh_target: "user@example-host".to_string(),
                     prefix: None,
                     remote_binary_expr: None,
                     remote_deploy_state: RemoteDeployState::Ready,
@@ -54050,7 +54050,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                     apps: Vec::new(),
                     machine_key: "practice".to_string(),
                     label: "practice".to_string(),
-                    ssh_target: "pi@practice".to_string(),
+                    ssh_target: "user@example-host".to_string(),
                     prefix: None,
                     remote_binary_expr: None,
                     remote_deploy_state: RemoteDeployState::Ready,
@@ -54473,7 +54473,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
         live_session.host_label = "dev".to_string();
         live_session.source = SessionSource::LiveSsh;
         live_session.remote_deploy_state = RemoteDeployState::Ready;
-        live_session.ssh_target = Some("pi@dev".to_string());
+        live_session.ssh_target = Some("user@example-host".to_string());
         live_session.metadata = vec![SessionMetadataEntry {
             label: "Cwd",
             value: "/home/user/gh/yggterm".to_string(),
@@ -54506,7 +54506,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                 apps: Vec::new(),
                 machine_key: "dev".to_string(),
                 label: "dev".to_string(),
-                ssh_target: "pi@dev".to_string(),
+                ssh_target: "user@example-host".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -56398,8 +56398,8 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             launch_phase: yggterm_server::TerminalLaunchPhase::Running,
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: String::new(),
-            status_line: "pi@dev:~/gh/yggterm$".to_string(),
-            terminal_lines: vec!["pi@dev:~/gh/yggterm$".to_string()],
+            status_line: "user@example-host:~/gh/yggterm$".to_string(),
+            terminal_lines: vec!["user@example-host:~/gh/yggterm$".to_string()],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
                 older_available: false,
@@ -56724,8 +56724,8 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             launch_phase: yggterm_server::TerminalLaunchPhase::Running,
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: "bash".to_string(),
-            status_line: "pi@dev:~$".to_string(),
-            terminal_lines: vec!["pi@dev:~/gh/yggterm$".to_string()],
+            status_line: "user@example-host:~$".to_string(),
+            terminal_lines: vec!["user@example-host:~/gh/yggterm$".to_string()],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
                 older_available: false,
@@ -56859,8 +56859,8 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             launch_phase: yggterm_server::TerminalLaunchPhase::Running,
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: "bash".to_string(),
-            status_line: "pi@dev:~$".to_string(),
-            terminal_lines: vec!["pi@dev:~/gh/yggterm$".to_string()],
+            status_line: "user@example-host:~$".to_string(),
+            terminal_lines: vec!["user@example-host:~/gh/yggterm$".to_string()],
             rendered_sections: Vec::new(),
             preview: Arc::new(SessionPreview {
                 older_available: false,
@@ -56945,7 +56945,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             launch_phase: yggterm_server::TerminalLaunchPhase::Running,
             remote_deploy_state: RemoteDeployState::NotRequired,
             launch_command: "bash".to_string(),
-            status_line: "pi@dev:~$".to_string(),
+            status_line: "user@example-host:~$".to_string(),
             terminal_lines: heavy_lines.clone(),
             rendered_sections: vec![SessionRenderedSection {
                 title: "Recent",
@@ -57680,7 +57680,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
     }
     #[test]
     fn batch_terminal_chunks_preserves_alt_screen_exit_for_xterm() {
-        let raw_exit = "\u{1b}[?25h\u{1b}[?1049l\r\npi@guihost:~$ ";
+        let raw_exit = "\u{1b}[?25h\u{1b}[?1049l\r\nuser@example-host:~$ ";
         let (combined, saw_visible_output, _, saw_prompt_output, _, _, _) =
             batch_terminal_chunks(vec![yggterm_server::TerminalStreamChunk {
                 seq: 1,
@@ -58046,8 +58046,8 @@ Shared connection to 192.0.2.14 closed.\r\n";
     fn terminal_write_bridge_keeps_prompt_output_immediate() {
         let mut bridge = TerminalWriteBridge::new(400);
         assert_eq!(
-            bridge.stage_or_immediate("pi@dev:~$ ssh main".to_string(), 10, false),
-            vec!["pi@dev:~$ ssh main".to_string()]
+            bridge.stage_or_immediate("user@example-host:~$ ssh main".to_string(), 10, false),
+            vec!["user@example-host:~$ ssh main".to_string()]
         );
         assert_eq!(bridge.flush_due(500), None);
     }
@@ -58198,7 +58198,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
                 .is_empty()
         );
 
-        let exit = "\x1b[?25h\x1b[?1049l\r\npi@guihost:~$ ".to_string();
+        let exit = "\x1b[?25h\x1b[?1049l\r\nuser@example-host:~$ ".to_string();
         assert_eq!(
             bridge.stage_or_immediate(exit.clone(), 1_120, false),
             vec![row, exit],
@@ -58209,7 +58209,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
             "exiting alt-screen should release the frame-budgeted read cadence"
         );
 
-        let prompt = "pi@guihost:~$ echo done".to_string();
+        let prompt = "user@example-host:~$ echo done".to_string();
         assert_eq!(
             bridge.stage_or_immediate(prompt.clone(), 1_160, false),
             vec![prompt]
@@ -58450,7 +58450,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
         ));
         assert!(!terminal_host_health_should_mark_sidebar_busy(
             false,
-            "pi@dev:~$ htop"
+            "user@example-host:~$ htop"
         ));
         assert!(!terminal_host_health_should_mark_sidebar_busy(
             false,
@@ -59636,7 +59636,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
             true,
             true,
             false,
-            "pi@dev:~$",
+            "user@example-host:~$",
             "",
         ));
         assert!(!local_retained_terminal_surface_ready(
@@ -59647,7 +59647,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
             true,
             true,
             true,
-            "pi@guihost:~$",
+            "user@example-host:~$",
             "",
         ));
     }
@@ -59820,7 +59820,7 @@ Updated at   Branch  Conversation\n\
             false,
             false,
             true,
-            "pi@dev:~$",
+            "user@example-host:~$",
             "",
             43,
             1,
@@ -59843,7 +59843,7 @@ Updated at   Branch  Conversation\n\
             false,
             false,
             false,
-            "pi@dev:~$",
+            "user@example-host:~$",
             "",
             43,
             1,
