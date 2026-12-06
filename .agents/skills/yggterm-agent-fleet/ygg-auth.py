@@ -5146,6 +5146,8 @@ def _juice_read_key():
         cmd.extend(["--env", env_name])
     try:
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10, check=False)
+    except UnicodeDecodeError:
+        return None, "infisical_failed"
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
         return None, "infisical_unavailable"
     if proc.returncode != 0:
@@ -7118,10 +7120,13 @@ def _board_credits(usage, harness=None):
         return None
     bal, used = _decimal_text(c.get("balance_text")), _decimal_text(c.get("used_text"))
     total = _juice_money_text(c.get("balance_usd")) if c.get("balance_usd") is not None else None
-    if bal is None and used is None and total is None:
+    unit = _decimal_text(c.get("unit_cost_text")) if harness == "juice" else None
+    if bal is None and used is None and total is None and unit is None:
         return None
     out = {"kind": "balance", "balance_text": bal, "used_text": used}
     if harness == "juice":
+        if unit is not None:
+            out["unit_cost_text"] = unit
         out["used_kind"] = ("held" if _juice_num(c.get("held_usd")) is not None
                             else "balance_minus_available" if used is not None else "unknown")
     if total is not None and bal is None:

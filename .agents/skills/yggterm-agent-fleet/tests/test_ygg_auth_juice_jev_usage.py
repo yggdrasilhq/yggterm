@@ -48,6 +48,12 @@ with tempfile.TemporaryDirectory() as d:
             "    sys.exit(1)\n"
             "if mode == 'empty':\n"
             "    sys.exit(0)\n"
+            "if mode == 'invalid_stdout':\n"
+            "    sys.stdout.buffer.write(b'sensitive-\\xff')\n"
+            "    sys.exit(0)\n"
+            "if mode == 'invalid_stderr':\n"
+            "    sys.stderr.buffer.write(b'sensitive-\\xff')\n"
+            "    sys.exit(0)\n"
             "if sys.argv[1:4] == ['secrets', 'get', 'JUICE_API_KEY'] and '--plain' in sys.argv:\n"
             f"    sys.stdout.write({FAKE_KEY!r} + '\\n')\n"
             "    sys.exit(0)\n"
@@ -443,6 +449,7 @@ with tempfile.TemporaryDirectory() as d:
     m.local_accounts(("juice",), measure=True)
     rc, published = board_json()
     check("publisher: full juice and partial jev", rc == 0 and published["juice"][0]["credits"]["used_kind"] == "held"
+          and published["juice"][0]["credits"]["unit_cost_text"] == "0.27"
           and published["jev"][0]["counters"]["complete"] is False, str(published))
     with open(FEED) as f:
         feed = json.load(f)
@@ -484,6 +491,15 @@ with tempfile.TemporaryDirectory() as d:
         if os.path.exists(cache_path):
             os.unlink(cache_path)
     os.environ.pop("JUICE_API_KEY", None)
+
+    for mode in ("invalid_stdout", "invalid_stderr"):
+        with open(INF_MODE, "w") as f:
+            f.write(mode)
+        failure = m._juice_fetch()
+        check("secret store " + mode + " is sanitized", failure.get("error") == "infisical_failed"
+              and "sensitive" not in json.dumps(failure), str(failure))
+    with open(INF_MODE, "w") as f:
+        f.write("ok")
 
     for key in ("ms_test_short", "123456789"):
         with patch.object(m, "observer_http") as request:
