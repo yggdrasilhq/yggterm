@@ -16,6 +16,10 @@ HARNESSES = ('claude', 'codex', 'agy', 'opencode', 'zcode', 'grok', 'gemini', 'm
 # Only this fixed program is interpreted by the remote shell. All user data is
 # positional, including the path and executable name.
 REMOTE_SCRIPT = r'''requested=$1; kind=$2; shift 2
+case "$requested" in
+  '~') requested=$HOME ;;
+  '~/'*) requested="$HOME/${requested#"~/"}" ;;
+esac
 if cd -- "$requested" 2>/dev/null; then
   printf 'ygg fleet: working directory: %s\n' "$PWD" >&2
 else
@@ -79,16 +83,29 @@ def hosts():
 
 
 def local_host_names():
-    """Return lowercase host names that refer to the current machine."""
-    host = socket.gethostname().lower()
-    names = {host, host.split('.')[0], v1.default_self_name()}
+    """Return lowercase verified host names that refer to the current machine."""
+    names = set()
+    host = socket.gethostname().strip().lower()
+    if v1._is_re(host, v1.RE_ALIAS, 255):
+        names.add(host)
     try:
         root = v1.resolve_ygg_root()
-        doc, _, _ = v1.read_fleet_views(root, read_only=True)
-        names.add(v1.self_name(doc).lower())
+        if v1.fleet_paths(root)['hosts'].is_file():
+            doc, _, _ = v1.read_fleet_views(root, read_only=True)
+            self_entry = doc.get('self')
+            self_n = (self_entry.get('name').strip().lower()
+                      if isinstance(self_entry, dict) and isinstance(self_entry.get('name'), str)
+                      else '')
+            if v1._is_re(self_n, v1.RE_ALIAS, 64) and self_n != 'local-host':
+                names.add(self_n)
     except (v1.V1Error, OSError, ValueError):
         pass
-    return {n for n in names if n}
+    return names
+
+
+def _exit_status(code):
+    """Map negative subprocess signal return codes to POSIX 128 + signal."""
+    return 128 - code if code < 0 else code
 
 
 def local_argv(cwd, sentence, is_ygg):
@@ -125,7 +142,6 @@ def main(rest):
         flag, *rest = rest
         if flag == '--cwd' and rest:
             cwd, *rest = rest
-            cwd = os.path.abspath(os.path.expanduser(cwd))
         elif flag == '--dry-run':
             dry = True
         elif flag == '--json':
@@ -150,12 +166,6 @@ def main(rest):
         print('ygg fleet: nested remote invocation blocked', file=sys.stderr)
         return 3
     try:
-        if alias.lower() in local_host_names():
-            argv = local_argv(cwd, sentence, is_ygg)
-            if dry:
-                print(json.dumps(argv) if as_json else shlex.join(argv))
-                return 0
-            return subprocess.call(argv)
         root, entries = hosts()
         if alias in entries:
             enrolled = v1.Enrollment(root, alias, entries[alias])
@@ -164,6 +174,12 @@ def main(rest):
         elif alias in ssh_aliases() and v1._is_re(alias, v1.RE_ALIAS, 64):
             enrolled = None
             print('ygg fleet: using SSH config alias ' + alias, file=sys.stderr)
+        elif alias.lower() in local_host_names():
+            argv = local_argv(cwd, sentence, is_ygg)
+            if dry:
+                print(json.dumps(argv) if as_json else shlex.join(argv))
+                return 0
+            return _exit_status(subprocess.call(argv))
         else:
             print('ygg fleet: unknown host; enrolled hosts: ' + (', '.join(sorted(entries)) or '(none)'), file=sys.stderr)
             return 2
@@ -180,13 +196,13 @@ def main(rest):
                 if enrolled is not None:
                     v1.bootstrap_remote_ygg(enrolled)
                 else:
-                    installer = [sys.executable, "-B", v1.dispersal_installer(), "install", "--hosts", alias, "--json"]
+                    installer = [sys.executable, "-B", v1.dispersal_installer(), "install", "--remote", "--hosts", alias, "--json"]
                     if subprocess.run(installer, stdin=subprocess.DEVNULL).returncode:
                         print("ygg fleet: could not install ygg on target", file=sys.stderr)
                         return 3
             elif result.returncode:
-                return result.returncode
-        return subprocess.call(argv)
+                return _exit_status(result.returncode)
+        return _exit_status(subprocess.call(argv))
     except (v1.V1Error, OSError, ValueError) as exc:
         print('ygg fleet: ' + str(exc), file=sys.stderr)
         return 3

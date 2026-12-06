@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -70,12 +71,12 @@ class FleetSentence(unittest.TestCase):
             binpath.chmod(0o755)
             args = ['a b', "a'b", '$(printf exploit)', 'x\ny', '--dash', '', '"q"']
             command = fleet.remote_command(tmp, [str(binpath), *args], False)
-            result = subprocess.run(['/bin/sh', '-c', command], text=True, capture_output=True)
+            result = subprocess.run(['/bin/sh', '-c', command], text=True, capture_output=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), args)
             self.assertIn(tmp, result.stderr)
             missing = fleet.remote_command(tmp + '/absent', [str(binpath)], False)
-            result = subprocess.run(['/bin/sh', '-c', missing], text=True, capture_output=True)
+            result = subprocess.run(['/bin/sh', '-c', missing], text=True, capture_output=True, timeout=10)
             self.assertIn('requested directory unavailable', result.stderr)
 
     def test_cwd_override_and_dry_run_json(self):
@@ -150,6 +151,110 @@ class FleetSentence(unittest.TestCase):
             self.assertIn('laptop', tree.complete(['fleet', 'l']))
             self.assertIn('claude', tree.complete(['fleet', 'buildbox', 'c']))
             self.assertIn('dream', tree.complete(['fleet', '--dry-run', 'buildbox', 'd']))
+
+    def test_registry_and_alias_precede_local_and_no_synthetic_local_host(self):
+        # SSH alias sharing local name must still route over SSH.
+        rc, out, _ = self.invoke(['--dry-run', 'laptop', 'claude', '--version'],
+                                 local_names={'laptop'}, aliases={'laptop'})
+        self.assertEqual(rc, 0)
+        self.assertEqual(shlex.split(out)[0], 'ssh')
+
+        # Enrolled host sharing local name must still route over pinned SSH.
+        fake_enr = mock.Mock(root=Path('/tmp/ygg'), alias='laptop', host='198.51.100.5',
+                             login='pi', transport='ssh', pin={'algorithm': 'ssh-ed25519'})
+        with mock.patch.object(fleet.v1, 'Enrollment', return_value=fake_enr), \
+             mock.patch.object(fleet.v1, 'verify_ssh_config', return_value=Path('/tmp/ssh_cfg')), \
+             mock.patch.object(fleet.v1, 'fleet_paths', return_value={'known_hosts': Path('/tmp/kh')}), \
+             mock.patch.object(fleet.v1, 'build_pinned_ssh_argv',
+                               return_value=['ssh', '-o', 'BatchMode=yes', 'pi@198.51.100.5', 'cmd']):
+            rc, out, err = self.invoke(['--dry-run', 'laptop', 'claude', '--version'],
+                                       local_names={'laptop'}, enrolled={'laptop': {}}, aliases=set())
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(shlex.split(out)[0], 'ssh')
+
+        # Invalid hostname must not synthesize 'local-host', and short-name split is not added.
+        with mock.patch.object(fleet.socket, 'gethostname', return_value='bad_host!'), \
+             mock.patch.object(fleet, 'hosts', return_value=(Path('/unused'), {})):
+            names = fleet.local_host_names()
+        self.assertNotIn('local-host', names)
+        with mock.patch.object(fleet.socket, 'gethostname', return_value='laptop.example.com'), \
+             mock.patch.object(fleet, 'hosts', return_value=(Path('/unused'), {})):
+            names = fleet.local_host_names()
+        self.assertIn('laptop.example.com', names)
+        self.assertNotIn('laptop', names)
+
+    def test_cwd_preserved_and_resolved_on_target(self):
+        for raw_cwd in ('~/project', '/opt/link/../sub'):
+            rc, out, _ = self.invoke(['--cwd', raw_cwd, '--json', '--dry-run', 'buildbox', 'claude'])
+            self.assertEqual(rc, 0)
+            inner = shlex.split(json.loads(out)[-1])
+            self.assertEqual(inner[4], raw_cwd)
+
+        with tempfile.TemporaryDirectory(dir=_scratch_dir()) as tmp:
+            sub = Path(tmp) / 'sub dir'
+            sub.mkdir()
+            binpath = Path(tmp) / 'codex'
+            binpath.write_text('#!/bin/sh\npwd\n')
+            binpath.chmod(0o755)
+            command = fleet.remote_command('~/sub dir', [str(binpath)], False)
+            env = dict(os.environ, HOME=tmp)
+            result = subprocess.run(['/bin/sh', '-c', command], text=True, capture_output=True, env=env, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), str(sub))
+
+            hostile = fleet.remote_command('~/$(printf exploit)', [str(binpath)], False)
+            result = subprocess.run(['/bin/sh', '-c', hostile], text=True, capture_output=True, env=env, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('requested directory unavailable', result.stderr)
+
+    def test_ssh_alias_bootstrap_matching_local_hostname_uses_remote_ssh(self):
+        import socket
+        local_alias = socket.gethostname().split('.')[0].lower() or 'buildbox'
+        with tempfile.TemporaryDirectory(dir=_scratch_dir()) as tmp:
+            log = Path(tmp) / 'ssh.log'
+            ssh = Path(tmp) / 'ssh'
+            ssh.write_text(
+                '#!/usr/bin/env python3\n'
+                'import json, os, sys\n'
+                'args = sys.argv[1:]\n'
+                'with open(os.environ["FAKE_SSH_LOG"], "a") as f:\n'
+                '    f.write(json.dumps(args) + "\\n")\n'
+                'joined = " ".join(args)\n'
+                'if "command -v ygg" in joined:\n'
+                '    sys.exit(127)\n'
+                'if "finalize" in joined:\n'
+                '    print("{}")\n'
+                'sys.exit(0)\n'
+            )
+            ssh.chmod(0o755)
+            env = {
+                'PATH': tmp + os.pathsep + os.environ['PATH'],
+                'FAKE_SSH_LOG': str(log),
+            }
+            with mock.patch.dict(os.environ, env):
+                rc, _, err = self.invoke([local_alias, 'dream', 'ls'],
+                                         local_names={local_alias}, aliases={local_alias})
+            self.assertEqual(rc, 0, err)
+            calls = [json.loads(line) for line in log.read_text().splitlines()]
+            # Expected SSH calls: 1) ygg probe, 2) tar upload, 3) finalize, 4) ygg dream ls.
+            self.assertGreaterEqual(len(calls), 4, f'expected remote bootstrap over ssh, got: {calls}')
+            self.assertTrue(any('tar' in ' '.join(c) for c in calls), calls)
+            self.assertTrue(any('finalize' in ' '.join(c) for c in calls), calls)
+
+    def test_signal_exit_mapped_to_128_plus_signal_local_and_ssh(self):
+        with tempfile.TemporaryDirectory(dir=_scratch_dir()) as tmp:
+            # Fake sh first on PATH so `sh -lc ... claude` never resets PATH or launches real claude.
+            sh = Path(tmp) / 'sh'
+            sh.write_text('#!/bin/sh\nkill -TERM $$\n')
+            sh.chmod(0o755)
+            ssh = Path(tmp) / 'ssh'
+            ssh.write_text('#!/bin/sh\nkill -TERM $$\n')
+            ssh.chmod(0o755)
+            with mock.patch.dict(os.environ, {'PATH': tmp + os.pathsep + os.environ['PATH']}):
+                rc_local, _, _ = self.invoke(['laptop', 'claude'], local_names={'laptop'}, aliases=set())
+                rc_ssh, _, _ = self.invoke(['buildbox', 'claude'], local_names=set(), aliases={'buildbox'})
+            self.assertEqual(rc_local, 128 + signal.SIGTERM)
+            self.assertEqual(rc_ssh, 128 + signal.SIGTERM)
 
 
 if __name__ == '__main__':

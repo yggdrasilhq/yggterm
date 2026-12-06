@@ -382,7 +382,8 @@ def fleet_hosts(explicit):
 def cmd_install(args):
     hosts = fleet_hosts(args.hosts) if (args.fleet or args.hosts) else [hostname()]
     me = hostname()
-    ssot = resolve_ssot(args.repo) if any(h != me for h in hosts) else None
+    remote_only = getattr(args, "remote", False)
+    ssot = resolve_ssot(args.repo) if (remote_only or any(h != me for h in hosts)) else None
     spec = files = commit = None
     if ssot is not None:
         spec, files = load_shipment(ssot)
@@ -394,7 +395,7 @@ def cmd_install(args):
             (args.ssh_config, args.ssh_known_hosts, args.ssh_host_key_algorithm)):
         raise ValueError("all pinned SSH options are required")
     for host in hosts:
-        if host == me:
+        if not remote_only and host == me:
             r = subprocess.run(
                 [sys.executable, str(SELF), "install", "--local", "--json",
                  *(["--repo", args.repo] if args.repo else [])],
@@ -497,6 +498,8 @@ def main():
     p.add_argument("--fleet", action="store_true",
                    help="fan out to ~/.yggterm/auth/.fleet-hosts")
     p.add_argument("--local", action="store_true", help="this host only (default)")
+    p.add_argument("--remote", action="store_true",
+                   help="always install over ssh even if target matches local hostname")
     p.add_argument("--json", action="store_true")
     p.add_argument("--ssh-config")
     p.add_argument("--ssh-known-hosts")
