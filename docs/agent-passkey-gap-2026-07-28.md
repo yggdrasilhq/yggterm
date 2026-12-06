@@ -1,6 +1,6 @@
 # Agent co-browse: WebAuthn is unreachable on an agent-created surface
 
-**Date:** 2026-07-28 · **yggterm:** 2.12.18 (`c8576e91`) · **host:** guihost
+**Date:** 2026-07-28 · **yggterm:** 2.12.18 (`c8576e91`) · **host:** redacted (resolve from the private incident record)
 **Job:** mint a Cloudflare DNS-01 API token to renew a wildcard certificate for a redacted domain,
 which expires 2026-07-30 08:37 UTC.
 **Outcome:** ✅ **job succeeded** — but *around* the passkey plane, not through it.

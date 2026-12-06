@@ -1006,7 +1006,7 @@ ssh "$LIVE_HOST" "~/.local/bin/yggterm server app media answer block-site"
 
 ⛔ **A prompt only exists for a surface WebKit has PRESENTED.** On a stashed or
 never-revealed surface the engine raises no `permission-request` at all, so
-`pending_media_capture` stays `null` while the page hangs — measured on guihost
+`pending_media_capture` stays `null` while the page hangs — measured on a GUI host
 2026-08-02, both arms on one GUI build. `document.visibilityState` does not tell
 you which arm you are on. See the top entry of `docs/pending-bugs.md`.
 
@@ -1135,11 +1135,12 @@ ssh "$LIVE_HOST" "~/.local/bin/yggterm server reorder '<path1>' '<path2>'" # lis
 # response fix the report carries applied:null + applied_unreported_by_daemon:true
 # — that build silently ignored rows with no runtime, so verify with `server order`.
 
+# Resolve <redacted> using the GUI host reported by the local session inventory.
 # Inspect the durable row-order LEDGER (v2.9.64+): per-client-scope memory of
 # row slots, including rows that are NOT currently live.
 ssh "$LIVE_HOST" "~/.local/bin/yggterm server ledger"                      # all scopes
-ssh "$LIVE_HOST" "~/.local/bin/yggterm server ledger --scope gui:guihost"     # one GUI's ledger
-ssh "$LIVE_HOST" "~/.local/bin/yggterm server reorder --stdin --scope gui:guihost" < /tmp/order.bak
+ssh "$LIVE_HOST" "~/.local/bin/yggterm server ledger --scope 'gui:<redacted>'"     # one GUI's ledger
+ssh "$LIVE_HOST" "~/.local/bin/yggterm server reorder --stdin --scope 'gui:<redacted>'" < /tmp/order.bak
 ```
 
 **Row order is durable AND remembered across liveness (v2.9.64+).** Since 2.9.62 the
@@ -1617,7 +1618,7 @@ detached via `setsid nohup … </dev/null &`).
 > drops whichever one you did not think of.
 >
 > ⚠ **The under-glass example here has INVERTED — read this before acting on
-> older notes.** This warning used to say guihost runs with
+> older notes.** This warning used to say the GUI host runs with
 > `YGGTERM_WEB_SURFACE_UNDER_GLASS=0` and that dropping it re-arms the F.0
 > incident. **As of 2026-07-31 under-glass is armed BY DEFAULT** (user directive:
 > a web surface that needs an extra flag to sit flush is wrong by default — see
