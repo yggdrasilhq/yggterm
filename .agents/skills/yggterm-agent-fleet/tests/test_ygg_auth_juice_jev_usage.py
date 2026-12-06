@@ -481,6 +481,73 @@ with tempfile.TemporaryDirectory() as d:
           and unit_board["credits"]["unit_cost_text"] == "0.27"
           and unit_board["credits"]["balance_text"] is None
           and type(unit_board["observed_at"]) is int, str(unit_board))
+    # Every subset passes through parsing, cache sanitization, disk reload and
+    # the actual board command; absent source fields remain unknown at each step.
+    fields = {"available_usd": 11.25, "balance_usd": 14.5, "held_usd": 2.25,
+              "estimated_per_design_usd": 0.31, "limits": {"daily_designs": 19}, "active_jobs": 3}
+    subset_errors = []
+    for mask in range(1, 1 << len(fields)):
+        selected = {k: v for i, (k, v) in enumerate(fields.items()) if mask & (1 << i)}
+        doc = {k: v for k, v in selected.items() if k not in ("available_usd", "balance_usd", "held_usd")}
+        doc["credits"] = {k: selected[k] for k in ("available_usd", "balance_usd", "held_usd") if k in selected}
+        if os.path.exists(cache_path):
+            os.unlink(cache_path)
+        with patch.object(m, "observer_http", return_value=(200, doc)), patch.object(m, "_juice_read_key", return_value=(FAKE_KEY, None)):
+            parsed = m._juice_fetch(FAKE_KEY)
+            cleaned = m._clean_juice_usage(parsed)
+            m.observe_juice(measure=True, require=True)
+            reloaded = m.observe_juice(require=True)[0]["usage"]
+            rc, feed_rows = board_json()
+        stages = (parsed.get("credits"), (cleaned or {}).get("credits"), reloaded.get("credits"), feed_rows["juice"][0]["credits"])
+        if rc or any(stage is None or any(stage.get(k) != selected.get(k) for k in fields) for stage in stages):
+            subset_errors.append((mask, stages))
+    check("all Juice field subsets survive parse, cache clean, reload and board JSON", not subset_errors, str(subset_errors[:1]))
+
+    # Compare the displayed semantic fields to those in the JSON feed, using
+    # distinct fixture values so each human-readable field is observable.
+    with open(FEED, "w") as f:
+        json.dump({"schema": "JEV-USAGE-VIEW/1", "generated_at_utc": iso(time.time()),
+                   "window_utc": {"since": "2026-11-01", "until": "2026-11-07", "scope": "recorded_period_monthly_aggregate"},
+                   "totals": {"calls": 17, "successes": 14, "failures": 3, "estimated_cost_usd": "0.0345",
+                              "rate": {"usd_per_1m_input_tokens": "0.089"}},
+                   "coverage": {"complete": False, "partial_reasons": ["local_observations_only"]}}, f)
+    if os.path.exists(cache_path):
+        os.unlink(cache_path)
+    http_state["mode"] = "ok"
+    m.local_accounts(("juice",), measure=True)
+    rc, feed_rows = board_json()
+    display_errors = []
+    for harness in ("juice", "jev"):
+        usage_out, board_out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(usage_out):
+            m.main(["--harness", harness, "usage"])
+        with contextlib.redirect_stdout(board_out):
+            m.main(["board", "--harness", harness])
+        human = usage_out.getvalue() + board_out.getvalue()
+        row = feed_rows[harness][0]
+        if harness == "juice":
+            c = row["credits"]
+            probes = {"available": ("$12.34 available", c.get("available_usd") == 12.34),
+                      "balance": ("balance $15.79", c.get("balance_usd") == 15.79),
+                      "held": ("held $3.45", c.get("held_usd") == 3.45),
+                      "unit": ("$0.27/design", c.get("unit_cost_text") == "0.27"),
+                      "jobs": ("3 active", c.get("active_jobs") == 3)}
+        else:
+            c = row["counters"]; values = c["values"]
+            probes = {"calls": ("17 calls", values.get("calls") == 17),
+                      "successes": ("14 ok", values.get("successes") == 14),
+                      "failures": ("3 fail", values.get("failures") == 3),
+                      "cost": ("est $0.0345", c.get("estimated_cost_text") == "0.0345"),
+                      "rate": ("$0.089/1M input tok", c.get("rate_usd_per_1m_input_text") == "0.089"),
+                      "period": ("2026-11-01..2026-11-07", c.get("period", {}).get("since") == "2026-11-01" and c.get("period", {}).get("until") == "2026-11-07"),
+                      "scope": ("recorded_period_monthly_aggregate", c.get("period", {}).get("scope") == "recorded_period_monthly_aggregate"),
+                      "coverage": ("partial (local_observations_only)", c.get("complete") is False and c.get("partial_reasons") == ["local_observations_only"])}
+        shown = {name for name, (marker, _) in probes.items() if marker in human}
+        published_fields = {name for name, (_, present) in probes.items() if present}
+        if shown != set(probes) or shown != published_fields:
+            display_errors.append((harness, shown, published_fields))
+    check("human display fields equal board JSON fields for Juice and Jev", rc == 0 and not display_errors, str(display_errors))
+
     os.unlink(FEED)
     os.unlink(cache_path)
     rc, published = board_json()

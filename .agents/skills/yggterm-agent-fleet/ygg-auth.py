@@ -4777,13 +4777,13 @@ def _clean_juice_usage(u):
     bal = _juice_num(c.get("balance_usd"))
     held = _juice_num(c.get("held_usd"))
     est = _juice_num(c.get("estimated_per_design_usd"))
-    if avail is None and bal is None and est is None:
-        return None
     jobs = c.get("active_jobs")
     if jobs is not None and (isinstance(jobs, bool) or type(jobs) is not int or not 0 <= jobs <= 10 ** 6):
         return None
     limits = _juice_limits(c.get("limits")) if c.get("limits") is not None else None
     if c.get("limits") is not None and limits is None:
+        return None
+    if all(v is None for v in (avail, bal, held, est, jobs, limits)):
         return None
     if held is not None:
         used_ref = held
@@ -5199,14 +5199,14 @@ def _juice_fetch(key=None):
     if est_raw is None:
         est_raw = cobj.get("estimated_per_design_usd")
     est = _juice_num(est_raw)
-    if avail is None and bal is None and est is None:
-        return _observed_failure("unexpected_juice_shape")
     raw_jobs = doc.get("active_jobs")
     if type(raw_jobs) is int and 0 <= raw_jobs <= 10 ** 6:
         jobs = raw_jobs
     else:
         jobs = None
     limits = _juice_limits(doc.get("limits"))
+    if all(v is None for v in (avail, bal, held, est, jobs, limits)):
+        return _observed_failure("unexpected_juice_shape")
     bal_text = _juice_money_text(avail) if avail is not None else None
     if held is not None:
         used_ref = held
@@ -7127,15 +7127,21 @@ def _board_credits(usage, harness=None):
     bal, used = _decimal_text(c.get("balance_text")), _decimal_text(c.get("used_text"))
     total = _juice_money_text(c.get("balance_usd")) if c.get("balance_usd") is not None else None
     unit = _decimal_text(c.get("unit_cost_text")) if harness == "juice" else None
-    if bal is None and used is None and total is None and unit is None:
+    jobs = c.get("active_jobs") if harness == "juice" else None
+    jobs = jobs if type(jobs) is int and 0 <= jobs <= 10 ** 6 else None
+    limits = _juice_limits(c.get("limits")) if harness == "juice" else None
+    if all(v is None for v in (bal, used, total, unit, jobs, limits)):
         return None
     out = {"kind": "balance", "balance_text": bal, "used_text": used}
     if harness == "juice":
+        for key in ("available_usd", "balance_usd", "held_usd", "estimated_per_design_usd"):
+            out[key] = _juice_num(c.get(key))
+        out.update(active_jobs=jobs, limits=limits)
         if unit is not None:
             out["unit_cost_text"] = unit
         out["used_kind"] = ("held" if _juice_num(c.get("held_usd")) is not None
                             else "balance_minus_available" if used is not None else "unknown")
-    if total is not None and bal is None:
+    if total is not None:
         out["total_text"] = total
     return out
 
@@ -7151,6 +7157,9 @@ def _board_counters(usage):
     est = _decimal_text(c.get("estimated_cost_text"))
     if est is not None:
         out["estimated_cost_text"] = est
+    rate = _decimal_text(c.get("rate_usd_per_1m_input_text"))
+    if rate is not None:
+        out["rate_usd_per_1m_input_text"] = rate
     if c.get("complete") is False:
         out["complete"] = False
         reasons = [r for r in (c.get("partial_reasons") or []) if isinstance(r, str) and r in JEV_PARTIAL_REASONS]
