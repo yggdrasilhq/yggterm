@@ -1,3 +1,5 @@
+// Incident identifiers are redacted; resolve them through local session records.
+// Fixture identifiers marked redacted are synthetic and resolved within each test.
 use crate::{SessionKind, SessionNode, SessionNodeKind, WorkspaceDocumentKind, WorkspaceGroupKind};
 use dirs::home_dir;
 use std::collections::{HashMap, HashSet};
@@ -1292,7 +1294,7 @@ mod tests {
         browser.restore_ui_state(
             &[
                 "__live_sessions__".to_string(),
-                "__remote_machine__/guihost".to_string(),
+                "__remote_machine__/redacted".to_string(),
             ],
             None,
         );
@@ -1301,7 +1303,7 @@ mod tests {
         assert!(
             expanded
                 .iter()
-                .any(|path| path == "__remote_machine__/guihost")
+                .any(|path| path == "__remote_machine__/redacted")
         );
     }
 
@@ -1310,7 +1312,7 @@ mod tests {
         // finding-sidebar-collapse-not-persisted: the "local" machine row is the
         // tree ROOT itself (root.path == "local") on a local-only tree, which the
         // default seeding force-opens on every restore — so a user collapse never
-        // stuck (it re-expanded on restart). The live verification on guihost proved a
+        // stuck (it re-expanded on restart). The live verification on redacted host proved a
         // child-only "level-one" check missed the root; is_default_open_group must
         // match the root too. An explicit collapse must outrank the default-open.
         let make_root = || SessionNode {

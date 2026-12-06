@@ -1,3 +1,5 @@
+// Incident identifiers are redacted; resolve them through local session records.
+// Fixture identifiers marked redacted are synthetic and resolved within each test.
 use serde_json::{Value, json};
 use yggterm_server::WorkspaceViewMode;
 
@@ -3544,7 +3546,7 @@ pub(crate) fn terminal_chunk_is_claude_prompt_surface(data: &str) -> bool {
 /// The glyph is [`AgentCliDescriptor::composer_marker`] — data, so the next CLI
 /// declares its own instead of being invisible here. The defect this closes:
 /// with only codex's glyph, a `--kind claude-code` row was never ready, so a
-/// readiness-gated prompt was correctly-but-uselessly never sent (live, guihost
+/// readiness-gated prompt was correctly-but-uselessly never sent (live, redacted host
 /// 2026-08-06 — the row sat at a clean `❯` composer while the gate timed out).
 ///
 /// ⛔ [11.6.6-b] A GLYPH IS NOT THE ONLY COMPOSER SHAPE. kimi 1.50.0 draws no
@@ -4324,7 +4326,7 @@ SwapFree:        1048576 kB
     }
 
     /// THE LATCHED-PREDICATE LOCK. These are the live host's REAL numbers,
-    /// copied verbatim from `guihost:/proc/meminfo` and `guihost:/proc/pressure/memory`
+    /// copied from the redacted host (resolve via its procfs memory files)
     /// on 2026-07-26 while the machine was idle and comfortable: 6.98 GB of 15.47
     /// GB available (45%), and the kernel measuring 0.06% of wall time stalled on
     /// memory. That machine is NOT short of RAM.
@@ -5195,7 +5197,7 @@ tGPT
     fn terminal_host_problem_rejects_guihost_sparse_prompt_after_update() {
         let text_tail = "› say hi\n\n\n•\n\n\n\n\n\n\n\n\n \n› Use /skills to list available skills\n \n  gpt-5.5 xhigh · ~/gh/yggterm";
         let host = json!({
-            "session_path": "remote-session://dev/019dfc5a-f5ca-7793-a44f-ee7f423aed38",
+            "session_path": "remote-session://redacted/redacted",
             "text_sample": text_tail,
             "text_tail": text_tail,
             "buffer_text_sample": text_tail,
@@ -5233,7 +5235,7 @@ tGPT
     #[test]
     fn terminal_host_problem_accepts_retained_remote_codex_prompt_with_real_scrollback_when_unfocused()
      {
-        let text_tail = "Fixes Applied\n\n- Updated app_control.rs to capture resource baselines.\n- Added smoke coverage for remote startup.\n\nVerification\n\n- cargo test passed.\n- guihost screenshot showed a readable terminal.\n\n› Use /skills to list available skills\n\n  gpt-5.5 xhigh · ~/gh/yggterm";
+        let text_tail = "Fixes Applied\n\n- Updated app_control.rs to capture resource baselines.\n- Added smoke coverage for remote startup.\n\nVerification\n\n- cargo test passed.\n- redacted screenshot showed a readable terminal.\n\n› Use /skills to list available skills\n\n  gpt-5.5 xhigh · ~/gh/yggterm";
         let host = json!({
             "session_path": "remote-session://dev/retained-ready",
             "text_sample": text_tail,
@@ -6014,7 +6016,7 @@ Best thing to improve in the meantime:
     #[test]
     /// ⛔ A Claude Code row sitting at a clean composer was never "ready", so a
     /// readiness-gated prompt was never delivered to it — the gate only knew
-    /// codex's `›`. Live on guihost 2026-08-06: the delegate row showed
+    /// codex's `›`. Live on redacted host 2026-08-06: the delegate row showed
     /// `Opus 5 · Claude Pro`, `⏵⏵ bypass permissions on`, and an empty `❯`
     /// composer, while `terminal new --prompt` timed out waiting for readiness.
     #[test]
@@ -6043,14 +6045,14 @@ Best thing to improve in the meantime:
 
     /// ⛔ THE REGRESSION THIS LOCKS: a paused row reported as "grinding".
     ///
-    /// All three footers are VERBATIM from one guihost snapshot on 2026-08-07 —
-    /// the owner's paused delegate, an idle probe row, and this session's own
-    /// row while it was mid-turn. The discriminator is one phrase, and it was
+    /// All three footers are VERBATIM from one redacted host snapshot on 2026-08-07 —
+    /// a paused delegate, an idle probe row, and a working
+    /// row while mid-turn. The discriminator is one phrase, and it was
     /// sitting in the screen the liveness probe already read.
     #[test]
     fn a_paused_row_and_a_working_row_are_told_apart_by_the_cli_chrome() {
         let working = "some output\n❯\n──── ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← 1 agent";
-        let paused = "some output\n❯\u{a0}\u{1b}[2mapply the yedit and cellulose and paper fixes\n──── ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent";
+        let paused = "some output\n❯\u{a0}\u{1b}[2mapply the sample and widget and parser fixes\n──── ⏵⏵ bypass permissions on (shift+tab to cycle) · ← 1 agent";
         let idle = "some output\n❯\n──── ⏵⏵ bypass permissions on (shift+tab to cycle)";
         assert_eq!(terminal_chunk_agent_activity(Some(yggterm_core::SessionKind::ClaudeCode), working), AgentRowActivity::Working);
         assert_eq!(
@@ -7106,8 +7108,8 @@ No session yet \u{2014} one will be created on your first message.";
         // not reject them as "not ready". This used to assert Some(reason).
         let host = json!({
             "session_path": "remote-session://dev/stale-codex",
-            "text_sample": "The final 2.1.59 artifacts are built. Before replacing the live guihost install, I’m taking one more runtime/install snapshot.",
-            "text_tail": "The final 2.1.59 artifacts are built. Before replacing the live guihost install, I’m taking one more runtime/install snapshot.",
+            "text_sample": "The sample artifacts are ready. Before replacing the test installation, the process captures one more runtime snapshot.",
+            "text_tail": "The sample artifacts are ready. Before replacing the test installation, the process captures one more runtime snapshot.",
             "cursor_line_text": "stale scan processes.",
             "host_stdin_enabled": true,
             "helper_textarea_focused": true,

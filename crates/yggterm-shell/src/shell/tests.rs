@@ -1,3 +1,5 @@
+// Incident identifiers are redacted; resolve them through local session records.
+// Fixture identifiers marked redacted are synthetic and resolved within each test.
 // ============================================================================
 // SECTION: tests
 // ----------------------------------------------------------------------------
@@ -135,7 +137,7 @@ mod tests {
             body.contains("repair_error_text.contains(\"terminal session not found\")"),
             "the divorce classification must key on the not-found error class"
         );
-        // THE [11.57] second arm (measured live 2026-09-29, guihost row
+        // THE [11.57] second arm (measured live 2026-09-29, redacted host row
         // 6778336d): the FORWARDED failure can never take the Err arm — the
         // verb answers Ok for the local half while the remote half fails in
         // the fire-and-forget re-queue. The repair must also classify from
@@ -859,7 +861,7 @@ mod tests {
             },
         );
 
-        // The legacy keys keep their meaning — guihost's log already carries them
+        // The legacy keys keep their meaning — redacted host's log already carries them
         // and the §3a baseline is read against them.
         assert_eq!(context.get("web_surfaces"), Some(&json!(1)));
         assert!(context.get("live_sessions").is_some());
@@ -3024,7 +3026,7 @@ mod tests {
         out
     }
 
-    /// Live-caught on guihost with a simultaneous two-point read (shell
+    /// Live-caught on redacted host with a simultaneous two-point read (shell
     /// `hasFocus:false`, never-revealed agent surface `hasFocus:true`).
     ///
     /// Two ways in, so two clauses here:
@@ -6029,7 +6031,7 @@ JSON.stringify({{
     // YouTube ads playing, SponsorBlock never running, and closing the tab no
     // help because the gate is per SESSION, not per tab.
     //
-    // Measured on guihost 2026-07-31: GUI asked 17:40:47, ychrome declared
+    // Measured on redacted host 2026-07-31: GUI asked 17:40:47, ychrome declared
     // 17:40:50, gate stayed `absent` through six later `web ensure` calls while
     // a fresh shadow client on the same daemon answered `ready`.
     #[test]
@@ -7582,7 +7584,7 @@ JSON.stringify({{
     // ══════════════════════════════════════════════════════════════════════
     // THE TAB-RESTORE LANE — what a restart is allowed to cost the user.
     //
-    // Live incident (guihost 2.12.18, 2026-07-27): "continue tabs from last time"
+    // Live incident (redacted host 2.12.18, 2026-07-27): "continue tabs from last time"
     // ON, profile `research`, a GUI kill mid-browse; ychrome came back on its
     // brave start page and the khanacademy page the user was reading was gone,
     // with `research/tabs.json` holding `{"folders":[],"tabs":[]}`. The store
@@ -9306,7 +9308,7 @@ JSON.stringify({{
 
     /// The client version must survive the daemon going silent. Rendering it only when the
     /// daemon answered meant the rail went BLANK at exactly the moment you most need to know
-    /// which build this window is — a daemon that is not answering. (Caught live on guihost
+    /// which build this window is — a daemon that is not answering. (Caught live on redacted host
     /// 2026-07-11: the Client+Daemon groups vanished entirely from the metadata rail.)
     #[test]
     fn client_version_is_shown_even_when_the_daemon_is_silent() {
@@ -9363,7 +9365,7 @@ JSON.stringify({{
     /// hot_restart_pending flag used to be "treat as skew too" — but a GUI
     /// restart execs the same version, consumes nothing, and the flag stays set
     /// until the daemon's own gated handoff, so every fresh GUI re-armed the
-    /// identical restart ~10 s later: ~30 respawns in 5 minutes on guihost,
+    /// identical restart ~10 s later: ~30 respawns in 5 minutes on redacted host,
     /// 02:33–02:38, stopped only by the owner typing into a terminal.
     #[test]
     fn same_version_daemon_pending_never_restarts_the_gui() {
@@ -9803,10 +9805,10 @@ JSON.stringify({{
         assert_eq!(
             app_control_created_session_path(
                 &snapshot,
-                Some("started remote-session://guihost/ghi789")
+                Some("started remote-session://redacted/ghi789")
             )
             .as_deref(),
-            Some("remote-session://guihost/ghi789")
+            Some("remote-session://redacted/ghi789")
         );
     }
     #[test]
@@ -11255,7 +11257,7 @@ console.log('ok');
     /// must fire even when there is nothing to paint, reporting `painted:false`
     /// — while `first_frame` stays ABSENT, because "no first_frame" is the
     /// never-painted tell the native side joins on `host_id`
-    /// (docs/observability.md §xterm_paint). Live re-verify 2026-09-26 (guihost,
+    /// (docs/observability.md §xterm_paint). Live re-verify 2026-09-26 (redacted host,
     /// direct build e76fa55c): 5/6 bare-prompt uxprobe spawns emitted
     /// `first_frame` and their settles read painted:true / complete:true /
     /// rows_with_content:1 — the 2026-09-14 "0/2 idle spawns" reading does NOT
@@ -11804,7 +11806,7 @@ console.log('ok');
             script.contains("|| termElementOutsideHost"),
             "the outside-host witness must be wired into the reopen decision"
         );
-        // …and the REGRESSION that fix shipped (live on guihost, 2.12.2): a
+        // …and the REGRESSION that fix shipped (live on redacted host, 2.12.2): a
         // BACKGROUNDED host leaves the DOM entirely, so every placement guard read
         // "broken" forever and emit_resize re-fired the reopen ~13x/second (3931
         // rebind_host events in 5 minutes). A host that is not in the document has
@@ -14726,7 +14728,7 @@ console.log('ok');
 
     /// ★★★ A HYDRATION MARKER CANNOT VOUCH FOR CONTENT IT DID NOT CARRY.
     ///
-    /// Measured on guihost 2026-08-03, on a 670-block transcript:
+    /// Measured on redacted host 2026-08-03, on a 670-block transcript:
     /// `hydration: 'tail'`, `blocks: 2`, `Storage:` present — and it could
     /// never refresh, because every gate downstream believed the marker.
     ///
@@ -14983,7 +14985,7 @@ console.log('ok');
     /// is a lie. The other saw readable `remote:scan` text and concluded the
     /// surface was fine — so the first gate's verdict was discarded every time.
     ///
-    /// Measured on the user's own GUI (guihost, client 3.0.16): a 298-block
+    /// Measured on the user's own GUI (redacted host, client 3.0.16): a 298-block
     /// transcript drew two turns and left the rest of the pane empty, and never
     /// recovered, because "already hydrated" and "has readable content" were
     /// both true and neither was about the conversation. Their words: *"the
@@ -15632,7 +15634,7 @@ console.log('ok');
     /// The Web View filters scaffold, placeholders and adjacent duplicates out
     /// of the daemon's block list, then folds/unfolds a row by sending an INDEX
     /// back to the daemon — which owns the unfiltered list. Measured live on a
-    /// real Claude Code transcript (guihost, 2026-08-01): 977 blocks held, 966
+    /// real Claude Code transcript (redacted host, 2026-08-01): 977 blocks held, 966
     /// drawn, and clicking the 542nd drawn row folded the daemon's 531st. With
     /// two blocks the drift was invisible; with a timeline of hundreds of tool
     /// calls it is the whole affordance.
@@ -15691,7 +15693,7 @@ console.log('ok');
     ///
     /// Both preview caches are keyed by a hash of the blocks. Folding changes
     /// nothing about a block except `folded`, so a key blind to it returns the
-    /// PRE-TOGGLE list — live-caught on guihost 2026-08-01 with the daemon
+    /// PRE-TOGGLE list — live-caught on redacted host 2026-08-01 with the daemon
     /// correctly holding the block open and the row still shut on screen.
     #[test]
     fn folding_a_row_changes_the_preview_cache_keys() {
@@ -17185,7 +17187,7 @@ console.log('ok');
 
     /// THE MINT-TIME SPIKE, at the rule that decides it. One `web ensure` is
     /// ONE webview — the active tab's — no matter how many tabs the session
-    /// carries. Measured before this clause on guihost (J8b): 25 seeded tabs on a
+    /// carries. Measured before this clause on redacted host (J8b): 25 seeded tabs on a
     /// surface that was never revealed produced 27 GUI web processes.
     ///
     /// The negative half is the load-bearing one: drop `tab_id == active_tab`
@@ -18163,7 +18165,7 @@ console.log('ok');
 
     #[test]
     fn one_copy_gesture_writes_the_clipboard_once() {
-        // Live trace, guihost 3.0.30, 21:01:00.976: the viewport Copy action reached
+        // Live trace, redacted host 3.0.30, 21:01:00.976: the viewport Copy action reached
         // the clipboard door TWICE in the same millisecond with identical text and
         // produced two owner updates. On Wayland the second set_text re-offers the
         // selection mid-handshake, which is how a copy reports success and pastes
@@ -20667,7 +20669,7 @@ console.log('ok');
     // hands the document to the daemon and exits, so a session gets exactly ONE
     // declare and every later document change is observed only by the GUI's /ping
     // heartbeat. A fix wired into the declare arm alone changes nothing for the
-    // user — live-reproduced on guihost 2026-07-22, where the rail still showed the
+    // user — live-reproduced on redacted host 2026-07-22, where the rail still showed the
     // stale file list after a second document was opened.
     #[test]
     fn a_ping_carrying_a_new_document_stamp_also_refetches_the_rail() {
@@ -22574,7 +22576,7 @@ console.log('ok');
         // XTERM-BUG: terminal-edge-unpaintable. The grid AND the paint box are
         // the FULL host now: the scrollbar is a shell-drawn overlay, so the
         // reserved gutter was a strip no TUI cell could paint (measured live
-        // on guihost at 3.2.60: a 921x904 card painting a 912x900 canvas — a 9px
+        // on redacted host at 3.2.60: a 921x904 card painting a 912x900 canvas — a 9px
         // right + 4px bottom edge every CLI showed). The old drift lock
         // survives inverted: NOTHING may re-narrow the paint box, both sizing
         // paths propose from the same full box, and the overlay thumb reads
@@ -23904,7 +23906,7 @@ console.log('ok');
         assert!(probe.contains("xterm_pointer_selection_not_observed"));
         assert!(
             !probe.contains("document.createRange()"),
-            "DOM Range selection bypasses xterm.js and hid the guihost regression"
+            "DOM Range selection bypasses xterm.js and hid the redacted regression"
         );
         assert!(
             !probe.contains("selection.addRange"),
@@ -25565,12 +25567,12 @@ console.log('ok');
             request_id: "req-1".to_string(),
             operation: "open_row".to_string(),
             target: YggTarget::Session {
-                session_path: "remote-session://guihost/preview-target".to_string(),
+                session_path: "remote-session://redacted/preview-target".to_string(),
             },
         };
         assert_eq!(
-            active_request_session_target_path(&request, Some("remote-session://guihost/old")),
-            Some("remote-session://guihost/preview-target".to_string())
+            active_request_session_target_path(&request, Some("remote-session://redacted/old")),
+            Some("remote-session://redacted/preview-target".to_string())
         );
     }
     #[test]
@@ -25581,8 +25583,8 @@ console.log('ok');
             target: YggTarget::ActiveSession,
         };
         assert_eq!(
-            active_request_session_target_path(&request, Some("remote-session://guihost/current")),
-            Some("remote-session://guihost/current".to_string())
+            active_request_session_target_path(&request, Some("remote-session://redacted/current")),
+            Some("remote-session://redacted/current".to_string())
         );
     }
     #[test]
@@ -28452,7 +28454,7 @@ console.log('ok');
             &[SshConnectTarget {
                 label: "raspberry".to_string(),
                 kind: SessionKind::SshShell,
-                ssh_target: "pi@raspberry".to_string(),
+                ssh_target: "redacted@redacted6".to_string(),
                 prefix: None,
                 cwd: None,
             }],
@@ -28476,7 +28478,7 @@ console.log('ok');
                 apps: Vec::new(),
                 machine_key: "pi-raspberry".to_string(),
                 label: "raspberry".to_string(),
-                ssh_target: "pi@raspberry".to_string(),
+                ssh_target: "redacted@redacted6".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -28519,17 +28521,17 @@ console.log('ok');
     #[test]
     fn merged_sidebar_rows_expand_remote_hash_labels_until_unique() {
         let expanded_paths = HashSet::from([
-            "__remote_machine__/guihost".to_string(),
-            "__remote_folder__/guihost/home".to_string(),
-            "__remote_folder__/guihost/home/user".to_string(),
+            "__remote_machine__/redacted".to_string(),
+            "__remote_folder__/redacted/home".to_string(),
+            "__remote_folder__/redacted/home/user".to_string(),
         ]);
         let rows = merged_sidebar_rows(
             &[],
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "guihost".to_string(),
-                label: "guihost".to_string(),
+                machine_key: "redacted".to_string(),
+                label: "redacted".to_string(),
                 ssh_target: "user@example-host".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
@@ -28538,7 +28540,7 @@ console.log('ok');
                 sessions: vec![
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://guihost/a".to_string(),
+                        session_path: "remote-session://redacted/a".to_string(),
                         session_id: "019d0a2e-bd7b-7260-925e-1f0ed8d3189b".to_string(),
                         cwd: "/home/user".to_string(),
                         started_at: "2026-03-23T10:00:00Z".to_string(),
@@ -28556,7 +28558,7 @@ console.log('ok');
                     },
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://guihost/b".to_string(),
+                        session_path: "remote-session://redacted/b".to_string(),
                         session_id: "019d0fff-bd7b-7260-925e-1f0ed8d3189b".to_string(),
                         cwd: "/home/user".to_string(),
                         started_at: "2026-03-23T10:05:00Z".to_string(),
@@ -28590,17 +28592,17 @@ console.log('ok');
     #[test]
     fn merged_sidebar_rows_sort_remote_sessions_by_modified_epoch_desc() {
         let expanded_paths = HashSet::from([
-            "__remote_machine__/guihost".to_string(),
-            "__remote_folder__/guihost/home/user".to_string(),
+            "__remote_machine__/redacted".to_string(),
+            "__remote_folder__/redacted/home/user".to_string(),
         ]);
         let rows = merged_sidebar_rows(
             &[],
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "guihost".to_string(),
-                label: "guihost".to_string(),
-                ssh_target: "guihost".to_string(),
+                machine_key: "redacted".to_string(),
+                label: "redacted".to_string(),
+                ssh_target: "redacted".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -28608,7 +28610,7 @@ console.log('ok');
                 sessions: vec![
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://guihost/older".to_string(),
+                        session_path: "remote-session://redacted/older".to_string(),
                         session_id: "older".to_string(),
                         cwd: "/home/user".to_string(),
                         started_at: "2026-03-23T10:00:00Z".to_string(),
@@ -28626,7 +28628,7 @@ console.log('ok');
                     },
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://guihost/newer".to_string(),
+                        session_path: "remote-session://redacted/newer".to_string(),
                         session_id: "newer".to_string(),
                         cwd: "/home/user".to_string(),
                         started_at: "2026-03-23T10:05:00Z".to_string(),
@@ -28665,7 +28667,7 @@ console.log('ok');
                 apps: Vec::new(),
                 machine_key: "pi-raspberry".to_string(),
                 label: "raspberry".to_string(),
-                ssh_target: "pi@raspberry".to_string(),
+                ssh_target: "redacted@redacted6".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -28830,8 +28832,8 @@ console.log('ok');
     fn saved_ssh_target_machine_key_only_matches_persisted_remote_machine_rows() {
         let row = BrowserRow {
             kind: BrowserRowKind::Group,
-            full_path: "__remote_machine__/pi-raspberry".to_string(),
-            label: "raspberry [cached]".to_string(),
+            full_path: "__remote_machine__/redacted-redacted6".to_string(),
+            label: "redacted6 [cached]".to_string(),
             detail_label: String::new(),
             document_kind: None,
             group_kind: None,
@@ -28845,15 +28847,15 @@ console.log('ok');
             session_kind: None,
         };
         let targets = vec![SshConnectTarget {
-            label: "raspberry".to_string(),
+            label: "redacted6".to_string(),
             kind: SessionKind::SshShell,
-            ssh_target: "pi@raspberry".to_string(),
+            ssh_target: "redacted@redacted6".to_string(),
             prefix: None,
             cwd: None,
         }];
         assert_eq!(
             saved_ssh_target_machine_key(&row, &targets).as_deref(),
-            Some("pi-raspberry")
+            Some("redacted-redacted6")
         );
         assert_eq!(saved_ssh_target_machine_key(&row, &[]), None);
     }
@@ -29021,17 +29023,17 @@ console.log('ok');
     #[test]
     fn remote_folder_rows_show_descendant_session_counts() {
         let expanded_paths = HashSet::from([
-            "__remote_machine__/guihost".to_string(),
-            "__remote_folder__/guihost/home/user".to_string(),
+            "__remote_machine__/redacted".to_string(),
+            "__remote_folder__/redacted/home/user".to_string(),
         ]);
         let rows = merged_sidebar_rows(
             &[],
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "guihost".to_string(),
-                label: "guihost".to_string(),
-                ssh_target: "guihost".to_string(),
+                machine_key: "redacted".to_string(),
+                label: "redacted".to_string(),
+                ssh_target: "redacted".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -29039,7 +29041,7 @@ console.log('ok');
                 sessions: vec![
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://guihost/1".to_string(),
+                        session_path: "remote-session://redacted/1".to_string(),
                         session_id: "1".to_string(),
                         cwd: "/home/user".to_string(),
                         started_at: "2026-03-24T10:00:00Z".to_string(),
@@ -29057,7 +29059,7 @@ console.log('ok');
                     },
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://guihost/2".to_string(),
+                        session_path: "remote-session://redacted/2".to_string(),
                         session_id: "2".to_string(),
                         cwd: "/home/user".to_string(),
                         started_at: "2026-03-24T10:01:00Z".to_string(),
@@ -29081,31 +29083,31 @@ console.log('ok');
         );
         let home_row = rows
             .iter()
-            .find(|row| row.full_path == "__remote_folder__/guihost/home/user")
+            .find(|row| row.full_path == "__remote_folder__/redacted/home/user")
             .expect("home row");
         assert_eq!(home_row.descendant_sessions, 2);
     }
     #[test]
     fn merged_sidebar_rows_compress_single_child_remote_folder_chains() {
         let expanded_paths = HashSet::from([
-            "__remote_machine__/guihost".to_string(),
-            "__remote_folder__/guihost/mnt/net/data/netshare/notes/obsidian/codex".to_string(),
+            "__remote_machine__/redacted".to_string(),
+            "__remote_folder__/redacted/mnt/net/data/netshare/notes/obsidian/codex".to_string(),
         ]);
         let rows = merged_sidebar_rows(
             &[],
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "guihost".to_string(),
-                label: "guihost".to_string(),
-                ssh_target: "guihost".to_string(),
+                machine_key: "redacted".to_string(),
+                label: "redacted".to_string(),
+                ssh_target: "redacted".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
                 health: RemoteMachineHealth::Healthy,
                 sessions: vec![RemoteScannedSession {
                     kind: None,
-                    session_path: "remote-session://guihost/1".to_string(),
+                    session_path: "remote-session://redacted/1".to_string(),
                     session_id: "1".to_string(),
                     cwd: "/mnt/net/data/netshare/notes/obsidian/codex".to_string(),
                     started_at: "2026-03-24T10:00:00Z".to_string(),
@@ -29129,13 +29131,13 @@ console.log('ok');
         assert!(rows.iter().any(|row| {
             row.kind == BrowserRowKind::Group
                 && row.full_path
-                    == "__remote_folder__/guihost/mnt/net/data/netshare/notes/obsidian/codex"
+                    == "__remote_folder__/redacted/mnt/net/data/netshare/notes/obsidian/codex"
                 && row.label == "/mnt/net/data/netshare/notes/obsidian/codex"
         }));
         assert!(
             !rows
                 .iter()
-                .any(|row| row.full_path == "__remote_folder__/guihost/run")
+                .any(|row| row.full_path == "__remote_folder__/redacted/run")
         );
     }
     #[test]
@@ -30396,7 +30398,7 @@ console.log('ok');
         let session =
             |id: &str, cached_summary: Option<&str>, context: &str| RemoteScannedSession {
                 kind: None,
-                session_path: format!("remote-session://guihost/{id}"),
+                session_path: format!("remote-session://redacted/{id}"),
                 session_id: id.to_string(),
                 cwd: format!("/home/user/{id}"),
                 started_at: "2026-04-01T00:00:00Z".to_string(),
@@ -30415,9 +30417,9 @@ console.log('ok');
         RemoteMachineSnapshot {
             cli_presence: Vec::new(),
             apps: Vec::new(),
-            machine_key: "guihost".to_string(),
-            label: "guihost".to_string(),
-            ssh_target: "guihost".to_string(),
+            machine_key: "redacted".to_string(),
+            label: "redacted".to_string(),
+            ssh_target: "redacted".to_string(),
             prefix: Some("sudo -u pi".to_string()),
             remote_binary_expr: Some("$HOME/.yggterm/bin/yggterm".to_string()),
             remote_deploy_state: RemoteDeployState::Ready,
@@ -30465,7 +30467,7 @@ console.log('ok');
         let BackgroundCopyJob::Title(target) = job else {
             panic!("title job should stay a title job");
         };
-        assert_eq!(target.session_path, "remote-session://guihost/two");
+        assert_eq!(target.session_path, "remote-session://redacted/two");
         assert_eq!(
             target.remote_context.as_deref(),
             Some("USER: two"),
@@ -30867,10 +30869,10 @@ console.log('ok');
     fn supports_generated_session_copy_rejects_virtual_sidebar_paths() {
         let session = ManagedSessionView {
             id: "virtual".to_string(),
-            session_path: "__remote_machine__/guihost".to_string(),
-            title: "guihost".to_string(),
+            session_path: "__remote_machine__/redacted".to_string(),
+            title: "redacted".to_string(),
             kind: SessionKind::Shell,
-            host_label: "guihost".to_string(),
+            host_label: "redacted".to_string(),
             source: yggterm_server::SessionSource::Stored,
             backend: TerminalBackend::Xterm,
             bridge_available: true,
@@ -31438,7 +31440,7 @@ console.log('ok');
         assert_eq!(rows[0].detail_label, "Fix the live terminal mismatch.");
     }
 
-    /// ⛔ THE OUTLINE NUMBER SURVIVES ENRICHMENT — live-caught, guihost 3.0.45.
+    /// ⛔ THE OUTLINE NUMBER SURVIVES ENRICHMENT — live-caught, redacted host 3.0.45.
     ///
     /// A probe row created with `--outline 6.9` was rendering as
     /// "Local Shell Script Debugging" with no number, one minute after it was
@@ -31567,7 +31569,7 @@ console.log('ok');
             recent_context: String::new(),
             cached_precis: None,
             cached_summary: Some(
-                "Terminal latency and xterm rendering fixes for the guihost live Codex viewport."
+                "Terminal latency and xterm rendering fixes for the redacted live Codex viewport."
                     .to_string(),
             ),
             live_runtime: false,
@@ -32269,16 +32271,16 @@ console.log('ok');
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "guihost".to_string(),
-                label: "guihost".to_string(),
-                ssh_target: "guihost".to_string(),
+                machine_key: "redacted".to_string(),
+                label: "redacted".to_string(),
+                ssh_target: "redacted".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Planned,
                 health: RemoteMachineHealth::Cached,
                 sessions: vec![RemoteScannedSession {
                     kind: None,
-                    session_path: "remote-session://guihost/abc".to_string(),
+                    session_path: "remote-session://redacted/abc".to_string(),
                     session_id: "abc".to_string(),
                     cwd: "/home/user".to_string(),
                     started_at: "2026-03-24T10:00:00Z".to_string(),
@@ -32298,10 +32300,10 @@ console.log('ok');
             &[],
             &[ManagedSessionView {
                 id: "abc".to_string(),
-                session_path: "remote-session://guihost/abc".to_string(),
+                session_path: "remote-session://redacted/abc".to_string(),
                 title: "Cached Remote Session".to_string(),
                 kind: SessionKind::Codex,
-                host_label: "guihost".to_string(),
+                host_label: "redacted".to_string(),
                 source: yggterm_server::SessionSource::LiveLocal,
                 backend: TerminalBackend::Xterm,
                 bridge_available: true,
@@ -32327,7 +32329,7 @@ console.log('ok');
                 last_launch_error: None,
                 last_window_error: None,
                 last_activity_epoch_ms: None,
-                ssh_target: Some("guihost".to_string()),
+                ssh_target: Some("redacted".to_string()),
                 ssh_prefix: None,
                 stored_preview_hydrated: true,
                 working: None,
@@ -32341,7 +32343,7 @@ console.log('ok');
             }],
             &HashSet::from([
                 "__live_sessions__".to_string(),
-                "__remote_machine__/guihost".to_string(),
+                "__remote_machine__/redacted".to_string(),
             ]),
         );
         assert!(
@@ -32350,12 +32352,12 @@ console.log('ok');
         );
         assert!(
             rows.iter()
-                .any(|row| row.full_path == "remote-session://guihost/abc" && row.depth == 1),
+                .any(|row| row.full_path == "remote-session://redacted/abc" && row.depth == 1),
             "restored remote live session row should remain in Live Sessions while bridge startup is pending: {rows:?}"
         );
         assert!(
             rows.iter()
-                .any(|row| row.full_path == "__remote_machine__/guihost"),
+                .any(|row| row.full_path == "__remote_machine__/redacted"),
             "remote machine should still stay visible in the machine tree: {rows:?}"
         );
     }
@@ -32367,10 +32369,10 @@ console.log('ok');
             &[],
             &[ManagedSessionView {
                 id: "abc".to_string(),
-                session_path: "remote-session://guihost/abc".to_string(),
+                session_path: "remote-session://redacted/abc".to_string(),
                 title: "Remote Live Session".to_string(),
                 kind: SessionKind::Codex,
-                host_label: "guihost".to_string(),
+                host_label: "redacted".to_string(),
                 source: yggterm_server::SessionSource::LiveSsh,
                 backend: TerminalBackend::Xterm,
                 bridge_available: true,
@@ -32396,7 +32398,7 @@ console.log('ok');
                 last_launch_error: None,
                 last_window_error: None,
                 last_activity_epoch_ms: None,
-                ssh_target: Some("guihost".to_string()),
+                ssh_target: Some("redacted".to_string()),
                 ssh_prefix: None,
                 stored_preview_hydrated: true,
                 working: None,
@@ -32416,25 +32418,25 @@ console.log('ok');
         );
         assert!(
             rows.iter()
-                .any(|row| row.full_path == "remote-session://guihost/abc" && row.depth == 1),
+                .any(|row| row.full_path == "remote-session://redacted/abc" && row.depth == 1),
             "real remote live session row should remain in Live Sessions: {rows:?}"
         );
     }
     #[test]
     fn merged_sidebar_rows_break_compression_when_middle_folder_has_sessions() {
         let expanded_paths = HashSet::from([
-            "__remote_machine__/guihost".to_string(),
-            "__remote_folder__/guihost/home/user".to_string(),
-            "__remote_folder__/guihost/home/user/data/netshare".to_string(),
+            "__remote_machine__/redacted".to_string(),
+            "__remote_folder__/redacted/home/user".to_string(),
+            "__remote_folder__/redacted/home/user/data/netshare".to_string(),
         ]);
         let rows = merged_sidebar_rows(
             &[],
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "guihost".to_string(),
-                label: "guihost".to_string(),
-                ssh_target: "guihost".to_string(),
+                machine_key: "redacted".to_string(),
+                label: "redacted".to_string(),
+                ssh_target: "redacted".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
@@ -32442,7 +32444,7 @@ console.log('ok');
                 sessions: vec![
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://guihost/1".to_string(),
+                        session_path: "remote-session://redacted/1".to_string(),
                         session_id: "1".to_string(),
                         cwd: "/home/user".to_string(),
                         started_at: "2026-03-24T10:00:00Z".to_string(),
@@ -32460,7 +32462,7 @@ console.log('ok');
                     },
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://guihost/2".to_string(),
+                        session_path: "remote-session://redacted/2".to_string(),
                         session_id: "2".to_string(),
                         cwd: "/home/user/data/netshare".to_string(),
                         started_at: "2026-03-24T10:01:00Z".to_string(),
@@ -32484,32 +32486,32 @@ console.log('ok');
         );
         assert!(rows.iter().any(|row| {
             row.kind == BrowserRowKind::Group
-                && row.full_path == "__remote_folder__/guihost/home/user"
+                && row.full_path == "__remote_folder__/redacted/home/user"
                 && row.label == "/home/user"
         }));
         assert!(rows.iter().any(|row| {
             row.kind == BrowserRowKind::Group
-                && row.full_path == "__remote_folder__/guihost/home/user/data/netshare"
+                && row.full_path == "__remote_folder__/redacted/home/user/data/netshare"
                 && row.label == "data/netshare"
         }));
         assert!(
             !rows
                 .iter()
-                .any(|row| row.full_path == "__remote_folder__/guihost/home")
+                .any(|row| row.full_path == "__remote_folder__/redacted/home")
         );
     }
     #[test]
     fn compressed_remote_folder_paths_follow_rendered_chain() {
         let machine = SidebarRemoteMachine {
-            key: "guihost".to_string(),
-            label: "guihost".to_string(),
+            key: "redacted".to_string(),
+            label: "redacted".to_string(),
             health: MachineHealth::Healthy,
             remote_deploy_state: RemoteDeployState::Ready,
             needs_resort: false,
             workspace_folders: Vec::new(),
             scanned_sessions: vec![RemoteScannedSession {
                 kind: None,
-                session_path: "remote-session://guihost/1".to_string(),
+                session_path: "remote-session://redacted/1".to_string(),
                 session_id: "1".to_string(),
                 cwd: "/mnt/net/data/netshare/notes/obsidian/codex".to_string(),
                 started_at: "2026-03-24T10:00:00Z".to_string(),
@@ -32783,9 +32785,9 @@ console.log('ok');
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "guihost".to_string(),
-                label: "guihost".to_string(),
-                ssh_target: "guihost".to_string(),
+                machine_key: "redacted".to_string(),
+                label: "redacted".to_string(),
+                ssh_target: "redacted".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Planned,
@@ -32798,9 +32800,9 @@ console.log('ok');
         );
         let machine_row = rows
             .iter()
-            .find(|row| row.full_path == "__remote_machine__/guihost")
+            .find(|row| row.full_path == "__remote_machine__/redacted")
             .expect("machine row");
-        assert_eq!(machine_row.label, "guihost [cached]");
+        assert_eq!(machine_row.label, "redacted [cached]");
         assert_eq!(
             machine_row.detail_label,
             "cached snapshot · remote bootstrap planned"
@@ -32813,16 +32815,16 @@ console.log('ok');
             &[RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "guihost".to_string(),
-                label: "guihost".to_string(),
-                ssh_target: "guihost".to_string(),
+                machine_key: "redacted".to_string(),
+                label: "redacted".to_string(),
+                ssh_target: "redacted".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
                 remote_deploy_state: RemoteDeployState::Ready,
                 health: RemoteMachineHealth::Cached,
                 sessions: vec![RemoteScannedSession {
                     kind: None,
-                    session_path: "remote-session://guihost/1".to_string(),
+                    session_path: "remote-session://redacted/1".to_string(),
                     session_id: "1".to_string(),
                     cwd: "/home/user".to_string(),
                     started_at: "2026-04-16T00:00:00Z".to_string(),
@@ -32845,9 +32847,9 @@ console.log('ok');
         );
         let machine_row = rows
             .iter()
-            .find(|row| row.full_path == "__remote_machine__/guihost")
+            .find(|row| row.full_path == "__remote_machine__/redacted")
             .expect("machine row");
-        assert_eq!(machine_row.label, "guihost [cached]");
+        assert_eq!(machine_row.label, "redacted [cached]");
         assert_eq!(
             machine_row.detail_label,
             "cached snapshot · remote yggterm ready"
@@ -33611,7 +33613,7 @@ console.log('ok');
     /// Red before the fix in its first half: the row menu drew
     /// `shell.server.apps()` — the GUI host's list — beside a launch context
     /// that already, correctly, targeted `dev`. That disagreement is the whole
-    /// "ychrome only launches on guihost" report.
+    /// "ychrome only launches on redacted host" report.
     #[test]
     fn a_remote_row_offers_its_own_machines_apps_and_launches_there() {
         let (shell, row) = test_shell_with_divergent_remote_app_registry();
@@ -35880,19 +35882,19 @@ console.log('ok');
     fn app_control_open_and_expand_defer_background_refreshes() {
         assert!(app_control_command_defers_background_refresh(
             &AppControlCommand::SetSearch {
-                query: "guihost".to_string(),
+                query: "redacted".to_string(),
                 focused: Some(true),
             }
         ));
         assert!(app_control_command_defers_background_refresh(
             &AppControlCommand::OpenPath {
-                session_path: "remote-session://guihost/abc".to_string(),
+                session_path: "remote-session://redacted/abc".to_string(),
                 view_mode: Some(AppControlViewMode::Terminal),
             }
         ));
         assert!(app_control_command_defers_background_refresh(
             &AppControlCommand::SetRowExpanded {
-                row_path: "__remote_machine__/guihost".to_string(),
+                row_path: "__remote_machine__/redacted".to_string(),
                 expanded: true,
             }
         ));
@@ -35938,7 +35940,7 @@ console.log('ok');
                     tone: yggterm_server::PreviewTone::Assistant,
                     folded: false,
                     lines: vec![
-                        "Open live terminal guihost".to_string(),
+                        "Open live terminal redacted".to_string(),
                         "Launch command prepared: exec '/bin/bash' -i".to_string(),
                         "Daemon PTY: request main viewport terminal stream".to_string(),
                         "Target: /home/user".to_string(),
@@ -35978,10 +35980,10 @@ console.log('ok');
     fn remote_preview_needs_refresh_for_loading_metadata() {
         let session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://guihost/abc".to_string(),
+            session_path: "remote-session://redacted/abc".to_string(),
             title: "Loading Session".to_string(),
             kind: SessionKind::Codex,
-            host_label: "guihost".to_string(),
+            host_label: "redacted".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -36018,7 +36020,7 @@ console.log('ok');
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("guihost".to_string()),
+            ssh_target: Some("redacted".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -36037,10 +36039,10 @@ console.log('ok');
     fn remote_preview_needs_refresh_for_placeholder_summary_text() {
         let session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://guihost/abc".to_string(),
+            session_path: "remote-session://redacted/abc".to_string(),
             title: "Loading Session".to_string(),
             kind: SessionKind::Codex,
-            host_label: "guihost".to_string(),
+            host_label: "redacted".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -36088,7 +36090,7 @@ console.log('ok');
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("guihost".to_string()),
+            ssh_target: Some("redacted".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -36107,10 +36109,10 @@ console.log('ok');
     fn preview_scan_hydration_remains_visible_while_refreshing() {
         let session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://guihost/abc".to_string(),
+            session_path: "remote-session://redacted/abc".to_string(),
             title: "Scanned Session".to_string(),
             kind: SessionKind::Codex,
-            host_label: "guihost".to_string(),
+            host_label: "redacted".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -36161,7 +36163,7 @@ console.log('ok');
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("guihost".to_string()),
+            ssh_target: Some("redacted".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -36181,10 +36183,10 @@ console.log('ok');
     fn readable_remote_scan_with_storage_stays_visible_and_full_syncs() {
         let mut session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://guihost/abc".to_string(),
+            session_path: "remote-session://redacted/abc".to_string(),
             title: "Scanned Session".to_string(),
             kind: SessionKind::Codex,
-            host_label: "guihost".to_string(),
+            host_label: "redacted".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -36232,7 +36234,7 @@ console.log('ok');
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("guihost".to_string()),
+            ssh_target: Some("redacted".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -36260,10 +36262,10 @@ console.log('ok');
     fn readable_remote_scan_without_storage_does_not_loop_auto_sync() {
         let mut session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://guihost/abc".to_string(),
+            session_path: "remote-session://redacted/abc".to_string(),
             title: "Scanned Session".to_string(),
             kind: SessionKind::Codex,
-            host_label: "guihost".to_string(),
+            host_label: "redacted".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -36297,7 +36299,7 @@ console.log('ok');
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("guihost".to_string()),
+            ssh_target: Some("redacted".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -36324,10 +36326,10 @@ console.log('ok');
     fn remote_placeholder_rendered_sections_without_scan_stay_hidden() {
         let session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://guihost/abc".to_string(),
+            session_path: "remote-session://redacted/abc".to_string(),
             title: "Loading Session".to_string(),
             kind: SessionKind::Codex,
-            host_label: "guihost".to_string(),
+            host_label: "redacted".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -36356,7 +36358,7 @@ console.log('ok');
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("guihost".to_string()),
+            ssh_target: Some("redacted".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -36390,7 +36392,7 @@ model:     gpt-5.4 high   /model to change\n\
     fn terminal_chunk_has_meaningful_output_rejects_remote_loading_placeholder() {
         let data = "\
 Resuming live Codex session...\n\
-Host: guihost\n\
+Host: redacted\n\
 Workspace: /home/user\n\
 Deploy: ready\n\
 Waiting for the remote terminal to paint...\n";
@@ -37124,7 +37126,7 @@ Status as of `2026-05-07 15:42 IST`: - The live batch itself is progressing.\n\
     }
     #[test]
     fn remote_resume_visual_reveal_rejects_stale_retained_handoff_tail() {
-        let stale_tail = "The final 2.1.59 artifacts are built. Before replacing the live guihost install, I’m taking one more runtime/install snapshot and recording the exact active GUI/daemon paths, then I’ll install only the new direct version and clean the queued stale scan processes.";
+        let stale_tail = "The sample artifacts are ready. Before replacing the test installation, the process captures a runtime snapshot and records the active paths, then installs the new version and clears the pending scan tasks.";
         assert!(retained_remote_surface_has_non_prompt_text("", stale_tail));
         // 2026-08-16 ALL-sessions fix: prompt heuristic never gates. The tail
         // still has non-prompt text, but the wait is always false now.
@@ -37920,7 +37922,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
     }
     #[test]
     fn terminal_chunk_detects_launcher_boilerplate() {
-        let data = "Open live terminal guihost\nLaunch command prepared:\nDaemon PTY: request main viewport terminal stream\n";
+        let data = "Open live terminal redacted\nLaunch command prepared:\nDaemon PTY: request main viewport terminal stream\n";
         assert!(terminal_chunk_is_launcher_boilerplate(data));
     }
     #[test]
@@ -38587,7 +38589,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             "viewport_present": true,
             "rows_present": true,
             "canvas_count": 1,
-            "text_sample": "Open live terminal guihost\nLaunch command prepared:\nDaemon PTY: request main viewport terminal stream"
+            "text_sample": "Open live terminal redacted\nLaunch command prepared:\nDaemon PTY: request main viewport terminal stream"
         });
         let surface = summarize_terminal_surface_for_app_control(&[host], false);
         assert_eq!(surface.get("rendered").and_then(Value::as_bool), Some(true));
@@ -38775,7 +38777,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
     #[test]
     fn describe_viewport_snapshot_treats_resume_toast_without_input_as_recovering() {
         let snapshot = json!({
-            "active_session_path": "remote-session://guihost/test",
+            "active_session_path": "remote-session://redacted/test",
             "active_view_mode": "Terminal",
             "active_title": "Yes Yggdrasil Server Use Case",
             "active_summary": "Saved context",
@@ -38783,8 +38785,8 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                 "terminal_attach_in_flight": [],
                 "notifications": [{
                     "title": "Retrying Remote Terminal",
-                    "message": "Yggterm hit a bad intermediate terminal surface on guihost and is retrying the restore.",
-                    "job_key": "terminal-resume:remote-session://guihost/test"
+                    "message": "Yggterm hit a bad intermediate terminal surface on redacted and is retrying the restore.",
+                    "job_key": "terminal-resume:remote-session://redacted/test"
                 }]
             },
             "active_surface_requests": []
@@ -38808,7 +38810,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             "document_editor_count": 0,
             "document_body_sample": "",
             "terminal_hosts": [{
-                "session_path": "remote-session://guihost/test",
+                "session_path": "remote-session://redacted/test",
                 "child_count": 1,
                 "xterm_present": true,
                 "screen_present": true,
@@ -38855,16 +38857,16 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
     #[test]
     fn describe_viewport_snapshot_treats_clean_daemon_pty_as_visible_despite_stale_resume_toast() {
         let snapshot = json!({
-            "active_session_path": "remote-session://guihost/test",
+            "active_session_path": "remote-session://redacted/test",
             "active_view_mode": "Terminal",
             "active_title": "samplenotes",
             "active_summary": "Saved context",
             "shell": {
-                "terminal_attach_in_flight": ["remote-session://guihost/test"],
+                "terminal_attach_in_flight": ["remote-session://redacted/test"],
                 "notifications": [{
                     "title": "Resuming Remote Terminal",
-                    "message": "Resuming the live terminal on guihost.",
-                    "job_key": "terminal-resume:remote-session://guihost/test"
+                    "message": "Resuming the live terminal on redacted.",
+                    "job_key": "terminal-resume:remote-session://redacted/test"
                 }]
             },
             "active_surface_requests": []
@@ -38888,7 +38890,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             "document_editor_count": 0,
             "document_body_sample": "",
             "terminal_hosts": [{
-                "session_path": "remote-session://guihost/test",
+                "session_path": "remote-session://redacted/test",
                 "child_count": 2,
                 "xterm_present": true,
                 "screen_present": true,
@@ -39130,16 +39132,16 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
     fn describe_viewport_snapshot_rejects_retained_prompt_follow_snapshot_without_current_input_row()
      {
         let snapshot = json!({
-            "active_session_path": "remote-session://guihost/test",
+            "active_session_path": "remote-session://redacted/test",
             "active_view_mode": "Terminal",
             "active_title": "samplenotes",
             "active_summary": "Saved context",
             "shell": {
-                "terminal_attach_in_flight": ["remote-session://guihost/test"],
+                "terminal_attach_in_flight": ["remote-session://redacted/test"],
                 "notifications": [{
                     "title": "Resuming Remote Terminal",
-                    "message": "Resuming the live terminal on guihost.",
-                    "job_key": "terminal-resume:remote-session://guihost/test"
+                    "message": "Resuming the live terminal on redacted.",
+                    "job_key": "terminal-resume:remote-session://redacted/test"
                 }]
             },
             "active_surface_requests": []
@@ -39163,7 +39165,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             "document_editor_count": 0,
             "document_body_sample": "",
             "terminal_hosts": [{
-                "session_path": "remote-session://guihost/test",
+                "session_path": "remote-session://redacted/test",
                 "child_count": 2,
                 "xterm_present": true,
                 "screen_present": true,
@@ -46246,7 +46248,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
 
     /// THE VEIL MAY DROP FRAMES, NEVER THE DEMAND (user-reported 2026-08-01:
     /// "Claude Code ALWAYS starts with a broken bottom", plus glyph corruption
-    /// on switch-in; the suspension was live-traced on guihost 2.12.22 holding a
+    /// on switch-in; the suspension was live-traced on redacted host 2.12.22 holding a
     /// terminal unpainted for 91 s with no daemon update in flight).
     ///
     /// `pendingVisiblePaintForceFullRefresh` is the ONLY thing that carries a
@@ -48014,8 +48016,8 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             remote_machines: vec![RemoteMachineSnapshot {
                 cli_presence: Vec::new(),
                 apps: Vec::new(),
-                machine_key: "guihost".to_string(),
-                label: "guihost".to_string(),
+                machine_key: "redacted".to_string(),
+                label: "redacted".to_string(),
                 ssh_target: "user@example-host".to_string(),
                 prefix: None,
                 remote_binary_expr: None,
@@ -48024,7 +48026,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                 sessions: vec![
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://guihost/a".to_string(),
+                        session_path: "remote-session://redacted/a".to_string(),
                         session_id: "a".to_string(),
                         cwd: "/home/user/one".to_string(),
                         started_at: "2026-04-17T00:00:00Z".to_string(),
@@ -48042,7 +48044,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                     },
                     RemoteScannedSession {
                         kind: None,
-                        session_path: "remote-session://guihost/b".to_string(),
+                        session_path: "remote-session://redacted/b".to_string(),
                         session_id: "b".to_string(),
                         cwd: "/home/user/two".to_string(),
                         started_at: "2026-04-17T00:01:00Z".to_string(),
@@ -48061,7 +48063,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                 ],
             }],
             ssh_targets: vec![SshConnectTarget {
-                label: "guihost".to_string(),
+                label: "redacted".to_string(),
                 kind: SessionKind::Codex,
                 ssh_target: "user@example-host".to_string(),
                 prefix: None,
@@ -48071,8 +48073,8 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
         });
         let machine_row = BrowserRow {
             kind: BrowserRowKind::Group,
-            full_path: "__remote_machine__/guihost".to_string(),
-            label: "guihost [ok]".to_string(),
+            full_path: "__remote_machine__/redacted".to_string(),
+            label: "redacted [ok]".to_string(),
             detail_label: String::new(),
             document_kind: None,
             group_kind: None,
@@ -48094,8 +48096,8 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
         assert_eq!(
             paths,
             vec![
-                "remote-session://guihost/a".to_string(),
-                "remote-session://guihost/b".to_string(),
+                "remote-session://redacted/a".to_string(),
+                "remote-session://redacted/b".to_string(),
             ]
         );
     }
@@ -50137,7 +50139,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
 
     #[test]
     fn local_machine_root_blinks_for_working_local_agent_session() {
-        // Field-shape replica of the real guihost session that did NOT blink the
+        // Field-shape replica of the real redacted host session that did NOT blink the
         // collapsed local root (2026-07-10): kind ClaudeCode, source LiveLocal,
         // host_label "claude-code", local:// path, working Some(true).
         let shell = ShellState::new(test_shell_bootstrap_with_start_page());
@@ -52033,10 +52035,10 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
     fn sidebar_busy_icon_clears_bridge_pending_spinner_for_restored_idle_remote_session() {
         let restored_remote = ManagedSessionView {
             id: "remote-idle".to_string(),
-            session_path: "remote-session://guihost/idle".to_string(),
+            session_path: "remote-session://redacted/idle".to_string(),
             title: "Remote Idle".to_string(),
             kind: SessionKind::Shell,
-            host_label: "guihost".to_string(),
+            host_label: "redacted".to_string(),
             source: SessionSource::LiveLocal,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -52117,7 +52119,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             title_is_explicit: false,
             outline_prefix: None,
         };
-        let row = test_sidebar_row("remote-session://guihost/idle");
+        let row = test_sidebar_row("remote-session://redacted/idle");
         let snapshot = RenderSnapshot {
             // [s56-ttl] fixtures carry no wall-clock deadlines.
             wall_clock_fresh_until_ms: u64::MAX,
@@ -52938,7 +52940,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
     // ⛔ The refusal, and its three negative controls — each of which, if it
     // flipped, would break something that WORKS today.
     //
-    // Measured live on guihost 2026-08-07 against a real Claude Code TUI: a
+    // Measured live on redacted host 2026-08-07 against a real Claude Code TUI: a
     // three-line `terminal send` submitted line 1 alone and left lines 2-3 as
     // "Press up to edit queued messages", while the reply reported
     // `accepted: true` with `chunk_count: 3`. The same payload into a plain bash
@@ -53928,7 +53930,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
                     apps: Vec::new(),
                     machine_key: "oc".to_string(),
                     label: "oc".to_string(),
-                    ssh_target: "pi@oc".to_string(),
+                    ssh_target: "redacted@redacted2".to_string(),
                     prefix: None,
                     remote_binary_expr: None,
                     remote_deploy_state: RemoteDeployState::Ready,
@@ -54199,8 +54201,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
 
     /// The face must be the member last RUN, and it must survive a restart.
     ///
-    /// The owner's requirement, verbatim: "The button names are sticky. Hostdg
-    /// if I last press it to open claude code it will stay there." A choice
+    /// The selected button must remain selected after restart. A choice
     /// that resets on relaunch is a default, not a sticky face, so the
     /// assertion that matters is the one about `AppSettings` — the persisted
     /// record, which is what the first frame after a restart reads.
@@ -54328,7 +54329,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
         live_terminal.kind = SessionKind::Codex;
         live_terminal.source = SessionSource::LiveSsh;
         live_terminal.host_label = "samplenotes-webapp".to_string();
-        live_terminal.ssh_target = Some("pi@samplenotes-webapp".to_string());
+        live_terminal.ssh_target = Some("redacted@redacted4".to_string());
         live_terminal.metadata = vec![
             SessionMetadataEntry {
                 label: "Target",
@@ -56922,7 +56923,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
     #[test]
     fn shell_snapshot_trims_inactive_live_payloads_for_sidebar_and_retention() {
         let active_path = "local://active";
-        let inactive_path = "remote-session://guihost/heavy";
+        let inactive_path = "remote-session://redacted/heavy";
         let mut shell = ShellState::new(test_shell_bootstrap_with_active_session(active_path));
         let heavy_lines = (0..160)
             .map(|ix| format!("terminal line {ix}"))
@@ -56998,13 +56999,13 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             session_path: inactive_path.to_string(),
             title: "Inactive".to_string(),
             kind: SessionKind::SshShell,
-            host_label: "guihost".to_string(),
+            host_label: "redacted".to_string(),
             source: SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: true,
             launch_phase: yggterm_server::TerminalLaunchPhase::Running,
             remote_deploy_state: RemoteDeployState::Ready,
-            launch_command: "ssh guihost".to_string(),
+            launch_command: "ssh redacted".to_string(),
             status_line: "ready".to_string(),
             terminal_lines: heavy_lines.clone(),
             rendered_sections: vec![SessionRenderedSection {
@@ -57041,7 +57042,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("guihost".to_string()),
+            ssh_target: Some("redacted".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: true,
             working: None,
@@ -57143,7 +57144,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
         ));
         assert!(!terminal_bootstrap_should_wait_for_mount_epoch_sync(
             WorkspaceViewMode::Terminal,
-            Some("remote-session://guihost/test"),
+            Some("remote-session://redacted/test"),
             "remote-session://oc/test",
             0,
             0,
@@ -57196,7 +57197,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
 
     #[test]
     fn batch_terminal_chunks_preserves_carriage_returns_in_kept_lines() {
-        // Regression for the guihost staircase/interleave garble: the batch sanitizers
+        // Regression for the redacted host staircase/interleave garble: the batch sanitizers
         // must reach xterm byte-faithfully. `str::lines()` used to strip the `\r` of
         // every `\r\n`, leaving the cursor mid-row so the next line painted at the
         // wrong column. A plain multi-line frame with no noise forwards verbatim.
@@ -57217,7 +57218,7 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
         //
         // NOTE: the excision itself is a KNOWN LIVE BUG (see `batch_terminal_chunks`) —
         // it also deletes the three lines that follow a match, which measurably ate 679
-        // bytes per batch from a real guihost session. This test locks the CR-faithfulness
+        // bytes per batch from a real redacted host session. This test locks the CR-faithfulness
         // of 2.10.13 only; it does NOT bless the excision.
         let with_error = "keep one\r\nkeep two\r\n\
                           Error: terminal session not found: local://019d0000-0000-7000-8000-000000000001\r\n";
@@ -57248,13 +57249,13 @@ Use these for deliberate starts, important calls, planning, repair, or auspiciou
     ///
     /// That carve-out is itself the KNOWN LIVE BUG this invariant cannot yet close: the
     /// excision is content-matched and also drops the three lines after a hit, which
-    /// measurably ate 679 bytes per batch from `local://20e56a8b-…` on guihost 2026-07-11.
+    /// measurably ate 679 bytes per batch from `local://redacted` on redacted host 2026-07-11.
     /// Closing it needs per-session attach-phase state (sanitize only before the CLI owns
     /// the PTY) — the parity campaign's fork-collapse step. Until then this corpus locks
     /// everything OUTSIDE the carve-out.
     ///
     /// This is the cheap tier of the parity harness. It would have caught the
-    /// carriage-return drop that produced the interleaved-frame garble on guihost. Every
+    /// carriage-return drop that produced the interleaved-frame garble on redacted host. Every
     /// future "fix" that mutates live bytes now dies here instead of on the user's screen.
     #[test]
     fn batch_terminal_chunks_is_a_faithful_pipe_for_real_tui_output() {
@@ -58570,7 +58571,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
             &frame, true, false, false, false,
         ));
         assert!(!terminal_output_should_drop_unfocused_tui_frame(
-            "\x1b[?1049l\r\npi@host:~$ ",
+            "\x1b[?1049l\r\nredacted@host:~$ ",
             false,
             false,
             false,
@@ -58582,16 +58583,16 @@ Shared connection to 192.0.2.14 closed.\r\n";
             false,
         ));
         assert!(!terminal_output_should_continue_unfocused_tui_frame_drop(
-            "\x1b[?25h\x1b[?1049l\r\npi@host:~$ ",
+            "\x1b[?25h\x1b[?1049l\r\nredacted@host:~$ ",
             true,
             false,
         ));
         assert_eq!(
             terminal_unfocused_tui_exit_suffix(
-                "41 [############]\r\n\x1b[?25h\x1b[?1049l\r\npi@host:~$ "
+                "41 [############]\r\n\x1b[?25h\x1b[?1049l\r\nredacted@host:~$ "
             )
             .as_deref(),
-            Some("\x1b[?25h\x1b[?1049l\r\npi@host:~$ ")
+            Some("\x1b[?25h\x1b[?1049l\r\nredacted@host:~$ ")
         );
     }
 
@@ -58759,16 +58760,16 @@ Shared connection to 192.0.2.14 closed.\r\n";
     fn remote_resume_agent_session_excludes_plain_remote_shells() {
         let mut session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://guihost/abc".to_string(),
+            session_path: "remote-session://redacted/abc".to_string(),
             title: "/home/user".to_string(),
             kind: SessionKind::SshShell,
-            host_label: "guihost".to_string(),
+            host_label: "redacted".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
             launch_phase: yggterm_server::TerminalLaunchPhase::Running,
             remote_deploy_state: yggterm_server::RemoteDeployState::Ready,
-            launch_command: "ssh guihost".to_string(),
+            launch_command: "ssh redacted".to_string(),
             status_line: "ready".to_string(),
             terminal_lines: Vec::new(),
             rendered_sections: Vec::new(),
@@ -58788,7 +58789,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("guihost".to_string()),
+            ssh_target: Some("redacted".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -58808,10 +58809,10 @@ Shared connection to 192.0.2.14 closed.\r\n";
     fn remote_resume_overlay_excerpt_prefers_preview_context() {
         let session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://guihost/abc".to_string(),
+            session_path: "remote-session://redacted/abc".to_string(),
             title: "Resume".to_string(),
             kind: SessionKind::Codex,
-            host_label: "guihost".to_string(),
+            host_label: "redacted".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -58847,7 +58848,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("guihost".to_string()),
+            ssh_target: Some("redacted".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: true,
             working: None,
@@ -58868,10 +58869,10 @@ Shared connection to 192.0.2.14 closed.\r\n";
     fn remote_resume_overlay_excerpt_ignores_rooted_summary_copy() {
         let session = ManagedSessionView {
             id: "abc".to_string(),
-            session_path: "remote-session://guihost/abc".to_string(),
+            session_path: "remote-session://redacted/abc".to_string(),
             title: "/home/user".to_string(),
             kind: SessionKind::Codex,
-            host_label: "guihost".to_string(),
+            host_label: "redacted".to_string(),
             source: yggterm_server::SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -58900,7 +58901,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
             last_launch_error: None,
             last_window_error: None,
             last_activity_epoch_ms: None,
-            ssh_target: Some("guihost".to_string()),
+            ssh_target: Some("redacted".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: false,
             working: None,
@@ -59697,7 +59698,7 @@ Shared connection to 192.0.2.14 closed.\r\n";
     #[test]
     fn terminal_resume_output_excerpt_strips_saved_transcript_boilerplate() {
         let data = "\
-Saved transcript · guihost · typing takes over the live terminal\r\n\
+Saved transcript · redacted · typing takes over the live terminal\r\n\
 \r\n\
 USER · Nov 30, 2025\r\n\
 The machine has ip 192.0.2.12 but I can ssh from 192.0.2.11.\r\n\
@@ -60156,7 +60157,7 @@ Updated at   Branch  Conversation\n\
         ));
         assert!(!terminal_resume_notification_should_be_visible(
             WorkspaceViewMode::Terminal,
-            Some("remote-session://guihost/test"),
+            Some("remote-session://redacted/test"),
             "remote-session://oc/test",
         ));
     }
@@ -64085,13 +64086,13 @@ mod webtabs_menu_switcher_locks {
     #[test]
     fn a_locked_target_profile_refuses_with_the_named_holder() {
         let locks = vec![
-            ("work".to_string(), "shadow-guihost".to_string(), 41_233u32),
+            ("work".to_string(), "shadow-redacted".to_string(), 41_233u32),
             ("personal".to_string(), "me".to_string(), 7u32),
         ];
         assert_eq!(
             web_profile_switch_gate("work", &locks, "me", 7),
             WebProfileSwitchGate::Refused {
-                holder_client_id: "shadow-guihost".to_string(),
+                holder_client_id: "shadow-redacted".to_string(),
                 holder_pid: 41_233,
             },
         );
@@ -64125,12 +64126,12 @@ mod webtabs_menu_switcher_locks {
         assert_eq!(
             web_profile_switch_gate(
                 "work",
-                &[("work ".to_string(), "shadow-guihost".to_string(), 41_233u32)],
+                &[("work ".to_string(), "shadow-redacted".to_string(), 41_233u32)],
                 "me",
                 7,
             ),
             WebProfileSwitchGate::Refused {
-                holder_client_id: "shadow-guihost".to_string(),
+                holder_client_id: "shadow-redacted".to_string(),
                 holder_pid: 41_233,
             },
         );
@@ -64139,13 +64140,13 @@ mod webtabs_menu_switcher_locks {
         let WebProfileSwitchPlan::Refuse(message) = web_profile_switch_plan(
             "work",
             WebProfileSwitchGate::Refused {
-                holder_client_id: "shadow-guihost".to_string(),
+                holder_client_id: "shadow-redacted".to_string(),
                 holder_pid: 41_233,
             },
         ) else {
             panic!("a locked profile must refuse, not switch");
         };
-        assert!(message.contains("shadow-guihost"), "{message}");
+        assert!(message.contains("shadow-redacted"), "{message}");
         assert!(message.contains("41233"), "{message}");
         assert!(message.contains("work"), "{message}");
     }
@@ -64164,7 +64165,7 @@ mod webtabs_menu_switcher_locks {
         let plan = web_profile_switch_plan(
             "work",
             WebProfileSwitchGate::Refused {
-                holder_client_id: "shadow-guihost".to_string(),
+                holder_client_id: "shadow-redacted".to_string(),
                 holder_pid: 41_233,
             },
         );
@@ -74884,7 +74885,7 @@ mod web_surface_immersion_locks {
     /// proposed against the narrowed box) and the canvas rastered at integer
     /// cells inside a fractional-cell screen, so a 9px right + 4px bottom edge
     /// of every terminal card was unpaintable by any TUI (measured live on
-    /// guihost at 3.2.60: 921x904 card, 912x900 canvas). The scrollbar is now a
+    /// redacted host at 3.2.60: 921x904 card, 912x900 canvas). The scrollbar is now a
     /// shell-drawn overlay and the grid is full-bleed; these assertions fail
     /// if any of the three movers regresses.
     #[test]

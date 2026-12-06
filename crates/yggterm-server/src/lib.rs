@@ -1,3 +1,5 @@
+// Incident identifiers are redacted; resolve them through local session records.
+// Fixture identifiers marked redacted are synthetic and resolved within each test.
 mod app_control;
 // Automations — scheduled agent-CLI sessions. PUBLIC because the CLI layer in
 // both binaries drives it and the daemon's deadline chore reads it; see
@@ -1066,7 +1068,7 @@ pub(crate) fn session_path_is_remote_agent(path: &str) -> bool {
 /// silently by design). This covers BOTH local agents (re-derive from the local
 /// store) AND remote agents (re-derive from the remote store via resume-codex /
 /// resume-cc) — recognizing only the LOCAL agent here dropped every
-/// non-keep-alive REMOTE agent at daemon swap (live-caught on guihost 2026-07-08:
+/// non-keep-alive REMOTE agent at daemon swap (live-caught on redacted host 2026-07-08:
 /// the dev CC/codex sessions the user was working with vanished from Live
 /// Sessions after an agentic restart). Plain shells are handled separately: they
 /// ride persist too (first-class), but their content lives in the daemon PTY, so
@@ -3519,8 +3521,8 @@ fn claude_code_storage_path_from_process_fds(pid: u32) -> Option<PathBuf> {
 /// A CC process can hold SEVERAL project transcripts open at once (its resume
 /// picker and history reads open OTHER sessions' JSONLs). Alphabetical
 /// first-pick mis-attributed a foreign session as this runtime's identity
-/// (live-evidenced on guihost 2026-07-13: row `a8fab1f2-…` was repointed to
-/// `47919c4a-…` — digits sort before letters — and every relaunch then died
+/// (live-evidenced on redacted host 2026-07-13: row `redacted` was repointed to
+/// `redacted` — digits sort before letters — and every relaunch then died
 /// with "session id already in use"). The transcript CC is WRITING is the
 /// freshest file, so newest-mtime wins; ties fall back to path order only to
 /// stay deterministic.
@@ -5261,7 +5263,7 @@ pub struct ManagedSessionView {
     /// command from on-disk truth before every relaunch — and it fired 1 ms
     /// after birth on the first live delegate row, replacing
     /// `claude --model claude-opus-5 …` with a command that had never heard of
-    /// the model (guihost, 2026-08-06, trace `local_cc_relaunch_command_rebuilt`).
+    /// the model (redacted host, 2026-08-06, trace `local_cc_relaunch_command_rebuilt`).
     /// A launch option that survives only inside a string the daemon rewrites is
     /// not a launch option. Keeping it here means every rebuild, relaunch and
     /// restore re-applies the same answer.
@@ -7219,7 +7221,7 @@ impl YggtermServer {
     /// The stored `launch_command` is a point-in-time artifact: at birth it is
     /// `claude --session-id <uuid>`, and identity rebinds string-replace the id
     /// inside it. Replaying it verbatim breaks two ways (both live-evidenced,
-    /// guihost 2026-07-13, row `a8fab1f2-…`): a birth-shaped command whose id now
+    /// redacted host 2026-07-13, row `redacted`): a birth-shaped command whose id now
     /// HAS a transcript makes CC refuse with "session id already in use", and
     /// a mis-attributed rebind leaves it pointing at a foreign, stale id. So a
     /// relaunch derives the command instead: pick the row's current id (newest
@@ -7255,7 +7257,7 @@ impl YggtermServer {
         // The row's per-launch options ride the rebuild. Without this the
         // rebuild — which fires ~1 ms after a delegate row is born, before its
         // first launch — silently drops `--model`/`--permission-mode` and the
-        // row runs on the user's default tier (guihost, 2026-08-06).
+        // row runs on the user's default tier (redacted host, 2026-08-06).
         // [11.168] leg 3: the re-derive carries the row's OWN exports — this
         // refresh fires between a local CC row's birth and its relaunch, and
         // composing from the host global re-identified the row mid-life.
@@ -9784,7 +9786,7 @@ impl YggtermServer {
             })
             .filter_map(|(key, session)| {
                 let keep_alive = session_keep_alive(session);
-                // FIRST-CLASS SESSIONS (guihost 2026-07-08): keep_alive is a
+                // FIRST-CLASS SESSIONS (redacted host 2026-07-08): keep_alive is a
                 // USER-CLOSE policy, NOT a persistence filter. Every recoverable
                 // live session rides every persist — the iteration above already
                 // gated on managed_live_session_is_recoverable, so a session here
@@ -11218,7 +11220,7 @@ impl YggtermServer {
         session.last_launch_error = Some(message.to_string());
         // The GUI's "did my CLI start?" answer is derived from `launch_phase`
         // (`friendly_launch_phase`), so a refusal that left it alone read as
-        // `running` in the session inspector — live-observed on guihost before this
+        // `running` in the session inspector — live-observed on redacted host before this
         // line existed. `Failed` is the only value that is not a promise.
         session.launch_phase = TerminalLaunchPhase::Failed;
         upsert_session_metadata(&mut session.metadata, "Launch Error", message.to_string());
@@ -14163,7 +14165,7 @@ impl YggtermServer {
     }
 
     pub fn restore_live_session(&mut self, live: PersistedLiveSession) {
-        // FIRST-CLASS SESSIONS (guihost 2026-07-08): mirror the persist filter —
+        // FIRST-CLASS SESSIONS (redacted host 2026-07-08): mirror the persist filter —
         // every recoverable persisted session restores. keep_alive is a
         // user-close policy, not a restore filter. Every caller already gates on
         // persisted_live_session_is_recoverable (the startup loaders) or only
@@ -14177,7 +14179,7 @@ impl YggtermServer {
         // the click re-spawns it at the recorded cwd. The prior gate
         // (`!keep_alive && !temporary_update_restore && !local_agent`) dropped
         // still-alive non-keep-alive REMOTE agents and live non-keep-alive shells
-        // on load (guihost: dev CC/codex + shells vanished after an agentic restart).
+        // on load (remote agents and shells vanished after an agentic restart).
         let store_recoverable = persisted_live_session_is_recoverable(&live);
         let restored_row_key = restored_live_row_key(&live);
         let PersistedLiveSession {
@@ -23285,7 +23287,7 @@ fn should_fallback_to_python(error: &anyhow::Error) -> bool {
     // found" is the far daemon's application-level refusal for a session it
     // does not own: the remote binary executed FINE, so resetting the binary
     // cache and re-running can only reproduce the same answer while paying a
-    // second ssh round trip per failure (measured 2026-09-04, guihost:
+    // second ssh round trip per failure (measured 2026-09-04, redacted host:
     // 21 `remote_pty_resize_failed` events in the convergence window, every
     // one double-billing this way). Match the session-level answer before the
     // generic "not found" probe below, which exists for binary resolution.
@@ -23357,8 +23359,8 @@ fn is_remote_protocol_probe_recoverable(output: &str) -> bool {
 /// - The fix — exact BUILD-ID (FNV of binary bytes) equality — made two
 ///   machines that each self-build the same source mutually "incompatible"
 ///   (same source, different bytes), so each re-provisioned the other's
-///   binary on sight. Live-caught 2026-07-17: guihost clobbered dev's self-built
-///   2.11.2, leaving dev's RUNNING daemons mismatched with dev's on-disk CLI
+///   binary on sight. A redacted host overwrote a peer's self-built binary,
+///   leaving its RUNNING daemons mismatched with its on-disk CLI
 ///   → "stale daemon" verdicts → the lost-PTY latch storm.
 ///
 /// Version-ordering resolves both: a SAME-OR-NEWER remote is served as-is
@@ -23603,7 +23605,7 @@ fn remote_bootstrap_install_command(remote_path: &str) -> String {
 /// Hard ceiling for one remote bootstrap upload (≈26MB binary over ssh):
 /// local pipe write + remote `cat` + install + stdout flush. Even a 1MB/s
 /// path finishes in under a minute; 300s is generously past any healthy
-/// link. This MUST be finite — the guihost wedge of 2026-09-11 (network died
+/// link. This MUST be finite — the redacted host wedge of 2026-09-11 (network died
 /// behind an established ssh session, TCP blackholed with no RST) blocked a
 /// `write_all` here FOREVER, and that thread held the per-target resolve
 /// lock, which held the launch funnel's runtime lock, which froze the whole
@@ -23831,7 +23833,7 @@ fn local_remote_bootstrap_executable_from_current(current: &Path) -> Option<Path
     // ⛔ THE BINARY YOU UPLOAD IS THE BINARY YOU ARE. Precedence here used to
     // put the install registry's preferred executable FIRST, so a running
     // daemon bootstrapped every remote with whatever version the (stale-able)
-    // install-state.json named instead of its own adjacent companion — guihost
+    // install-state.json named instead of its own adjacent companion — redacted host
     // 2026-09-11: the direct channel sat at 3.2.105 through a network outage
     // while 3.2.111 ran, and the test suite (`uses_adjacent_*`) has always
     // encoded adjacency-first. The registry is the LAST resort, for installs
@@ -25077,7 +25079,7 @@ fn session_launch_runs_locally(path: &str, source: SessionSource) -> bool {
 ///   resume/start lane, so the local toolchain is irrelevant to it. Probing the
 ///   local `<cli> --version` for one is pure waste on the attach path, and for
 ///   the node-based claude CLI it cost ~85-910ms PER focus of a remote CC
-///   session (live-measured on guihost, 2026-06-13) — the user's most-used session
+///   session (live-measured on redacted host, 2026-06-13) — the user's most-used session
 ///   kind. The `remote-cc://` arm was missing once, so only codex was exempt;
 ///   both must be. Background machine refreshes keep the remote toolchains
 ///   current; PTY restore must not block on a synchronous local probe or SSH
@@ -39554,10 +39556,7 @@ fn persistent_agent_resume_command_with_terminal_appearance_configured_with_iden
 /// **correctly**, with "No conversation found with session ID <uuid>" — and the user reads
 /// that as yggterm losing their session.
 ///
-/// Live-evidenced on guihost 2026-07-11 (`agent-incidents.jsonl`, session `1965f8d5-…`): the
-/// user's broken CC session was quit and relaunched from the start page, producing
-/// `session already in use` and then, 28s later, `no conversation found with session id`.
-/// 8 of the 21 recorded incidents are this `session_not_found` shape.
+/// A previously observed relaunch exhibited this `session_not_found` shape.
 ///
 /// So the row is real but there is nothing to resume: relaunch must RE-BIRTH it with the
 /// same id (`--session-id`), not resume it. LOCAL ONLY — the lookup reads this machine's
@@ -39577,8 +39576,8 @@ fn local_cc_resume_cwd(session_id: &str) -> Option<String> {
 ///
 /// A row can carry two ids that disagree: the row-path uuid it was born with
 /// and a `session.id` later rebound by runtime-identity discovery. When
-/// discovery mis-attributed a foreign transcript (guihost 2026-07-13, row
-/// `a8fab1f2-…` poisoned to `47919c4a-…`), the stored id points at a FOREIGN
+/// discovery mis-attributed a foreign transcript (redacted host 2026-07-13, row
+/// `redacted` poisoned to `redacted`), the stored id points at a FOREIGN
 /// session while the row's real conversation lives under the row id.
 ///
 /// For a local CC row the row id is authoritative: the row is born with
@@ -41551,7 +41550,7 @@ mod tests {
     /// the pure logic instead of the process-wide cache.
     #[test]
     fn canonicalize_machine_alias_hardcodes_no_hostname() {
-        for name in ["guihost", "alpha", "beta", "server-a", "gamma", "delta"] {
+        for name in ["redacted", "alpha", "beta", "server-a", "gamma", "delta"] {
             assert_eq!(
                 canonicalize_remote_machine_alias(name),
                 name,
@@ -41890,7 +41889,7 @@ mod tests {
         let local = crate::daemon::SERVER_PROTOCOL_VERSION;
         // THE regression (deploy semantics 2026-07-17): identical version,
         // DIFFERENT build id (two machines each self-built the same source)
-        // → COMPATIBLE. Build-id equality here is what made guihost clobber
+        // → COMPATIBLE. Build-id equality here is what made redacted host clobber
         // dev's self-built binary and re-arm the re-provision ping-pong.
         assert!(super::remote_descriptor_is_protocol_compatible(
             &descriptor(local, 0xDEAD)
@@ -42021,7 +42020,7 @@ mod tests {
         server.ssh_targets.push(SshConnectTarget {
             label: "Build Farm".to_string(),
             kind: SessionKind::SshShell,
-            ssh_target: "pi@Farm-One".to_string(),
+            ssh_target: "redacted@redacted5".to_string(),
             prefix: None,
             cwd: None,
         });
@@ -42039,7 +42038,7 @@ mod tests {
             StoredPreviewHydrationMode::Deferred,
         );
         session.source = SessionSource::LiveSsh;
-        session.ssh_target = Some("pi@Farm-One".to_string());
+        session.ssh_target = Some("redacted@redacted5".to_string());
         // The display label disagrees with the machine on purpose.
         session.host_label = "Build Farm".to_string();
         server.sessions.insert(path.to_string(), session);
@@ -42047,7 +42046,7 @@ mod tests {
         let (machine_key, tool) = server
             .remote_managed_cli_target_for_session_path(path)
             .expect("a LiveSsh agent row must resolve to a machine and a tool");
-        assert_eq!(machine_key, "farm-one");
+        assert_eq!(machine_key, "redacted5");
         assert_eq!(tool.binary_name(), "pi");
         // And the key must actually find the target again — the round trip is
         // the whole reason `ssh_target` is authoritative.
@@ -42056,7 +42055,7 @@ mod tests {
                 .remote_target_for_machine_key(&machine_key)
                 .expect("machine key must resolve back to its ssh target")
                 .ssh_target,
-            "pi@Farm-One"
+            "redacted@redacted5"
         );
 
         // A row with no ssh_target is left unprovisioned rather than guessed at.
@@ -42226,7 +42225,7 @@ mod tests {
             title: "cc keep-alive".to_string(),
             kind: super::SessionKind::ClaudeCode,
             keep_alive: true,
-            ssh_target: "pi@practice".to_string(),
+            ssh_target: "redacted@redacted3".to_string(),
             prefix: None,
             cwd: Some("/home/user/git/drillkit-rs".to_string()),
             remote_launch_action: None,
@@ -42246,7 +42245,7 @@ mod tests {
         // Loopback remote-cc behaves like loopback codex (excluded — the local
         // store re-derives it).
         let loopback = PersistedLiveSession {
-            ssh_target: "pi@localhost".to_string(),
+            ssh_target: "redacted@localhost".to_string(),
             ..cc.clone()
         };
         assert!(!super::persisted_live_session_is_recoverable(&loopback));
@@ -42337,7 +42336,7 @@ mod tests {
         }
     }
 
-    /// ⛔ THE REGRESSION THIS FEATURE ALREADY HAD ONCE, live on guihost
+    /// ⛔ THE REGRESSION THIS FEATURE ALREADY HAD ONCE, live on redacted host
     /// 2026-08-06: the first delegate row launched with
     /// `--model claude-opus-5 --permission-mode bypass` ran on the user's
     /// DEFAULT model. The wire was fine — the daemon's own
@@ -42402,7 +42401,7 @@ mod tests {
     /// session not found") must fall through as a plain error — resetting the
     /// cache on it double-bills every remote resize/mount failure with a
     /// wasted ssh round trip and can never change the answer. Measured
-    /// 2026-09-04 (guihost, convergence window): 21 resize failures each paid
+    /// 2026-09-04 (redacted host, convergence window): 21 resize failures each paid
     /// the extra round trip against a session the far daemon never owned.
     #[test]
     fn a_daemon_session_answer_never_trips_the_binary_cache_fallback() {
@@ -45470,8 +45469,7 @@ mod tests {
         // has never carried `launch_command`; `restore_live_session` RE-DERIVES
         // it, and for a Shell the derivation is the interactive shell. So the
         // row above would still have come back from a daemon swap as bare bash
-        // — which is the owner's report verbatim (`Runtime Restore Reason:
-        // update-restart`). The TOKEN has to survive, and the command is
+        // after an update restart. The TOKEN has to survive, and the command is
         // re-derived from it against the registry as it is THEN.
         let persisted = persisted_live_session_from_managed(&path, session, false, None, false)
             .expect("a local app row is persistable");
@@ -46154,7 +46152,7 @@ mod tests {
         );
     }
 
-    // Identity mis-attribution (guihost 2026-07-13): a CC process holding SEVERAL
+    // Identity mis-attribution (redacted host 2026-07-13): a CC process holding SEVERAL
     // project transcripts open (resume picker / history reads) must be identified
     // by the transcript it is WRITING (newest mtime), never by alphabetical
     // first-pick ('47…' sorts before 'a8…' and poisoned the row identity).
@@ -46650,11 +46648,11 @@ mod tests {
     fn app_control_open_path_ready_rejects_loading_placeholder_preview() {
         let state = json!({
             "browser": {
-                "selected_path": "remote-session://guihost/test"
+                "selected_path": "remote-session://redacted/test"
             },
             "active_surface_requests": [],
             "viewport": {
-                "active_session_path": "remote-session://guihost/test",
+                "active_session_path": "remote-session://redacted/test",
                 "active_view_mode": "Rendered",
                 "ready": true,
                 "preview": {
@@ -46667,7 +46665,7 @@ mod tests {
         });
         assert!(!app_control_open_path_ready(
             &state,
-            "remote-session://guihost/test",
+            "remote-session://redacted/test",
             Some(&super::AppControlViewMode::Preview),
         ));
     }
@@ -46698,11 +46696,11 @@ mod tests {
     fn app_control_open_path_ready_accepts_visibly_painted_terminal_without_live_rows() {
         let state = json!({
             "browser": {
-                "selected_path": "remote-session://guihost/test"
+                "selected_path": "remote-session://redacted/test"
             },
             "active_surface_requests": [],
             "viewport": {
-                "active_session_path": "remote-session://guihost/test",
+                "active_session_path": "remote-session://redacted/test",
                 "active_view_mode": "Terminal",
                 "ready": true,
                 "interactive": true,
@@ -46723,7 +46721,7 @@ mod tests {
         });
         assert!(app_control_open_path_ready(
             &state,
-            "remote-session://guihost/test",
+            "remote-session://redacted/test",
             Some(&super::AppControlViewMode::Terminal),
         ));
     }
@@ -46804,11 +46802,11 @@ mod tests {
     fn app_control_open_path_ready_accepts_ready_visible_terminal_without_terminal_focus() {
         let state = json!({
             "browser": {
-                "selected_path": "remote-session://guihost/test"
+                "selected_path": "remote-session://redacted/test"
             },
             "active_surface_requests": [],
             "viewport": {
-                "active_session_path": "remote-session://guihost/test",
+                "active_session_path": "remote-session://redacted/test",
                 "active_view_mode": "Terminal",
                 "ready": true,
                 "interactive": false,
@@ -46829,7 +46827,7 @@ mod tests {
         });
         assert!(app_control_open_path_ready(
             &state,
-            "remote-session://guihost/test",
+            "remote-session://redacted/test",
             Some(&super::AppControlViewMode::Terminal),
         ));
     }
@@ -46838,11 +46836,11 @@ mod tests {
     fn app_control_open_path_ready_rejects_terminal_geometry_problem() {
         let state = json!({
             "browser": {
-                "selected_path": "remote-session://guihost/test"
+                "selected_path": "remote-session://redacted/test"
             },
             "active_surface_requests": [],
             "viewport": {
-                "active_session_path": "remote-session://guihost/test",
+                "active_session_path": "remote-session://redacted/test",
                 "active_view_mode": "Terminal",
                 "ready": true,
                 "interactive": true,
@@ -46861,7 +46859,7 @@ mod tests {
         });
         assert!(!app_control_open_path_ready(
             &state,
-            "remote-session://guihost/test",
+            "remote-session://redacted/test",
             Some(&super::AppControlViewMode::Terminal),
         ));
     }
@@ -46887,7 +46885,7 @@ mod tests {
                     "screen_present": true,
                     "viewport_present": true,
                     "resume_overlay_visible": false,
-                    "text_sample": "pi@dev:~$"
+                    "text_sample": "redacted@redacted1:~$"
                 }]
             }
         });
@@ -46966,7 +46964,7 @@ mod tests {
                     "screen_present": true,
                     "viewport_present": true,
                     "resume_overlay_visible": false,
-                    "text_sample": "pi@dev:~$"
+                    "text_sample": "redacted@redacted1:~$"
                 }]
             }
         });
@@ -47005,7 +47003,7 @@ mod tests {
                 "screen_present": true,
                 "viewport_present": true,
                 "resume_overlay_visible": false,
-                "text_sample": "pi@dev:~$"
+                "text_sample": "redacted@redacted1:~$"
             }]
         });
         let unrelated = json!({
@@ -47071,7 +47069,7 @@ mod tests {
                     "screen_present": true,
                     "viewport_present": true,
                     "resume_overlay_visible": false,
-                    "text_sample": "pi@dev:~$"
+                    "text_sample": "redacted@redacted1:~$"
                 }]
             }
         });
@@ -47260,7 +47258,7 @@ mod tests {
 
     #[test]
     fn local_cc_session_without_transcript_relaunches_fresh_instead_of_resuming() {
-        // The guihost incident (2026-07-11, session 1965f8d5-…): the user quit a broken CC
+        // The redacted host incident (2026-07-11, session redacted): the user quit a broken CC
         // session before turn 1, relaunched it from the start page, and CC refused with
         // "no conversation found with session id" — because there IS no transcript to
         // resume. A transcript-less LOCAL row must be re-born with its own id.
@@ -48356,16 +48354,16 @@ mod tests {
         };
         let inactive = ManagedSessionView {
             id: "inactive".to_string(),
-            session_path: "remote-session://guihost/heavy".to_string(),
+            session_path: "remote-session://redacted/heavy".to_string(),
             title: "Inactive".to_string(),
             kind: SessionKind::SshShell,
-            host_label: "guihost".to_string(),
+            host_label: "redacted".to_string(),
             source: SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: true,
             launch_phase: TerminalLaunchPhase::Running,
             remote_deploy_state: RemoteDeployState::Ready,
-            launch_command: "ssh guihost".to_string(),
+            launch_command: "ssh redacted".to_string(),
             status_line: "ready".to_string(),
             terminal_lines: heavy_lines,
             rendered_sections: vec![SessionRenderedSection {
@@ -48402,7 +48400,7 @@ mod tests {
             last_launch_error: None,
             last_activity_epoch_ms: None,
             last_window_error: None,
-            ssh_target: Some("guihost".to_string()),
+            ssh_target: Some("redacted".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: true,
             working: None,
@@ -48468,7 +48466,7 @@ mod tests {
     #[test]
     fn remote_ssh_launch_command_wraps_binary_args_and_prefix() {
         let command = remote_ssh_launch_command(
-            "guihost",
+            "redacted",
             Some("tmux new-session -A -s yggterm"),
             "$HOME/.yggterm/bin/yggterm",
             &["server", "remote", "resume-codex", "abc123", "/srv/app"],
@@ -48480,7 +48478,7 @@ mod tests {
         assert!(command.contains("\"$__yggterm_tty_wait\" -lt 160"));
         assert!(command.contains(
             "-tt -o LogLevel=ERROR -o ControlMaster=no -o ControlPath=none \
-             -o ServerAliveInterval=15 -o ServerAliveCountMax=3 guihost "
+             -o ServerAliveInterval=15 -o ServerAliveCountMax=3 redacted "
         ));
         assert!(!command.contains("ControlPersist"));
         assert!(!command.contains("ControlPath=/tmp/yggterm-ssh-%C"));
@@ -48533,7 +48531,7 @@ mod tests {
         // root-owned /usr/local/bin copy. Every remote launch builder funnels
         // through assemble_remote_ssh_command -> login_shell_wrap.
         let codex = remote_ssh_launch_command(
-            "guihost",
+            "redacted",
             None,
             "$HOME/.yggterm/bin/yggterm",
             &["server", "remote", "resume-codex", "abc123", "/srv/app"],
@@ -48542,7 +48540,7 @@ mod tests {
             codex.contains("exec bash -lc "),
             "codex remote launch must run under a login shell: {codex}"
         );
-        let cc = super::remote_ssh_shell_command("guihost", None, "claude --session-id abc123");
+        let cc = super::remote_ssh_shell_command("redacted", None, "claude --session-id abc123");
         assert!(
             cc.contains("exec bash -lc "),
             "CC remote launch must run under a login shell: {cc}"
@@ -48552,7 +48550,7 @@ mod tests {
     #[test]
     fn user_visible_launch_command_hides_internal_tty_settle_wrapper() {
         let command = remote_ssh_launch_command(
-            "guihost",
+            "redacted",
             None,
             "$HOME/.yggterm/bin/yggterm",
             &["server", "remote", "start-codex", "abc123", "/srv/app"],
@@ -48566,7 +48564,7 @@ mod tests {
     #[test]
     fn remote_direct_attach_launch_command_delegates_mux_decisions_to_resume_helper() {
         let command = remote_direct_attach_launch_command(
-            "guihost",
+            "redacted",
             Some("tmux new-session -A -s yggterm"),
             "abc123",
             "$HOME/.yggterm/bin/yggterm",
@@ -49296,16 +49294,16 @@ from npm (@openai/codex) — an install may be in flight, so retry in a moment.\
     fn runtime_output_mismatch_uses_managed_session_cache_when_codex_home_is_missing() {
         let session = ManagedSessionView {
             id: "remote-1".to_string(),
-            session_path: "remote-session://guihost/abc123".to_string(),
+            session_path: "remote-session://redacted/abc123".to_string(),
             title: "But Wait Litellm Stack Come".to_string(),
             kind: SessionKind::Codex,
-            host_label: "guihost".to_string(),
+            host_label: "redacted".to_string(),
             source: SessionSource::LiveSsh,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
             launch_phase: TerminalLaunchPhase::Queued,
             remote_deploy_state: RemoteDeployState::Ready,
-            launch_command: "ssh guihost ... resume-codex abc123".to_string(),
+            launch_command: "ssh redacted ... resume-codex abc123".to_string(),
             status_line: "queued".to_string(),
             terminal_lines: Vec::new(),
             rendered_sections: vec![SessionRenderedSection {
@@ -49350,7 +49348,7 @@ terminal_window_id: None,
             last_launch_error: None,
             last_activity_epoch_ms: None,
             last_window_error: None,
-            ssh_target: Some("guihost".to_string()),
+            ssh_target: Some("redacted".to_string()),
             ssh_prefix: None,
             stored_preview_hydrated: true,
             working: None,
@@ -49507,7 +49505,7 @@ terminal_window_id: None,
     fn reopening_remote_scanned_session_refreshes_stale_launch_command() -> Result<()> {
         if let Ok(mut cache) = remote_command_cache().lock() {
             cache.insert(
-                remote_cache_key("guihost", None),
+                remote_cache_key("redacted", None),
                 RemoteCommandCacheEntry {
                     binary_expr: "yggterm".to_string(),
                     verified_at_ms: current_millis_u64(),
@@ -49523,9 +49521,9 @@ terminal_window_id: None,
         server.remote_machines.push(RemoteMachineSnapshot {
             cli_presence: Vec::new(),
             apps: Vec::new(),
-            machine_key: "guihost".to_string(),
-            label: "guihost".to_string(),
-            ssh_target: "guihost".to_string(),
+            machine_key: "redacted".to_string(),
+            label: "redacted".to_string(),
+            ssh_target: "redacted".to_string(),
             prefix: None,
             remote_binary_expr: Some("$HOME/.yggterm/bin/yggterm".to_string()),
             remote_deploy_state: RemoteDeployState::Ready,
@@ -49542,10 +49540,10 @@ terminal_window_id: None,
             sessions: vec![RemoteScannedSession {
                 kind: None,
                 session_path: remote_scanned_session_path(
-                    "guihost",
-                    "019d09a4-c69e-7071-bd9a-8834060029a9",
+                    "redacted",
+                    "redacted",
                 ),
-                session_id: "019d09a4-c69e-7071-bd9a-8834060029a9".to_string(),
+                session_id: "redacted".to_string(),
                 cwd: "/home/user".to_string(),
                 started_at: "2026-04-01T00:00:00Z".to_string(),
                 modified_epoch: 1,
@@ -49563,8 +49561,8 @@ terminal_window_id: None,
         });
 
         let session_path = server.open_remote_scanned_session(
-            "guihost",
-            "019d09a4-c69e-7071-bd9a-8834060029a9",
+            "redacted",
+            "redacted",
             Some("/home/user"),
             Some("Q60029a9"),
         )?;
@@ -49573,11 +49571,11 @@ terminal_window_id: None,
             .get_mut(&session_path)
             .expect("session")
             .launch_command =
-            "ssh guihost 'yggterm server attach 019d09a4-c69e-7071-bd9a-8834060029a9'".to_string();
+            "ssh redacted 'yggterm server attach redacted'".to_string();
 
         let reopened = server.open_remote_scanned_session(
-            "guihost",
-            "019d09a4-c69e-7071-bd9a-8834060029a9",
+            "redacted",
+            "redacted",
             Some("/home/user"),
             Some("Q60029a9"),
         )?;
@@ -49593,7 +49591,7 @@ terminal_window_id: None,
         assert!(session.launch_command.contains("server"));
         assert!(session.launch_command.contains("resume-codex"));
         if let Ok(mut cache) = remote_command_cache().lock() {
-            cache.remove(&remote_cache_key("guihost", None));
+            cache.remove(&remote_cache_key("redacted", None));
         }
         Ok(())
     }
@@ -49655,7 +49653,7 @@ terminal_window_id: None,
 
         // ⛔ THE RUNNING BINARY WINS, EVEN WHEN THE REGISTRY DISAGREES. This
         // test used to assert the OPPOSITE — an old direct-installed daemon
-        // bootstraps remotes with the ACTIVE registry version — and the guihost
+        // bootstraps remotes with the ACTIVE registry version — and the redacted host
         // outage of 2026-09-11 falsified that law from the other side: the
         // registry can be STALER than the running binary (its channel refresh
         // died with the network while deploys advanced), and the remote
@@ -49670,7 +49668,7 @@ terminal_window_id: None,
         // because `detect_install_context` consults the machine-global install
         // root, which on a host with a real direct install answers the real
         // registry regardless of the staged one — the same env dependence that
-        // made the adjacency tests fail on guihost while passing on bare CI.)
+        // made the adjacency tests fail on redacted host while passing on bare CI.)
         assert_eq!(
             local_remote_bootstrap_executable_from_current(&old_current),
             Some(old_current.clone())
@@ -49796,7 +49794,7 @@ terminal_window_id: None,
 
         let sessions = vec![RemoteScannedSession {
             kind: None,
-            session_path: remote_scanned_session_path("guihost", "abc123"),
+            session_path: remote_scanned_session_path("redacted", "abc123"),
             session_id: "abc123".to_string(),
             cwd: "/srv/app".to_string(),
             started_at: "2026-03-24T12:00:00Z".to_string(),
@@ -49812,8 +49810,8 @@ terminal_window_id: None,
             title_is_explicit: false,
             storage_path: "/home/user/.codex/sessions/test.jsonl".to_string(),
         }];
-        mirror_remote_machine_sessions_in(&home, "guihost", &sessions)?;
-        let loaded = load_remote_machine_sessions_from_mirror_in(&home, "guihost")?;
+        mirror_remote_machine_sessions_in(&home, "redacted", &sessions)?;
+        let loaded = load_remote_machine_sessions_from_mirror_in(&home, "redacted")?;
 
         let _ = fs::remove_dir_all(home);
 
@@ -50251,9 +50249,9 @@ terminal_window_id: None,
         server.remote_machines.push(RemoteMachineSnapshot {
             cli_presence: Vec::new(),
             apps: Vec::new(),
-            machine_key: "guihost".to_string(),
-            label: "guihost".to_string(),
-            ssh_target: "guihost".to_string(),
+            machine_key: "redacted".to_string(),
+            label: "redacted".to_string(),
+            ssh_target: "redacted".to_string(),
             prefix: None,
             remote_binary_expr: Some("$HOME/.yggterm/bin/yggterm".to_string()),
             remote_deploy_state: RemoteDeployState::Ready,
@@ -50261,17 +50259,17 @@ terminal_window_id: None,
             sessions: vec![RemoteScannedSession {
                 kind: None,
                 session_path: remote_scanned_session_path(
-                    "guihost",
-                    "019cf00a-57bd-7480-a642-495ac1389b8e",
+                    "redacted",
+                    "redacted",
                 ),
-                session_id: "019cf00a-57bd-7480-a642-495ac1389b8e".to_string(),
+                session_id: "redacted".to_string(),
                 cwd: "/home/user".to_string(),
                 started_at: "2026-04-01T00:00:00Z".to_string(),
                 modified_epoch: 1,
                 event_count: 8,
                 user_message_count: 4,
                 assistant_message_count: 4,
-                title_hint: "Passthrough Gpus Dev Set Intel".to_string(),
+                title_hint: "redacted".to_string(),
                 recent_context: "USER: preview".to_string(),
         cached_precis: None,
         cached_summary: Some("summary".to_string()),
@@ -50282,10 +50280,10 @@ terminal_window_id: None,
         });
 
         let session_path = server.open_remote_scanned_session_with_view(
-            "guihost",
-            "019cf00a-57bd-7480-a642-495ac1389b8e",
+            "redacted",
+            "redacted",
             Some("/home/user"),
-            Some("Passthrough Gpus Dev Set Intel"),
+            Some("redacted"),
             Some(WorkspaceViewMode::Rendered),
         )?;
 
@@ -50317,7 +50315,7 @@ terminal_window_id: None,
     /// for the kind it was given; the kind was invented here.
     #[test]
     fn an_unscanned_session_is_never_opened_as_a_guessed_codex_row() -> Result<()> {
-        let session_id = "019cf00a-57bd-7480-a642-495ac1389b8e";
+        let session_id = "redacted";
         let machine = || RemoteMachineSnapshot {
             cli_presence: Vec::new(),
             apps: Vec::new(),
@@ -50452,7 +50450,7 @@ terminal_window_id: None,
             GhosttyHostSupport::shadow("test".to_string(), false, false),
             UiTheme::ZedLight,
         );
-        let session_id = "019cf00a-57bd-7480-a642-495ac1389b8e";
+        let session_id = "redacted";
         server.remote_machines.push(RemoteMachineSnapshot {
             cli_presence: Vec::new(),
             apps: Vec::new(),
@@ -50654,7 +50652,7 @@ terminal_window_id: None,
     /// session (the user is on the startpage, or a GUI restart has just
     /// happened), every background attach of a LIVE row used to write the
     /// activate-then-re-clear pair — 30 pairs in one measured window
-    /// (guihost 2026-09-02 20:22), each write snapshot-visible to every
+    /// (redacted host 2026-09-02 20:22), each write snapshot-visible to every
     /// activation follower. The skip keeps the state exactly as it was: the
     /// attach is plumbing, the user's (empty) view is preserved, and the
     /// ensure funnel's own runtime half still runs in the caller.
@@ -50916,9 +50914,9 @@ terminal_window_id: None,
         server.remote_machines.push(RemoteMachineSnapshot {
             cli_presence: Vec::new(),
             apps: Vec::new(),
-            machine_key: "guihost".to_string(),
-            label: "guihost".to_string(),
-            ssh_target: "guihost".to_string(),
+            machine_key: "redacted".to_string(),
+            label: "redacted".to_string(),
+            ssh_target: "redacted".to_string(),
             prefix: None,
             remote_binary_expr: None,
             remote_deploy_state: RemoteDeployState::Planned,
@@ -50926,15 +50924,15 @@ terminal_window_id: None,
             sessions: Vec::new(),
         });
         let target = SshConnectTarget {
-            label: "guihost".to_string(),
+            label: "redacted".to_string(),
             kind: SessionKind::SshShell,
-            ssh_target: "guihost".to_string(),
+            ssh_target: "redacted".to_string(),
             prefix: None,
             cwd: Some("/home/user".to_string()),
         };
 
         server.promote_remote_machine_health(
-            "guihost",
+            "redacted",
             Some(&target),
             Some("$HOME/.yggterm/bin/yggterm".to_string()),
             Some(RemoteDeployState::Ready),
@@ -50943,7 +50941,7 @@ terminal_window_id: None,
         let machine = server
             .remote_machines()
             .iter()
-            .find(|machine| machine.machine_key == "guihost")
+            .find(|machine| machine.machine_key == "redacted")
             .expect("machine");
         assert_eq!(machine.health, RemoteMachineHealth::Healthy);
         assert_eq!(machine.remote_deploy_state, RemoteDeployState::Ready);
@@ -50986,17 +50984,17 @@ terminal_window_id: None,
         server.remote_machines.push(RemoteMachineSnapshot {
             cli_presence: Vec::new(),
             apps: Vec::new(),
-            machine_key: "guihost".to_string(),
-            label: "guihost".to_string(),
-            ssh_target: "guihost".to_string(),
+            machine_key: "redacted".to_string(),
+            label: "redacted".to_string(),
+            ssh_target: "redacted".to_string(),
             prefix: None,
             remote_binary_expr: Some("$HOME/.yggterm/bin/yggterm".to_string()),
             remote_deploy_state: RemoteDeployState::Ready,
             health: RemoteMachineHealth::Healthy,
             sessions: vec![RemoteScannedSession {
                 kind: None,
-                session_id: "019cf00a-57bd-7480-a642-495ac1389b8e".to_string(),
-                session_path: "remote-session://guihost/019cf00a-57bd-7480-a642-495ac1389b8e"
+                session_id: "redacted".to_string(),
+                session_path: "remote-session://redacted/redacted"
                     .to_string(),
                 cwd: "/home/user".to_string(),
                 started_at: "2026-03-24T12:00:00Z".to_string(),
@@ -51004,7 +51002,7 @@ terminal_window_id: None,
                 event_count: 9,
                 user_message_count: 4,
                 assistant_message_count: 5,
-                title_hint: "Passthrough Gpus Dev Set Intel".to_string(),
+                title_hint: "redacted".to_string(),
                 recent_context: "USER: stale summary-like first turn\nASSISTANT: stale reply"
                     .to_string(),
             cached_precis: None,
@@ -51016,10 +51014,10 @@ terminal_window_id: None,
         });
 
         let session_path = server.open_remote_scanned_session_with_view(
-            "guihost",
-            "019cf00a-57bd-7480-a642-495ac1389b8e",
+            "redacted",
+            "redacted",
             Some("/home/user"),
-            Some("Passthrough Gpus Dev Set Intel"),
+            Some("redacted"),
             Some(WorkspaceViewMode::Rendered),
         )?;
 
@@ -51145,7 +51143,7 @@ terminal_window_id: None,
     /// it parsed to zero messages — silently, `Ok(vec![])` — the `blocks` filter
     /// saw an empty list, and `build_session` fell through to its hardcoded
     /// "Resume Codex session <uuid>." pair. That placeholder is what every CC
-    /// session's Web View has been showing, on guihost, live.
+    /// session's Web View has been showing, on redacted host, live.
     #[test]
     fn a_claude_code_transcript_yields_its_real_turns_not_the_resume_placeholder() {
         let path = scratch_transcript(
@@ -51271,7 +51269,7 @@ terminal_window_id: None,
         );
         server.open_or_focus_session(
             SessionKind::Codex,
-            "remote-session://guihost/test",
+            "remote-session://redacted/test",
             Some("test-session"),
             Some("/home/user"),
             Some("Test Session"),
@@ -51321,7 +51319,7 @@ terminal_window_id: None,
 
         let session = server
             .sessions
-            .get_mut("remote-session://guihost/test")
+            .get_mut("remote-session://redacted/test")
             .expect("session");
         apply_remote_preview_payload(session, payload);
 
@@ -51344,7 +51342,7 @@ terminal_window_id: None,
             GhosttyHostSupport::shadow("test".to_string(), false, false),
             UiTheme::ZedLight,
         );
-        let path = "remote-session://guihost/test";
+        let path = "remote-session://redacted/test";
         server.open_or_focus_session(
             SessionKind::Codex,
             path,
@@ -51390,7 +51388,7 @@ terminal_window_id: None,
             GhosttyHostSupport::shadow("test".to_string(), false, false),
             UiTheme::ZedLight,
         );
-        let path = "remote-session://guihost/existing";
+        let path = "remote-session://redacted/existing";
         server.open_or_focus_session(
             SessionKind::Codex,
             path,
@@ -52113,7 +52111,7 @@ terminal_window_id: None,
     /// `terminal new --help` and a code comment BOTH state that agent CLI kinds
     /// are born keep-alive. That was true only on the local lane: a
     /// `--machine-key <host> --kind claude-code` row was born unprotected,
-    /// measured on guihost 3.0.39 (`live_keep_alive: false`). Whichever way that
+    /// measured on redacted host 3.0.39 (`live_keep_alive: false`). Whichever way that
     /// disagreement is settled, the two claims and the running system have to
     /// agree — so this test is the thing that keeps them honest.
     #[test]
@@ -52297,7 +52295,7 @@ terminal_window_id: None,
             GhosttyHostSupport::shadow("test".to_string(), false, false),
             UiTheme::ZedLight,
         );
-        let path = "remote-session://guihost/placeholder";
+        let path = "remote-session://redacted/placeholder";
         server.open_or_focus_session(
             SessionKind::Codex,
             path,
@@ -52325,7 +52323,7 @@ terminal_window_id: None,
         );
         server.open_or_focus_session(
             SessionKind::Codex,
-            "remote-session://guihost/test-scaffold",
+            "remote-session://redacted/test-scaffold",
             Some("test-scaffold"),
             Some("/home/user"),
             Some("Test Scaffold"),
@@ -52368,7 +52366,7 @@ terminal_window_id: None,
 
         let session = server
             .sessions
-            .get_mut("remote-session://guihost/test-scaffold")
+            .get_mut("remote-session://redacted/test-scaffold")
             .expect("session");
         apply_remote_preview_payload(session, payload);
 
@@ -52393,7 +52391,7 @@ terminal_window_id: None,
         );
         server.open_or_focus_session(
             SessionKind::Codex,
-            "remote-session://guihost/test-rendered-sections",
+            "remote-session://redacted/test-rendered-sections",
             Some("test-rendered-sections"),
             Some("/home/user"),
             Some("Test Rendered Sections"),
@@ -52441,7 +52439,7 @@ terminal_window_id: None,
 
         let session = server
             .sessions
-            .get_mut("remote-session://guihost/test-rendered-sections")
+            .get_mut("remote-session://redacted/test-rendered-sections")
             .expect("session");
         apply_remote_preview_payload(session, payload);
 
@@ -52457,7 +52455,7 @@ terminal_window_id: None,
     fn remote_scanned_preview_does_not_clobber_hydrated_preview_blocks() {
         let mut session = build_session(
             SessionKind::SshShell,
-            "remote-session://guihost/abc123",
+            "remote-session://redacted/abc123",
             Some("abc123"),
             Some("/home/user"),
             Some("Hydrated Session"),
@@ -52483,7 +52481,7 @@ terminal_window_id: None,
         );
         let scanned = RemoteScannedSession {
             kind: None,
-            session_path: "remote-session://guihost/abc123".to_string(),
+            session_path: "remote-session://redacted/abc123".to_string(),
             session_id: "abc123".to_string(),
             cwd: "/home/user".to_string(),
             started_at: "Mar 31, 2026 10:00 PM UTC+0530".to_string(),
@@ -52500,7 +52498,7 @@ terminal_window_id: None,
             storage_path: "/tmp/abc123.jsonl".to_string(),
         };
 
-        apply_remote_scanned_session_preview(&mut session, &scanned, "guihost", "guihost");
+        apply_remote_scanned_session_preview(&mut session, &scanned, "redacted", "redacted");
 
         assert_eq!(session.preview.blocks.len(), 1);
         assert_eq!(
@@ -52513,7 +52511,7 @@ terminal_window_id: None,
     fn remote_scanned_preview_does_not_clobber_tail_hydrated_preview_blocks() {
         let mut session = build_session(
             SessionKind::Codex,
-            "remote-session://guihost/tail123",
+            "remote-session://redacted/tail123",
             Some("tail123"),
             Some("/home/user"),
             Some("Tail Hydrated Session"),
@@ -52539,7 +52537,7 @@ terminal_window_id: None,
         );
         let scanned = RemoteScannedSession {
             kind: None,
-            session_path: "remote-session://guihost/tail123".to_string(),
+            session_path: "remote-session://redacted/tail123".to_string(),
             session_id: "tail123".to_string(),
             cwd: "/home/user".to_string(),
             started_at: "May 22, 2026 02:00 PM UTC+0530".to_string(),
@@ -52556,7 +52554,7 @@ terminal_window_id: None,
             storage_path: "/tmp/tail123.jsonl".to_string(),
         };
 
-        apply_remote_scanned_session_preview(&mut session, &scanned, "guihost", "guihost");
+        apply_remote_scanned_session_preview(&mut session, &scanned, "redacted", "redacted");
 
         assert_eq!(session.preview.blocks.len(), 1);
         assert_eq!(
@@ -52573,7 +52571,7 @@ terminal_window_id: None,
     fn remote_scanned_preview_marks_readable_scan_hydration() {
         let mut session = build_session(
             SessionKind::Codex,
-            "remote-session://guihost/abc123",
+            "remote-session://redacted/abc123",
             Some("abc123"),
             Some("/home/user"),
             Some("Scanned Session"),
@@ -52585,7 +52583,7 @@ terminal_window_id: None,
         );
         let scanned = RemoteScannedSession {
             kind: None,
-            session_path: "remote-session://guihost/abc123".to_string(),
+            session_path: "remote-session://redacted/abc123".to_string(),
             session_id: "abc123".to_string(),
             cwd: "/home/user".to_string(),
             started_at: "Mar 31, 2026 10:00 PM UTC+0530".to_string(),
@@ -52602,7 +52600,7 @@ terminal_window_id: None,
             storage_path: "/home/user/.codex/sessions/demo.jsonl".to_string(),
         };
 
-        apply_remote_scanned_session_preview(&mut session, &scanned, "guihost", "guihost");
+        apply_remote_scanned_session_preview(&mut session, &scanned, "redacted", "redacted");
 
         assert_eq!(
             session_metadata_value(&session, "Preview Hydration").as_deref(),
@@ -53577,7 +53575,7 @@ terminal_window_id: None,
     fn clear_session_preview_for_loading_drops_stale_preview_content() {
         let mut session = build_session(
             SessionKind::SshShell,
-            "remote-session://guihost/loading123",
+            "remote-session://redacted/loading123",
             Some("loading123"),
             Some("/home/user"),
             Some("Loading Session"),
@@ -53614,11 +53612,11 @@ terminal_window_id: None,
     #[test]
     fn managed_session_from_snapshot_filters_scaffold_preview_blocks() {
         let session = managed_session_from_snapshot(SnapshotSessionView {
-            id: "019c38a8-e725-7cc0-81ed-db9595254739".to_string(),
-            session_path: "remote-session://guihost/019c38a8-e725-7cc0-81ed-db9595254739".to_string(),
+            id: "redacted".to_string(),
+            session_path: "remote-session://redacted/redacted".to_string(),
             title: "Router issue".to_string(),
             kind: SessionKind::Codex,
-            host_label: "guihost".to_string(),
+            host_label: "redacted".to_string(),
             source: SessionSource::Stored,
             backend: TerminalBackend::Xterm,
             bridge_available: false,
@@ -54250,7 +54248,7 @@ terminal_window_id: None,
 
     #[test]
     fn persisted_state_keeps_plain_shells_first_class_and_round_trips_keep_alive() {
-        // FIRST-CLASS SESSIONS (guihost 2026-07-08): a plain local shell rides
+        // FIRST-CLASS SESSIONS (redacted host 2026-07-08): a plain local shell rides
         // every routine persist regardless of keep-alive — keep_alive is a
         // user-close policy, not a persistence filter. The keep_alive FLAG still
         // round-trips so a genuine user GUI-close (PrepareClientClose) can drop
@@ -54675,7 +54673,7 @@ terminal_window_id: None,
     /// ORD-1: both cross-daemon importers now share ONE anchored walk, so the
     /// peer's arrangement is woven into ours instead of piled at the tail. A
     /// bare append is the "rows in weird places after restart" scramble —
-    /// measured on guihost 2026-07-26, 22 rows adopted through the B4 path and
+    /// measured on redacted host 2026-07-26, 22 rows adopted through the B4 path and
     /// four of them teleported to the extremes of the Live pane.
     #[test]
     fn import_peer_live_rows_weaves_them_in_at_their_peer_anchors() {
@@ -54819,7 +54817,7 @@ terminal_window_id: None,
             .set_live_session_keep_alive(&local_codex, true)
             .expect("mark codex keep-alive");
 
-        // FIRST-CLASS SESSIONS (guihost 2026-07-08): normal persistence now
+        // FIRST-CLASS SESSIONS (redacted host 2026-07-08): normal persistence now
         // carries the unkept shell too (durably, with NO update-restart marker),
         // alongside the kept codex.
         let normal = server.persisted_state();
@@ -54865,7 +54863,7 @@ terminal_window_id: None,
 
     #[test]
     fn normal_persistence_keeps_focused_first_class_shell_active() {
-        // FIRST-CLASS SESSIONS (guihost 2026-07-08): a focused unkept shell is now
+        // FIRST-CLASS SESSIONS (redacted host 2026-07-08): a focused unkept shell is now
         // persisted (first-class), so the active pointer stays on it — there is
         // no longer an "excluded live session" for the active pointer to avoid.
         let mut server = YggtermServer::new(
@@ -55060,7 +55058,7 @@ terminal_window_id: None,
             session_metadata_value(session, "Runtime Persistence"),
             Some("keep-alive".to_string())
         );
-        // FIRST-CLASS SESSIONS (guihost 2026-07-08): the restored shell is a
+        // FIRST-CLASS SESSIONS (redacted host 2026-07-08): the restored shell is a
         // recoverable live row, so it now rides normal persistence (durably,
         // still non-keep-alive) instead of being dropped after a single restart.
         let persisted = server.persisted_state();
@@ -55117,7 +55115,7 @@ terminal_window_id: None,
 
     #[test]
     fn restore_persisted_state_restores_unkept_recoverable_shell_first_class() {
-        // FIRST-CLASS SESSIONS (guihost 2026-07-08): an unkept but recoverable shell
+        // FIRST-CLASS SESSIONS (redacted host 2026-07-08): an unkept but recoverable shell
         // (loopback target, kind Shell) now restores like a keep-alive row rather
         // than being dropped on load. The daemon snapshot runtime-truth filter is
         // what hides a restored shell whose PTY did not actually survive — the
@@ -55312,7 +55310,7 @@ terminal_window_id: None,
         );
         assert_eq!(server.active_view_mode(), WorkspaceViewMode::Terminal);
         assert!(server.sessions.contains_key("local://old-shell"));
-        // FIRST-CLASS SESSIONS (guihost 2026-07-08): the restored shell is
+        // FIRST-CLASS SESSIONS (redacted host 2026-07-08): the restored shell is
         // recoverable, so it now rides normal persistence durably (still
         // non-keep-alive) instead of surviving only a single restart.
         let persisted = server.persisted_state();
@@ -58944,9 +58942,9 @@ terminal_window_id: None,
         server.remote_machines.push(RemoteMachineSnapshot {
             cli_presence: Vec::new(),
             apps: Vec::new(),
-            machine_key: "guihost".to_string(),
-            label: "guihost".to_string(),
-            ssh_target: "guihost".to_string(),
+            machine_key: "redacted".to_string(),
+            label: "redacted".to_string(),
+            ssh_target: "redacted".to_string(),
             prefix: None,
             remote_binary_expr: None,
             remote_deploy_state: RemoteDeployState::Planned,
@@ -58957,12 +58955,12 @@ terminal_window_id: None,
         server.restore_live_session(PersistedLiveSession {
             app_launch: None,
             terminal_identity_exports: Vec::new(),
-            key: "remote-session://guihost/abc123".to_string(),
+            key: "remote-session://redacted/abc123".to_string(),
             id: "abc123".to_string(),
             title: "Example".to_string(),
             kind: SessionKind::SshShell,
             keep_alive: true,
-            ssh_target: "guihost".to_string(),
+            ssh_target: "redacted".to_string(),
             prefix: None,
             cwd: Some("/srv/app".to_string()),
             remote_launch_action: None,
@@ -58978,9 +58976,9 @@ terminal_window_id: None,
 
         let session = server
             .sessions
-            .get("remote-session://guihost/abc123")
+            .get("remote-session://redacted/abc123")
             .expect("restored session");
-        assert_eq!(session.session_path, "remote-session://guihost/abc123");
+        assert_eq!(session.session_path, "remote-session://redacted/abc123");
         assert_eq!(session.kind, SessionKind::Codex);
     }
 
@@ -60177,9 +60175,9 @@ terminal_window_id: None,
         server.remote_machines.push(RemoteMachineSnapshot {
             cli_presence: Vec::new(),
             apps: Vec::new(),
-            machine_key: "guihost".to_string(),
-            label: "guihost".to_string(),
-            ssh_target: "guihost".to_string(),
+            machine_key: "redacted".to_string(),
+            label: "redacted".to_string(),
+            ssh_target: "redacted".to_string(),
             prefix: Some("sudo -u pi".to_string()),
             remote_binary_expr: Some("$HOME/.yggterm/bin/yggterm".to_string()),
             remote_deploy_state: RemoteDeployState::Ready,
@@ -60187,7 +60185,7 @@ terminal_window_id: None,
             sessions: vec![
                 RemoteScannedSession {
                     kind: None,
-                    session_path: remote_scanned_session_path("guihost", "live-1"),
+                    session_path: remote_scanned_session_path("redacted", "live-1"),
                     session_id: "live-1".to_string(),
                     cwd: "/home/user".to_string(),
                     started_at: "2026-04-01T00:00:00Z".to_string(),
@@ -60205,7 +60203,7 @@ terminal_window_id: None,
                 },
                 RemoteScannedSession {
                     kind: None,
-                    session_path: remote_scanned_session_path("guihost", "live-2"),
+                    session_path: remote_scanned_session_path("redacted", "live-2"),
                     session_id: "live-2".to_string(),
                     cwd: "/srv/app".to_string(),
                     started_at: "2026-04-01T00:10:00Z".to_string(),
@@ -60226,12 +60224,12 @@ terminal_window_id: None,
         server.restore_live_session(PersistedLiveSession {
             app_launch: None,
             terminal_identity_exports: Vec::new(),
-            key: "remote-session://guihost/live-1".to_string(),
+            key: "remote-session://redacted/live-1".to_string(),
             id: "live-1".to_string(),
             title: "Live 1".to_string(),
             kind: SessionKind::SshShell,
             keep_alive: true,
-            ssh_target: "guihost".to_string(),
+            ssh_target: "redacted".to_string(),
             prefix: Some("sudo -u pi".to_string()),
             cwd: Some("/home/user".to_string()),
             remote_launch_action: None,
@@ -60247,12 +60245,12 @@ terminal_window_id: None,
         server.restore_live_session(PersistedLiveSession {
             app_launch: None,
             terminal_identity_exports: Vec::new(),
-            key: "remote-session://guihost/live-2".to_string(),
+            key: "remote-session://redacted/live-2".to_string(),
             id: "live-2".to_string(),
             title: "Live 2".to_string(),
             kind: SessionKind::SshShell,
             keep_alive: true,
-            ssh_target: "guihost".to_string(),
+            ssh_target: "redacted".to_string(),
             prefix: Some("sudo -u pi".to_string()),
             cwd: Some("/srv/app".to_string()),
             remote_launch_action: None,
@@ -60272,8 +60270,8 @@ terminal_window_id: None,
         assert_eq!(server.remote_machines[0].sessions.len(), 2);
         for (machine, session_id) in targets {
             assert_eq!(machine, server.remote_machines[0].routing_ref());
-            assert_eq!(machine.machine_key, "guihost");
-            assert_eq!(machine.ssh_target, "guihost");
+            assert_eq!(machine.machine_key, "redacted");
+            assert_eq!(machine.ssh_target, "redacted");
             assert_eq!(machine.prefix.as_deref(), Some("sudo -u pi"));
             assert!(session_id == "live-1" || session_id == "live-2");
         }
@@ -60289,16 +60287,16 @@ terminal_window_id: None,
         server.remote_machines.push(RemoteMachineSnapshot {
             cli_presence: Vec::new(),
             apps: Vec::new(),
-            machine_key: "guihost".to_string(),
-            label: "guihost".to_string(),
-            ssh_target: "guihost".to_string(),
+            machine_key: "redacted".to_string(),
+            label: "redacted".to_string(),
+            ssh_target: "redacted".to_string(),
             prefix: Some("sudo -u pi".to_string()),
             remote_binary_expr: Some("$HOME/.yggterm/bin/yggterm".to_string()),
             remote_deploy_state: RemoteDeployState::Ready,
             health: RemoteMachineHealth::Healthy,
             sessions: vec![RemoteScannedSession {
                 kind: None,
-                session_path: remote_scanned_session_path("guihost", "cached-1"),
+                session_path: remote_scanned_session_path("redacted", "cached-1"),
                 session_id: "cached-1".to_string(),
                 cwd: "/home/user".to_string(),
                 started_at: "2026-04-01T00:00:00Z".to_string(),
@@ -60318,12 +60316,12 @@ terminal_window_id: None,
         server.restore_live_session(PersistedLiveSession {
             app_launch: None,
             terminal_identity_exports: Vec::new(),
-            key: "remote-session://guihost/live-2".to_string(),
+            key: "remote-session://redacted/live-2".to_string(),
             id: "live-2".to_string(),
             title: "Live 2".to_string(),
             kind: SessionKind::SshShell,
             keep_alive: true,
-            ssh_target: "guihost".to_string(),
+            ssh_target: "redacted".to_string(),
             prefix: Some("sudo -u pi".to_string()),
             cwd: Some("/srv/app".to_string()),
             remote_launch_action: None,
@@ -60338,17 +60336,17 @@ terminal_window_id: None,
             note: None,});
 
         let (machine, session_id) = server
-            .remote_shutdown_target_for_path("remote-session://guihost/live-2")
+            .remote_shutdown_target_for_path("remote-session://redacted/live-2")
             .expect("shutdown target");
 
         assert_eq!(session_id, "live-2");
         assert_eq!(machine, server.remote_machines[0].routing_ref());
-        assert_eq!(machine.machine_key, "guihost");
-        assert_eq!(machine.ssh_target, "guihost");
+        assert_eq!(machine.machine_key, "redacted");
+        assert_eq!(machine.ssh_target, "redacted");
         assert_eq!(machine.prefix.as_deref(), Some("sudo -u pi"));
         assert!(
             server
-                .remote_shutdown_target_for_path("remote-session://guihost/missing")
+                .remote_shutdown_target_for_path("remote-session://redacted/missing")
                 .is_some(),
             "termination routing should not depend on mirrored scanned session membership"
         );
@@ -60369,7 +60367,7 @@ terminal_window_id: None,
     /// longer existed (composer stranded mid-viewport, dead rows below it, dead
     /// columns to the right), while every daemon-side probe reported a healthy
     /// session — they read the local vt100 mirror, which already held the
-    /// client's real grid. Live-caught on guihost: client 167x63, `claude` PTY on
+    /// client's real grid. Live-caught on redacted host: client 167x63, `claude` PTY on
     /// dev pinned at 147x50.
     #[test]
     fn remote_cc_session_pty_has_a_resize_target_and_uses_the_cc_runtime_key() {
@@ -60473,7 +60471,7 @@ terminal_window_id: None,
     /// SIGWINCH stopped reaching remote Claude Code agents because a control
     /// verb resolved its daemon by the INVOKING BINARY's protocol version.
     ///
-    /// Live shape (2026-08-01, the same tick on two hosts): guihost forwarded a
+    /// Live shape (2026-08-01, the same tick on two hosts): redacted host forwarded a
     /// remote PTY resize by running `~/.yggterm/bin/yggterm server terminal
     /// resize cc-runtime://<uuid>` over ssh. On `dev` that binary was 2.12.22
     /// and the 2.12.22 daemon owned ZERO sessions, while a still-running 2.12.19
@@ -60782,7 +60780,7 @@ terminal_window_id: None,
     /// close sites and its remote `claude` was never asked to stop. The row left
     /// the live order, the local ssh client died with the local PTY, and the
     /// teardown answered `verified:true   live_processes:[]` for an agent still
-    /// running on the other machine 90 s later (guihost 2.12.17, 2026-07-27).
+    /// running on the other machine 90 s later (redacted host 2.12.17, 2026-07-27).
     #[test]
     fn every_daemon_remote_close_site_resolves_both_agent_kinds() {
         let source = include_str!("daemon.rs");
@@ -61143,7 +61141,7 @@ terminal_window_id: None,
         // update-restart snapshot restored a state file without the local
         // agent rows (swap ORDERING dependence). Local agent rows re-derive
         // from the CLI's JSONL store and must ride EVERY persist; under the
-        // first-class-sessions change (guihost 2026-07-08) plain shells ride too.
+        // first-class-sessions change (redacted host 2026-07-08) plain shells ride too.
         let mut server = YggtermServer::new(
             false,
             GhosttyHostSupport::shadow("test".to_string(), false, false),
@@ -61160,7 +61158,7 @@ terminal_window_id: None,
             routine.live_sessions.iter().any(|l| l.key == codex_key),
             "non-keep-alive local codex row must ride the routine persist (gate #6)"
         );
-        // FIRST-CLASS SESSIONS (guihost 2026-07-08): a plain shell now rides the
+        // FIRST-CLASS SESSIONS (redacted host 2026-07-08): a plain shell now rides the
         // routine persist too — keep_alive is a user-close policy, not a
         // persistence filter. The snapshot runtime-truth filter (not this
         // persist filter) is what hides a shell whose PTY did not survive.
@@ -61437,12 +61435,12 @@ terminal_window_id: None,
     #[test]
     fn remote_cache_key_trims_prefix_noise() {
         assert_eq!(
-            remote_cache_key(" guihost ", Some("  sudo -u user  ")),
-            remote_cache_key("guihost", Some("sudo -u user"))
+            remote_cache_key(" redacted ", Some("  sudo -u user  ")),
+            remote_cache_key("redacted", Some("sudo -u user"))
         );
         assert_eq!(
-            remote_cache_key("guihost", Some("   ")),
-            remote_cache_key("guihost", None)
+            remote_cache_key("redacted", Some("   ")),
+            remote_cache_key("redacted", None)
         );
     }
 
