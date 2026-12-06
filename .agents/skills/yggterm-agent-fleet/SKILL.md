@@ -358,7 +358,14 @@ round trip, can stall your own loop, and must be **remembered**.
 fires on EVERY prompt** — including the booter's, the caller with no judgement of
 its own. Silent under 55%; **NOTICE 55%** (open no new plane of work), **LAND 70%**
 (commit → update door + queue → spawn successor → unsubscribe → retire),
-**CRITICAL 85%**. On demand: `python3 ~/.local/bin/context-relay-gauge.py --report`.
+**CRITICAL 85%**. Those relay steps apply where native compaction is OFF. Where it is
+ON, the same bands ask for something cheaper: **NOTICE = write the handover notes
+now**, **LAND = compact now** (ask the operator for `/compact`), and the published
+JSON carries `compact_recommended` and `autocompact_pct`. Set
+`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` (for example `60`) in the settings `env` so the CLI
+compacts on its own before the window is nearly full: left at its default it fires
+only near the end, and the turn after it re-reads hundreds of thousands of tokens
+uncached. On demand: `python3 ~/.local/bin/context-relay-gauge.py --report`.
 ⭐ It publishes `~/.claude/context-gauge/<session_id>.json`
 (`pct`/`used`/`window`/`verdict`/`dead`) — **a watchdog cannot see a token count**,
 which is why `ygg-babysit` used to infer liveness from file mtimes, and why a corpse
