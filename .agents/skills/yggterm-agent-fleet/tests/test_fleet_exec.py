@@ -160,13 +160,13 @@ class FleetSentence(unittest.TestCase):
         self.assertEqual(shlex.split(out)[0], 'ssh')
 
         # Enrolled host sharing local name must still route over pinned SSH.
-        fake_enr = mock.Mock(root=Path('/tmp/ygg'), alias='laptop', host='198.51.100.5',
-                             login='pi', transport='ssh', pin={'algorithm': 'ssh-ed25519'})
+        fake_enr = mock.Mock(root=Path('/tmp/ygg'), alias='laptop', host='192.0.2.5',
+                             login='operator', transport='ssh', pin={'algorithm': 'ssh-ed25519'})
         with mock.patch.object(fleet.v1, 'Enrollment', return_value=fake_enr), \
              mock.patch.object(fleet.v1, 'verify_ssh_config', return_value=Path('/tmp/ssh_cfg')), \
              mock.patch.object(fleet.v1, 'fleet_paths', return_value={'known_hosts': Path('/tmp/kh')}), \
              mock.patch.object(fleet.v1, 'build_pinned_ssh_argv',
-                               return_value=['ssh', '-o', 'BatchMode=yes', 'pi@198.51.100.5', 'cmd']):
+                               return_value=['ssh', '-o', 'BatchMode=yes', 'operator@192.0.2.5', 'cmd']):
             rc, out, err = self.invoke(['--dry-run', 'laptop', 'claude', '--version'],
                                        local_names={'laptop'}, enrolled={'laptop': {}}, aliases=set())
         self.assertEqual(rc, 0, err)

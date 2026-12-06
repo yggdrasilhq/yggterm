@@ -11,6 +11,7 @@ import sys
 import shutil
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 DISPERSE = HERE.parent / "ygg-disperse.py"
@@ -182,6 +183,35 @@ def main():
     check("install --remote --hosts , exits non-zero", r.returncode != 0)
     check("install --remote --hosts , error mentions no target hosts",
           "no target" in r.stderr, r.stderr[:300])
+
+    # 13. hostile inherited overrides in os.environ never escape the sandbox
+    with tempfile.TemporaryDirectory(prefix="ygg-disperse-sentinel-") as sentinel_tmp:
+        sentinel_root = Path(sentinel_tmp)
+        sentinels = {
+            "HOME": sentinel_root / "home",
+            "XDG_CONFIG_HOME": sentinel_root / "xdg_config",
+            "XDG_DATA_HOME": sentinel_root / "xdg_data",
+            "XDG_STATE_HOME": sentinel_root / "xdg_state",
+            "XDG_CACHE_HOME": sentinel_root / "xdg_cache",
+            "YGG_DISPERSE_YGGTERM": sentinel_root / "yggterm",
+            "YGG_DISPERSE_BIN": sentinel_root / "bin",
+            "YGG_DISPERSE_MANIFEST": sentinel_root / "manifest.json",
+            "YGG_DISPERSE_LOCALBIN": sentinel_root / "localbin",
+        }
+        with mock.patch.dict(os.environ, {k: str(v) for k, v in sentinels.items()}):
+            iso_root, iso_env = sandbox()
+            r = run("install", "--json", env_extra=iso_env)
+        check("hostile env install exits 0", r.returncode == 0, r.stderr[:300])
+        iso_bin = iso_root / "yggterm" / "bin" / "ygg"
+        iso_manifest = iso_root / "yggterm" / "config" / "ygg-verbs" / "manifest.json"
+        check("hostile env installs into sandbox",
+              iso_manifest.is_file()
+              and all((iso_bin / f).is_file() for f in ALL_FILES)
+              and all((iso_root / "localbin" / n).resolve() == iso_bin / n
+                      for n in SPEC["tier_base"]))
+        check("hostile env sentinels untouched",
+              all(not p.exists() for p in sentinels.values()),
+              str([str(p) for p in sentinels.values() if p.exists()]))
 
     print()
     if FAILURES:
