@@ -200,6 +200,11 @@ def main():
         }
         with mock.patch.dict(os.environ, {k: str(v) for k, v in sentinels.items()}):
             iso_root, iso_env = sandbox()
+            # Drop destination overrides that derive from YGG_DISPERSE_YGGTERM so
+            # the sandbox does not replace them; inherited filtering in run()
+            # must strip the poisoned os.environ values before launch.
+            iso_env.pop("YGG_DISPERSE_BIN", None)
+            iso_env.pop("YGG_DISPERSE_MANIFEST", None)
             r = run("install", "--json", env_extra=iso_env)
         check("hostile env install exits 0", r.returncode == 0, r.stderr[:300])
         iso_bin = iso_root / "yggterm" / "bin" / "ygg"
