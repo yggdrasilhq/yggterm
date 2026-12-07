@@ -18,6 +18,7 @@ from . import composer_review as cr
 _REAL_POST_BOARD = cr.post_board
 _REAL_EMIT = cr._emit
 from . import test_broker_worker_adapter as fixtures
+from .test_id_fixtures import fixture_binding, mint_attempt_id
 from . import review_jobs as jobs
 from .review_completion import Admission
 from .auth_run_admission import AdmissionController, _test_only_unbound_admission
@@ -326,7 +327,8 @@ class ManagedComposerTests(TestCase):
             store = jobs.Store(self.paths / "job")
             store.admit(envelope)
             claim = store.change("claim", operation_id=fixtures.uid(), expected_revision=0,
-                                 generation=0, data={"lease_seconds": 300}).state
+                                 generation=0, attempt_id=mint_attempt_id(lease),
+                                 data={"lease_seconds": 300}).state
             attempt = claim["attempt"]["attempt_id"]
             attempts.append(attempt)
             token = claim["attempt"]["token"]
@@ -343,7 +345,13 @@ class ManagedComposerTests(TestCase):
                           slots={binding["binding_id"]: "example-slot"}, policy_revision=1,
                           stop_generation=0, observations=[dict(binding, auth="valid",
                               capacity="available", observed_at=now, valid_until=now + 30, reset_at=None)])
-            reserved = controller.reserve(attempt, staged["job_id"], packet)
+            lease_job = controller.canonical_job_id(
+                attempt, packet, review_job_id=staged["job_id"],
+                producer_code=None, producer_instance_id=None)
+            self.worker.lease_job = lease_job
+            reserved = controller.reserve(
+                attempt, lease_job, packet, review_job_id=staged["job_id"],
+                binding=fixture_binding(attempt, lease_job, staged["job_id"]))
             self.assertTrue(reserved.reservation.ok)
             chal = reserved.reservation.lease.activation_challenge
             obs_now = time.time()
@@ -496,6 +504,7 @@ class ManagedComposerTests(TestCase):
                 job_id=staged["job_id"],
                 attempt_id=attempt,
                 operation_id=outcome.operation_id,
+                lease_job_id=lease_job,
                 lease_state=durable_lease.state.value,
                 lease_terminal_ref=durable_lease.terminal_ref,
             )
@@ -837,3 +846,13 @@ class ManagedComposerTests(TestCase):
         self.assertNotEqual(self._main(_PinnedFixtureRunner(replayed)), 0)
         self.assertEqual(self.last_hold(), "hold:managed-reconciliation")
         replayed.assert_not_called()
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()

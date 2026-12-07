@@ -36,9 +36,11 @@ from typing import Any, Literal
 import uuid
 
 try:
+    from . import durable_fs
     from .auth_pool_antigravity import antigravity_observation
     from .auth_pool_codex import codex_observation, percent_window_observation
 except ImportError:  # pragma: no cover - direct module import fallback
+    import durable_fs
     from auth_pool_antigravity import antigravity_observation
     from auth_pool_codex import codex_observation, percent_window_observation
 
@@ -252,7 +254,7 @@ def _ensure_private_dir(directory: Path) -> None:
         missing.append(cur)
         cur = cur.parent
     for target in reversed(missing):
-        os.mkdir(target, 0o700)
+        durable_fs.mkdir_entry_durable(target, 0o700)
         os.chmod(target, 0o700)
         _fsync_dir(target.parent)        # each new entry is durable in its parent
     _validate_private_dir(directory)
@@ -320,7 +322,7 @@ class TrustedAcquisitionLog:
         assert self._path is not None
         _ensure_private_dir(self._path.parent)
         lock_path = self._path.with_name(self._path.name + ".lock")
-        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fd = durable_fs.open_fd_lock(str(lock_path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
             os.fchmod(fd, 0o600)
             fcntl.flock(fd, fcntl.LOCK_EX)
@@ -334,7 +336,7 @@ class TrustedAcquisitionLog:
         lock_fd = self._lock()
         try:
             _validate_private_dir(self._path.parent)
-            fd = os.open(str(self._path), os.O_RDWR | os.O_NOFOLLOW)
+            fd = durable_fs.open_fd_durable(str(self._path), os.O_RDWR | os.O_NOFOLLOW)
             try:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
@@ -350,34 +352,37 @@ class TrustedAcquisitionLog:
                         break
                     chunks.append(chunk)
                 raw = b"".join(chunks)
-                raw_lines = raw.splitlines(keepends=True)
-                keep_bytes = 0
-                for idx, raw_line in enumerate(raw_lines):
-                    is_last = idx == len(raw_lines) - 1
+                tail_state = durable_fs.classify_unterminated_jsonl_tail(raw)
+                body = raw[:tail_state[1]] if tail_state is not None else raw
+                for raw_line in body.splitlines(keepends=True):
                     stripped = raw_line.rstrip(b"\r\n")
-                    torn = is_last and not raw_line.endswith(b"\n")
-                    if not stripped and not torn:
-                        keep_bytes += len(raw_line)
+                    if not stripped:
                         continue
-                    if not torn:
+                    try:
+                        rec = json.loads(stripped.decode("utf-8"))
+                    except (UnicodeError, ValueError):
+                        raise ValueError("corrupt acquisition log row") from None
+                    if not isinstance(rec, dict) or not _is_nonempty_str(rec.get("acquisition_id")):
+                        raise ValueError("corrupt acquisition log row")
+                    self._records[rec["acquisition_id"]] = rec
+                if tail_state is not None:
+                    kind, keep_bytes, tail = tail_state
+                    if kind == "complete":
                         try:
-                            rec = json.loads(stripped.decode("utf-8"))
+                            rec = json.loads(tail.decode("utf-8"))
                         except (UnicodeError, ValueError):
                             raise ValueError("corrupt acquisition log row") from None
-                        else:
-                            if not isinstance(rec, dict) or not _is_nonempty_str(rec.get("acquisition_id")):
-                                raise ValueError("corrupt acquisition log row")
-                            else:
-                                self._records[rec["acquisition_id"]] = rec
-                                keep_bytes += len(raw_line)
-                    if torn:
+                        if not isinstance(rec, dict) or not _is_nonempty_str(rec.get("acquisition_id")):
+                            raise ValueError("corrupt acquisition log row")
+                        self._records[rec["acquisition_id"]] = rec
+                    else:
                         event = {
                             "truncated_bytes": len(raw) - keep_bytes,
                             "kept_bytes": keep_bytes,
                             "truncated_sha256": hashlib.sha256(raw[keep_bytes:]).hexdigest(),
                         }
                         repair_path = self._path.with_name(self._path.name + ".repairs.jsonl")
-                        repair_fd = os.open(str(repair_path),
+                        repair_fd = durable_fs.open_fd_durable(str(repair_path),
                                             os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
                                             0o600)
                         try:
@@ -395,11 +400,14 @@ class TrustedAcquisitionLog:
                                         return b"".join(chunks)
                                     chunks.append(chunk)
 
-                            previous = read_repairs()
-                            if previous and not previous.endswith(b"\n"):
-                                os.ftruncate(repair_fd, previous.rfind(b"\n") + 1)
+                            repair_tail = durable_fs.classify_unterminated_jsonl_tail(repair_fd)
+                            if repair_tail is not None:
+                                if repair_tail[0] == "torn":
+                                    durable_fs.truncate_torn_jsonl_tail(repair_fd, repair_tail)
+                                else:
+                                    durable_fs.append_durable(repair_fd, b"\n")
                             line = (json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n").encode()
-                            if os.write(repair_fd, line) != len(line):
+                            if durable_fs.write_fragment(repair_fd, line) != len(line):
                                 raise OSError("short write to acquisition repair log")
                             os.fsync(repair_fd)
                             dir_fd = os.open(str(self._path.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -418,11 +426,9 @@ class TrustedAcquisitionLog:
                                 raise ValueError("acquisition repair record mismatch")
                         finally:
                             os.close(repair_fd)
-                        os.ftruncate(fd, keep_bytes)
-                        os.fsync(fd)
+                        durable_fs.truncate_torn_jsonl_tail(fd, tail_state)
                         self.truncations.append(event)
                         self.last_truncation = event
-                        break
             finally:
                 os.close(fd)
         finally:
@@ -501,7 +507,7 @@ class TrustedAcquisitionLog:
             try:
                 _ensure_private_dir(self._path.parent)
                 existed = _strict_lexists(self._path)
-                fd = os.open(
+                fd = durable_fs.open_fd_lock(
                     str(self._path),
                     os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW,
                     0o600,
@@ -528,7 +534,7 @@ class TrustedAcquisitionLog:
                     ).encode("utf-8")
                     written = 0
                     while written < len(line):
-                        written += os.write(fd, line[written:])
+                        written += durable_fs.write_fragment(fd, line[written:])
                     os.fsync(fd)
                 finally:
                     os.close(fd)

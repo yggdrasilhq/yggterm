@@ -27,7 +27,7 @@ SRC="$REPO/tools/swarmharness"
 # integration: until that module exists in the source checkout or the ref,
 # a deploy from such a source refuses loudly (fail-closed — an operator who
 # believes the set complete must never silently deploy it short).
-MODULES="composer.py swarmconfig.py session_review.py brain_route.py brain_observations.py composer_discovery.py"
+MODULES="composer.py swarmconfig.py durable_fs.py session_review.py brain_route.py brain_observations.py composer_discovery.py"
 STAGE="$K/.stage.$$"
 mkdir -p "$STAGE"
 trap 'rm -rf "$STAGE"' EXIT

@@ -66,6 +66,14 @@ Any new miner launched after (a) can only execute the bytes installed at that
 moment (which (a)..(c) proved are the lock-aware pinned version), so an old
 unlocked miner must have started before (a) and is therefore visible to (b) or
 the final scan inside ``outbox.lock``.
+
+Launcher fence and D20 N-class limit:
+The primary legacy writer fence is the LAUNCHER (systemd user units
+``composer-tick.timer`` / ``composer-tick.service`` enabled or active, or an
+active crontab line invoking ``composer-tick.py``). The installed-bytes pin and
+``/proc`` process scan remain as defence in depth. A person deliberately running
+an old copy of the miner by hand is an operator action outside the threat model,
+recorded as an N-class limit under D20.
 """
 from __future__ import annotations
 
@@ -86,6 +94,7 @@ import os
 import pwd
 import re
 import stat
+import subprocess
 
 EXIT_PIN_ERROR = 4
 EXIT_LEGACY_ACTIVE = 5
@@ -104,6 +113,8 @@ DIAG_LEGACY_WRAPPER_STALE = "managed-tick-refused:legacy-wrapper-stale"
 DIAG_LEGACY_MINER_STALE = "managed-tick-refused:legacy-miner-stale"
 DIAG_LEGACY_MINER_RUNNING = "managed-tick-held:legacy-miner-running"
 DIAG_LEGACY_MINER_CHANGED = "managed-tick-held:legacy-miner-changed"
+DIAG_LEGACY_MINER_LAUNCHER = "managed-tick-held:legacy-miner-launcher-active"
+LEGACY_MINER_UNITS = ("composer-tick.timer", "composer-tick.service")
 REMOVED_CONFIG_ENV = "COMPOSER_MANAGED_CONFIG"
 LEGACY_REVIEW_INSTALL = ".local/bin/composer_review.py"
 LEGACY_MINER_INSTALL = ".local/bin/composer-tick.py"
@@ -116,7 +127,7 @@ EXPECTED_MINER_LOCK_PROTOCOL = 1
 CONFIG_SCHEMA = "composer-managed-callsite-config-v1"
 _CONFIG_KEYS = frozenset({"config_schema", "generation_dir", "expected_digest", "enrollment_path"})
 
-# Embedded copy of the stager's CLOSED_MODULE_SET (24 modules). A drift test
+# Embedded copy of the stager's CLOSED_MODULE_SET (25 modules). A drift test
 # compares this against stage_managed_composer.CLOSED_MODULE_SET.
 CLOSED_MODULE_SET = frozenset({
     "auth_lease_authority.py",
@@ -132,6 +143,7 @@ CLOSED_MODULE_SET = frozenset({
     "composer_managed_entry.py",
     "composer_managed_runner.py",
     "composer_review.py",
+    "durable_fs.py",
     "native_auth_observation.py",
     "native_claude_producer.py",
     "review_completion.py",
@@ -720,6 +732,43 @@ def _legacy_miner_running(
     return False
 
 
+_SAFE_UNIT_ENABLED_STATES = frozenset({
+    "disabled",
+    "masked",
+    "masked-runtime",
+    "not-found",
+    "static",
+    "indirect",
+})
+_SAFE_UNIT_ACTIVE_STATES = frozenset({
+    "inactive",
+    "dead",
+    "failed",
+    "not-found",
+})
+
+
+def _systemd_user_unit_linked() -> bool:
+    """Fallback when no user D-Bus session is present: check user systemd wants links."""
+    home = os.path.expanduser("~")
+    user_dir = os.path.join(home, ".config", "systemd", "user")
+    for wants in ("timers.target.wants", "default.target.wants", "multi-user.target.wants"):
+        for unit in LEGACY_MINER_UNITS:
+            link = os.path.join(user_dir, wants, unit)
+            try:
+                if os.path.lexists(link):
+                    return True
+            except OSError:
+                return True
+    return False
+
+
+def _legacy_miner_launcher_active() -> bool:
+    """Delegate to the single shared fail-closed launcher probe in composer_review."""
+    cr = importlib.import_module("tools.swarmharness.composer_review")
+    return bool(cr.legacy_miner_launcher_active())
+
+
 def run_managed_tick(config: dict) -> int:
     expected_digest = config.get("expected_digest")
     if expected_digest is None or expected_digest == "":
@@ -729,6 +778,9 @@ def run_managed_tick(config: dict) -> int:
     sources = verify_generation(config.get("generation_dir"), expected_digest)
     if not _legacy_wrapper_current(sources):
         raise Refusal(DIAG_LEGACY_WRAPPER_STALE, EXIT_LEGACY_ACTIVE)
+    install_verified_finder(sources)
+    if _legacy_miner_launcher_active():
+        raise Refusal(DIAG_LEGACY_MINER_LAUNCHER, EXIT_LEGACY_ACTIVE)
     ok_a, miner_snap_a = _installed_miner_snapshot()
     if not ok_a:
         raise Refusal(DIAG_LEGACY_MINER_STALE, EXIT_LEGACY_ACTIVE)
@@ -742,7 +794,6 @@ def run_managed_tick(config: dict) -> int:
         raise Refusal(DIAG_LEGACY_MINER_CHANGED, EXIT_LEGACY_ACTIVE)
     if _legacy_miner_running():
         raise Refusal(DIAG_LEGACY_MINER_RUNNING, EXIT_LEGACY_ACTIVE)
-    install_verified_finder(sources)
     try:
         cr = importlib.import_module("tools.swarmharness.composer_review")
         cme = importlib.import_module("tools.swarmharness.composer_managed_entry")
@@ -759,7 +810,7 @@ def run_managed_tick(config: dict) -> int:
         dispatch_factory=lambda: cme.build_managed_dispatch(
             {"enrollment_path": config.get("enrollment_path")}
         ),
-        legacy_miner_check=_legacy_miner_running,
+        legacy_miner_check=lambda: _legacy_miner_launcher_active() or _legacy_miner_running(),
     ))
 
 

@@ -38,6 +38,11 @@ SHM read marks. SQLite itself owns those coordination effects; this
 module never moves, deletes or manually checkpoints live sidecars.
 """
 
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
+
 import fcntl
 import hashlib
 import json
@@ -334,7 +339,7 @@ def _genesis(state_dir):
     tmp = f"{path}.genesis-{os.getpid()}-{uuid.uuid4().hex}"
     created = False
     try:
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        fd = durable_fs.open_fd_durable(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         created = True
         os.close(fd)
         conn = sqlite3.connect(tmp, isolation_level=None)
@@ -355,7 +360,7 @@ def _genesis(state_dir):
         finally:
             os.close(fd)
         try:
-            os.link(tmp, path)  # namespace CAS: never replaces a winner
+            durable_fs.link_durable(tmp, path)  # namespace CAS: never replaces a winner
         except FileExistsError:
             return False
         _dsync_dir(state_dir)
@@ -364,7 +369,7 @@ def _genesis(state_dir):
         raise EvidenceHeld(f"version store genesis fault: {exc}") from exc
     finally:
         if created and os.path.exists(tmp):
-            os.unlink(tmp)
+            durable_fs.unlink_entry_durable(tmp)
 
 
 class _WriteSession:
@@ -386,9 +391,9 @@ class _WriteSession:
             if os.path.islink(path) or not os.path.isfile(path):
                 raise EvidenceHeld("version store is linked or nonregular; held")
             _readonly_validate(path)
-        os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+        durable_fs.mkdir_entry_durable(self.state_dir, mode=0o700, exist_ok=True, parents=True)
         lock_path = os.path.join(self.state_dir, LOCK_NAME)
-        self.lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        self.lock_fd = durable_fs.open_fd_lock(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         deadline = time.monotonic() + _LOCK_TIMEOUT_S
         while True:
             try:

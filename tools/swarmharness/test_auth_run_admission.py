@@ -11,6 +11,9 @@ import unittest
 
 from .auth_run_admission import AdmissionController, _test_only_unbound_admission
 from .auth_run_lease import HoldCause, LeaseState, LeaseStore
+from .test_id_fixtures import (
+    fixture_binding, fixture_job_id, fixture_review_job_id, mint_attempt_id,
+)
 from .native_auth_observation import (
     TrustedAcquisitionLog,
     TrustedProducer,
@@ -154,7 +157,35 @@ def packet():
                 policy_revision=1, stop_generation=0)
 
 
-class AdmissionTests(unittest.TestCase):
+class _MintedFixtures:
+    """Attempt ids are minted by the store (per label, per test); a reservation's
+    lease job id is the canonical hash of its arguments and review job, and the
+    durable binding it is checked against names exactly those."""
+
+    def att(self, label):
+        attempts = self.__dict__.setdefault("_attempts", {})
+        if label not in attempts:
+            attempts[label] = mint_attempt_id(self.store)
+        return attempts[label]
+
+    def job(self, label):
+        """The lease job id last reserved under ``label`` (else an unreserved digest)."""
+        return self.__dict__.setdefault("_jobs", {}).get(label, fixture_job_id(label))
+
+    def reserve_via(self, controller, attempt, label, request, **kwargs):
+        review = fixture_review_job_id(label)
+        job = controller.canonical_job_id(
+            attempt, request, review_job_id=review,
+            producer_code=kwargs.get("producer_code"),
+            producer_instance_id=kwargs.get("producer_instance_id"))
+        if job is None:
+            job = fixture_job_id(label)
+        self.__dict__.setdefault("_jobs", {})[label] = job
+        return controller.reserve(attempt, job, request, review_job_id=review,
+                                  binding=fixture_binding(attempt, job, review), **kwargs)
+
+
+class AdmissionTests(_MintedFixtures, unittest.TestCase):
     def setUp(self):
         root = Path(os.environ.get("TMPDIR") or Path.home() / ".ygg" / "scratchpad")
         root.mkdir(parents=True, exist_ok=True)
@@ -178,22 +209,22 @@ class AdmissionTests(unittest.TestCase):
 
     def test_keep_reserve_begin_and_lost_reply(self):
         request = packet()
-        self.assertFalse(self._begin("attempt", "job", request).launch_granted)
-        reserved = self.controller.reserve("attempt", "job", request)
+        self.assertFalse(self._begin(self.att("attempt"), self.job("job"), request).launch_granted)
+        reserved = self.reserve_via(self.controller, self.att("attempt"), "job", request)
         self.assertEqual(reserved.decision.action, "keep")
         self.assertTrue(reserved.reservation.ok)
         self.assertFalse(reserved.launch_granted)
-        self.assertTrue(self._begin("attempt", "job", request).launch_granted)
-        self.assertFalse(self._begin("attempt", "job", request).launch_granted)
+        self.assertTrue(self._begin(self.att("attempt"), self.job("job"), request).launch_granted)
+        self.assertFalse(self._begin(self.att("attempt"), self.job("job"), request).launch_granted)
 
     def test_five_hour_wall_chooses_alternate_without_extending_evidence(self):
         request = packet()
         request["observations"][0].update(capacity="exhausted", reset_at=NOW + 5 * 3600)
-        result = self.controller.reserve("attempt", "job", request)
+        result = self.reserve_via(self.controller, self.att("attempt"), "job", request)
         self.assertEqual(result.decision.action, "reserve_alternate")
         self.assertEqual(result.reservation.lease.pool_id, "pool-2")
         self.assertEqual(result.reservation.lease.valid_until, NOW + 120)
-        self.assertTrue(self._begin("attempt", "job", request, binding_num=2).launch_granted)
+        self.assertTrue(self._begin(self.att("attempt"), self.job("job"), request, binding_num=2).launch_granted)
 
     def test_report_from_shared_pool_holds_despite_alternate(self):
         request = packet()
@@ -201,54 +232,55 @@ class AdmissionTests(unittest.TestCase):
         witness = {**binding(1), "binding_id": "witness", "host_id": "host-3"}
         request["pool_witnesses"] = [witness]
         request["observations"].append(observation(witness))
-        result = self.controller.reserve("attempt", "job", request)
+        result = self.reserve_via(self.controller, self.att("attempt"), "job", request)
         self.assertEqual(result.decision.reason, "contradictory_evidence")
-        self.assertIsNone(self.store.get_lease("attempt"))
+        self.assertIsNone(self.store.get_lease(self.att("attempt")))
 
     def test_modified_slot_or_job_cannot_start(self):
         request = packet()
-        self.controller.reserve("attempt", "job", request)
+        self.reserve_via(self.controller, self.att("attempt"), "job", request)
         different = deepcopy(request)
         different["slots"]["binding-1"] = "slot-3"
-        for job, candidate in (("job", different), ("different-job", request)):
-            result = self._begin("attempt", job, candidate)
+        for job, candidate in ((self.job("job"), different), (self.job("different-job"), request)):
+            result = self._begin(self.att("attempt"), job, candidate)
             self.assertEqual(result.reservation.hold.cause, HoldCause.EVIDENCE_MISMATCH)
             self.assertFalse(result.launch_granted)
-        self.assertTrue(self._begin("attempt", "job", request).launch_granted)
+        self.assertTrue(self._begin(self.att("attempt"), self.job("job"), request).launch_granted)
 
     def test_exact_reset_and_changed_fence(self):
         request = packet()
         request["observations"][0].update(
             capacity="exhausted", reset_at=NOW + 60, valid_until=NOW + 60)
-        self.controller.reserve("attempt", "job", request)
+        self.reserve_via(self.controller, self.att("attempt"), "job", request)
         self.now = NOW + 60
-        self.assertFalse(self.controller.begin("attempt", "job", request).launch_granted)
-        self.assertEqual(self.store.get_lease("attempt").state, LeaseState.EXPIRED)
+        self.assertFalse(self.controller.begin(self.att("attempt"), self.job("job"), request).launch_granted)
+        self.assertEqual(self.store.get_lease(self.att("attempt")).state, LeaseState.EXPIRED)
         self.now = NOW
-        self.controller.reserve("another-attempt", "job", request)
+        self.reserve_via(self.controller, self.att("another-attempt"), "job", request)
         self.store.advance_fence(expected_policy_revision=1, expected_stop_generation=0,
                                  policy_revision=1, stop_generation=1)
-        result = self._begin("another-attempt", "job", request, binding_num=2, expires_at=NOW + 60)
+        result = self._begin(self.att("another-attempt"), self.job("job"), request, binding_num=2, expires_at=NOW + 60)
         self.assertEqual(result.reservation.hold.cause, HoldCause.STALE_FENCE)
 
     def test_expiry_observed_before_clock_rollback_is_durable(self):
         request = packet()
-        self.controller.reserve("attempt", "job", request)
+        self.reserve_via(self.controller, self.att("attempt"), "job", request)
         self.now = NOW + 120
-        self.assertFalse(self.controller.begin("attempt", "job", request).launch_granted)
+        self.assertFalse(self.controller.begin(self.att("attempt"), self.job("job"), request).launch_granted)
         self.now = NOW
         reopened = LeaseStore(self.path, clock=lambda: self.now)
         controller = _test_only_unbound_admission(reopened, clock=lambda: self.now)
-        self.assertFalse(self._begin("attempt", "job", request, controller=controller).launch_granted)
-        self.assertEqual(reopened.get_lease("attempt").state, LeaseState.EXPIRED)
+        self.assertFalse(self._begin(self.att("attempt"), self.job("job"), request, controller=controller).launch_granted)
+        self.assertEqual(reopened.get_lease(self.att("attempt")).state, LeaseState.EXPIRED)
 
     def test_both_refusals_keep_clock_sample_across_sqlite_lock(self):
         request = packet()
         for name in ("reserve", "begin"):
+            attempt = self.att(name)
             with self.subTest(operation=name):
-                res = self.controller.reserve(name, "job", request)
+                res = self.reserve_via(self.controller, attempt, "job", request)
                 chal = res.reservation.lease.activation_challenge
-                ev = _activation_evidence(binding(1), lease_id=name, expires_at=NOW + 120, now=NOW, challenge=chal)
+                ev = _activation_evidence(binding(1), lease_id=attempt, expires_at=NOW + 120, now=NOW, challenge=chal)
 
                 def roll_back():
                     self.now = NOW
@@ -256,171 +288,171 @@ class AdmissionTests(unittest.TestCase):
 
                 changed_clock = _test_only_unbound_admission(self.store, clock=roll_back)
                 if name == "begin":
-                    refused = changed_clock.begin(name, "job", request, activation_evidence=ev)
+                    refused = changed_clock.begin(attempt, self.job("job"), request, activation_evidence=ev)
                 else:
-                    refused = changed_clock.reserve(name, "job", request)
+                    refused = self.reserve_via(changed_clock, attempt, "job", request)
                 self.assertFalse(refused.launch_granted)
-                self.assertEqual(self.store.get_lease(name).state, LeaseState.EXPIRED)
-                self.assertFalse(self._begin(name, "job", request).launch_granted)
+                self.assertEqual(self.store.get_lease(attempt).state, LeaseState.EXPIRED)
+                self.assertFalse(self._begin(attempt, self.job("job"), request).launch_granted)
 
     def test_digest_alone_cannot_cover_inconsistent_stored_fields(self):
         request = packet()
-        self.controller.reserve("attempt", "job", request)
+        self.reserve_via(self.controller, self.att("attempt"), "job", request)
         for column, changed, original in (
-            ("job_id", "another-job", "job"), ("slot_id", "another-slot", "slot-1"),
+            ("job_id", self.job("another-job"), self.job("job")), ("slot_id", "another-slot", "slot-1"),
             ("binding_id", "binding-2", "binding-1"), ("valid_until", NOW + 121, NOW + 120),
         ):
             with self.subTest(column=column), closing(sqlite3.connect(self.path)) as db:
                 with db:
                     db.execute(f"UPDATE leases SET {column} = ?", (changed,))
-                self.assertFalse(self._begin("attempt", "job", request).launch_granted)
-                self.assertEqual(self.store.get_lease("attempt").state, LeaseState.RESERVED)
+                self.assertFalse(self._begin(self.att("attempt"), self.job("job"), request).launch_granted)
+                self.assertEqual(self.store.get_lease(self.att("attempt")).state, LeaseState.RESERVED)
                 with db:
                     db.execute(f"UPDATE leases SET {column} = ?", (original,))
-        self.assertTrue(self._begin("attempt", "job", request).launch_granted)
+        self.assertTrue(self._begin(self.att("attempt"), self.job("job"), request).launch_granted)
 
     def test_future_evidence_or_display_cannot_admit(self):
         request = packet()
         request["observations"][1]["observed_at"] = NOW + 1
-        self.assertEqual(self.controller.reserve("attempt", "job", request).decision.reason,
+        self.assertEqual(self.reserve_via(self.controller, self.att("attempt"), "job", request).decision.reason,
                          "future_observation")
-        self.assertIsNone(self.store.get_lease("attempt"))
+        self.assertIsNone(self.store.get_lease(self.att("attempt")))
         with self.assertRaises(ValueError):
-            self.controller.reserve("attempt", "job", {
+            self.reserve_via(self.controller, self.att("attempt"), "job", {
                 "freshness": "unverified", "source": "antigravity_headless_usage", "buckets": {},
             })
 
     def test_age_boundary_cutoff(self):
         request = packet()
         request["observations"][0]["observed_at"] = NOW - 300
-        result = self.controller.reserve("attempt", "job", request)
+        result = self.reserve_via(self.controller, self.att("attempt"), "job", request)
         self.assertEqual(result.reservation.lease.valid_until, NOW + 1)
         self.now = NOW + 1
-        self.assertFalse(self._begin("attempt", "job", request, expires_at=NOW + 1, observed_at=NOW - 300).launch_granted)
+        self.assertFalse(self._begin(self.att("attempt"), self.job("job"), request, expires_at=NOW + 1, observed_at=NOW - 300).launch_granted)
 
     def test_begin_requires_lease_bound_activation_evidence(self):
         request = packet()
-        res = self.controller.reserve("attempt", "job", request)
+        res = self.reserve_via(self.controller, self.att("attempt"), "job", request)
         chal = res.reservation.lease.activation_challenge
         # Missing activation_evidence holds.
-        self.assertFalse(self.controller.begin("attempt", "job", request).launch_granted)
+        self.assertFalse(self.controller.begin(self.att("attempt"), self.job("job"), request).launch_granted)
         # Wrong lease_id holds.
         wrong_lease = _activation_evidence(
-            binding(1), lease_id="other-attempt", expires_at=NOW + 120, now=NOW, challenge=chal,
+            binding(1), lease_id=self.att("other-attempt"), expires_at=NOW + 120, now=NOW, challenge=chal,
         )
-        self.assertFalse(self.controller.begin("attempt", "job", request, activation_evidence=wrong_lease).launch_granted)
+        self.assertFalse(self.controller.begin(self.att("attempt"), self.job("job"), request, activation_evidence=wrong_lease).launch_granted)
         # Relabeled / planning observation holds.
         valid_ev = _activation_evidence(
-            binding(1), lease_id="attempt", expires_at=NOW + 120, now=NOW, challenge=chal,
+            binding(1), lease_id=self.att("attempt"), expires_at=NOW + 120, now=NOW, challenge=chal,
         )
         relabeled = replace(valid_ev, evidence="prelaunch", purpose="planning")
-        self.assertFalse(self.controller.begin("attempt", "job", request, activation_evidence=relabeled).launch_granted)
+        self.assertFalse(self.controller.begin(self.att("attempt"), self.job("job"), request, activation_evidence=relabeled).launch_granted)
         # Valid lease-bound evidence grants launch.
-        self.assertTrue(self.controller.begin("attempt", "job", request, activation_evidence=valid_ev).launch_granted)
+        self.assertTrue(self.controller.begin(self.att("attempt"), self.job("job"), request, activation_evidence=valid_ev).launch_granted)
 
     def test_begin_rejects_unavailable_exhausted_and_binding_mismatches(self):
         request = packet()
-        res = self.controller.reserve("attempt", "job", request)
+        res = self.reserve_via(self.controller, self.att("attempt"), "job", request)
         chal = res.reservation.lease.activation_challenge
         # Attested unavailable auth holds.
         unavail = _activation_evidence(
-            binding(1), lease_id="attempt", expires_at=NOW + 120, now=NOW,
+            binding(1), lease_id=self.att("attempt"), expires_at=NOW + 120, now=NOW,
             challenge=chal, auth="unavailable",
         )
-        res_unavail = self.controller.begin("attempt", "job", request, activation_evidence=unavail)
+        res_unavail = self.controller.begin(self.att("attempt"), self.job("job"), request, activation_evidence=unavail)
         self.assertFalse(res_unavail.launch_granted)
         self.assertEqual(res_unavail.decision.action, "hold")
         # Attested exhausted quota holds.
         exhausted = _activation_evidence(
-            binding(1), lease_id="attempt", expires_at=NOW + 120, now=NOW,
+            binding(1), lease_id=self.att("attempt"), expires_at=NOW + 120, now=NOW,
             challenge=chal, capacity="exhausted",
         )
-        res_exh = self.controller.begin("attempt", "job", request, activation_evidence=exhausted)
+        res_exh = self.controller.begin(self.att("attempt"), self.job("job"), request, activation_evidence=exhausted)
         self.assertFalse(res_exh.launch_granted)
         self.assertEqual(res_exh.decision.action, "hold")
         # Different account_id holds even if binding_id/provider/pool_id/host_id match.
         other_account = {**binding(1), "account_id": "account-other"}
         diff_acct = _activation_evidence(
-            other_account, lease_id="attempt", expires_at=NOW + 120, now=NOW, challenge=chal,
+            other_account, lease_id=self.att("attempt"), expires_at=NOW + 120, now=NOW, challenge=chal,
         )
-        res_acct = self.controller.begin("attempt", "job", request, activation_evidence=diff_acct)
+        res_acct = self.controller.begin(self.att("attempt"), self.job("job"), request, activation_evidence=diff_acct)
         self.assertFalse(res_acct.launch_granted)
         self.assertEqual(res_acct.decision.reason, "activation_binding_mismatch")
         # Different harness/provider holds.
         other_harness = {**binding(1), "harness": "antigravity", "provider": "google"}
         diff_harness = _activation_evidence(
-            other_harness, lease_id="attempt", expires_at=NOW + 120, now=NOW, challenge=chal,
+            other_harness, lease_id=self.att("attempt"), expires_at=NOW + 120, now=NOW, challenge=chal,
         )
-        res_har = self.controller.begin("attempt", "job", request, activation_evidence=diff_harness)
+        res_har = self.controller.begin(self.att("attempt"), self.job("job"), request, activation_evidence=diff_harness)
         self.assertFalse(res_har.launch_granted)
         self.assertEqual(res_har.decision.reason, "activation_binding_mismatch")
-        self.assertEqual(self.store.get_lease("attempt").state, LeaseState.RESERVED)
+        self.assertEqual(self.store.get_lease(self.att("attempt")).state, LeaseState.RESERVED)
 
     def test_activation_challenge_is_authority_issued_and_single_use(self):
         request = packet()
-        r1 = self.controller.reserve("attempt-1", "job", request)
+        r1 = self.reserve_via(self.controller, self.att("attempt-1"), "job", request)
         chal1 = r1.reservation.lease.activation_challenge
         self.assertTrue(isinstance(chal1, str) and len(chal1) >= 16)
         # Caller-chosen challenge is rejected.
         caller_ev = _activation_evidence(
-            binding(1), lease_id="attempt-1", expires_at=NOW + 120, now=NOW, challenge="caller-chosen",
+            binding(1), lease_id=self.att("attempt-1"), expires_at=NOW + 120, now=NOW, challenge="caller-chosen",
         )
-        self.assertFalse(self.controller.begin("attempt-1", "job", request, activation_evidence=caller_ev).launch_granted)
+        self.assertFalse(self.controller.begin(self.att("attempt-1"), self.job("job"), request, activation_evidence=caller_ev).launch_granted)
         # Authority-issued challenge succeeds once.
         ev1 = _activation_evidence(
-            binding(1), lease_id="attempt-1", expires_at=NOW + 120, now=NOW, challenge=chal1,
+            binding(1), lease_id=self.att("attempt-1"), expires_at=NOW + 120, now=NOW, challenge=chal1,
         )
-        self.assertTrue(self.controller.begin("attempt-1", "job", request, activation_evidence=ev1).launch_granted)
+        self.assertTrue(self.controller.begin(self.att("attempt-1"), self.job("job"), request, activation_evidence=ev1).launch_granted)
         # Replay of the same activation report on the same attempt holds.
-        replayed = self.controller.begin("attempt-1", "job", request, activation_evidence=ev1)
+        replayed = self.controller.begin(self.att("attempt-1"), self.job("job"), request, activation_evidence=ev1)
         self.assertFalse(replayed.launch_granted)
         # Reserving a new attempt on a fresh job/binding issues a fresh challenge; old challenge holds.
         req2 = packet()
         req2["current"] = "binding-2"
-        r2 = self.controller.reserve("attempt-2", "job-2", req2)
+        r2 = self.reserve_via(self.controller, self.att("attempt-2"), "job-2", req2)
         self.assertTrue(r2.reservation.ok)
         self.assertNotEqual(r2.reservation.lease.activation_challenge, chal1)
-        self.assertFalse(self.controller.begin("attempt-2", "job-2", req2, activation_evidence=ev1).launch_granted)
+        self.assertFalse(self.controller.begin(self.att("attempt-2"), self.job("job-2"), req2, activation_evidence=ev1).launch_granted)
 
     def test_begin_refuses_activation_observation_aged_301s_via_chooser(self):
         request = packet()
-        res = self.controller.reserve("attempt-301", "job-301", request)
+        res = self.reserve_via(self.controller, self.att("attempt-301"), "job-301", request)
         self.assertTrue(res.reservation.ok)
         chal = res.reservation.lease.activation_challenge
         # Observed at NOW-300 (before challenge issuance at NOW); acquired at NOW.
         stale_obs_ev = _activation_evidence(
-            binding(1), lease_id="attempt-301", expires_at=NOW + 120,
+            binding(1), lease_id=self.att("attempt-301"), expires_at=NOW + 120,
             now=NOW, observed_at=NOW - 300, acquired_at=NOW,
             challenge=chal, ttl_s=400,
         )
         self.assertEqual(stale_obs_ev.evidence, "lease_bound")
         self.now = NOW + 1
-        beg = self.controller.begin("attempt-301", "job-301", request, activation_evidence=stale_obs_ev)
+        beg = self.controller.begin(self.att("attempt-301"), self.job("job-301"), request, activation_evidence=stale_obs_ev)
         self.assertFalse(beg.launch_granted)
         self.assertEqual(beg.decision.action, "hold")
         self.assertEqual(beg.decision.reason, "missing_activation_evidence")
-        self.assertEqual(self.store.get_lease("attempt-301").state, LeaseState.RESERVED)
+        self.assertEqual(self.store.get_lease(self.att("attempt-301")).state, LeaseState.RESERVED)
 
     def test_begin_refuses_older_acquisition_relabeled_with_current_nonce(self):
         request = packet()
         self.now = NOW + 10
-        res = self.controller.reserve("attempt-old", "job-old", request)
+        res = self.reserve_via(self.controller, self.att("attempt-old"), "job-old", request)
         self.assertTrue(res.reservation.ok)
         lease = res.reservation.lease
         self.assertEqual(lease.challenge_issued_at, NOW + 10)
         # Older acquisition (NOW, before challenge_issued_at=NOW+10) relabeled with current nonce.
         old_acq_ev = _activation_evidence(
-            binding(1), lease_id="attempt-old", expires_at=NOW + 120,
+            binding(1), lease_id=self.att("attempt-old"), expires_at=NOW + 120,
             now=NOW + 10, observed_at=NOW, acquired_at=NOW,
             challenge=lease.activation_challenge,
         )
-        beg = self.controller.begin("attempt-old", "job-old", request, activation_evidence=old_acq_ev)
+        beg = self.controller.begin(self.att("attempt-old"), self.job("job-old"), request, activation_evidence=old_acq_ev)
         self.assertFalse(beg.launch_granted)
         self.assertEqual(beg.decision.reason, "missing_activation_evidence")
-        self.assertEqual(self.store.get_lease("attempt-old").state, LeaseState.RESERVED)
+        self.assertEqual(self.store.get_lease(self.att("attempt-old")).state, LeaseState.RESERVED)
 
 
-class DefaultInstanceBindingTests(unittest.TestCase):
+class DefaultInstanceBindingTests(_MintedFixtures, unittest.TestCase):
     """A default-constructed controller requires instance binding."""
 
     setUp = AdmissionTests.setUp
@@ -431,14 +463,14 @@ class DefaultInstanceBindingTests(unittest.TestCase):
         default = AdmissionController(self.store, clock=lambda: float(self.now))
         self.assertTrue(default.require_instance_binding)
         for kwargs in ({}, {"producer_code": "codex_ro"}):
-            res = default.reserve("attempt-d", "job-d", request, **kwargs)
+            res = self.reserve_via(default, self.att("attempt-d"), "job-d", request, **kwargs)
             self.assertIsNone(res.reservation)
             self.assertEqual(res.decision.reason, "instance_binding_required")
-        self.assertIsNone(self.store.get_lease("attempt-d"))
+        self.assertIsNone(self.store.get_lease(self.att("attempt-d")))
         # A code-only reservation made elsewhere never begins on the default controller.
-        self.assertTrue(self.controller.reserve("attempt-e", "job-e", request,
+        self.assertTrue(self.reserve_via(self.controller, self.att("attempt-e"), "job-e", request,
                                                 producer_code="codex_ro").reservation.ok)
-        refused = self._begin("attempt-e", "job-e", request, controller=default)
+        refused = self._begin(self.att("attempt-e"), self.job("job-e"), request, controller=default)
         self.assertFalse(refused.launch_granted)
         self.assertEqual(refused.decision.reason, "instance_binding_required")
 

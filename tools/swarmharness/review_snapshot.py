@@ -31,6 +31,11 @@ try:
 except ImportError:  # Unsupported hosts fail through the public HOLD boundary.
     fcntl = None
 
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
+
 MAX_FILES = 128
 MAX_BLOB = 2 * 1024 * 1024
 MAX_TOTAL = 8 * 1024 * 1024
@@ -248,23 +253,11 @@ def _read(path, cap):
 
 
 def _write(path, data, mode=0o400):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    try:
-        with os.fdopen(fd, 'wb', closefd=False) as f:
-            f.write(data)
-            f.flush()
-        os.fchmod(fd, mode)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    durable_fs.write_exclusive_durable(path, data, mode=mode)
 
 
 def _syncdir(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    durable_fs.sync_dir(path, nofollow=True)
 
 
 @dataclass(frozen=True)
@@ -298,8 +291,12 @@ class Store:
         try:
             self._check_root(os.fstat(root_fd))
             self._check_root(_directory(self.root))
-            fd = os.open('.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                         0o600, dir_fd=root_fd)
+            fd = durable_fs.open_lock(
+                '.lock',
+                flags=os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                file_mode=0o600,
+                dir_fd=root_fd,
+            )
             info = os.fstat(fd)
             _owned(info, stat.S_ISREG)
             if info.st_nlink != 1:
@@ -404,9 +401,8 @@ class Store:
             try:
                 if not _strict_lexists(dest):
                     staging = self.root / ('.stage-' + uuid.uuid4().hex)
-                    staging.mkdir(mode=0o700)
                     source = staging / 'source'
-                    source.mkdir(mode=0o700)
+                    durable_fs.make_dirs_durable(source, stop_at=self.root, mode=0o700, exist_ok=False)
                     for f, data in zip(manifest['files'], blobs):
                         path = source / f['path']
                         # pathlib's parents=True applies mode only to the leaf;
@@ -414,20 +410,21 @@ class Store:
                         directory = source
                         for part in f['path'].split('/')[:-1]:
                             directory = directory / part
-                            try:
-                                directory.mkdir(mode=0o700)
-                            except FileExistsError:
-                                pass
+                            durable_fs.make_dirs_durable(
+                                directory, stop_at=directory.parent, mode=0o700, exist_ok=True
+                            )
                             _directory(directory)
-                        _write(path, data, 0o500 if f['mode'] == '100755' else 0o400)
-                    _write(staging / 'manifest.json', encoded)
+                        durable_fs.write_exclusive_durable(
+                            path, data, mode=(0o500 if f['mode'] == '100755' else 0o400)
+                        )
+                    durable_fs.write_exclusive_durable(staging / 'manifest.json', encoded, mode=0o400)
                     self._verify(staging, manifest)
                     self._checkpoint('before_publish')
                     # All trusted controllers share this stable nonblocking fence.
                     # Destination checked under it; never rename onto an existing entry.
                     if _strict_lexists(dest):
                         raise Hold('publication_conflict')
-                    os.rename(staging, dest)
+                    durable_fs.rename_durable(staging, dest, stop_at=self.root)
                     visible = True
                     self._checkpoint('after_publish')
                 else:
@@ -440,11 +437,11 @@ class Store:
                         raise Hold('provenance_mismatch')
                 else:
                     staged_receipt = self.root / ('.stage-' + uuid.uuid4().hex)
-                    _write(staged_receipt, receipt)
+                    durable_fs.write_exclusive_durable(staged_receipt, receipt, mode=0o400)
                     # Same stable fence and no-existing-entry rule as the artifact.
                     if _strict_lexists(receipt_path):
                         raise Hold('publication_conflict')
-                    os.rename(staged_receipt, receipt_path)
+                    durable_fs.rename_durable(staged_receipt, receipt_path, stop_at=self.root)
                 _syncdir(self.root)
                 self._checkpoint('durable')
             except OSError:

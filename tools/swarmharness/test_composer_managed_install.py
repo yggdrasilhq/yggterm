@@ -17,8 +17,10 @@ from unittest import mock
 from tools.swarmharness import stage_managed_composer as smc
 
 FAKE_MODULE_SOURCES: dict[str, str] = {
-    "swarmconfig.py": "CONFIG_VERSION = 1\ndef get_config():\n    return {'version': CONFIG_VERSION}\n",
+    "durable_fs.py": "def sync_dir(path):\n    pass\n",
+    "swarmconfig.py": "from . import durable_fs\nCONFIG_VERSION = 1\ndef get_config():\n    return {'version': CONFIG_VERSION}\n",
     "session_review.py": (
+        "from . import durable_fs\n"
         "class SessionReview:\n    pass\n"
         "def _canonical(x):\n    return x\n"
         "def _sha(x):\n    return 'sha'\n"
@@ -27,6 +29,7 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "def _now():\n    return 0\n"
     ),
     "brain_route.py": (
+        "from . import durable_fs\n"
         "from . import swarmconfig as _sc\n"
         "def route():\n    return _sc.get_config()\n"
     ),
@@ -39,6 +42,7 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "from . import brain_observations as bo\n"
         "from . import brain_route as br\n"
         "from . import broker_worker_adapter as bwa\n"
+        "from . import durable_fs\n"
         "from . import review_jobs as jobs\n"
         "from . import swarmconfig as sc\n"
         "def startup_check():\n    return (bo.observe(), br.route(), sc.CONFIG_VERSION)\n"
@@ -46,6 +50,7 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
     "composer_managed_runner.py": (
         "from . import broker_worker_adapter as bwa\n"
         "from . import composer_review as cr\n"
+        "from . import durable_fs\n"
         "from . import review_jobs as jobs\n"
         "from .auth_run_lease import LeaseState, ReleaseReceipt\n"
         "from .native_auth_observation import PRODUCER_CONTRACTS\n"
@@ -59,6 +64,7 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "class RemoteLeaseStore:\n    pass\n"
     ),
     "composer_managed_entry.py": (
+        "from . import durable_fs\n"
         "from . import auth_lease_authority as ala\n"
         "from . import composer_review as cr\n"
         "from .auth_run_lease import LeaseStore\n"
@@ -73,6 +79,7 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "from . import brain_route as br\n"
         "from . import broker_worker_adapter as bwa\n"
         "from . import composer_review as cr\n"
+        "from . import durable_fs\n"
         "from . import review_invocation as invocation\n"
         "from . import review_jobs as jobs\n"
         "from . import review_policy as policy_module\n"
@@ -101,6 +108,7 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "def codex_observation(*args, **kwargs):\n    return {}\n"
     ),
     "native_auth_observation.py": (
+        "from . import durable_fs\n"
         "from .auth_pool_antigravity import antigravity_observation\n"
         "from .auth_pool_codex import codex_observation\n"
         "PRODUCER_CONTRACTS = {}\n"
@@ -134,8 +142,9 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "from .review_completion import Admission, _parse\n"
         "def job_ready():\n    return True\n"
     ),
-    "review_snapshot.py": "SNAPSHOT_OK = True\n",
+    "review_snapshot.py": "from . import durable_fs\nSNAPSHOT_OK = True\n",
     "review_stage.py": (
+        "from . import durable_fs\n"
         "from . import review_jobs as jobs\n"
         "from . import review_snapshot as capture\n"
         "from .review_completion import Admission, Job, _parse, binding_digest\n"
@@ -154,8 +163,9 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "from .review_completion import Admission, _parse, binding_digest\n"
         "POLICY_VERSION = sc.CONFIG_VERSION\n"
     ),
-    "worker_entry.py": "WORKER_READY = True\n",
+    "worker_entry.py": "from . import durable_fs\nWORKER_READY = True\n",
     "broker_worker_adapter.py": (
+        "from . import durable_fs\n"
         "from . import review_invocation as broker_module\n"
         "from . import review_jobs as jobs\n"
         "from . import review_policy as policy_module\n"
@@ -200,7 +210,7 @@ class ManagedComposerInstallTests(unittest.TestCase):
     def test_closed_module_set_matches_transitive_closure(self) -> None:
         closure = smc.compute_transitive_closure()
         self.assertEqual(closure, smc.CLOSED_MODULE_SET)
-        self.assertEqual(len(closure), 24)
+        self.assertEqual(len(closure), 25)
         self.assertEqual(set(FAKE_MODULE_SOURCES.keys()), closure)
 
     def test_ast_closure_derivation_and_import_forms(self) -> None:
@@ -253,7 +263,7 @@ class ManagedComposerInstallTests(unittest.TestCase):
         )
 
         self.assertEqual(result.generation_id, "gen-001")
-        self.assertEqual(result.module_count, 24)
+        self.assertEqual(result.module_count, 25)
         pkg_dir = result.generation_dir / "tools" / "swarmharness"
         self.assertFalse((pkg_dir / "unlisted_extra.py").exists())
         self.assertFalse((pkg_dir / "subdir").exists())
@@ -701,6 +711,16 @@ class ManagedComposerInstallTests(unittest.TestCase):
                 with self.assertRaises(smc.ManifestError):
                     smc.build_manifest(src_root)
 
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
 
 if __name__ == "__main__":
     unittest.main()

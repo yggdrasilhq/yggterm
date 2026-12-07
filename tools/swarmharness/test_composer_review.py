@@ -1164,5 +1164,15 @@ def hashlib_batch(pid):
     return hashlib.sha256(("\n" + pid).encode()).hexdigest()[:16]
 
 
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
+
 if __name__ == "__main__":
     sys.exit(main())

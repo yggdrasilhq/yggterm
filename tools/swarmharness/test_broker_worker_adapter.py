@@ -39,6 +39,7 @@ from .native_auth_observation import (
     register_provenance_verifier,
     seal_report,
 )
+from .test_id_fixtures import fixture_binding, mint_attempt_id
 from .test_review_jobs import envelope as base_envelope
 from .test_review_policy import fixture as policy_fixture
 
@@ -106,8 +107,12 @@ class DispatchTests(unittest.TestCase):
         unique = uid()[:8]
         store = jobs.Store(self.base / ('job-' + unique))
         store.admit(job)
+        # the attempt is minted by the lease authority the managed tests reserve at
+        authority = LeaseStore(self.base / 'example-leases.sqlite', pin_authority=True)
+        authority.initialize(1, 0)
         state = store.change('claim', operation_id=uid(), expected_revision=0,
-            generation=0, data=dict(lease_seconds=300)).state
+            generation=0, attempt_id=mint_attempt_id(authority),
+            data=dict(lease_seconds=300)).state
         store.change('stage', operation_id=uid(), expected_revision=1,
             token=state['attempt']['token'], generation=0,
             data=dict(local_subject_digest='7' * 64))
@@ -132,6 +137,8 @@ class DispatchTests(unittest.TestCase):
 
     def dispatch(self, **changes):
         values = dict(self.options)
+        if 'admission' in changes and getattr(self, 'lease_job', None) is not None:
+            values['lease_job_id'] = self.lease_job
         values.update(changes)
         return self.dispatcher.dispatch(self.store, **values)
 
@@ -177,7 +184,12 @@ class DispatchTests(unittest.TestCase):
                       slots={binding['binding_id']: 'example-private-slot'},
                       policy_revision=1, stop_generation=0)
         attempt = state['attempt']['attempt_id']
-        reserved = controller.reserve(attempt, state['job_id'], packet)
+        self.lease_job = controller.canonical_job_id(
+            attempt, packet, review_job_id=state['job_id'],
+            producer_code=None, producer_instance_id=None)
+        reserved = controller.reserve(
+            attempt, self.lease_job, packet, review_job_id=state['job_id'],
+            binding=fixture_binding(attempt, self.lease_job, state['job_id']))
         self.assertTrue(reserved.reservation.ok)
         obs_now = reserved.reservation.lease.challenge_issued_at
         chal = reserved.reservation.lease.activation_challenge
@@ -1577,6 +1589,7 @@ class DispatchTests(unittest.TestCase):
     def test_post_grant_crash_recover_records_unresolved_and_retains_starting_lease(self):
         options = self.prepare()
         lease, controller, packet, attempt = self.managed_dispatch()
+        options['lease_job_id'] = self.lease_job
         context = multiprocessing.get_context('fork')
 
         def crash_after_grant(opts, st, disp, adm, pkt, ev):
@@ -1813,6 +1826,7 @@ class DispatchTests(unittest.TestCase):
         unresolved marker and renaming it into place. Returns (options, lease, attempt)."""
         options = self.prepare()
         lease, controller, packet, attempt = self.managed_dispatch()
+        options['lease_job_id'] = self.lease_job
         context = multiprocessing.get_context('fork')
 
         def crash(opts, st, disp, adm, pkt, ev):
@@ -1901,6 +1915,7 @@ class DispatchTests(unittest.TestCase):
         marker's temp file was created: no marker and no temp file exist."""
         options = self.prepare()
         lease, controller, packet, attempt = self.managed_dispatch()
+        options['lease_job_id'] = self.lease_job
         context = multiprocessing.get_context('fork')
 
         def crash(opts, st, disp, adm, pkt, ev):

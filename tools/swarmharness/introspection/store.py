@@ -22,6 +22,10 @@ import time
 from pathlib import Path
 
 from . import model
+try:
+    from .. import durable_fs
+except ImportError:  # introspection is also imported as a top-level package
+    import durable_fs
 
 SID = re.compile(r"[a-f0-9]{64}")
 MONTH = re.compile(r"\d{4}-\d{2}")
@@ -42,21 +46,12 @@ def save_snapshot(frame, root=None):
     """Persist an immutable frame. Returns (snapshot_id, created_bool)."""
     model.validate_frame(frame)
     d = snapshots_dir(root)
-    d.mkdir(parents=True, exist_ok=True)
+    durable_fs.make_dirs_durable(d, stop_at=store_root(root), mode=0o755)
     path = d / (frame["snapshot_id"] + ".json")
     if path.exists():
         return frame["snapshot_id"], False
-    tmp = d / (".tmp-" + str(os.getpid()) + "-" + frame["snapshot_id"][:12])
-    with open(tmp, "w") as f:
-        json.dump(frame, f, sort_keys=True, separators=(",", ":"))
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    fd = os.open(d, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    payload = json.dumps(frame, sort_keys=True, separators=(",", ":"))
+    durable_fs.publish_atomic(path, payload, stop_at=d, mode=0o644)
     return frame["snapshot_id"], True
 
 
@@ -107,13 +102,13 @@ def append_events(rows, root=None, now=None):
         return {"appended": 0, "partitions": []}
     month_file = events_partition(now)
     path = events_dir(root) / month_file
-    path.parent.mkdir(parents=True, exist_ok=True)
+    durable_fs.make_dirs_durable(path.parent, stop_at=store_root(root), mode=0o755)
     # Dedupe and append are ONE critical section: reading existing IDs before
     # taking the lock lets two writers read the same un-updated file, both
     # conclude a row is absent, and both append it.
     lock = path.with_suffix(".lock")
     kept = []
-    with open(lock, "a+") as lf:
+    with durable_fs.open_lock(lock, "a+") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)
         try:
             existing = {}
@@ -135,11 +130,15 @@ def append_events(rows, root=None, now=None):
                 kept.append(row)
                 existing[row["id"]] = row
             if kept:
-                with open(path, "a") as f:
-                    for row in kept:
-                        f.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
-                    f.flush()
-                    os.fsync(f.fileno())
+                payload = "".join(
+                    json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n"
+                    for row in kept
+                ).encode("utf-8")
+                fd = durable_fs.open_append_durable(path, mode=0o644)
+                try:
+                    durable_fs.append_durable(fd, payload)
+                finally:
+                    os.close(fd)
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
     return {"appended": len(kept), "partitions": [month_file]}
@@ -237,7 +236,7 @@ def prune(root=None, now=None, retention=None):
                 continue  # a review may still be verifying this snapshot
             if p.stat().st_mtime < horizon:
                 removed["bytes"] += p.stat().st_size
-                p.unlink(missing_ok=True)
+                durable_fs.unlink_path_durable(p, missing_ok=True)
                 removed["snapshots"] += 1
         total = sum(q.stat().st_size for q in d.glob("*.json"))
         for p in sorted(d.glob("*.json"), key=lambda q: q.stat().st_mtime):
@@ -248,14 +247,14 @@ def prune(root=None, now=None, retention=None):
                 continue
             removed["bytes"] += p.stat().st_size
             total -= p.stat().st_size
-            p.unlink(missing_ok=True)
+            durable_fs.unlink_path_durable(p, missing_ok=True)
             removed["snapshots"] += 1
     ed = events_dir(root)
     if ed.is_dir():
         for p in sorted(ed.glob("[0-9][0-9][0-9][0-9]-[0-9][0-9].jsonl")):
             if _partition_end(p.stem) < horizon:
                 removed["bytes"] += p.stat().st_size
-                p.unlink(missing_ok=True)
+                durable_fs.unlink_path_durable(p, missing_ok=True)
                 removed["event_files"] += 1
     return removed
 

@@ -612,6 +612,7 @@ class M1JoinedPilot(unittest.TestCase):
         with self.assertRaises(jobs.Hold) as held:
             store.change('claim', operation_id=str(uuid.uuid4()),
                          expected_revision=3, generation=1,
+                         attempt_id=jobs.LocalAttemptMinter().mint_attempt(),
                          data=dict(lease_seconds=60))
         self.assertEqual(held.exception.args[0], 'owner_stopped')
 
@@ -1168,6 +1169,16 @@ class M1JoinedPilot(unittest.TestCase):
         for chain in sorted(self.base.glob('bridge-*/reviews/*.jsonl')):
             shutil.copy2(chain, run_dir / ('review-%s.jsonl' % chain.stem[:20]))
 
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
 
 if __name__ == '__main__':
     unittest.main()

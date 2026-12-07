@@ -97,6 +97,13 @@ class Receipt:
     reconciled: bool = False
 
 
+class LocalAttemptMinter:
+    """Explicit minter for review jobs that have no managed lease authority."""
+
+    def mint_attempt(self):
+        return str(uuid.uuid4())
+
+
 def _bytes(value):
     return json.dumps(value, sort_keys=True, separators=(',', ':'),
                       ensure_ascii=True, allow_nan=False).encode()
@@ -189,9 +196,12 @@ def _apply(s, request, generated):
         if s['stopped']:
             raise Hold('owner_stopped')
         if action in ('claim', 'recover'):
-            _keys(data, 'lease_seconds')
+            if set(data) not in ({'lease_seconds'}, {'lease_seconds', 'attempt_id'}):
+                raise Hold('closed_schema_required')
             _keys(generated, 'attempt_id token now')
             _uuid(generated['attempt_id'])
+            if 'attempt_id' in data and data['attempt_id'] != generated['attempt_id']:
+                raise Hold('attempt_mismatch')
             _uuid(generated['token'])
             now, lease = generated['now'], data['lease_seconds']
             if (type(now) not in (int, float) or not math.isfinite(now)
@@ -791,6 +801,24 @@ class Store:
             self._sync_if_apply_terminal(current)
             return Receipt(current)
 
+    def claimed_attempt_for_operation(self, operation_id):
+        """Recover the mint bound to a previously committed claim operation."""
+        _uuid(operation_id)
+        with self._locked() as (db, _):
+            _state, operations, _reserved, _prev, _n = self._read_full(db)
+            operation = operations.get(operation_id)
+            if not operation or operation.get('action') not in ('claim', 'recover'):
+                return None
+            return self._claim_attempt_from_history(db, operation_id)
+
+    @staticmethod
+    def _claim_attempt_from_history(db, operation_id):
+        for (raw,) in db.execute('SELECT payload FROM records ORDER BY n'):
+            event = json.loads(raw)
+            if event.get('request', {}).get('operation_id') == operation_id:
+                return event.get('generated', {}).get('attempt_id')
+        return None
+
     @contextmanager
     def guard_authorized_start(self, expected_state):
         """Hold the job fence around the local barrier grant."""
@@ -802,8 +830,11 @@ class Store:
             yield
 
     def change(self, action, *, operation_id, expected_revision, generation,
-               token=None, data=None, _intent_binding=None):
-        """CAS mutation. data: claim/recover={lease_seconds}; stage={local_subject_digest};
+               token=None, data=None, attempt_id=None, _intent_binding=None):
+        """CAS mutation. claim/recover take ``attempt_id``, an id minted by the lease
+        authority (or by an explicit ``LocalAttemptMinter`` for an unmanaged job); it
+        is journaled with the claim and never generated here.
+        data: claim/recover={lease_seconds}; stage={local_subject_digest};
         intent={intent_sha256}; record_start={receipt_sha256}; record_exit=
         {dispatch_operation_id, invocation_sha256, start_receipt_sha256,
         child_exit_sha256, exit_code}; others={}.
@@ -814,10 +845,11 @@ class Store:
             raise Hold('store_reentry')
         return self._change(
             action, operation_id=operation_id, expected_revision=expected_revision,
-            generation=generation, token=token, data=data, _intent_binding=_intent_binding)
+            generation=generation, token=token, data=data, attempt_id=attempt_id,
+            _intent_binding=_intent_binding)
 
     def _change(self, action, *, operation_id, expected_revision, generation,
-                token=None, data=None, _intent_binding=None):
+                token=None, data=None, attempt_id=None, _intent_binding=None):
         if action in ('apply_intent', 'record_applied'):
             raise Hold('unsupported_transition')
         if _intent_binding is not None and action != 'suspend':
@@ -837,18 +869,29 @@ class Store:
                         or intent_data.get('record_operation_id') != record_op_id
                         or intent_data.get('snapshot_dir') != snap_dir):
                     raise Hold('contradictory_operation')
+            if action in ('claim', 'recover'):
+                _uuid(attempt_id)
+                data = dict(data or {}, attempt_id=attempt_id)
+            elif attempt_id is not None:
+                raise Hold('unexpected_attempt')
             request = dict(operation_id=operation_id, action=action,
                            expected_revision=expected_revision, generation=generation,
                            token=token, data={} if data is None else data)
             request = json.loads(_bytes(request))
             if operation_id in operations:
-                if _bytes(request) != _bytes(operations[operation_id]):
+                previous = operations[operation_id]
+                compare = request
+                if (action in ('claim', 'recover') and 'attempt_id' not in previous['data']
+                        and self._claim_attempt_from_history(db, operation_id) == attempt_id):
+                    compare = dict(request, data={k: v for k, v in request['data'].items()
+                                                  if k != 'attempt_id'})
+                if _bytes(compare) != _bytes(previous):
                     raise Hold('contradictory_operation')
                 self._sync_if_apply_terminal(s)
                 return Receipt(s, True)
             if operation_id in reserved:
                 raise Hold('operation_identity_reuse')
-            generated = (dict(attempt_id=str(uuid.uuid4()), token=str(uuid.uuid4()),
+            generated = (dict(attempt_id=attempt_id, token=str(uuid.uuid4()),
                               now=self.clock()) if action in ('claim', 'recover') else {})
             s = _apply(s, request, generated)
             self._commit(db, n, prev, dict(request=request, generated=generated))

@@ -45,8 +45,8 @@ class ChainBase(unittest.TestCase):
         self.home = self.tmp / "home"
         self.kdir = self.home / ".yggterm/swarm/composer/kernel"
         self.kdir.mkdir(parents=True)
-        for f in ("composer.py", "swarmconfig.py", "session_review.py",
-                  "composer_review.py"):
+        for f in ("composer.py", "swarmconfig.py", "durable_fs.py", "session_review.py",
+                  "brain_route.py", "brain_observations.py", "composer_review.py"):
             shutil.copy(HERE / f, self.kdir / f)
         self.bindir = self.tmp / "bin"
         self.bindir.mkdir()
@@ -241,6 +241,16 @@ class DiscoveryHonesty(ChainBase):
         self.assertNotEqual(disc["coverage"], "complete")
         self.assertIn("UNKNOWN", " ".join(disc["notes"]))
 
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

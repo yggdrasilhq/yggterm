@@ -131,9 +131,9 @@ class _AssemblyBase(_CallsiteBase):
         self.server_config_path = self.home / "lease-server.json"
         self._write_private(self.server_config_path, json.dumps(
             RoutingTable.from_mapping(routing).authority_config(
-                "auth-m", self.store_path, str(self.routing_path))))
+                "auth-m", self.store_path, str(self.routing_path), bindings=(BINDING,))))
         self.server_config = AuthorityConfig("auth-m", self.store_path, "ctl-m",
-                                             ((POOL, HOST, SLOT),))
+                                             ((POOL, HOST, SLOT),), bindings=(BINDING,))
         self.transport = InProcessTransport(self.server_config)
         # the fake ssh: runs the real server entry locally (no network)
         self.bindir = self.base / "bin"
@@ -768,20 +768,24 @@ class ProductionTickRecoveryTests(_AssemblyBase):
         bdir.mkdir(parents=True, mode=0o700)
         digest = hashlib.sha256(b"prelaunch-intent").hexdigest()
         (bdir / cr._MANAGED_INTENT).write_text(json.dumps({"schema": 1, "request_sha256": digest, "intent_id": "i1", "binding": True}) + "\n")
-        op_id = "11111111-1111-4111-8111-111111111111"
-        att_id = "22222222-2222-4222-8222-222222222222"
-        job_id = "33333333-3333-4333-8333-333333333333"
+        from tools.swarmharness.test_id_fixtures import (
+            fixture_attempt_id, fixture_job_id, mint_attempt_id, reserve_for_review)
+        op_id = fixture_attempt_id("crash-op")
+        att_id = mint_attempt_id(LeaseStore(self.store_path))
+        job_id = fixture_job_id("crash-job")
         run_job = self.state_root / "run-deadbeef" / "job"
         run_job.mkdir(parents=True, mode=0o700)
-        LeaseStore(self.store_path).reserve(
-            att_id, job_id, binding_id=BINDING, host_id=HOST,
-            provider="anthropic", pool_id=POOL, slot_id=SLOT,
+        reserved = reserve_for_review(
+            LeaseStore(self.store_path), att_id, review_job_id=job_id, binding_id=BINDING,
+            host_id=HOST, provider="anthropic", pool_id=POOL, slot_id=SLOT,
             evidence_digest="a" * 64,
             policy_revision=1, stop_generation=0, valid_until=int(time.time()) + 600,
-            producer_code="claude_native", producer_instance_id="inst")
+            producer_code="claude_native", producer_instance_id="e" * 64)
+        self.assertTrue(reserved.ok, reserved.hold)
         cr.write_managed_binding(self.dispatch_root, bdir.name[len("batch-"):], {
             "schema": 1, "batch": bdir.name[len("batch-"):], "intent_sha256": digest, "intent_id": "i1",
             "operation_id": op_id, "job_id": job_id, "attempt_id": att_id,
+            "lease_job_id": reserved.lease.job_id,
             "lease_binding_id": BINDING, "store_root": str(run_job),
             "dispatch_root": str(self.dispatch_root), "broker_root": "",
         })
@@ -812,6 +816,7 @@ class ProductionTickRecoveryTests(_AssemblyBase):
             "schema": 1, "batch": bdir.name[len("batch-"):],
             "intent_sha256": evidence["request_sha256"], "intent_id": "i1",
             "operation_id": evidence["operation_id"], "job_id": evidence["job_id"],
+            "lease_job_id": LeaseStore(self.store_path).get_lease(evidence["attempt_id"]).job_id,
             "attempt_id": evidence["attempt_id"], "lease_binding_id": evidence["binding_id"],
             "store_root": str(list(self.state_root.glob("run-*"))[0] / "job"),
             "dispatch_root": str(self.dispatch_root), "broker_root": "",
@@ -847,6 +852,7 @@ class ProductionTickRecoveryTests(_AssemblyBase):
             "schema": 1, "batch": bdir.name[len("batch-"):],
             "intent_sha256": evidence["request_sha256"], "intent_id": "i1",
             "operation_id": evidence["operation_id"], "job_id": evidence["job_id"],
+            "lease_job_id": LeaseStore(self.store_path).get_lease(evidence["attempt_id"]).job_id,
             "attempt_id": evidence["attempt_id"], "lease_binding_id": evidence["binding_id"],
             "store_root": str(list(self.state_root.glob("run-*"))[0] / "job"),
             "dispatch_root": str(self.dispatch_root), "broker_root": "",
@@ -875,7 +881,7 @@ class ProductionTickRecoveryTests(_AssemblyBase):
     def test_g2a_run_dir_parent_fsynced_before_reserve_and_missing_record_holds_without_launch(self) -> None:
         cfg = self._setup_tick()
         enrollment_path = json.loads(cfg.read_text())["enrollment_path"]
-        with mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": f"{self.bindir}:/usr/bin:/bin"}):
+        with mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": f"{self.bindir}:{os.environ.get('PATH', '')}"}):
             dispatch = __import__("tools.swarmharness.composer_managed_entry", fromlist=["build_managed_dispatch"]).build_managed_dispatch(
                 {"enrollment_path": enrollment_path}
             )
@@ -955,6 +961,7 @@ class ProductionTickRecoveryTests(_AssemblyBase):
             "schema": 1, "batch": bdir.name[len("batch-"):],
             "intent_sha256": evidence["request_sha256"], "intent_id": "i-outbox",
             "operation_id": evidence["operation_id"], "job_id": evidence["job_id"],
+            "lease_job_id": LeaseStore(self.store_path).get_lease(evidence["attempt_id"]).job_id,
             "attempt_id": evidence["attempt_id"], "lease_binding_id": evidence["binding_id"],
             "store_root": str(list(self.state_root.glob("run-*"))[0] / "job"),
             "dispatch_root": str(self.dispatch_root), "broker_root": "",
@@ -983,6 +990,7 @@ class ProductionTickRecoveryTests(_AssemblyBase):
             "schema": 1, "batch": bdir.name[len("batch-"):],
             "intent_sha256": evidence["request_sha256"], "intent_id": "i-stderr",
             "operation_id": evidence["operation_id"], "job_id": evidence["job_id"],
+            "lease_job_id": LeaseStore(self.store_path).get_lease(evidence["attempt_id"]).job_id,
             "attempt_id": evidence["attempt_id"], "lease_binding_id": evidence["binding_id"],
             "store_root": str(list(self.state_root.glob("run-*"))[0] / "job"),
             "dispatch_root": str(self.dispatch_root), "broker_root": "",
@@ -1014,6 +1022,7 @@ class ProductionTickRecoveryTests(_AssemblyBase):
             "schema": 1, "batch": bdir.name[len("batch-"):],
             "intent_sha256": evidence["request_sha256"], "intent_id": "i-torn",
             "operation_id": evidence["operation_id"], "job_id": evidence["job_id"],
+            "lease_job_id": LeaseStore(self.store_path).get_lease(evidence["attempt_id"]).job_id,
             "attempt_id": evidence["attempt_id"], "lease_binding_id": evidence["binding_id"],
             "store_root": str(list(self.state_root.glob("run-*"))[0] / "job"),
             "dispatch_root": str(self.dispatch_root), "broker_root": "",
@@ -1036,7 +1045,7 @@ class ProductionTickRecoveryTests(_AssemblyBase):
         cfg = self._setup_tick()
         enrollment_path = json.loads(cfg.read_text())["enrollment_path"]
         from tools.swarmharness import composer_managed_entry as cme
-        with mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": f"{self.bindir}:/usr/bin:/bin"}):
+        with mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": f"{self.bindir}:{os.environ.get('PATH', '')}"}):
             dispatch = cme.build_managed_dispatch({"enrollment_path": enrollment_path})
             snap1 = b'{"id":"p1","val":1}\n'
             snap2 = b'{"id":"p1","val":2}\n'
@@ -1090,7 +1099,7 @@ class ProductionTickRecoveryTests(_AssemblyBase):
                                encoding="utf-8")
         os.chmod(self.claude, 0o700)
         cmd = [sys.executable, "-I", "-B", str(self.bootstrap), "--config", str(cfg)]
-        env = {"HOME": str(self.home), "PATH": f"{self.bindir}:/usr/bin:/bin"}
+        env = {"HOME": str(self.home), "PATH": f"{self.bindir}:{os.environ.get('PATH', '')}"}
         p1 = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         p2 = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         out1, err1 = p1.communicate(timeout=30)
@@ -1104,6 +1113,16 @@ class ProductionTickRecoveryTests(_AssemblyBase):
 def _digest(payload) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True,
                                      separators=(",", ":")).encode()).hexdigest()
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
 
 
 if __name__ == "__main__":

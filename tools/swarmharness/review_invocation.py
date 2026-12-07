@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import json
+import math
 import os
 import secrets
 from pathlib import Path
@@ -29,6 +30,7 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 
 from . import review_jobs as jobs
 
@@ -79,7 +81,7 @@ _PENDING_CHILDREN_LOCK = threading.Lock()
 _LAUNCH_HOLD_CODES = frozenset({
     'authorization_unverified', 'barrier_release_unresolved',
     'claim_or_stop_mismatch', 'environment_bound', 'environment_transfer_unresolved',
-    'incompatible_authority_clock', 'input_bound', 'input_changed',
+    'grant_receipt_time_unverifiable', 'incompatible_authority_clock', 'input_bound', 'input_changed',
     'input_inside_worker_workspace', 'input_not_immutable', 'invalid_activation_deadline',
     'invalid_executable', 'invalid_launch_input', 'invalid_managed_admission',
     'invalid_working_directory', 'invocation_intent_requires_reconciliation',
@@ -161,6 +163,10 @@ OUTPUT_CAP = 1024 * 1024
 # The managed release is 'G' + a 12-digit activation deadline epoch; the barrier
 # refuses at EOF acceptance if that deadline has been reached.
 _GRANT_DEADLINE_DIGITS = 12
+_GRANT_LIFETIME_DIGITS = 12
+_GRANT_MONO_DIGITS = 16
+_CLOCK_SKEW_MARGIN_MS = 500
+_CLOCK_SKEW_MARGIN_S = _CLOCK_SKEW_MARGIN_MS / 1000.0
 # The barrier closes EVERY inherited descriptor above 2 before exec (the bound
 # working-directory descriptor included); the one allowlisted descriptor is the
 # executable's own, close-on-exec unless the file is an interpreter (#!) script,
@@ -173,12 +179,16 @@ while True:
  part=os.read(fd,64)
  if not part:break
  grant+=part
- if len(grant)>len(expected)+12:os._exit(125)
+ if len(grant)>len(expected)+48:os._exit(125)
 os.close(fd)
 if grant[:len(expected)]!=expected:os._exit(125)
 tail=grant[len(expected):]
 if expected==b'PG':
- if len(tail)!=12 or not tail.isdigit() or time.time()>=int(tail):os._exit(125)
+ parts=tail.split(b':')
+ if len(parts)!=3 or len(parts[0])!=12 or len(parts[1])!=12 or len(parts[2])!=16 or not all(p.isdigit() for p in parts):os._exit(125)
+ deadline_s,remaining_ms,receipt_mono_ms=int(parts[0]),int(parts[1]),int(parts[2])
+ elapsed_ms=int(time.monotonic()*1000)-receipt_mono_ms
+ if elapsed_ms<0 or elapsed_ms+500>=remaining_ms:os._exit(125)
 elif tail:os._exit(125)
 environment_fd=int(sys.argv[2])
 environment=json.loads(os.read(environment_fd,262145))
@@ -197,19 +207,42 @@ os.execve('/proc/self/fd/%d'%exec_fd,sys.argv[5:],environment)
 '''
 
 
-def _grant_deadline(lease):
-    """The activation deadline the barrier enforces at grant acceptance.
+def _read_monotonic() -> float:
+    """Read controller monotonic clock; hold with fixed reason if unavailable."""
+    try:
+        val = time.monotonic()
+    except Exception:
+        raise Hold('grant_receipt_time_unverifiable') from None
+    if type(val) not in (int, float) or not math.isfinite(val) or val < 0:
+        raise Hold('grant_receipt_time_unverifiable')
+    return float(val)
+
+
+def _grant_deadline(lease, *, remaining_ms: int, receipt_monotonic: float):
+    """The activation deadline and monotonic lifetime bound the barrier enforces at grant acceptance.
 
     Mirrors LeaseStore.guard_start: the earlier of the lease and activation
-    deadlines. The epoch is carried in the same write as G, so the barrier
-    decides against the deadline in force when the grant was issued."""
+    deadlines (for audit/display only), plus the authority-computed remaining_ms
+    at issue and controller's monotonic receipt timestamp so controller wall-clock
+    skew or backward steps cannot extend or prematurely refuse the grant."""
     deadline = lease.valid_until
     if lease.activation_valid_until is not None:
         deadline = min(deadline, lease.activation_valid_until)
     if (type(deadline) is not int or deadline <= 0
             or deadline >= 10 ** _GRANT_DEADLINE_DIGITS):
         raise Hold('invalid_activation_deadline')
-    return ('%0*d' % (_GRANT_DEADLINE_DIGITS, deadline)).encode()
+    receipt_mono_ms = int(receipt_monotonic * 1000)
+    if (type(remaining_ms) is not int
+            or remaining_ms <= _CLOCK_SKEW_MARGIN_MS
+            or remaining_ms >= 10 ** _GRANT_LIFETIME_DIGITS):
+        raise Hold('managed_release_held')
+    if receipt_mono_ms < 0 or receipt_mono_ms >= 10 ** _GRANT_MONO_DIGITS:
+        raise Hold('grant_receipt_time_unverifiable')
+    return ('%0*d:%0*d:%0*d' % (
+        _GRANT_DEADLINE_DIGITS, deadline,
+        _GRANT_LIFETIME_DIGITS, remaining_ms,
+        _GRANT_MONO_DIGITS, receipt_mono_ms,
+    )).encode()
 
 
 class Broker:
@@ -230,7 +263,7 @@ class Broker:
     def launch(self, store, *, expected_revision, token, generation, operation_ids,
                command, environment, cwd, stdin_path, authorize,
                admission=None, admission_packet=None, activation_evidence=None,
-               pipe_capture=False):
+               pipe_capture=False, lease_job_id=None):
         """operation_ids has immutable intent/authorize/start UUIDs.
 
         authorize(plan, current_state) must return the boolean True, before any
@@ -406,16 +439,26 @@ class Broker:
                 self._checkpoint('after_authorize')
             self._checkpoint('before_release')
             if admission is not None:
+                expected_lease_job = lease_job_id if lease_job_id is not None else plan['job_id']
+                sent_monotonic = _read_monotonic()
                 accepted = admission.begin(
-                    plan['attempt_id'], plan['job_id'], admission_packet,
+                    plan['attempt_id'], expected_lease_job, admission_packet,
                     activation_evidence=activation_evidence,
                 )
                 if not accepted.launch_granted:
                     raise Hold('managed_admission_held')
                 lease = accepted.reservation.lease
-                if (lease.attempt_id != plan['attempt_id'] or lease.job_id != plan['job_id']
+                if (lease.attempt_id != plan['attempt_id'] or lease.job_id != expected_lease_job
                         or lease.stop_generation != generation):
                     raise Hold('managed_admission_binding_mismatch')
+                remaining_ms = getattr(accepted.reservation, 'remaining_ms', None)
+                if (type(remaining_ms) is not int
+                        or remaining_ms <= _CLOCK_SKEW_MARGIN_MS
+                        or remaining_ms >= 10 ** _GRANT_LIFETIME_DIGITS):
+                    raise Hold('managed_release_held')
+                elapsed_ms = (_read_monotonic() - sent_monotonic) * 1000.0
+                if elapsed_ms < 0 or elapsed_ms + _CLOCK_SKEW_MARGIN_MS >= remaining_ms:
+                    raise Hold('managed_release_held')
                 self._checkpoint('before_managed_release')
                 job_guard = store.guard_authorized_start(current)
                 lease_guard = admission.guard_start(accepted)
@@ -432,10 +475,17 @@ class Broker:
                         self._checkpoint('after_managed_prepare')
                 except (jobs.Hold, StartRefused):
                     raise Hold('managed_release_held') from None
-                grant = b'G' + _grant_deadline(lease)
+                grant = b'G' + _grant_deadline(
+                    lease,
+                    remaining_ms=remaining_ms,
+                    receipt_monotonic=sent_monotonic,
+                )
                 with _mask_signals():
                     try:
                         with store.guard_authorized_start(current), admission.guard_start(accepted):
+                            elapsed_ms = (_read_monotonic() - sent_monotonic) * 1000.0
+                            if elapsed_ms < 0 or elapsed_ms + _CLOCK_SKEW_MARGIN_MS >= remaining_ms:
+                                raise Hold('managed_release_held')
                             released = True  # An attempted G write leaves ambiguous effect.
                             # The release is classified while both fences are held. Any
                             # failure after the write was attempted stays ambiguous (never

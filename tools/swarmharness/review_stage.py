@@ -15,6 +15,11 @@ No migration, automatic repair, fallback, exemption or succession is supported.
 The staging receipt grants no launch permission. Controller policy/quota/budget/
 deny-latch checks remain mandatory future work. Fences contain local IO only.
 """
+
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
 from dataclasses import asdict, dataclass
 import json
 import os
@@ -177,7 +182,7 @@ class Bridge:
         if not _strict_lexists(base):
             if s['state'] != 'claimed':
                 raise Hold('missing_review_storage')
-            base.mkdir(mode=0o700)
+            durable_fs.mkdir_entry_durable(base, mode=0o700)
         capture._directory(base)
         capture._syncdir(root)
         review = SessionReview(s['review_id'], base=base)

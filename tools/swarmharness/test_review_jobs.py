@@ -11,7 +11,21 @@ from unittest.mock import patch
 import uuid
 
 from .review_completion import Admission
-from .review_jobs import Hold, Store, _apply, _bytes, digest
+from .review_jobs import Hold, Store as _Store, LocalAttemptMinter, _apply, _bytes, digest
+
+
+class Store(_Store):
+    """Explicit local minter for non-managed job fixtures."""
+    attempts = {}
+    minter = LocalAttemptMinter()
+
+    def change(self, action, **kwargs):
+        if action in ('claim', 'recover') and 'attempt_id' not in kwargs:
+            op = kwargs['operation_id']
+            if op not in self.attempts:
+                self.attempts[op] = self.minter.mint_attempt()
+            kwargs['attempt_id'] = self.attempts[op]
+        return super().change(action, **kwargs)
 
 
 def uid():
@@ -570,7 +584,7 @@ class JobsTest(unittest.TestCase):
         self.assertEqual(store.get().state, self.s)
 
     def test_unsupported_platform(self):
-        with patch(f'{Store.__module__}.sys.platform', 'win32'):
+        with patch(f'{_Store.__module__}.sys.platform', 'win32'):
             with self.assertRaises(Hold):
                 Store(self.root)
 

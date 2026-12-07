@@ -380,6 +380,7 @@ class CrashWindowTests(_TickBase):
                 "protocol": cr.REVIEW_PROTOCOL,
                 "batch": self._batch(),
                 "status": "advisory-ok",
+                **({"lease_job_id": binding["lease_job_id"]} if "lease_job_id" in binding else {}),
                 "attempt_id": binding["attempt_id"],
                 "review_dir": str(batch_dir),
                 "outbox_sha256": outbox_sha,
@@ -556,6 +557,16 @@ class CompetingTickTests(_TickBase):
         reserves = [line for line in self.ssh_log.read_bytes().splitlines()
                     if b'"op":"reserve"' in line.replace(b" ", b"")]
         self.assertEqual(len(reserves), 1)
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
 
 
 if __name__ == "__main__":

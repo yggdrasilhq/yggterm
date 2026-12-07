@@ -9,6 +9,11 @@ procedure|decision|ask), receipts in registry/receipts.jsonl.
 Queue completion alone can never mark a commitment complete; every write
 carries actor + revision and refuses stale revisions.
 """
+
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
 import json
 import os
 import uuid
@@ -129,10 +134,10 @@ def _registry_lock(base):
     import fcntl
     key = str(Path(base).expanduser().resolve())
     lp = Path(base).expanduser() / ".lock"
-    lp.parent.mkdir(parents=True, exist_ok=True)
+    durable_fs.mkdir_entry_durable(lp.parent, parents=True, exist_ok=True)
     lk = _REG_LOCKS.get(key)
     if lk is None:
-        lk = open(lp, "a+")
+        lk = durable_fs.open_lock(lp, "a+")
         _REG_LOCKS[key] = lk
     fcntl.flock(lk, fcntl.LOCK_EX)
     return lk
@@ -199,8 +204,8 @@ def _put_locked(rec, actor, base, expected_revision, kind):
     rec["updated_by"] = actor
     atomic_write_json(path, rec)
     rp = Path(base).expanduser() / "receipts.jsonl"
-    rp.parent.mkdir(parents=True, exist_ok=True)
-    with open(rp, "a") as fh:
+    durable_fs.mkdir_entry_durable(rp.parent, parents=True, exist_ok=True)
+    with durable_fs.open_lock(rp, "a") as fh:
         fh.write(json.dumps({"at": NOW(), "actor": actor, "kind": kind, "id": rid,
                              "revision": rec["revision"],
                              "prev_revision": (prev or {}).get("revision"),

@@ -664,13 +664,15 @@ class ExecutableBoundToTheProducer(_BindingWorld):
             runner.run(**kwargs)
         self.assertIn("authorize", captured)
         authorize, request = captured["authorize"], kwargs["request"]
-        plan = {"job_id": "job-r", "attempt_id": "attempt-r",
+        # the attempt the case minted and the lease job it reserved
+        attempt_r, job_r = self.last_run_case
+        plan = {"job_id": job_r, "attempt_id": attempt_r,
                 "command_digest": cmr.jobs.digest(tuple(kwargs["command"])),
                 "environment_digest": cmr.jobs.digest(dict(kwargs["environment"])),
                 "cwd": [captured["cwd"] if isinstance(captured["cwd"], str) else str(captured["cwd"]), 0, 0],
                 "stdin_digest": cmr._sha256(request.brief),
                 "local_subject_digest": request.snapshot_sha256}
-        state = {"job_id": "job-r", "attempt": {"attempt_id": "attempt-r"},
+        state = {"job_id": job_r, "attempt": {"attempt_id": attempt_r},
                  "envelope": {"original_request_sha256": request.digest,
                               "artifact_sha256": request.snapshot_sha256}}
         self.assertTrue(authorize(plan, state), "the positive control must grant")
@@ -786,7 +788,7 @@ class EvidenceBarrierSweepTests(unittest.TestCase):
         of the module, not by text search."""
         import ast
 
-        barrier = {"verify_attempt_evidence", "_verify_attempt_evidence_detail"}
+        barrier = {"verify_attempt_evidence", "_verify_attempt_evidence_detail", "_verify_attempt_evidence"}  # the result-type core (cycle 19 K2); the two public names are adapters over it
 
         def graph(module):
             """name -> (barrier-relevant calls, referenced names) for every function
@@ -830,15 +832,25 @@ class EvidenceBarrierSweepTests(unittest.TestCase):
         cmr_calls, _ = graph(cmr)
         direct = [
             ("normal_release_runner", cmr_calls, "_verify_and_release"),
-            ("authority_derive", cr_calls, "_derive"),
+            ("authority_derive", cr_calls, "_derive_result"),
             ("already_reviewed_and_publish", cr_calls, "_dispatch_run"),
             ("artifact_reader", cr_calls, "read_managed_artifact"),
             ("recovery_terminal_verification", cr_calls, "_verified_terminal"),
-            ("recovery_acceptance", cr_calls, "_accepted_durably"),
+            ("recovery_acceptance", cr_calls, "_accepted_durably_result"),
         ]
         for label, calls, fn in direct:
             with self.subTest(barrier=label):
                 self.assertTrue(calls[fn] & barrier, f"{fn} does not call the barrier")
+        for label, fn in (
+            ("authority_derive", "_derive_result"),
+            ("recovery_acceptance", "_accepted_durably_result"),
+            ("recovery_terminal_verification", "_verified_terminal"),
+            ("already_reviewed_and_publish", "_dispatch_run"),
+            ("artifact_reader", "read_managed_artifact"),
+        ):
+            with self.subTest(barrier=label, typed_core=True):
+                self.assertIn("_verify_attempt_evidence", cr_calls[fn],
+                              f"{fn} does not call the typed _verify_attempt_evidence core")
         # recovery: every action that RELEASES a terminal lease or CLEARS after one
         # reaches the barrier, and the release/finish actions are the table's
         for state, fn in ((cr.ST_TERMINAL_UNRELEASED, "_act_release_terminal"),
@@ -847,7 +859,9 @@ class EvidenceBarrierSweepTests(unittest.TestCase):
                 self.assertIs(cr._RECOVERY_ACTIONS[state], getattr(cr, fn))
                 self.assertIn("_verified_terminal", cr_calls[fn])
         with self.subTest(barrier="recovery_release", state="finish_accepts_via_barrier"):
-            self.assertIn("_accepted_durably", cr_calls["_finish_terminal"])
+            self.assertIn("_accepted_durably_typed", cr_calls["_finish_terminal"])
+            self.assertIn("_accepted_durably_result", cr_calls["_accepted_durably_typed"])
+            self.assertIn("_verify_attempt_evidence", cr_calls["_accepted_durably_result"])
         self.assertTrue(reaches(cr_calls, cr_refs, "_recover_one_managed_intent"))
         # _dispatch_run calls it at BOTH already-reviewed and pre-publication
         d_start = Path(cr.__file__).read_text(encoding="utf-8").index("def _dispatch_run(")
@@ -1012,6 +1026,16 @@ class EvidenceBarrierSweepTests(unittest.TestCase):
         emitted = cr._emit.call_args[0][0]
         self.assertEqual(emitted["status"], "hold:managed-output-cap")
         self.assertNotEqual(cr.read_marker().get("status"), "advisory-ok")
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
 
 
 if __name__ == "__main__":

@@ -620,30 +620,37 @@ class CancellationAcknowledgementItem13(tala.Fixture):
 
     def test_item13_cancelling_an_absent_attempt_is_acknowledged_and_refuses_later_reserves(self):
         remote = self._remote()
-        receipt = remote.release("attempt-absent")
+        attempt = tala._att("attempt-absent")
+        receipt = remote.release(attempt)
         self.assertFalse(receipt.ok)
         self.assertTrue(receipt.cancelled)
-        args, attempt, job = self.reserve_args("attempt-absent")
+        # the attempt was MINTED (a crash between mint and reserve): its late reserve is
+        # refused by the cancellation tombstone
+        args, attempt, job = self.reserve_args(attempt)
         late = remote.reserve(attempt, job, **args)
         self.assertFalse(late.ok)
-        self.assertIsNone(remote.get_lease("attempt-absent"))
+        self.assertEqual(late.hold.detail, "attempt_cancelled")
+        self.assertIsNone(remote.get_lease(attempt))
 
     def test_item13_cancelling_a_reserved_attempt_is_acknowledged(self):
         remote = self._remote()
-        self.reserve(remote, "attempt-r")
-        receipt = remote.release("attempt-r")
+        attempt = tala._att("attempt-r")
+        self.reserve(remote, attempt)
+        receipt = remote.release(attempt)
         self.assertTrue(receipt.ok and receipt.cancelled)
-        self.assertEqual(remote.get_lease("attempt-r").state, LeaseState.RELEASED)
+        self.assertEqual(remote.get_lease(attempt).state, LeaseState.RELEASED)
 
     def test_item13_a_lost_reply_replays_with_the_same_acknowledgement(self):
         transport = tala.InProcessTransport(self.config)
         remote = self.remote(transport)
-        self.reserve(remote, "attempt-l")
+        attempt = tala._att("attempt-l")
+        self.reserve(remote, attempt)
         transport.drop_replies = 1
-        receipt = remote.release("attempt-l")
+        receipt = remote.release(attempt)
         self.assertTrue(receipt.ok and receipt.cancelled)
 
     def test_item13_a_malformed_acknowledgement_is_never_believed(self):
+        attempt = tala._att("attempt-m")
         for result in (
                 {"ok": False, "released": False, "lease": None,
                  "hold": {"cause": "not_found", "detail": ""}, "cancelled": False},
@@ -652,10 +659,20 @@ class CancellationAcknowledgementItem13(tala.Fixture):
             with self.subTest(result=result):
                 transport = tala.ScriptedTransport(
                     lambda request, result=result: self.forge(request, result=result))
-                receipt = self.remote(transport, max_attempts=1).release("attempt-m")
+                receipt = self.remote(transport, max_attempts=1).release(attempt)
                 self.assertFalse(receipt.cancelled)
                 self.assertEqual(receipt.hold.detail, "malformed_response")
 
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
 
 if __name__ == "__main__":
     unittest.main()

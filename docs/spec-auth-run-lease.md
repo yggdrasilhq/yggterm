@@ -35,6 +35,46 @@ Released and expired attempts remain as distinct records for replay
 resolution. Replay reports current durable state. A lost fence response
 can be inspected through the recorded revision and stop generation.
 
+## Attempt provenance and request binding
+
+The lease authority mints every attempt id it will reserve (`mint_attempt`,
+lease schema v4): a fresh uuid4, recorded as minted and unreserved, that
+expires unreserved after `MINT_TTL_S` (300 s). The controller mints first,
+journals the id with the review job's claim, writes it into the durable
+batch binding, and only then reserves. `reserve` accepts only an id that this
+authority minted, that is still unreserved and unexpired, and marks it
+reserved in the same transaction that writes the lease row. Any other id is
+refused with a fixed reason and no effect: `attempt_id_unknown` (never minted
+here, or an expired orphan already swept), `attempt_id_expired`, or
+`attempt_id_replay` (the mint was consumed; a second reserve of one attempt is
+never an idempotent success). A crash between mint and claim leaves an orphan
+mint that expires. A binding whose attempt was minted but never reserved
+recovers exactly as before: no lease row, so recovery cancels and clears it as
+no effect. A v3 store upgrades in place (`LeaseStore.upgrade`, run by the
+authority before it serves and by the local entry); its existing leases have no
+mint, so none of their attempt ids can be reserved again. `upgrade` never
+creates a store.
+
+The lease job id is the hash of every declared reserve argument
+(`_JOB_ID_FIELDS`), including `review_job_id`, the review job store's digest of
+the envelope. The authority recomputes it and refuses a mismatch, so a lease is
+bound to the exact review request. The admission controller reserves only for
+the durable binding it is given: the binding must already name this attempt,
+this lease job id and this review job id, or the reservation holds as
+`review_job_binding_mismatch` before the authority is asked. Review jobs
+claimed outside managed dispatch take their attempt id from an explicit
+`LocalAttemptMinter`; the claim never generates one itself.
+
+The store's SQL and the authority's replies cross one typed boundary. Each
+table has one sink (`_sink_leases`, `_sink_minted`, `_sink_meta`,
+`_sink_schema`, `_sink_header`) and one reader; each reply has one
+`_reply_*` builder. A sink accepts only frozen value types whose constructors
+run every field's qualifier unconditionally, and asserts the type at run time
+before it touches the connection; `_envelope` sends only a `_Reply`, whose
+constructor re-checks the payload shape (fixed hold details, a decodable
+lease). An operation stamp (`op_id`) is an opaque caller id bounded to a
+charset; the authority stamps only its digest key.
+
 ## Broker release
 
 The managed broker consumes start permission using the job and attempt

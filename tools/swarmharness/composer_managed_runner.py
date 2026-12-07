@@ -13,6 +13,7 @@ from typing import Any, Callable, Mapping
 
 from . import broker_worker_adapter as bwa
 from . import composer_review as cr
+from . import durable_fs
 from . import review_jobs as jobs
 from .auth_run_lease import LeaseState, ReleaseReceipt
 from .native_auth_observation import (
@@ -189,31 +190,18 @@ def _write_terminal_evidence(record_path: Path, payload: Mapping[str, Any], expe
             raise OSError("terminal evidence already published with different content")
         cr._sync_dir_path(record_path.parent)
         return
-    temp = record_path.with_name(f".tmp-{secrets.token_hex(8)}-{record_path.name}")
-    fd = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     try:
-        try:
-            view = memoryview(data)
-            while view:
-                written = os.write(fd, view)
-                if type(written) is not int or written <= 0:
-                    raise OSError("terminal evidence write made no progress")
-                view = view[written:]
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        try:
-            os.link(str(temp), str(record_path))
-        except FileExistsError:
-            # A concurrent publisher won: accept only identical evidence.
-            if _terminal_evidence_digest(record_path) != expected_digest:
-                raise OSError("terminal evidence already published with different content") from None
-    finally:
-        try:
-            os.unlink(str(temp))
-        except OSError:
-            pass
-    cr._sync_dir_path(record_path.parent)
+        durable_fs.write_exclusive_durable(
+            record_path,
+            data,
+            stop_at=record_path.parent,
+            mode=0o600,
+        )
+    except FileExistsError:
+        # A concurrent publisher won: accept only identical evidence.
+        if _terminal_evidence_digest(record_path) != expected_digest:
+            raise OSError("terminal evidence already published with different content") from None
+        cr._sync_dir_path(record_path.parent)
     if _terminal_evidence_digest(record_path) != expected_digest:
         raise OSError("terminal evidence read-back digest mismatch")
 
@@ -491,7 +479,8 @@ class ManagedComposerRunner:
         except Exception:
             return False
         return (row is not None and row.attempt_id == receipt.attempt_id
-                and row.job_id == receipt.job_id and row.state == LeaseState.RELEASED
+                and row.job_id == cr._binding_lease_job_id(receipt)
+                and row.state == LeaseState.RELEASED
                 and row.terminal_ref == receipt.terminal_digest)
 
     def _require_lease_bound(self, lease_store: Any, lease_release: Any) -> None:
@@ -580,6 +569,7 @@ class ManagedComposerRunner:
         requested: dict[str, Any] | None = None,
         authorize: Callable[[dict[str, Any], dict[str, Any]], bool] | None = None,
         expected_job_id: str | None = None,
+        expected_lease_job_id: str | None = None,
         activation_evidence: Any = None,
         activation_observer: Callable[[Any, dict[str, Any]], Any] | None = None,
     ) -> ManagedRunnerResult:
@@ -655,10 +645,11 @@ class ManagedComposerRunner:
                 or binding.get("host_id") != lease_rec.host_id
                 or binding.get("provider") != lease_rec.provider):
             raise ManagedRunnerHold("pre_effect_refused", reason="invalid_admission_binding")
+        lease_job_id = expected_lease_job_id if expected_lease_job_id is not None else expected_job_id
         if (lease_rec.host_id != route_host_id
                 or admitted_account != route_account_id
                 or (route_binding_ref is not None and route_binding_ref != lease_rec.binding_id)
-                or (expected_job_id is not None and lease_rec.job_id != expected_job_id)):
+                or (lease_job_id is not None and lease_rec.job_id != lease_job_id)):
             raise ManagedRunnerHold("pre_effect_refused", reason="lease_route_mismatch")
         if (expected_identity.account_id != admitted_account
                 or expected_identity.host_id != lease_rec.host_id
@@ -740,9 +731,10 @@ class ManagedComposerRunner:
                     storage_failed[0] = True
                     return False
             env = state.get("envelope") or {}
-            if plan.get("job_id") != lease_rec.job_id or plan.get("attempt_id") != lease_rec.attempt_id:
+            job_id_expected = expected_job_id if expected_job_id is not None else state.get("job_id")
+            if plan.get("job_id") != job_id_expected or plan.get("attempt_id") != lease_rec.attempt_id:
                 return False
-            if state.get("job_id") != lease_rec.job_id or (state.get("attempt") or {}).get("attempt_id") != lease_rec.attempt_id:
+            if state.get("job_id") != job_id_expected or (state.get("attempt") or {}).get("attempt_id") != lease_rec.attempt_id:
                 return False
             if plan.get("command_digest") != expected_command_digest:
                 return False
@@ -851,7 +843,7 @@ class ManagedComposerRunner:
             ok_verified, v_hold, v_reason, verified_info = cr.verify_job_exit_and_captures(
                 store,
                 operation_id=operation_id,
-                job_id=lease_rec.job_id,
+                job_id=job_id,
                 attempt_id=attempt_id,
                 request_digest=request.digest,
                 snapshot_sha256=request.snapshot_sha256,
@@ -906,7 +898,7 @@ class ManagedComposerRunner:
             current_lease = _lease_row(lease_store, attempt_id, "native_binding_mismatch")
             if (current_lease is None
                     or current_lease.attempt_id != attempt_id
-                    or current_lease.job_id != job_id
+                    or current_lease.job_id != lease_rec.job_id
                     or current_lease.binding_id != lease_rec.binding_id
                     or current_lease.host_id != route_host_id
                     or current_lease.provider != dispatch_requested["provider"]):
@@ -1019,6 +1011,7 @@ class ManagedComposerRunner:
             release_binding = {
                 "operation_id": operation_id,
                 "job_id": job_id,
+                "lease_job_id": current_lease.job_id,
                 "attempt_id": attempt_id,
                 "lease_binding_id": current_lease.binding_id,
                 "intent_sha256": request.digest,
@@ -1065,6 +1058,7 @@ class ManagedComposerRunner:
                     operation_id=operation_id,
                     lease_state="pending",
                     lease_terminal_ref=terminal_digest,
+                    lease_job_id=current_lease.job_id,
                 )
                 try:
                     authorised = self.receipt_authority.verify_for_release(
@@ -1079,7 +1073,7 @@ class ManagedComposerRunner:
                 # sent ONLY the identifiers it binds and the digest of the private
                 # record; the record itself (it holds the native session) never leaves.
                 extra = ({"terminal_evidence": {
-                    "attempt_id": attempt_id, "job_id": job_id,
+                    "attempt_id": attempt_id, "job_id": current_lease.job_id,
                     "binding_id": current_lease.binding_id,
                     "terminal_digest": terminal_digest}}
                          if getattr(lease_store, "accepts_terminal_evidence", False) else {})
@@ -1093,7 +1087,7 @@ class ManagedComposerRunner:
             released_lease = release_receipt.lease
             if (released_lease is None
                     or released_lease.attempt_id != attempt_id
-                    or released_lease.job_id != job_id
+                    or released_lease.job_id != current_lease.job_id
                     or released_lease.state != LeaseState.RELEASED
                     or released_lease.terminal_ref != terminal_digest):
                 raise ManagedRunnerHold("lease_release_failed", reason="release_receipt_mismatch")
@@ -1115,6 +1109,7 @@ class ManagedComposerRunner:
                 operation_id=operation_id,
                 lease_state=durable.state.value,
                 lease_terminal_ref=durable.terminal_ref,
+                lease_job_id=durable.job_id,
             )
             self._issued[terminal_digest] = dict(receipt=terminal_receipt,
                                                  journal_path=journal.path, lease_store=lease_store,
@@ -1137,23 +1132,38 @@ class ManagedComposerRunner:
             try:
                 broker_root = getattr(getattr(getattr(dispatcher, "broker", None), "storage", None),
                                       "root", None)
-                cr.write_managed_binding(evidence_root, request.batch, {
+                binding_payload = {
                     "schema": 1,
                     "batch": request.batch,
                     "intent_sha256": request.digest,
                     "intent_id": getattr(request, "intent_id", "") or "",
                     "operation_id": operation_id,
-                    "job_id": lease_rec.job_id,
+                    "job_id": expected_job_id or lease_rec.job_id,
+                    "lease_job_id": lease_rec.job_id,
                     "attempt_id": attempt_id,
                     "lease_binding_id": lease_rec.binding_id,
                     "store_root": str(store.root),
                     "dispatch_root": str(evidence_root),
                     "broker_root": str(broker_root) if broker_root is not None else "",
-                })
+                }
+                if isinstance(expected_identity, ExpectedNativeIdentity):
+                    binding_payload["provider"] = expected_identity.provider
+                if isinstance(command, (list, tuple)) and "--session-id" in command:
+                    idx = list(command).index("--session-id")
+                    if idx + 1 < len(command) and type(command[idx + 1]) is str and command[idx + 1]:
+                        binding_payload["session_id"] = command[idx + 1]
+                cr.write_managed_binding(evidence_root, request.batch, binding_payload)
             except OSError:
                 raise ManagedRunnerHold("pre_effect_refused", reason="binding_unwritten") from None
 
         try:
+            dispatch_extra = (
+                {"lease_job_id": expected_lease_job_id}
+                if (expected_lease_job_id is not None
+                    and expected_job_id is not None
+                    and expected_lease_job_id != expected_job_id)
+                else {}
+            )
             outcome = dispatcher.dispatch(
                 store,
                 operation_id=operation_id,
@@ -1169,6 +1179,7 @@ class ManagedComposerRunner:
                 admission=admission,
                 admission_packet=admission_packet,
                 activation_evidence=activation_evidence,
+                **dispatch_extra,
             )
         except ManagedRunnerHold as held:
             if held.code in cr._TYPED_RUNNER_HOLDS:

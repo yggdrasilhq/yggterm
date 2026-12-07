@@ -330,6 +330,16 @@ class CodexNeverReachesTheTransport(unittest.TestCase):
         self.assertFalse(hasattr(cr, "EFFORT"))
 
 
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
+
 if __name__ == "__main__":
     cases = [v for v in list(globals().values())
              if isinstance(v, type) and issubclass(v, unittest.TestCase)]

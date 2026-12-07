@@ -58,6 +58,8 @@ LOOKUP_PRIMITIVES = frozenset({
     "scandir", "iterdir", "readlink", "realpath", "resolve", "access", "samestat",
     "glob", "rglob", "_read_capped", "_read_exact", "_journal_load", "_lookup",
     "_present", "_read_storage_text", "_parse_json_file",
+    # durable_fs open entry points: the same lookup error, behind one mechanism
+    "open_lock", "open_fd_lock", "open_fd_durable", "open_nondurable", "open_stream_durable",
 })
 
 BROAD = frozenset({"OSError", "IOError", "EnvironmentError", "Exception",
@@ -95,23 +97,26 @@ ALLOWLIST = {
     ("composer_managed_runner.py", "run"): (1, "hold"),
     ("composer_review.py", "_derive_attempt_state"): (1, "hold"),
     ("composer_review.py", "_dispatch_run"): (6, "hold"),   # + another batch's pending acceptance lookup error holds
-    ("composer_review.py", "_journal_rows"): (1, "verifier"),
     ("composer_review.py", "_legacy_lock_held"): (1, "contain"),
     ("composer_review.py", "_managed_presence_check"): (1, "contain"),   # probe-lock open error reads as legacy ACTIVE
     ("composer_review.py", "_legacy_timer_marked"): (1, "contain"),
+    ("composer_review.py", "_systemd_user_unit_linked"): (1, "contain"),
     ("composer_review.py", "_main"): (2, "hold"),
-    ("composer_review.py", "_act_settled_not_ok"): (1, "hold"),
-    ("composer_review.py", "_accepted_durably"): (1, "hold"),   # a marker lookup error is unverifiable (pending), never non-acceptance   # a journal that cannot be synced holds pending
+    ("composer_review.py", "_accepted_durably_result"): (1, "hold"),   # a marker lookup error is unverifiable (pending), never non-acceptance
+    ("composer_review.py", "_fence_outbox_basis"): (1, "hold"),
+    ("composer_review.py", "_journal_load_result"): (1, "verifier"),
     ("composer_review.py", "_lock_outbox_writers"): (1, "hold"),  # an unopenable outbox lock holds (outbox-busy)
     ("composer_review.py", "_marker_durable_at"): (1, "verifier"),
     ("composer_review.py", "_marker_published"): (1, "verifier"),
     ("composer_review.py", "_read_capped"): (1, "verifier"),
+    ("composer_review.py", "_read_verified_result"): (1, "verifier"),
     ("composer_review.py", "_persist_refusal"): (1, "hold"),   # unreadable binding/intent: refusal unpersisted -> hold
-    ("composer_review.py", "_read_attempt_artifacts"): (2, "verifier"),   # unresolvable dir refuses; legacy session lookup error refuses
-    ("composer_review.py", "_request_covers"): (1, "verifier"),   # an unresolvable root only drops a candidate
+    ("composer_review.py", "_read_attempt_artifacts_result"): (2, "verifier"),   # unresolvable dir refuses; legacy session lookup error refuses
+    ("composer_review.py", "_request_covers_result"): (1, "verifier"),   # an unresolvable root only drops a candidate
     ("composer_review.py", "_recover_pending_managed_intents"): (1, "hold"),
-    ("composer_review.py", "_retract_marker"): (2, "best_effort"),
+    ("composer_review.py", "_retract_marker"): (1, "best_effort"),
     ("composer_review.py", "_verify_attempt_evidence_detail_inner"): (2, "verifier"),
+    ("composer_review.py", "_verify_job_exit_and_captures_result"): (1, "verifier"),
     ("composer_review.py", "attempts_ledger_usable"): (1, "hold"),
     ("composer_review.py", "load_outbox"): (1, "report"),
     ("composer_review.py", "managed_enrolled"): (1, "contain"),
@@ -120,13 +125,12 @@ ALLOWLIST = {
     ("composer_review.py", "post_board"): (1, "report"),
     ("composer_review.py", "record_hold"): (1, "best_effort"),
     ("composer_review.py", "resource_bound"): (1, "report"),
-    ("composer_review.py", "verify_job_exit_and_captures"): (1, "verifier"),
     ("native_auth_observation.py", "resolve_executable_identity"): (1, "verifier"),
     ("swarmconfig.py", "_committed_hashes"): (1, "contain"),
     ("swarmconfig.py", "_accept_locked"): (1, "hold"),
     ("swarmconfig.py", "acks"): (1, "report"),
     ("swarmconfig.py", "deny_list"): (1, "contain"),
-    ("swarmconfig.py", "load"): (2, "contain"),   # + release-scan lookup error -> containment
+    ("swarmconfig.py", "load"): (3, "contain"),   # + release-scan and durability lookup errors -> containment
 }
 
 
@@ -597,6 +601,16 @@ class ConfigLoaderNeverTakesAnErrorForAbsence(unittest.TestCase):
                       [f.get("code") for f in receipt.get("faults", [])])
         self.assertEqual(json.loads(self.active.read_text())["content_hash"], "c" * 64)
 
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
 
 if __name__ == "__main__":
     unittest.main()

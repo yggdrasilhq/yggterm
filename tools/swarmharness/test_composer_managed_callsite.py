@@ -237,6 +237,19 @@ class _CallsiteBase(unittest.TestCase):
 
 
 class BootstrapVerifyBeforeLoadTests(_CallsiteBase):
+    def test_installed_tick_holds_for_enabled_fake_timer(self):
+        staged = self._stage_generation()
+        cfg = self._write_config(staged)
+        with tempfile.TemporaryDirectory() as tmp:
+            systemctl = Path(tmp) / "systemctl"
+            systemctl.write_text(
+                '#!/bin/sh\nif [ "$2" = "is-enabled" ] && [ "$3" = "composer-tick.timer" ]; then echo enabled; exit 0; fi\necho not-found; exit 4\n',
+                encoding="utf-8")
+            systemctl.chmod(0o755)
+            proc = self._run_tick(cfg, extra_env={"PATH": tmp + os.pathsep + os.environ["PATH"]})
+        self.assertEqual((proc.returncode, proc.stderr.strip()),
+                         (5, "managed-tick-held:legacy-miner-launcher-active"))
+
     def test_wrong_and_missing_external_pin_exit_distinct_rc_and_never_import(self) -> None:
         staged = self._stage_generation()
         tick_mod = _load_managed_tick_module()
@@ -424,7 +437,7 @@ class BootstrapVerifyBeforeLoadTests(_CallsiteBase):
     def test_embedded_closed_set_and_initializers_match_the_stager(self) -> None:
         tick_mod = _load_managed_tick_module()
         self.assertEqual(tick_mod.CLOSED_MODULE_SET, smc.CLOSED_MODULE_SET)
-        self.assertEqual(len(tick_mod.CLOSED_MODULE_SET), 24)
+        self.assertEqual(len(tick_mod.CLOSED_MODULE_SET), 25)
         self.assertEqual(tick_mod._TOOLS_INIT_BYTES, smc._TOOLS_INIT_BYTES)
         self.assertEqual(tick_mod._SWARMHARNESS_INIT_BYTES, smc._SWARMHARNESS_INIT_BYTES)
 
@@ -908,14 +921,21 @@ class DurableVerdictCommitTests(_ManagedRunBase):
     def test_any_injected_fsync_failure_prevents_advisory_ok(self) -> None:
         _rc, _emitted, _marker, fsynced, _state = self._fresh_run("count")
         self.assertGreaterEqual(len(fsynced), 6)
+        marker_dir_fsync = max(i for i, p in enumerate(fsynced, 1)
+                               if Path(p).name.startswith(".dispatch.json.")) + 1
         for index in range(1, len(fsynced) + 1):
             with self.subTest(fail_at=index):
                 rc, emitted, marker, _f, _s = self._fresh_run(f"fail-{index}", fail_at=index)
                 self.assertNotEqual(rc, 0)
                 self.assertTrue(all(row.get("review") != "advisory-ok" for row in emitted), emitted)
-                # even the final directory fsync, after the marker rename, must not
-                # leave an advisory-ok marker the next review could trust
-                self.assertNotEqual(marker.get("status"), "advisory-ok")
+                if index <= marker_dir_fsync:
+                    # failure before or during the marker's own durability sync retracts it
+                    self.assertNotEqual(marker.get("status"), "advisory-ok")
+                else:
+                    # K2: a retryable error during post-marker verification or cleanup
+                    # preserves the valid marker and holds pending
+                    self.assertEqual(marker.get("status"), "advisory-ok")
+                    self.assertEqual(emitted[-1]["status"], "hold:managed-recovery-pending")
 
 
 
@@ -997,20 +1017,28 @@ class Round3ManagedRunTests(_ManagedRunBase):
         _rc, _e, _m, fsynced, _s = self._fresh_run("count2")
         marker_index = max(i for i, p in enumerate(fsynced, 1)
                            if Path(p).name.startswith(".dispatch.json."))
-        for label, kwargs in (("single-final", {"fail_at": len(fsynced)}),
-                              ("persistent-from-marker", {"fail_from": marker_index + 1})):
-            with self.subTest(label):
-                rc, emitted, marker, _f, state = self._fresh_run(f"retract-{label}", **kwargs)
-                self.assertNotEqual(rc, 0)
-                self.assertNotEqual(marker.get("status"), "advisory-ok", marker)
-                self.assertTrue(all(row.get("review") != "advisory-ok" for row in emitted))
+        # marker_index + 1 is the marker's own directory fsync (uncommitted marker retraction);
+        # len(fsynced) is the post-verification cleanup fsync (K2: preserves marker, holds pending).
+        rc, emitted, marker, _f, _state = self._fresh_run(
+            "retract-persistent-from-marker", fail_from=marker_index + 1)
+        self.assertNotEqual(rc, 0)
+        self.assertNotEqual(marker.get("status"), "advisory-ok", marker)
+        self.assertTrue(all(row.get("review") != "advisory-ok" for row in emitted))
+
+        rc2, emitted2, marker2, _f2, _state2 = self._fresh_run(
+            "preserve-single-final", fail_at=len(fsynced))
+        self.assertNotEqual(rc2, 0)
+        self.assertEqual(marker2.get("status"), "advisory-ok", marker2)
+        self.assertEqual(emitted2[-1]["status"], "hold:managed-recovery-pending")
+        self.assertTrue(all(row.get("review") != "advisory-ok" for row in emitted2))
 
     def test_marker_retraction_makes_the_next_tick_review_again(self) -> None:
         _rc, _e, _m, fsynced, _s = self._fresh_run("again-1")
-        # the final directory fsync fails after the marker rename
+        # K2: a cleanup fsync failure after durable marker publication preserves the
+        # valid marker (advisory-ok), so the next tick replays already-reviewed.
         total = len(fsynced)
         _rc, _e, marker, _f, st = self._fresh_run("again-2", fail_at=total)
-        self.assertNotEqual(marker.get("status"), "advisory-ok")
+        self.assertEqual(marker.get("status"), "advisory-ok")
         with ExitStack() as stack:
             stack.enter_context(mock.patch.multiple(cr, STATE=st, OUTBOX=st / "outbox.jsonl",
                                                     MARKER=st / "dispatch.json", REVIEWS=st / "reviews",
@@ -1022,13 +1050,9 @@ class Round3ManagedRunTests(_ManagedRunBase):
             stack.enter_context(mock.patch.object(cr, "post_board", return_value="fixture"))
             stack.enter_context(mock.patch.object(cr, "cooldown_active", return_value=None))
             emit = stack.enter_context(mock.patch.object(cr, "_emit"))
-            # the retracted marker no longer short-circuits the batch as reviewed: the
-            # next tick reviews it again. (The failed fsync is now the cleanup's own: the
-            # intent was unlinked BEFORE it, in the one cleanup order, so there is no
-            # intent left to stop at; with a binding runner the marker is not accepted
-            # either way, so recovery keeps any intent a power loss restores.)
             self.assertEqual(self._managed_main(self._stub_runner()), 0)
-            self.assertEqual(emit.call_args[0][0]["review"], "advisory-ok")
+            self.assertEqual(emit.call_args[0][0]["review"], "noop")
+            self.assertEqual(emit.call_args[0][0]["why"], "already-reviewed")
 
     def test_managed_holds_emit_and_log_fixed_codes_only(self) -> None:
         secret = self.SECRET
@@ -1416,15 +1440,17 @@ class LeaseIdentityBindingTests(_CallsiteBase):
         store.initialize(1, 1)
         st = path.stat()
         store.bind_identity((st.st_dev, st.st_ino))
-        self.assertIsNone(store.get_lease("absent"))
+        from tools.swarmharness.test_id_fixtures import fixture_attempt_id
+        absent_id = fixture_attempt_id("absent")
+        self.assertIsNone(store.get_lease(absent_id))
         # a replacement placed at the same path after the pathname checks is refused
         replacement = self.private_dir / "replacement.sqlite"
         shutil.copyfile(path, replacement)
         os.replace(replacement, path)
         with self.assertRaises(arl.LeaseIdentityError):
-            store.get_lease("absent")
+            store.get_lease(absent_id)
         # an unbound store is unaffected (legacy callers)
-        self.assertIsNone(arl.LeaseStore(path, pin_authority=True).get_lease("absent"))
+        self.assertIsNone(arl.LeaseStore(path, pin_authority=True).get_lease(absent_id))
         with self.assertRaises(ValueError):
             store.bind_identity((True, -1))
 
@@ -1608,20 +1634,23 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         digest = hashlib.sha256(b"bound-prelaunch").hexdigest()
         (self.batch_dir / cr._MANAGED_INTENT).write_text(
             json.dumps({"schema": 1, "request_sha256": digest, "intent_id": "i1", "binding": True}) + "\n")
+        from tools.swarmharness.test_id_fixtures import (
+            fixture_job_id, mint_attempt_id, reserve_for_review)
         op_id = "11111111-1111-4111-8111-111111111111"
-        att_id = "22222222-2222-4222-8222-222222222222"
-        job_id = "33333333-3333-4333-8333-333333333333"
-        self.lease_store.reserve(
-            att_id, job_id, binding_id="b1", host_id="example-host",
+        att_id = mint_attempt_id(self.lease_store)
+        job_id = fixture_job_id("bound-prelaunch")
+        reserve_for_review(
+            self.lease_store, att_id, review_job_id=job_id, binding_id="b1", host_id="example-host",
             provider="anthropic", pool_id="p1", slot_id="s1",
             evidence_digest="a" * 64,
             policy_revision=1, stop_generation=0, valid_until=9999999999,
-            producer_code="claude_native", producer_instance_id="inst")
+            producer_code="claude_native", producer_instance_id="e" * 64)
         run_job = self.base / "run-1" / "job"
         run_job.mkdir(parents=True, mode=0o700)
         cr.write_managed_binding(self.dispatch_root, self.batch, {
             "schema": 1, "batch": self.batch, "intent_sha256": digest, "intent_id": "i1",
             "operation_id": op_id, "job_id": job_id, "attempt_id": att_id,
+            "lease_job_id": self.lease_store.get_lease(att_id).job_id,
             "lease_binding_id": "b1", "store_root": str(run_job),
             "dispatch_root": str(self.dispatch_root), "broker_root": "",
         })
@@ -1638,9 +1667,11 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         digest = hashlib.sha256(b"child-started").hexdigest()
         (self.batch_dir / cr._MANAGED_INTENT).write_text(
             json.dumps({"schema": 1, "request_sha256": digest, "intent_id": "i1", "binding": True}) + "\n")
+        from tools.swarmharness.test_id_fixtures import (
+            fixture_job_id, mint_attempt_id, reserve_for_review)
         op_id = "44444444-4444-4444-8444-444444444444"
-        att_id = "55555555-5555-4555-8555-555555555555"
-        job_id = "66666666-6666-4666-8666-666666666666"
+        att_id = mint_attempt_id(self.lease_store)
+        job_id = fixture_job_id("child-started")
         op_dir = self.dispatch_root / "ops" / op_id
         op_dir.mkdir(parents=True, mode=0o700)
         j = self.bwa.Journal(op_dir / "journal.jsonl")
@@ -1649,12 +1680,12 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         j.append("child_started", invocation_digest="a" * 64, broker_evidence=str(op_dir),
                  child={"operation_id": op_id, "pid": 999999, "pgid": 999999,
                         "starttime": "1", "boot_id": self.bwa._boot_id()})
-        res = self.lease_store.reserve(
-            att_id, job_id, binding_id="b1", host_id="example-host",
+        res = reserve_for_review(
+            self.lease_store, att_id, review_job_id=job_id, binding_id="b1", host_id="example-host",
             provider="anthropic", pool_id="p1", slot_id="s1",
             evidence_digest="a" * 64,
             policy_revision=1, stop_generation=0, valid_until=9999999999,
-            producer_code="claude_native", producer_instance_id="inst")
+            producer_code="claude_native", producer_instance_id="e" * 64)
         b1 = self.lease_store.begin(
             att_id, policy_revision=1, stop_generation=0, evidence_digest="a" * 64,
             activation_challenge=res.lease.activation_challenge, activation_valid_until=9999999999)
@@ -1664,6 +1695,7 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         cr.write_managed_binding(self.dispatch_root, self.batch, {
             "schema": 1, "batch": self.batch, "intent_sha256": digest, "intent_id": "i1",
             "operation_id": op_id, "job_id": job_id, "attempt_id": att_id,
+            "lease_job_id": self.lease_store.get_lease(att_id).job_id,
             "lease_binding_id": "b1", "store_root": str(run_job),
             "dispatch_root": str(self.dispatch_root), "broker_root": "",
         })
@@ -1720,9 +1752,11 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         # (cycle 5d) the request's route record, as the tick writes it before launch
         cr._write_private_evidence(self.batch_dir, cr._route_evidence_name(digest),
                                    route_bytes.decode())
+        from tools.swarmharness.test_id_fixtures import (
+            fixture_job_id, mint_attempt_id, reserve_for_review)
         op_id = "77777777-7777-4777-8777-777777777777"
-        att_id = "88888888-8888-4888-8888-888888888888"
-        job_id = "99999999-9999-4999-8999-999999999999"
+        att_id = mint_attempt_id(self.lease_store)
+        job_id = fixture_job_id("terminal-unreachable")
         op_dir = self.dispatch_root / "ops" / op_id
         op_dir.mkdir(parents=True, mode=0o700)
         stdout_bytes = (f"VERDICT {entries[0]['id']} defer - invented reviewer reason text\n"
@@ -1777,12 +1811,12 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
                  terminal_digest=term_digest, store_root=str(run_job))
         (op_dir / cr._TERMINAL_EVIDENCE).write_text(
             json.dumps(ev_payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
-        res3 = self.lease_store.reserve(
-            att_id, job_id, binding_id="b1", host_id="example-host",
+        res3 = reserve_for_review(
+            self.lease_store, att_id, review_job_id=job_id, binding_id="b1", host_id="example-host",
             provider="anthropic", pool_id="p1", slot_id="s1",
             evidence_digest="a" * 64,
             policy_revision=1, stop_generation=0, valid_until=9999999999,
-            producer_code="claude_native", producer_instance_id="inst")
+            producer_code="claude_native", producer_instance_id="e" * 64)
         b3 = self.lease_store.begin(
             att_id, policy_revision=1, stop_generation=0, evidence_digest="a" * 64,
             activation_challenge=res3.lease.activation_challenge, activation_valid_until=9999999999)
@@ -1792,6 +1826,7 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         cr.write_managed_binding(self.dispatch_root, self.batch, {
             "schema": 1, "batch": self.batch, "intent_sha256": digest, "intent_id": "i1",
             "operation_id": op_id, "job_id": job_id, "attempt_id": att_id,
+            "lease_job_id": self.lease_store.get_lease(att_id).job_id,
             "lease_binding_id": "b1", "store_root": str(run_job),
             "dispatch_root": str(self.dispatch_root), "broker_root": "",
         })
@@ -1842,35 +1877,39 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
                 "protocol": cr.REVIEW_PROTOCOL, "batch": self.batch, "status": "advisory-ok",
                 "acceptance": fields}) + "\n")
 
-        def held():
+        def held(expected_status="hold:managed-reconciliation"):
             rc, emitted = self._run_managed(runner)
             self.assertEqual(rc, 2, emitted)
-            self.assertEqual(emitted[-1]["status"], "hold:managed-reconciliation")
+            self.assertEqual(emitted[-1]["status"], expected_status)
             self.assertTrue((self.batch_dir / cr._MANAGED_INTENT).exists())
 
-        marker(attempt_id="an-older-attempt")                  # older attempt
-        held()
-        marker(request_sha256="e" * 64)                        # another request
-        held()
-        marker(lease_binding_id="another-binding")             # another binding
-        held()
-        (self.state / "dispatch.json").write_text(json.dumps({  # no acceptance fields at all
-            "protocol": cr.REVIEW_PROTOCOL, "batch": self.batch, "status": "advisory-ok"}) + "\n")
-        held()
+        with mock.patch.object(cr, "verify_job_exit_and_captures", return_value=verified_stub):
+            marker(attempt_id="an-older-attempt")                  # older attempt
+            held()
+            marker(request_sha256="e" * 64)                        # another request
+            held()
+            marker(lease_binding_id="another-binding")             # another binding
+            held()
+            (self.state / "dispatch.json").write_text(json.dumps({  # no acceptance fields at all
+                "protocol": cr.REVIEW_PROTOCOL, "batch": self.batch, "status": "advisory-ok"}) + "\n")
+            held()
         # a refusal outranks even a matching acceptance
         marker()
-        cr._persist_kept(self.dispatch_root, "refused", self.batch, binding["intent_sha256"])
+        cr._persist_kept(self.dispatch_root, "refused", self.batch, binding["intent_sha256"],
+                         intent_id=binding["intent_id"], attempt_id=binding["attempt_id"])
         held()
         self._record_unlink("refused")
         # a matching marker that cannot be proven durable (crash before its sync) is not
-        # accepted either
+        # accepted either (K2: holds pending without clearing intent)
         marker()
-        with mock.patch.object(cr, "_marker_durable", return_value=False):
+        with mock.patch.object(cr, "verify_job_exit_and_captures", return_value=verified_stub), \
+             mock.patch.object(cr, "_marker_durable", return_value=False):
             held()
         # a matching, durable marker WITHOUT the attempt's artifacts is not an acceptance
         # either: THE evidence barrier verifies them at every accept point
         marker()
-        held()
+        with mock.patch.object(cr, "verify_job_exit_and_captures", return_value=verified_stub):
+            held()
         # ... and a matching, durable one whose attempt artifacts verify is what finally
         # clears the intent
         art_dir = self.batch_dir / "private-evidence" / "attempts" / binding["attempt_id"]
@@ -1912,10 +1951,10 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
                 with mock.patch.object(cr, "verify_job_exit_and_captures",
                                        return_value=verified_stub):
                     held()
-        # ... and with the exit receipt or a capture seal unavailable, a fully matching
-        # marker is still no acceptance (the FULL verifier runs at clearing)
+        # ... and with the exit receipt / job store unavailable, a fully matching
+        # marker holds pending (K2: job-store lookup error is Retryable, never released_unaccepted)
         accepted_marker()
-        held()
+        held("hold:managed-recovery-pending")
         accepted_marker()
         with mock.patch.object(cr, "verify_job_exit_and_captures", return_value=verified_stub):
             rc_acc, emitted_acc = self._run_managed(runner)
@@ -1983,10 +2022,12 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
     # ---- D2c: durability of the binding, crash-safe cleanup, refusals persisted first ----
 
     def _payload(self, **over):
+        from tools.swarmharness.test_id_fixtures import (
+            fixture_job_id, mint_attempt_id, reserve_for_review)
         payload = {
             "schema": 1, "batch": self.batch, "intent_sha256": "a" * 64, "intent_id": "i1",
             "operation_id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-            "job_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            "job_id": fixture_job_id("callsite-job"),
             "attempt_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
             "lease_binding_id": "b1", "store_root": str(self.base / "store"),
             "dispatch_root": str(self.dispatch_root), "broker_root": "",
@@ -2352,16 +2393,18 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         digest = hashlib.sha256(b"tuple-mismatch").hexdigest()
         (self.batch_dir / cr._MANAGED_INTENT).write_text(
             json.dumps({"schema": 1, "request_sha256": digest, "intent_id": "i-tuple", "binding": True}) + "\n")
+        from tools.swarmharness.test_id_fixtures import (
+            fixture_job_id, mint_attempt_id, reserve_for_review)
         op_id = "11111111-1111-4111-8111-111111111112"
-        att_id = "22222222-2222-4222-8222-222222222223"
-        job_id_lease = "33333333-3333-4333-8333-333333333334"
-        job_id_binding = "44444444-4444-4444-8444-444444444445"
-        self.lease_store.reserve(
-            att_id, job_id_lease, binding_id="b-lease", host_id="example-host",
+        att_id = mint_attempt_id(self.lease_store)
+        job_id_lease = fixture_job_id("tuple-lease")
+        job_id_binding = fixture_job_id("tuple-binding")
+        reserve_for_review(
+            self.lease_store, att_id, review_job_id=job_id_lease, binding_id="b-lease", host_id="example-host",
             provider="anthropic", pool_id="p1", slot_id="s1",
             evidence_digest="a" * 64,
             policy_revision=1, stop_generation=0, valid_until=9999999999,
-            producer_code="claude_native", producer_instance_id="inst")
+            producer_code="claude_native", producer_instance_id="e" * 64)
         run_job = self.base / "run-tuple" / "job"
         run_job.mkdir(parents=True, mode=0o700)
         cr.write_managed_binding(self.dispatch_root, self.batch, {
@@ -2410,9 +2453,11 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
     def test_g2b_substituted_terminal_native_fields_after_crash_refused_by_recovery(self) -> None:
         self.batch_dir.mkdir(parents=True, mode=0o700)
         digest = hashlib.sha256(b"sub-native").hexdigest()
+        from tools.swarmharness.test_id_fixtures import (
+            fixture_job_id, mint_attempt_id, reserve_for_review)
         op_id = "11111111-1111-4111-8111-111111111199"
-        att_id = "22222222-2222-4222-8222-222222222299"
-        job_id = "33333333-3333-4333-8333-333333333399"
+        att_id = mint_attempt_id(self.lease_store)
+        job_id = fixture_job_id("g2b-substituted")
         op_dir = self.dispatch_root / "ops" / op_id
         op_dir.mkdir(parents=True, mode=0o700)
         stdout_bytes = b"ok\n"
@@ -2465,12 +2510,12 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         }
         (op_dir / cr._TERMINAL_EVIDENCE).write_text(
             json.dumps(ev_payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
-        res = self.lease_store.reserve(
-            att_id, job_id, binding_id="b1", host_id="example-host",
+        res = reserve_for_review(
+            self.lease_store, att_id, review_job_id=job_id, binding_id="b1", host_id="example-host",
             provider="anthropic", pool_id="p1", slot_id="s1",
             evidence_digest="a" * 64,
             policy_revision=1, stop_generation=0, valid_until=9999999999,
-            producer_code="claude_native", producer_instance_id="inst")
+            producer_code="claude_native", producer_instance_id="e" * 64)
         self.assertTrue(self.lease_store.begin(
             att_id, policy_revision=1, stop_generation=0, evidence_digest="a" * 64,
             activation_challenge=res.lease.activation_challenge, activation_valid_until=9999999999).ok)
@@ -2481,6 +2526,7 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         cr.write_managed_binding(self.dispatch_root, self.batch, {
             "schema": 1, "batch": self.batch, "intent_sha256": digest, "intent_id": "i-sub",
             "operation_id": op_id, "job_id": job_id, "attempt_id": att_id,
+            "lease_job_id": self.lease_store.get_lease(att_id).job_id,
             "lease_binding_id": "b1", "store_root": str(run_job),
             "dispatch_root": str(self.dispatch_root), "broker_root": "",
         })
@@ -2886,6 +2932,16 @@ class Cycle18MinerFenceTests(_ManagedRunBase):
         self.assertEqual(rc, 0)
         self.assertEqual(emitted[-1]["review"], "advisory-ok")
         self.assertTrue((state / "dispatch.json").exists())
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
 
 
 if __name__ == "__main__":

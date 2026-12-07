@@ -35,6 +35,11 @@ Slice guarantees:
 """
 from __future__ import annotations
 
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
+
 import json
 import math
 import os
@@ -366,7 +371,7 @@ def _ensure_private_dir(p: Path):
     try:
         for directory in reversed(missing):
             try:
-                directory.mkdir(mode=0o700)
+                durable_fs.mkdir_entry_durable(directory, mode=0o700)
             except FileExistsError:
                 if not directory.is_dir():
                     raise PathPolicy("ledger directory creation raced a non-directory")
@@ -440,7 +445,7 @@ class Ledger:
         _ensure_private_dir(db.parent)
         created = False
         try:
-            fd = os.open(db, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            fd = durable_fs.open_fd_durable(db, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
         except FileExistsError:
             _private_store_file(db)
         except OSError:

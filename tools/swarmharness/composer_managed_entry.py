@@ -73,16 +73,18 @@ import json
 import os
 import pwd
 import re
+import sqlite3
 import stat
 import sys
 from typing import Any, Callable
 
 from . import composer_review as cr
+from . import durable_fs
 from .auth_lease_authority import (
     AuthorityEndpoint, LeaseAuthorityUnavailable, ProcessTransport, RemoteLeaseStore,
     RouteError, RoutingTable,
 )
-from .auth_run_lease import LeaseStore
+from .auth_run_lease import LeaseIdentityError, LeaseSchemaError, LeaseStore
 from . import composer_managed_assembly as cma
 from .composer_managed_runner import (
     ManagedComposerRunner,
@@ -696,11 +698,13 @@ def build_managed_dispatch(
         else:
             lease_store = LeaseStore(lease_authority.path, pin_authority=True,
                                      bound_identity=(lease_authority.dev, lease_authority.ino))
+            # migrate a store an older version wrote (never creates one)
+            lease_store.upgrade()
         receipt_authority = cr.ManagedReceiptAuthority(dispatch_root=dispatch_root,
                                                        lease_store=lease_store)
     except _Untrusted as refused:
         return _hold("managed_not_enrolled", refused.reason)
-    except (ValueError, TypeError, OSError):
+    except (ValueError, TypeError, OSError, LeaseSchemaError, LeaseIdentityError, sqlite3.Error):
         return _hold("managed_not_enrolled", "receipt_authority_unavailable")
 
     spec: cma.AssemblySpec | None = None
@@ -835,7 +839,7 @@ def reconcile_main(argv) -> int:
         cr._emit({"review": "reconcile-refused", "why": "managed authority unavailable"})
         return 2
     try:
-        fd = os.open(cr.LOCK, os.O_RDWR | os.O_NOFOLLOW)    # never creates state
+        fd = durable_fs.open_lock(cr.LOCK, flags=os.O_RDWR | os.O_NOFOLLOW)    # never creates state
     except OSError:
         cr._emit({"review": "reconcile-refused", "why": "review lock unavailable"})
         return 2

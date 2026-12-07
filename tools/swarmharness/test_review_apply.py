@@ -176,6 +176,9 @@ class ReviewApplyTests(unittest.TestCase):
             generation=self.state['generation'],
             token=token,
             data=data,
+            # an unmanaged job: the attempt id comes from the explicit local minter
+            attempt_id=(jobs.LocalAttemptMinter().mint_attempt()
+                        if action in ('claim', 'recover') else None),
         )
         self.state = receipt.state
         return receipt
@@ -1653,7 +1656,8 @@ class ReviewApplyTests(unittest.TestCase):
                 br_dir.mkdir(mode=0o700)
                 bridge = Bridge(br_dir, cap_store, worker_workspace=sub_repo, qualified_local=True)
                 s = store.change('claim', operation_id=uid(), expected_revision=s['revision'],
-                                 generation=s['generation'], data={'lease_seconds': 60}).state
+                                 generation=s['generation'], data={'lease_seconds': 60},
+                                 attempt_id=jobs.LocalAttemptMinter().mint_attempt()).state
                 s = bridge.stage(
                     store, expected_revision=s['revision'], token=s['attempt']['token'],
                     generation=s['generation'], operation_id=uid(), repo=sub_repo,
@@ -1787,7 +1791,8 @@ class ReviewApplyTests(unittest.TestCase):
         br_dir.mkdir(mode=0o700)
         bridge = Bridge(br_dir, cap_store, worker_workspace=many_repo, qualified_local=True)
         s = store.change('claim', operation_id=uid(), expected_revision=s['revision'],
-                         generation=s['generation'], data={'lease_seconds': 60}).state
+                         generation=s['generation'], data={'lease_seconds': 60},
+                         attempt_id=jobs.LocalAttemptMinter().mint_attempt()).state
         s = bridge.stage(
             store, expected_revision=s['revision'], token=s['attempt']['token'],
             generation=s['generation'], operation_id=uid(), repo=many_repo,

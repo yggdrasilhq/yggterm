@@ -18,6 +18,7 @@ from . import composer_review as cr
 from . import review_jobs as jobs
 from . import test_native_auth_observation as tnao
 from . import test_broker_worker_adapter as fixtures
+from .test_id_fixtures import fixture_binding, fixture_review_job_id, mint_attempt_id
 from .auth_run_admission import AdmissionController, _test_only_unbound_admission
 from .auth_run_lease import HoldCause, LeaseState, LeaseStore, ReleaseReceipt
 from .native_auth_observation import (
@@ -317,9 +318,13 @@ class ComposerManagedRunnerTests(TestCase):
         )
         store = jobs.Store(run_root / "job")
         store.admit(envelope)
+        # the attempt is minted by the lease authority the runner reserves at
+        lease_path = run_root / "review-lease.sqlite"
+        LeaseStore(lease_path).initialize(1, 0)
         claim = store.change(
             "claim", operation_id=fixtures.uid(), expected_revision=0,
-            generation=0, data={"lease_seconds": 300},
+            generation=0, attempt_id=mint_attempt_id(LeaseStore(lease_path)),
+            data={"lease_seconds": 300},
         ).state
         attempt_id = claim["attempt"]["attempt_id"]
         token = claim["attempt"]["token"]
@@ -369,12 +374,13 @@ class ComposerManagedRunnerTests(TestCase):
         cfg["operation_id"] = operation_id
 
         def verify_terminal(lease_rec, terminal_ref: str) -> bool:
-            if lease_rec.attempt_id != attempt_id or lease_rec.job_id != staged["job_id"]:
+            # the lease job is the canonical hash that binds the review job
+            if lease_rec.attempt_id != attempt_id or lease_rec.job_id != lease_job:
                 return False
             if type(terminal_ref) is not str or len(terminal_ref) != 64:
                 return False
             job_state = store.get().state
-            if not isinstance(job_state, dict) or job_state.get("job_id") != lease_rec.job_id:
+            if not isinstance(job_state, dict) or job_state.get("job_id") != staged["job_id"]:
                 return False
             attempt = job_state.get("attempt") or {}
             reaped_exit = attempt.get("reaped_exit") or {}
@@ -430,7 +436,7 @@ class ComposerManagedRunnerTests(TestCase):
             return terminal_ref == _canonical_digest(expected_payload)
 
         lease = LeaseStore(
-            run_root / "review-lease.sqlite",
+            lease_path,
             terminal_verifier=verify_terminal,
             pin_authority=True,
         )
@@ -449,10 +455,15 @@ class ComposerManagedRunnerTests(TestCase):
                 observed_at=self.now, valid_until=self.now + 30, reset_at=None,
             )],
         )
+        instance = (_STACK_REGISTRATION.instance_id
+                    if reserve_producer is not None and bind_instance else None)
+        lease_job = controller.canonical_job_id(
+            attempt_id, packet, review_job_id=staged["job_id"],
+            producer_code=reserve_producer, producer_instance_id=instance)
         reserved = controller.reserve(
-            attempt_id, staged["job_id"], packet, producer_code=reserve_producer,
-            producer_instance_id=(_STACK_REGISTRATION.instance_id
-                                  if reserve_producer is not None and bind_instance else None))
+            attempt_id, lease_job, packet, review_job_id=staged["job_id"],
+            binding=fixture_binding(attempt_id, lease_job, staged["job_id"]),
+            producer_code=reserve_producer, producer_instance_id=instance)
         self.assertTrue(reserved.reservation.ok)
         self.now = reserved.reservation.lease.challenge_issued_at
         activation_ev = self._activation_evidence(
@@ -493,6 +504,7 @@ class ComposerManagedRunnerTests(TestCase):
                 pool_id="example-pool",
             ),
             expected_job_id=staged["job_id"],
+            expected_lease_job_id=lease_job,
             authorize=(lambda _p, _s: True) if authorize is None else authorize,
             activation_evidence=activation_ev,
         )
@@ -731,7 +743,7 @@ class ComposerManagedRunnerTests(TestCase):
             self.assertTrue(
                 ctx["admission"].begin(
                     ctx["attempt_id"],
-                    ctx["expected_job_id"],
+                    ctx["expected_lease_job_id"],
                     ctx["admission_packet"],
                     activation_evidence=ctx["activation_evidence"],
                 ).launch_granted
@@ -1387,17 +1399,20 @@ class ComposerManagedRunnerTests(TestCase):
         import tools.swarmharness.composer_managed_runner as runner_module
         req = self._request("b-evidence-tamper")
         ctx = self._prepare_context(req)
-        real_sync = cr._sync_dir_path
+        real_write_exclusive = runner_module.durable_fs.write_exclusive_durable
 
-        def tamper_then_sync(path):
-            record = Path(path) / cr._TERMINAL_EVIDENCE
-            if record.exists():
-                data = json.loads(record.read_bytes())
-                data["exit_code"] = 99
-                record.write_bytes(json.dumps(data, sort_keys=True, separators=(",", ":")).encode())
-            return real_sync(path)
+        def tamper_after_publish(path, data, stop_at=None, *, mode=0o600):
+            target = real_write_exclusive(path, data, stop_at=stop_at, mode=mode)
+            if Path(target).name == cr._TERMINAL_EVIDENCE:
+                parsed = json.loads(Path(target).read_bytes())
+                parsed["exit_code"] = 99
+                Path(target).write_bytes(
+                    json.dumps(parsed, sort_keys=True, separators=(",", ":")).encode())
+            return target
 
-        with mock.patch.object(cr, "_sync_dir_path", side_effect=tamper_then_sync):
+        with mock.patch.object(
+            runner_module.durable_fs, "write_exclusive_durable", side_effect=tamper_after_publish
+        ):
             with self.assertRaises(ManagedRunnerHold) as raised:
                 _runner(native_decoder=self._decode_native).run(request=req, **ctx)
         self.assertEqual(raised.exception.code, "lease_release_failed")
@@ -1467,11 +1482,17 @@ class RunnerInstanceBindingAllHarnessTests(tnao.HarnessCaseMixin, TestCase):
     def _run_case(self, binding, harness, pcode, group, buckets, make_prod, make_ver,
                   producer, verifier, reg):
         clock, store, controller, packet = self._managed_world(binding)
+        attempt_r = mint_attempt_id(store)
+        review_r = fixture_review_job_id("job-r")
         digest = reg.instance_id
-        reserved = controller.reserve("attempt-r", "job-r", packet,
+        job_r = controller.canonical_job_id(attempt_r, packet, review_job_id=review_r,
+                                            producer_code=pcode, producer_instance_id=digest)
+        reserved = controller.reserve(attempt_r, job_r, packet, review_job_id=review_r,
+                                      binding=fixture_binding(attempt_r, job_r, review_r),
                                       producer_code=pcode, producer_instance_id=digest)
         self.assertTrue(reserved.reservation.ok)
-        stored = store.get_lease("attempt-r")
+        self.last_run_case = (attempt_r, job_r)
+        stored = store.get_lease(attempt_r)
         clock["t"] = tnao.NOW
         evidence = self._managed_evidence(binding, pcode, group, buckets, producer, verifier, stored)
         route = dict(harness=harness, model="example-model-1", provider=binding["provider"],
@@ -1488,7 +1509,7 @@ class RunnerInstanceBindingAllHarnessTests(tnao.HarnessCaseMixin, TestCase):
         kwargs = dict(
             request=request, dispatcher=dispatcher, store=object(), admission=controller,
             admission_packet=packet, lease_release=lambda attempt_id, **kw: None,
-            attempt_id="attempt-r", operation_id=str(uuid.uuid4()), expected_revision=1,
+            attempt_id=attempt_r, operation_id=str(uuid.uuid4()), expected_revision=1,
             token="token", generation=0, command=[sys.executable, "-I", "-c", "pass"],
             environment=(reg.producer.credential_context()
                          if callable(getattr(reg.producer, "credential_context", None)) else {}),
@@ -1527,7 +1548,7 @@ class RunnerInstanceBindingAllHarnessTests(tnao.HarnessCaseMixin, TestCase):
                     self.assertEqual(raised.exception.code, "pre_effect_refused")
                     self.assertEqual(raised.exception.detail.get("reason"), "producer_instance_mismatch")
                     self.assertFalse(dispatcher.reached)
-                    refused = controller.begin("attempt-r", "job-r", packet, activation_evidence=evidence)
+                    refused = controller.begin(*self.last_run_case, packet, activation_evidence=evidence)
                     self.assertFalse(refused.launch_granted)
                     self.assertEqual(refused.decision.reason, "activation_binding_mismatch")
 
@@ -1563,3 +1584,12 @@ class ClaudeRouteQualificationTests(TestCase):
             wired(req)
         prepare.assert_called_once_with(req)
 
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()

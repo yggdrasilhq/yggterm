@@ -7,7 +7,9 @@ import time
 from typing import Any
 
 from .auth_pool import PrelaunchDecision, decide_prelaunch
-from .auth_run_lease import BeginReceipt, LeaseRecord, LeaseState, LeaseStore, ReserveReceipt
+from .auth_run_lease import (
+    BeginReceipt, Hold, HoldCause, LeaseRecord, LeaseState, LeaseStore, ReserveReceipt, compute_job_id,
+)
 from .native_auth_observation import require_activation_evidence
 
 _MAX_EVIDENCE_AGE_S = 300
@@ -24,6 +26,15 @@ _PACKET_KEYS = frozenset({
     "policy_revision",
     "stop_generation",
 })
+
+
+def _binding_matches(binding: Any, *, attempt_id: Any, lease_job_id: Any,
+                     review_job_id: Any) -> bool:
+    """The durable binding names this attempt, its lease job and its review job."""
+    return (type(binding) is dict and type(review_job_id) is str
+            and binding.get("attempt_id") == attempt_id
+            and binding.get("lease_job_id") == lease_job_id
+            and binding.get("job_id") == review_job_id)
 
 
 @dataclass(frozen=True)
@@ -169,7 +180,7 @@ class AdmissionController:
         deadline = min(deadlines)
         slot = slots[decision.binding_id]
         digest = hashlib.sha256(json.dumps(
-            ["ygg-auth-admission-v1", attempt_id, job_id, hashlib.sha256(raw).hexdigest(),
+            ["ygg-auth-admission-v1", attempt_id, hashlib.sha256(raw).hexdigest(),
              decision.action, selected, slot, deadline],
             sort_keys=True, separators=(",", ":"), allow_nan=False,
         ).encode()).hexdigest()
@@ -180,8 +191,37 @@ class AdmissionController:
             policy_revision=packet["policy_revision"], stop_generation=packet["stop_generation"],
         ), selected, now
 
-    def reserve(self, attempt_id, job_id, packet, *, producer_code: str | None = None,
+    def canonical_job_id(
+        self, attempt_id: str, packet: dict, *, review_job_id: str,
+        producer_code: str, producer_instance_id: str,
+    ) -> str | None:
+        """Compute the authority-canonical job_id for a reserve request from this packet.
+        It hashes every declared reserve argument, the review job id included, so the
+        lease the authority grants is bound to the exact review request."""
+        _decision, plan, _selected, _observed_at = self._plan(attempt_id, review_job_id, packet)
+        if plan is None:
+            return None
+        return compute_job_id({
+            **plan,
+            "attempt_id": attempt_id,
+            "review_job_id": review_job_id,
+            "producer_code": producer_code,
+            "producer_instance_id": producer_instance_id,
+        })
+
+    def reserve(self, attempt_id, job_id, packet, *, review_job_id: str, binding: Any,
+                producer_code: str | None = None,
                 producer_instance_id: str | None = None) -> AdmissionResult:
+        """Reserve for the attempt the durable ``binding`` records.
+
+        The binding is written BEFORE the reservation (recovery finds the lease
+        through it), so it must already name exactly this attempt, this lease job and
+        this review job. The review job id is also a hashed reserve argument: the
+        authority's lease binds it, and a reservation whose review job differs from
+        the binding's is refused here, before the authority is asked."""
+        if not _binding_matches(binding, attempt_id=attempt_id, lease_job_id=job_id,
+                                review_job_id=review_job_id):
+            return AdmissionResult(PrelaunchDecision("hold", None, "review_job_binding_mismatch"))
         decision, plan, _selected, observed_at = self._plan(attempt_id, job_id, packet)
         if plan is None:
             self._store.expire_if_due(attempt_id, observed_at=int(observed_at))
@@ -194,7 +234,7 @@ class AdmissionController:
             return AdmissionResult(PrelaunchDecision("hold", None, "instance_binding_required"))
         return AdmissionResult(decision, self._store.reserve(
             attempt_id, job_id, producer_code=producer_code,
-            producer_instance_id=producer_instance_id, **plan))
+            producer_instance_id=producer_instance_id, review_job_id=review_job_id, **plan))
 
     def guard_start(self, result: AdmissionResult):
         """Guard the one-byte local barrier of the same accepted attempt."""
@@ -210,6 +250,11 @@ class AdmissionController:
         stored = self._store.get_lease(attempt_id)
         if stored is None:
             return AdmissionResult(PrelaunchDecision("hold", None, "missing_reservation"))
+        if stored.job_id != job_id:
+            return AdmissionResult(
+                decision,
+                BeginReceipt(False, False, stored, Hold(HoldCause.EVIDENCE_MISMATCH, "job_id_mismatch")),
+            )
         if stored.challenge_consumed:
             return AdmissionResult(PrelaunchDecision("hold", None, "activation_challenge_replayed"))
         bound_producer = None

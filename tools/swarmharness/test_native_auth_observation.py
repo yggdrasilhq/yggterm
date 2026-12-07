@@ -21,6 +21,7 @@ try:
     from tools.swarmharness.auth_pool import decide_prelaunch
     from tools.swarmharness.auth_run_admission import AdmissionController, _test_only_unbound_admission
     from tools.swarmharness.auth_run_lease import LeaseStore
+    from tools.swarmharness.test_id_fixtures import mint_attempt_id
     from tools.swarmharness.native_auth_observation import (
         NativeAuthObservation,
         TrustedAcquisitionLog,
@@ -38,6 +39,7 @@ except ImportError:  # pragma: no cover - direct local import fallback
     from auth_pool import decide_prelaunch
     from auth_run_admission import AdmissionController, _test_only_unbound_admission
     from auth_run_lease import LeaseStore
+    from test_id_fixtures import mint_attempt_id
     from native_auth_observation import (
         NativeAuthObservation,
         TrustedAcquisitionLog,
@@ -1428,16 +1430,31 @@ class NativeAuthObservationTests(HarnessCaseMixin, unittest.TestCase):
             self.assertEqual(log_path.read_bytes(), original)
 
 
+def _bound_reserve(controller, store, packet, *, attempt=None, label="job-1", **kwargs):
+    """Reserve an attempt MINTED by ``store`` under its canonical lease job id, checked
+    against the binding a managed dispatch writes first."""
+    from tools.swarmharness.test_id_fixtures import (
+        fixture_binding, fixture_job_id, fixture_review_job_id, mint_attempt_id)
+    attempt = mint_attempt_id(store) if attempt is None else attempt
+    review = fixture_review_job_id(label)
+    job = controller.canonical_job_id(
+        attempt, packet, review_job_id=review, producer_code=kwargs.get("producer_code"),
+        producer_instance_id=kwargs.get("producer_instance_id")) or fixture_job_id(label)
+    return attempt, job, controller.reserve(attempt, job, packet, review_job_id=review,
+                                            binding=fixture_binding(attempt, job, review),
+                                            **kwargs)
+
+
 class InstanceBoundAdmissionTests(HarnessCaseMixin, unittest.TestCase):
     """Admission refuses a distinct-but-registered producer, log or verifier, and every
     code-only reservation, for each harness."""
 
-    def _reserved(self, binding, pcode, prod, ver, *, job="job-1", attempt="attempt-1", **world_kw):
+    def _reserved(self, binding, pcode, prod, ver, **world_kw):
         clock, store, controller, packet = self._managed_world(binding, **world_kw)
         digest = producer_instance_digest(
             pcode, prod.instance_id, prod.acquisition_log.instance_id, ver.instance_id)
-        reserved = controller.reserve(attempt, job, packet,
-                                      producer_code=pcode, producer_instance_id=digest)
+        _attempt, _job, reserved = _bound_reserve(controller, store, packet,
+                                                  producer_code=pcode, producer_instance_id=digest)
         self.assertTrue(reserved.reservation.ok, reserved.decision)
         clock["t"] = NOW
         return clock, store, controller, packet, reserved.reservation.lease, digest
@@ -1451,7 +1468,7 @@ class InstanceBoundAdmissionTests(HarnessCaseMixin, unittest.TestCase):
                 _c, _s, controller, packet, stored, digest = self._reserved(binding, pcode, prod, ver)
                 ev = self._managed_evidence(binding, pcode, group, buckets, prod, ver, stored)
                 self.assertEqual(ev.producer_instance_id, digest)
-                self.assertTrue(controller.begin("attempt-1", "job-1", packet,
+                self.assertTrue(controller.begin(stored.attempt_id, stored.job_id, packet,
                                                  activation_evidence=ev).launch_granted)
             for label, sub_prod, sub_ver in self._distinct_registered_substitutes(
                     make_prod, make_ver, log, prod, ver):
@@ -1461,7 +1478,8 @@ class InstanceBoundAdmissionTests(HarnessCaseMixin, unittest.TestCase):
                     # The substitute is itself qualified evidence, bound to a different instance.
                     self.assertEqual(ev.evidence, "lease_bound")
                     self.assertNotEqual(ev.producer_instance_id, digest)
-                    refused = controller.begin("attempt-1", "job-1", packet, activation_evidence=ev)
+                    refused = controller.begin(stored.attempt_id, stored.job_id, packet,
+                                               activation_evidence=ev)
                     self.assertFalse(refused.launch_granted)
                     self.assertEqual(refused.decision.reason, "activation_binding_mismatch")
 
@@ -1473,22 +1491,25 @@ class InstanceBoundAdmissionTests(HarnessCaseMixin, unittest.TestCase):
                 ver = register_provenance_verifier(make_ver())
                 digest = producer_instance_digest(pcode, prod.instance_id, log.instance_id, ver.instance_id)
                 _clock, _store, controller, packet = self._managed_world(binding)
+                attempt_c = mint_attempt_id(_store)
                 # Neither a bare reservation, a code-only one, nor a malformed digest reserves.
                 for kwargs in ({}, {"producer_code": pcode},
                                {"producer_instance_id": digest},
                                {"producer_code": pcode, "producer_instance_id": "not-a-digest"}):
-                    res = controller.reserve("attempt-c", "job-c", packet, **kwargs)
+                    _a, _j, res = _bound_reserve(controller, _store, packet, attempt=attempt_c,
+                                                 label="job-c", **kwargs)
                     self.assertIsNone(res.reservation)
                     self.assertEqual(res.decision.reason, "instance_binding_required")
-                self.assertIsNone(_store.get_lease("attempt-c"))
+                self.assertIsNone(_store.get_lease(attempt_c))
                 # A code-only challenge issued elsewhere never begins on a binding-required controller.
                 legacy = _test_only_unbound_admission(_store, clock=lambda: float(NOW - 60))
-                self.assertTrue(legacy.reserve("attempt-l", "job-l", packet,
-                                               producer_code=pcode).reservation.ok)
-                stored = _store.get_lease("attempt-l")
+                attempt_l, job_l, legacy_res = _bound_reserve(legacy, _store, packet, label="job-l",
+                                                              producer_code=pcode)
+                self.assertTrue(legacy_res.reservation.ok)
+                stored = _store.get_lease(attempt_l)
                 _clock["t"] = NOW
                 ev = self._managed_evidence(binding, pcode, group, buckets, prod, ver, stored)
-                refused = controller.begin("attempt-l", "job-l", packet, activation_evidence=ev)
+                refused = controller.begin(attempt_l, job_l, packet, activation_evidence=ev)
                 self.assertFalse(refused.launch_granted)
                 self.assertEqual(refused.decision.reason, "instance_binding_required")
 

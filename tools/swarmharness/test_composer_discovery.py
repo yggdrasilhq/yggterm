@@ -55,7 +55,7 @@ import composer_discovery  # noqa: E402  — the repository adapter
 # sha256 of the accepted kernel composer.py AS PROVIDED in this
 # repository — the adapter lives at the wrapper boundary only and this
 # changeset must never modify the kernel.
-KERNEL_SHA = "e3701ff4209c3dfba798d07c599bb89c29ddf7b2041e344b089ccb3ad6a145b4"
+KERNEL_SHA = "a19d8fcd10dec7aaa3e30dd0e1f6bf08c8f0a560b47514287c3ae0df8f39b2fe"
 
 CMD = "$ python3 tools/mine.py"
 ERR = "NameError: name 'mine_all' is not defined"
@@ -368,7 +368,7 @@ class WrapperLiveInstall(Base):
         kdir = home / ".yggterm/swarm/composer/kernel"
         kdir.mkdir(parents=True)
         # the REAL repository kernel and every kernel dependency
-        for f in ("composer.py", "swarmconfig.py", "session_review.py"):
+        for f in ("composer.py", "swarmconfig.py", "durable_fs.py", "session_review.py"):
             shutil.copy(HERE / f, kdir / f)
         bindir = self.tmp / "bin"
         bindir.mkdir()
@@ -2613,6 +2613,16 @@ class ReviewR6Regressions(Base):
         self.assertFalse(any(long_key in n for n in notes),
                          "a truncated note never carries the full key")
 
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

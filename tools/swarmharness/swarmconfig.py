@@ -33,6 +33,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
+
+try:
     import yaml
 except ImportError:  # kernel portability: pyyaml is the only non-stdlib dep
     yaml = None
@@ -245,41 +250,26 @@ def _read_storage_text(path, limit=MAX_STORAGE_BYTES):
         os.close(descriptor)
 
 
-def atomic_write(path: Path, data: bytes):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+def atomic_write(path: Path, data: bytes, *, stop_at: Path | None = None):
+    durable_fs.publish_atomic(
+        path,
+        data,
+        stop_at=stop_at,
+        mode=0o644,
+        make_parents=True,
+    )
 
 
-def atomic_write_json(path: Path, obj):
-    atomic_write(path, canonical_json(obj) + b"\n")
+def atomic_write_json(path: Path, obj, *, stop_at: Path | None = None):
+    atomic_write(path, canonical_json(obj) + b"\n", stop_at=stop_at)
 
 
 def _fsync_file(path: Path):
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-    fd = os.open(path, flags)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    durable_fs.sync_file(path)
 
 
 def _fsync_dir(path: Path):
-    dfd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
+    durable_fs.sync_dir(path)
 
 
 def _flatten(prefix, obj, out):
@@ -1872,64 +1862,99 @@ def load(state_dir=DEFAULT_STATE, live_yaml=DEFAULT_YAML):
     result = {"mode": "containment_only", "config": None, "revision": None,
               "source": "none", "faults": faults, "denials": {}, "loaded_at": _now()}
 
+    head = None
+    head_unreadable = False
     try:
-        head = _active_head_strict(state_dir)
+        config_present = _strict_is_dir(P["active"].parent)
     except OSError:
-        # a lookup error is not "no checkpoint": falling back to last_good
-        # would act on an older revision while the real head is unknown —
-        # hold in containment instead (deny latches still intersect below)
-        head = None
+        config_present = False
         head_unreadable = True
         faults.append({"code": "checkpoint_unreadable",
                        "detail": "active.json lookup failed (not absent)"})
-    else:
-        head_unreadable = False
-    if head_unreadable:
-        pass
-    elif head is None:
-        faults.append({"code": "checkpoint_corrupt",
-                       "detail": "active.json missing or corrupt"})
-    else:
+    if config_present:
         try:
-            cfg = _read_release_strict(P, head["content_hash"])
-        except OSError:
-            cfg = None
-            head_unreadable = True
-            faults.append({"code": "checkpoint_unreadable",
-                           "detail": "active release lookup failed (not absent)"})
-        if head_unreadable:
-            pass
-        elif cfg is None:
-            # fallback: checkpoint.json (independent copy, PyYAML-free)
-            try:
-                cfg = json.loads(_read_storage_text(P["checkpoint"]))
-                if content_hash(cfg) != head["content_hash"]:
-                    cfg = None
-            except Exception as exc:
-                cfg = None
-                if _lookup_error(exc):
+            with _acceptance_lock(state_dir):
+                try:
+                    head = _active_head_strict(state_dir)
+                except OSError:
+                    # a lookup error is not "no checkpoint": falling back to last_good
+                    # would act on an older revision while the real head is unknown —
+                    # hold in containment instead (deny latches still intersect below)
+                    head = None
                     head_unreadable = True
                     faults.append({"code": "checkpoint_unreadable",
-                                   "detail": "checkpoint lookup failed (not absent)"})
-            if cfg is not None:
-                result["source"] = "checkpoint"
-            else:
-                faults.append({"code": "checkpoint_corrupt",
-                               "detail": f"release {head['content_hash'][:12]} unreadable and checkpoint mismatch"})
-        else:
-            result["source"] = "release"
-        if cfg is not None:
-            vf = validate(cfg)
-            if vf:
-                faults.extend(vf)
-                cfg = None
-            else:
-                result["mode"] = "active"
-                result["config"] = cfg
-                result["revision"] = {"epoch": head.get("epoch"),
-                                      "revision": head.get("revision"),
-                                      "content_hash": head["content_hash"],
-                                      "change_id": head.get("change_id")}
+                                   "detail": "active.json lookup failed (not absent)"})
+                if head_unreadable:
+                    pass
+                elif head is None:
+                    faults.append({"code": "checkpoint_corrupt",
+                                   "detail": "active.json missing or corrupt"})
+                else:
+                    try:
+                        cfg = _read_release_strict(P, head["content_hash"])
+                    except OSError:
+                        cfg = None
+                        head_unreadable = True
+                        faults.append({"code": "checkpoint_unreadable",
+                                       "detail": "active release lookup failed (not absent)"})
+                    if head_unreadable:
+                        pass
+                    elif cfg is None:
+                        # fallback: checkpoint.json (independent copy, PyYAML-free)
+                        try:
+                            cfg = json.loads(_read_storage_text(P["checkpoint"]))
+                            if content_hash(cfg) != head["content_hash"]:
+                                cfg = None
+                        except Exception as exc:
+                            cfg = None
+                            if _lookup_error(exc):
+                                head_unreadable = True
+                                faults.append({"code": "checkpoint_unreadable",
+                                               "detail": "checkpoint lookup failed (not absent)"})
+                        if cfg is not None:
+                            result["source"] = "checkpoint"
+                        else:
+                            faults.append({"code": "checkpoint_corrupt",
+                                           "detail": f"release {head['content_hash'][:12]} unreadable and checkpoint mismatch"})
+                    else:
+                        result["source"] = "release"
+                    if cfg is not None:
+                        vf = validate(cfg)
+                        if vf:
+                            faults.extend(vf)
+                            cfg = None
+                        else:
+                            # Confirm exact pointer and release/checkpoint are durable
+                            # under the activation lock before exposing as active.
+                            try:
+                                durable_fs.sync_file(P["active"])
+                                durable_fs.sync_dir_chain(P["active"], stop_at=Path(state_dir).expanduser())
+                                if result["source"] == "release":
+                                    rel_file = P["releases"] / head["content_hash"] / "release.json"
+                                    durable_fs.sync_file(rel_file)
+                                    durable_fs.sync_dir_chain(rel_file, stop_at=Path(state_dir).expanduser())
+                                else:
+                                    durable_fs.sync_file(P["checkpoint"])
+                                    durable_fs.sync_dir_chain(P["checkpoint"], stop_at=Path(state_dir).expanduser())
+                            except OSError:
+                                head_unreadable = True
+                                result["source"] = "none"
+                                faults.append({"code": "checkpoint_unreadable",
+                                               "detail": "active release durability confirmation failed"})
+                            else:
+                                result["mode"] = "active"
+                                result["config"] = cfg
+                                result["revision"] = {"epoch": head.get("epoch"),
+                                                      "revision": head.get("revision"),
+                                                      "content_hash": head["content_hash"],
+                                                      "change_id": head.get("change_id")}
+        except OSError:
+            head_unreadable = True
+            faults.append({"code": "checkpoint_unreadable",
+                           "detail": "acceptance lock lookup failed"})
+    elif not head_unreadable:
+        faults.append({"code": "checkpoint_corrupt",
+                       "detail": "active.json missing or corrupt"})
 
     if result["mode"] != "active" and not head_unreadable:
         # last_good: newest COMMITTED release — a journal record must vouch
@@ -1990,8 +2015,8 @@ def load(state_dir=DEFAULT_STATE, live_yaml=DEFAULT_YAML):
 def _acceptance_lock(state_dir):
     """Serialize all cooperating active-pointer transactions in this state."""
     directory = Path(state_dir).expanduser() / "config"
-    directory.mkdir(parents=True, exist_ok=True)
-    with (directory / "accept.lock").open("a+") as lock:
+    durable_fs.make_dirs_durable(directory, stop_at=Path(state_dir).expanduser(), mode=0o755)
+    with durable_fs.open_lock(directory / "accept.lock", "a+") as lock:
         fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
         try:
             yield
@@ -2023,6 +2048,7 @@ def _accept_locked(cfg_or_bytes, *, proposed_by, authority_class="owner",
     injected verifier (F35.4r): a claimed issuer_role_ref string is input
     to the pure helper, never authorization; the role is derived from the
     verifier's result. No verification interface means refusal."""
+    state_dir = Path(state_dir).expanduser()
     P = _paths(state_dir)
     if isinstance(cfg_or_bytes, (bytes, bytearray)):
         raw = bytes(cfg_or_bytes)
@@ -2040,13 +2066,13 @@ def _accept_locked(cfg_or_bytes, *, proposed_by, authority_class="owner",
         receipt["decision"] = decision
         if extra:
             receipt.update(extra)
-        atomic_write_json(P["receipts"] / f"{cid}.json", receipt)
+        atomic_write_json(P["receipts"] / f"{cid}.json", receipt, stop_at=state_dir)
         return receipt
 
     if raw is not None:
         cdir = P["candidates"] / cid
-        cdir.mkdir(parents=True, exist_ok=True)
-        atomic_write(cdir / "candidate.yaml", raw)
+        durable_fs.make_dirs_durable(cdir, stop_at=state_dir, mode=0o755)
+        atomic_write(cdir / "candidate.yaml", raw, stop_at=state_dir)
 
     if raw is not None:
         cfg, pf = parse_yaml_bytes(raw)
@@ -2174,19 +2200,13 @@ def _accept_locked(cfg_or_bytes, *, proposed_by, authority_class="owner",
     # with "activate-only" — the journal append is the commit point, sol t7 #3);
     # "all" (default) = seal + activate for direct local activation.
     rdir = P["releases"] / h
-    rdir.mkdir(parents=True, exist_ok=True)
+    durable_fs.make_dirs_durable(rdir, stop_at=state_dir, mode=0o755)
     if raw is not None:
-        atomic_write(rdir / "release.yaml", raw)
-    atomic_write_json(rdir / "release.json", cfg)
-    # The release's OWN directory entry lives in config/releases (and releases/ in
-    # config/): both are synced before the seal is acknowledged or activated, on
-    # every call, so a retry over an already-present directory syncs it too.
-    for directory in (P["releases"], P["releases"].parent):
-        dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+        atomic_write(rdir / "release.yaml", raw, stop_at=state_dir)
+    atomic_write_json(rdir / "release.json", cfg, stop_at=state_dir)
+    # Every directory entry from state_dir down to rdir is synced before
+    # acknowledging or activating, including on retry over an existing dir.
+    durable_fs.sync_dir_chain(rdir / "release.json", stop_at=state_dir)
     if commit_point == "seal-only":
         return finish("accepted", {"sealed": True, "revision": {
             "epoch": (cfg.get("identity") or {}).get("authority_epoch"),
@@ -2200,7 +2220,7 @@ def _accept_locked(cfg_or_bytes, *, proposed_by, authority_class="owner",
                "change_id": cid,
                "activated_at": _now()}
     tmp = P["active"].with_name("active.json.cas-" + uuid.uuid4().hex[:8])
-    atomic_write_json(tmp, pointer)
+    atomic_write_json(tmp, pointer, stop_at=state_dir)
     cur = None
     try:
         cur = json.loads(_read_storage_text(P["active"]))
@@ -2208,7 +2228,7 @@ def _accept_locked(cfg_or_bytes, *, proposed_by, authority_class="owner",
         if exc.errno not in (errno.ENOENT, errno.ENOTDIR):
             # the CAS cannot be decided on an unreadable pointer
             try:
-                tmp.unlink()
+                durable_fs.unlink_path_durable(tmp)
             except FileNotFoundError:
                 pass
             return finish("rejected_stale", {"detail": "chain head unreadable during accept; retry"})
@@ -2220,12 +2240,12 @@ def _accept_locked(cfg_or_bytes, *, proposed_by, authority_class="owner",
             cur is not None and not isinstance(cur, dict)):
         # lost the CAS race; discard our pointer file
         try:
-            tmp.unlink()
+            durable_fs.unlink_path_durable(tmp)
         except OSError:
             pass
         return finish("rejected_stale", {"detail": "chain head moved during accept; retry against new head"})
-    os.replace(tmp, P["active"])
-    atomic_write_json(P["checkpoint"], cfg)
+    durable_fs.rename_durable(tmp, P["active"], stop_at=state_dir)
+    atomic_write_json(P["checkpoint"], cfg, stop_at=state_dir)
     return finish("accepted", {"activated": True, "revision": {
         "epoch": pointer["epoch"], "revision": pointer["revision"],
         "content_hash": h, "change_id": cid}})
@@ -2240,10 +2260,11 @@ def ack(consumer, state_dir=DEFAULT_STATE, revision_hash=None):
         return {"ok": False, "detail": "ack requires the loaded revision hash "
                                        "(pointer observation is not consumption)"}
     d = Path(state_dir).expanduser() / "config" / "acks"
-    d.mkdir(parents=True, exist_ok=True)
+    durable_fs.make_dirs_durable(d, stop_at=Path(state_dir).expanduser(), mode=0o755)
     atomic_write_json(d / f"{consumer}.json",
                       {"consumer": consumer, "content_hash": revision_hash,
-                       "at": _now()})
+                       "at": _now()},
+                      stop_at=Path(state_dir).expanduser())
     return {"ok": True, "revision": revision_hash[:12]}
 
 

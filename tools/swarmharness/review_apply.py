@@ -44,6 +44,11 @@ Trust boundary (read carefully):
   (even if `subject_root` is later absent); a different UUID pair while in
   `apply-intent` holds with `reconciliation_required` or `contradictory_operation`.
 """
+
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
 from dataclasses import asdict, dataclass
 from contextlib import ExitStack, contextmanager
 import fcntl
@@ -155,7 +160,7 @@ def _acquire_liveness(snap_base_fd, snap_base_ident, liveness_name):
         raise Hold('invalid_liveness_file')
     _verify_snapshot_parent(snap_base_fd, snap_base_ident)
     try:
-        fd = os.open(
+        fd = durable_fs.open_fd_lock(
             liveness_name,
             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
             0o600,
@@ -187,7 +192,7 @@ def _release_liveness(snap_base_fd, snap_base_ident, liveness_name, liveness_fd,
     if unlink and liveness_name is not None and _LIVENESS_NAME_RE.fullmatch(liveness_name):
         try:
             _verify_snapshot_parent(snap_base_fd, snap_base_ident)
-            os.unlink(liveness_name, dir_fd=snap_base_fd)
+            durable_fs.unlink_entry_durable(liveness_name, dir_fd=snap_base_fd)
             os.fsync(snap_base_fd)
         except (Hold, OSError):
             pass
@@ -200,7 +205,7 @@ def _probe_liveness(snap_base_fd, snap_base_ident, liveness_name):
         raise Hold('contradictory_operation')
     _verify_snapshot_parent(snap_base_fd, snap_base_ident)
     try:
-        fd = os.open(liveness_name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+        fd = durable_fs.open_fd_lock(liveness_name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
                      dir_fd=snap_base_fd)
     except FileNotFoundError:
         return 'crashed'
@@ -218,7 +223,7 @@ def _probe_liveness(snap_base_fd, snap_base_ident, liveness_name):
         except OSError:
             raise Hold('unsafe_storage') from None
         try:
-            os.unlink(liveness_name, dir_fd=snap_base_fd)
+            durable_fs.unlink_entry_durable(liveness_name, dir_fd=snap_base_fd)
             os.fsync(snap_base_fd)
         except OSError:
             pass
@@ -263,11 +268,11 @@ def _open_snapshot_parent(store, store_fd):
         elif (sinfo.st_dev, sinfo.st_ino) != store._root_identity:
             raise Hold('unsafe_storage')
         try:
-            os.mkdir('snapshots', 0o700, dir_fd=store_fd)
+            durable_fs.mkdir_entry_durable('snapshots', 0o700, dir_fd=store_fd)
             os.fsync(store_fd)
         except FileExistsError:
             pass
-        snap_base_fd = os.open(
+        snap_base_fd = durable_fs.open_fd_durable(
             'snapshots', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=store_fd)
         binfo = os.fstat(snap_base_fd)
         _owned_dir(binfo)
@@ -530,10 +535,10 @@ def _rmtree_dirfd(parent_fd, name):
         dfd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
     except OSError:
         try:
-            os.rmdir(name, dir_fd=parent_fd)
+            durable_fs.rmdir_entry_durable(name, dir_fd=parent_fd)
         except OSError:
             try:
-                os.unlink(name, dir_fd=parent_fd)
+                durable_fs.unlink_entry_durable(name, dir_fd=parent_fd)
             except OSError:
                 pass
         return
@@ -544,7 +549,7 @@ def _rmtree_dirfd(parent_fd, name):
             pass
         for entry in os.listdir(dfd):
             try:
-                os.unlink(entry, dir_fd=dfd)
+                durable_fs.unlink_entry_durable(entry, dir_fd=dfd)
             except OSError:
                 _rmtree_dirfd(dfd, entry)
     finally:
@@ -553,7 +558,7 @@ def _rmtree_dirfd(parent_fd, name):
         except OSError:
             pass
     try:
-        os.rmdir(name, dir_fd=parent_fd)
+        durable_fs.rmdir_entry_durable(name, dir_fd=parent_fd)
     except OSError:
         pass
 
@@ -590,7 +595,7 @@ def _write_snapshot(snap_base_fd, snap_base_ident, snap_name, rel_files):
     existed_before = False
     try:
         try:
-            os.mkdir(snap_name, 0o700, dir_fd=snap_base_fd)
+            durable_fs.mkdir_entry_durable(snap_name, 0o700, dir_fd=snap_base_fd)
         except FileExistsError:
             existed_before = True
             raise
@@ -606,7 +611,7 @@ def _write_snapshot(snap_base_fd, snap_base_ident, snap_name, rel_files):
                 for part in rel.parts[:-1]:
                     cur_rel = cur_rel / part
                     try:
-                        os.mkdir(part, 0o700, dir_fd=cur_fd)
+                        durable_fs.mkdir_entry_durable(part, 0o700, dir_fd=cur_fd)
                         created_dirs.append(cur_rel)
                     except FileExistsError:
                         pass
@@ -616,7 +621,7 @@ def _write_snapshot(snap_base_fd, snap_base_ident, snap_name, rel_files):
                     opened_here.append(sub_fd)
                     _owned_dir(os.fstat(sub_fd))
                     cur_fd = sub_fd
-                wfd = os.open(
+                wfd = durable_fs.open_fd_durable(
                     rel.parts[-1],
                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                     0o400,
@@ -625,7 +630,7 @@ def _write_snapshot(snap_base_fd, snap_base_ident, snap_name, rel_files):
                 try:
                     view = memoryview(raw)
                     while view:
-                        written = os.write(wfd, view)
+                        written = durable_fs.write_fragment(wfd, view)
                         view = view[written:]
                     os.fsync(wfd)
                 finally:

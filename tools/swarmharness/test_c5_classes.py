@@ -873,27 +873,16 @@ class AcceptanceBindingItems2And3(_RealAcceptedWorld):
 #   legacy_direct- the unmanaged legacy reviewer, outside the managed durability contract
 #   report       - board / hold / diagnostic text; no decision rests on it
 DURABILITY_ALLOWLIST = {
+    ("durable_fs.py", "make_dirs_cache"): "explicit_non_durable_cache",
+    ("durable_fs.py", "write_cache"): "explicit_non_durable_cache",
+    # Retraction must remain possible even after fsync fails; its marker is explicitly uncommitted.
+    ("durable_fs.py", "replace_best_effort_at"): "emergency_retraction",
     ("auth_lease_authority.py", "_flock"): "lock",
     ("broker_worker_adapter.py", "_op_lock"): "lock",
-    ("composer_managed_assembly.py", "_private_mkdir"): "caller_syncs",
-    ("composer_review.py", "record_hold"): "report",
-    ("composer_review.py", "read_managed_artifact"): "lock",
-    ("composer_review.py", "post_board"): "report",
-    ("composer_review.py", "_write_evidence"): "legacy_direct",
-    ("composer_review.py", "_legacy_lock_held"): "lock",
-    ("composer_review.py", "_managed_presence_check"): "lock",
-    ("composer_review.py", "_main"): "lock",
-    ("native_auth_observation.py", "_lock"): "lock",
-    ("review_snapshot.py", "_write"): "caller_syncs",
-    ("session_review.py", "tip_from_intake"): "lock",
-    ("session_review.py", "adoption_state"): "lock",
-    ("session_review.py", "adopt_legacy"): "lock",
-    ("swarmconfig.py", "_acceptance_lock"): "lock",
-    ("composer_review.py", "ensure_private_dir"): "caller_syncs",
-    ("review_snapshot.py", "_lock"): "lock",
 }
 _DIR_SYNC_HELPERS = frozenset({
     "_sync_dir_path", "_fsync_directory", "_syncdir", "_fsync_dir", "_sync_dir",
+    "sync_dir", "sync_dir_chain", "make_dirs_durable", "publish_atomic", "write_exclusive_durable",
     "durable_write_text", "mkdir_durable", "_mkdir_durable", "_private_mkdir_durable",
     "_write_recovery_file", "atomic_write", "atomic_write_json", "_write", "_append_line",
     "_publish_intent", "_replace_marker", "_record_recovery_decision",
@@ -936,7 +925,10 @@ def durability_scan_source(source):
         names = {_call_name(c) for c in calls}
         text = ast.unparse(fn)
         dir_fsync = "fsync" in names and ("O_DIRECTORY" in text or ".parent" in text
-                                          or "_private_dir_fd" in names)
+                                          or "_private_dir_fd" in names
+                                          or any(_call_name(c) == "fsync" and c.args and
+                                                 isinstance(c.args[0], ast.Name) and
+                                                 c.args[0].id == "dir_fd" for c in calls))
         if not (names & (_DIR_SYNC_HELPERS - {fn.name}) or dir_fsync):
             flagged[fn.name] = True
     return flagged
@@ -1199,22 +1191,26 @@ class AuthorityPersistsOnlyApprovedProjectionItem8(tala.Fixture):
     def test_a_rejected_full_terminal_record_is_never_written(self):
         remote = self.remote(tala.InProcessTransport(self.config))
         self.granted(remote)
+        att = tala._att("attempt")
+        job = tala._job("job")
         digest = hashlib.sha256(b"invented terminal").hexdigest()
-        private = {"attempt_id": "attempt", "job_id": "job", "binding_id": "binding-1",
+        private = {"attempt_id": att, "job_id": job, "binding_id": "binding-1",
                    "terminal_digest": digest, "session": self.CANARY,
                    "native_stdout": self.CANARY}
-        refused = remote.release("attempt", terminal_ref=digest, terminal_evidence=private)
+        refused = remote.release(att, terminal_ref=digest, terminal_evidence=private)
         self.assertFalse(refused.ok)
         self.assertNotIn(self.CANARY, self._ledger_bytes())
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.STARTING)
+        self.assertEqual(self.local.get_lease(att).state, LeaseState.STARTING)
 
     def test_an_accepted_release_keeps_only_the_projection(self):
         remote = self.remote(tala.InProcessTransport(self.config))
-        self.granted(remote)
+        lease = self.granted(remote)
+        att = lease.attempt_id
+        job = lease.job_id
         digest = hashlib.sha256(b"invented terminal").hexdigest()
-        evidence = {"attempt_id": "attempt", "job_id": "job", "binding_id": "binding-1",
+        evidence = {"attempt_id": att, "job_id": job, "binding_id": "binding-1",
                     "terminal_digest": digest}
-        self.assertTrue(remote.release("attempt", terminal_ref=digest,
+        self.assertTrue(remote.release(att, terminal_ref=digest,
                                        terminal_evidence=evidence).ok)
         conn = sqlite3.connect(self.store_path + ".ops.sqlite3")
         try:
@@ -1372,7 +1368,7 @@ class AuthorityPersistsOnlyApprovedProjectionItem8(tala.Fixture):
                     self.assertNotIn(str(needle), self._whole_ledger())
                     current = self.local.get_lease(lease.attempt_id)
                     if current is None or current.state != LeaseState.RESERVED:
-                        lease = self.reserve(remote, attempt="attempt-c5c-fresh-%d" % n) \
+                        lease = self.reserve(remote, attempt=tala._att("attempt-c5c-fresh-%d" % n)) \
                             if current is not None else self.reserve(remote)
         self.assertGreater(n, 60)
 
@@ -1431,7 +1427,7 @@ class AuthorityPersistsOnlyApprovedProjectionItem8(tala.Fixture):
         bad = self.run_server(self.req("release", {"attempt_id": lease.attempt_id,
                                                    "terminal_ref": "NOT-HEX"}, op_id=refused_op))
         self.assertEqual(bad.get("code"), "bad_args")
-        args, attempt, job = self.reserve_args("attempt-c6-op", "job-c6-op",
+        args, attempt, job = self.reserve_args(tala._att("attempt-c6-op"),
                                                slot="slot-2", pool="pool-2", host="host-2")
         good_op = "invprivopidaccepted0001"
         body = dict(args, attempt_id=attempt, job_id=job)
@@ -1442,7 +1438,7 @@ class AuthorityPersistsOnlyApprovedProjectionItem8(tala.Fixture):
         again = self.run_server(self.req("reserve", body, op_id=good_op))
         self.assertTrue(again.get("replayed"), again)
         self.assertEqual(again["result"]["ok"], first["result"]["ok"])
-        changed = self.run_server(self.req("reserve", dict(body, job_id="job-c6-other"),
+        changed = self.run_server(self.req("reserve", dict(body, job_id=tala._job("job-c6-other")),
                                            op_id=good_op))
         self.assertEqual(changed.get("code"), "op_conflict")
         reuse = self.run_server(self.req("release", {"attempt_id": lease.attempt_id},
@@ -1467,7 +1463,7 @@ class AuthorityPersistsOnlyApprovedProjectionItem8(tala.Fixture):
                                side_effect=AssertionError("store reached")) as store:
             again = self.run_server(self.req("release", {
                 "attempt_id": lease.attempt_id, "terminal_ref": digest,
-                "terminal_evidence": dict(good, job_id="another-job")}, op_id=op))
+                "terminal_evidence": dict(good, job_id=tala._job("another-job"))}, op_id=op))
         store.assert_not_called()
         self.assertFalse(again["result"]["ok"], again)
         self.assertEqual(again["result"]["hold"]["cause"], "terminal_unverified")
@@ -1480,12 +1476,14 @@ class AuthorityPersistsOnlyApprovedProjectionItem8(tala.Fixture):
         remote = self.remote(tala.InProcessTransport(self.config))
         self.granted(remote)
         before = json.loads(self._ledger_bytes() or "[]")
-        for bad in ({"attempt_id": "attempt", "job_id": 7, "binding_id": "b",
+        att = tala._att("attempt")
+        job = tala._job("job")
+        for bad in ({"attempt_id": att, "job_id": 7, "binding_id": "b",
                      "terminal_digest": "a" * 64},
-                    {"attempt_id": "attempt", "job_id": "job", "binding_id": "b",
+                    {"attempt_id": att, "job_id": job, "binding_id": "b",
                      "terminal_digest": "NOT-HEX"}):
             with self.subTest(bad=bad):
-                self.assertFalse(remote.release("attempt", terminal_ref="a" * 64,
+                self.assertFalse(remote.release(att, terminal_ref="a" * 64,
                                                 terminal_evidence=bad).ok)
         # (cycle 5d) each refused request binds its op id to its request DIGEST; the
         # new rows carry no request value (no request column, no claimed digest)
@@ -2652,10 +2650,13 @@ class Gate6Cycle15(_AttemptWorld):
         store = LeaseStore(self.root / "lease.sqlite3", clock=lambda: 1000)
         store.initialize(1, 1)
         # a DIFFERENT tuple's reservation arrived under this attempt id
-        store.reserve("attempt-example-1", "another-job", provider="openai",
-                      pool_id="pool-a", host_id="h1", slot_id="s1",
-                      binding_id="another-binding", evidence_digest="e" * 64,
-                      valid_until=1060, policy_revision=1, stop_generation=1)
+        from .test_id_fixtures import reserve_for_review
+        att_id = store.mint_attempt()
+        self.assertTrue(reserve_for_review(
+            store, att_id, review_job_id=tala._job("another-job"), provider="openai",
+            pool_id="pool-a", host_id="h1", slot_id="s1",
+            binding_id="another-binding", evidence_digest="e" * 64,
+            valid_until=1060, policy_revision=1, stop_generation=1).ok)
         authority = SimpleNamespace(dispatch_root=self.root, lease_store=store)
         self.intent()
         self.binding()
@@ -2664,7 +2665,7 @@ class Gate6Cycle15(_AttemptWorld):
                  "binding": json.loads(cr._batch_file(self.root, "binding",
                                                       "b-example-1").read_text())}
         cr._act_cancel_and_clear(cr.ST_UNOPENED_CANCELLABLE)(facts)
-        self.assertEqual(store.get_lease("attempt-example-1").state, LeaseState.RESERVED)
+        self.assertEqual(store.get_lease(att_id).state, LeaseState.RESERVED)
 
     def test_cycle15_a_lease_mismatch_holds_before_any_journal_mutation(self):
         self.bound("opened", "child_started",
@@ -2749,20 +2750,33 @@ class RemoteConditionalCancelCycle15(tala.Fixture):
     def test_cycle15_remote_cancel_never_touches_another_tuple(self):
         remote = self.remote(tala.InProcessTransport(self.config))
         # another tuple's reservation under the same attempt id
-        self.reserve(remote, attempt="attempt", job="another-job",
-                     binding_id="another-binding")
-        binding = {"attempt_id": "attempt", "job_id": "job-example-1",
-                   "lease_binding_id": "lease-binding-example-1"}
+        att_id = tala._att("attempt")
+        args, _att_id, other_job = self.reserve_args(attempt=att_id, binding_id="binding-2")
+        job_ex = tala._job("job-example-1")
+        receipt_r = remote.reserve(att_id, other_job, **args)
+        self.assertTrue(receipt_r.ok, receipt_r.hold)
+        binding = {"attempt_id": att_id, "job_id": job_ex,
+                   "lease_binding_id": "binding-1"}
         receipt = cr._cancel_exact_tuple(remote, binding)
         self.assertIsNotNone(receipt, "the remote client offers no conditional cancel")
         self.assertFalse(receipt.released)
-        self.assertEqual(remote.get_lease("attempt").state, LeaseState.RESERVED)
+        self.assertEqual(remote.get_lease(att_id).state, LeaseState.RESERVED)
         # the exact tuple still cancels
-        receipt = cr._cancel_exact_tuple(remote, {"attempt_id": "attempt",
-                                                  "job_id": "another-job",
-                                                  "lease_binding_id": "another-binding"})
+        receipt = cr._cancel_exact_tuple(remote, {"attempt_id": att_id,
+                                                  "job_id": other_job,
+                                                  "lease_binding_id": "binding-2"})
         self.assertTrue(receipt.ok and receipt.released)
-        self.assertEqual(remote.get_lease("attempt").state, LeaseState.RELEASED)
+        self.assertEqual(remote.get_lease(att_id).state, LeaseState.RELEASED)
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
 
 
 if __name__ == "__main__":

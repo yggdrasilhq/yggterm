@@ -74,6 +74,11 @@ from fractions import Fraction
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
+
 PERMIT_TTL_SECONDS = 30
 MAX_LEASE_TTL_SECONDS = 900
 # evidence sampled mid-transaction can lead `now` by microseconds; a
@@ -241,9 +246,9 @@ class PressureAuthority:
         from a lost committed store (sol F9)."""
         sd = Path(state_dir).expanduser() if state_dir \
             else Path("~/.yggterm/swarm").expanduser()
-        sd.mkdir(parents=True, exist_ok=True)
+        durable_fs.make_dirs_durable(sd)
         db_path = sd / "runtime" / "pressure" / "state.sqlite"
-        db_path.parent.mkdir(parents=True, exist_ok=True)
+        durable_fs.make_dirs_durable(db_path.parent, stop_at=sd)
         db = sqlite3.connect(str(db_path), timeout=10)
         try:
             db.executescript(_SCHEMA)

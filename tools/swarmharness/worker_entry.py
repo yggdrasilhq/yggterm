@@ -6,6 +6,11 @@ not grant policy, quota, budget, privacy or owner-stop permission. The caller
 must already own those obligations and a durable invocation record. This
 primitive cannot prevent an admitted process writing outside its task later.
 """
+
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -100,7 +105,7 @@ def _sync_dir(directory):
 
 
 def _write(path, data):
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    descriptor = durable_fs.open_fd_durable(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, 'wb') as output:
         output.write(data)
         output.flush()
@@ -333,7 +338,7 @@ def guarded_spawn(gate, command, *, cwd, evidence_root, environment=None,
         if root == workspace or workspace in root.parents:
             raise Held('gate_evidence_inside_worker_workspace')
         stage = root / str(uuid.uuid4())
-        stage.mkdir(mode=0o700)
+        durable_fs.mkdir_entry_durable(stage, mode=0o700)
         _sync_dir(root)
         if type(gate) is not Gate:
             raise Held('invalid_gate_specification')
@@ -344,7 +349,7 @@ def guarded_spawn(gate, command, *, cwd, evidence_root, environment=None,
             'source_or_task_acceptance': 'PENDING'}, sort_keys=True).encode())
         receipt = _gate(gate, stage, child_environment, gate_timeout, gate_output_cap)
         _write(stage / 'MEMORY-READY.json', json.dumps(asdict(receipt), sort_keys=True).encode())
-        with (stage / 'worker.stdout').open('xb') as output, (stage / 'worker.stderr').open('xb') as errors:
+        with durable_fs.open_stream_durable(stage / 'worker.stdout', 'xb') as output, durable_fs.open_stream_durable(stage / 'worker.stderr', 'xb') as errors:
             os.chmod(output.name, 0o600)
             os.chmod(errors.name, 0o600)
             process = subprocess.Popen(list(command), cwd=workspace, env=child_environment,

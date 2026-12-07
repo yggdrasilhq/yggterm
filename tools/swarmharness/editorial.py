@@ -9,6 +9,11 @@ Rules encoded:
   - the handover packet is a bounded evidence snapshot (registry campaign +
     intent pointer), never credentials and never hidden conversation state.
 """
+
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
 import json
 from pathlib import Path
 
@@ -96,9 +101,9 @@ def select_editor(scenario_id, trigger, campaign_ref=None, authority_ref="owner"
     # NOTE (sol t10#8): the swap budget read/check moved INSIDE the epoch
     # lock below — a pre-lock read races publication and double-selects.
 
-    _epoch_path(state).parent.mkdir(parents=True, exist_ok=True)
+    durable_fs.mkdir_entry_durable(_epoch_path(state).parent, parents=True, exist_ok=True)
     import fcntl as _fcntl
-    _lk = open(_epoch_path(state).with_suffix(".lock"), "a+")
+    _lk = durable_fs.open_lock(_epoch_path(state).with_suffix(".lock"), "a+")
     _fcntl.flock(_lk, _fcntl.LOCK_EX)
     try:
         # budget read/check/commit is atomic against publication (t10#8)
@@ -133,16 +138,16 @@ def select_editor(scenario_id, trigger, campaign_ref=None, authority_ref="owner"
                                  + timedelta(seconds=int(act["ttl_seconds"]))
                                  ).strftime("%Y-%m-%dT%H:%M:%SZ")
         d = _dir(state)
-        d.mkdir(parents=True, exist_ok=True)
+        durable_fs.mkdir_entry_durable(d, parents=True, exist_ok=True)
         sc.atomic_write_json(d / "current-editor.json", sel)
-        with open(d / "selections.jsonl", "a") as f:
+        with durable_fs.open_stream_durable(d / "selections.jsonl", "a") as f:
             f.write(json.dumps(sel, sort_keys=True) + "\n")
             f.flush()
             import os as _os
             _os.fsync(f.fileno())
         if incident_id:
             inc_dir = d / "incidents"
-            inc_dir.mkdir(parents=True, exist_ok=True)
+            durable_fs.mkdir_entry_durable(inc_dir, parents=True, exist_ok=True)
             try:
                 rec = json.loads((inc_dir / f"{incident_id}.json").read_text())
             except Exception:
@@ -191,6 +196,6 @@ def handover_packet(campaign_id, state=sc.DEFAULT_STATE, registry_dir=None,
     if len(out.encode()) > max_bytes:
         out = out[:max_bytes] + "\n...[truncated]"
     p = _dir(state) / "handover"
-    p.mkdir(parents=True, exist_ok=True)
-    (p / f"epoch-{current_epoch(state)}.json").write_text(out + "\n")
+    durable_fs.mkdir_entry_durable(p, parents=True, exist_ok=True)
+    durable_fs.publish_atomic(p / f"epoch-{current_epoch(state)}.json", out + "\n")
     return packet

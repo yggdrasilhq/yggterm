@@ -62,6 +62,11 @@ pins stdout_text against a real text-mode child. Execution identity is
 unattested under the default readback. That is recorded in `detail` as
 evidence and is not a gate.
 """
+
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -255,8 +260,12 @@ def admit_job(store, *, batch, artifact_id, source_scope, selection, criteria,
                     review_policy_sha256=selection.policy_digest,
                     protocol=review_stage.PROTOCOL)
     receipt = store.admit(envelope)
+    attempt_id = store.claimed_attempt_for_operation(claim_operation_id)
+    if attempt_id is None:
+        attempt_id = jobs.LocalAttemptMinter().mint_attempt()
     claim = store.change('claim', operation_id=claim_operation_id,
                          expected_revision=0, generation=owner_stop_generation,
+                         attempt_id=attempt_id,
                          data=dict(lease_seconds=3600))
     return dict(store=store, admission=admission, envelope=envelope,
                 binding=binding, claim=claim,
@@ -427,9 +436,9 @@ def seal_subject_repo(repo_dir, files):
         p = PurePosixPath(name)
         if p.is_absolute() or any(part in ('', '.', '..') for part in p.parts):
             raise Hold('invalid_subject_path')
-    repo.mkdir(mode=0o700)
+    durable_fs.mkdir_entry_durable(repo, mode=0o700)
     for name in names:
-        (repo / name).write_bytes(files[name])
+        durable_fs.publish_atomic(repo / name, files[name])
     env = _subject_git_env()
     git = ['git', '-C', str(repo), *SUBJECT_GIT_FLAGS]
 
@@ -535,11 +544,11 @@ def write_brief_stdin(directory, brief_bytes, *, forbidden=()):
                 or existing.st_nlink != 1 or path.read_bytes() != brief_bytes):
             raise Hold('stdin_artifact_conflict')
         return path, digest
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
+    fd = durable_fs.open_fd_durable(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
     try:
         view = memoryview(brief_bytes)
         while view:
-            view = view[os.write(fd, view):]
+            view = view[durable_fs.write_fragment(fd, view):]
         os.fsync(fd)
     finally:
         os.close(fd)
@@ -556,7 +565,7 @@ def batch_roots(base, batch_id):
     for name in ROOT_NAMES:
         path = root / name
         if name != 'job':
-            path.mkdir(mode=0o700, parents=True, exist_ok=True)
+            durable_fs.mkdir_entry_durable(path, mode=0o700, parents=True, exist_ok=True)
         roots[name] = path
     return roots
 

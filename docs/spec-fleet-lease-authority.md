@@ -13,8 +13,11 @@ fixes the store path. Config (strict, trusted read): `authority_id`,
 `controller_id`, `store_path`, `routing_path`, `routes` (the exact
 `pool_id`/`host_id`/`slot_id` tuples this authority owns).
 
-- Closed allowlist: `reserve`, `begin`, `release`, `expire_if_due`, `get_lease`,
-  `get_metadata`, `identity`. Fence advance stays local. There is no long-lived
+- Closed allowlist: `mint_attempt`, `reserve`, `begin`, `release`, `expire_if_due`,
+  `get_lease`, `get_metadata`, `identity`. `mint_attempt` takes no arguments and
+  answers a fresh attempt id; `reserve` accepts only an id this authority minted
+  (see `spec-auth-run-lease.md`, attempt provenance) and carries `review_job_id`,
+  which the recomputed `job_id` hashes. Fence advance stays local. There is no long-lived
   or held operation: every exchange is one request and one reply.
 - Strict schema: exact keys; duplicate keys, unknown keys, NaN and bool
   versions are rejected; requests are capped at 64 KiB.
@@ -57,14 +60,16 @@ without it `begin` is `bad_args`, with bad evidence it is a recorded refusal
 lives on the controller, so the authority binds the evidence; it cannot re-derive it.
 
 ## Idempotent mutations, settled crashes
-`reserve`, `begin`, `release` and `expire_if_due` carry a caller `op_id`. The
+`mint_attempt`, `reserve`, `begin`, `release` and `expire_if_due` carry a caller
+`op_id` (a replayed `mint_attempt` answers the same id; a mint whose outcome a crash
+left unknown is an orphan that expires unreserved). The
 ledger (`<store>.ops.sqlite3`) records the REQUEST (arguments and lease pre-image)
 before any effect and the OUTCOME separately. A replay returns the recorded
 outcome; a changed request is `op_conflict`. Refusals are recorded before they
 are returned, so a replay cannot execute what was refused.
 **Operation stamp.** Every mutation writes its `op_id` on the lease row it changes
-(`leases.op_id`, lease schema v3; a v1 or v2 store migrates on `initialize`, its
-rows unstamped). A direct store call, a lazy expiry or a migrated row carries no
+(`leases.op_id`, lease schema v3 and later; a v1, v2 or v3 store migrates on
+`initialize` or `upgrade` to v4, its rows unstamped). A direct store call, a lazy expiry or a migrated row carries no
 stamp, and the next writer replaces the previous one.
 After a crash the next mutation settles each pending row. An outcome is attributed
 to a pending operation ONLY if the lease row carries that operation's id AND shows

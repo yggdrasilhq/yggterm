@@ -17,6 +17,11 @@ Laws encoded: zero failures while all work is held verifies NOTHING
 (no eligible opportunity = unknown); a successful task alone establishes
 nothing; automatic rollback removes ONLY this patch.
 """
+
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
 import hashlib
 import json
 import os
@@ -37,8 +42,8 @@ def _now():
 
 def _append(path, row):
     path = Path(str(path).replace("~", str(Path.home())))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a") as f:
+    durable_fs.mkdir_entry_durable(path.parent, parents=True, exist_ok=True)
+    with durable_fs.open_stream_durable(path, "a") as f:
         f.write(json.dumps(row, sort_keys=True) + "\n")
         f.flush()
         os.fsync(f.fileno())
@@ -158,8 +163,8 @@ def consume(claim_id_, evaluation, *, action, policy_dir=POLICY_DIR):
         if pid is not None:
             kept = [o for o in ov if o.get("patch_id") != pid]
             tmp = ov_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(kept, indent=1))
-            tmp.replace(ov_path)
+            durable_fs.publish_atomic(tmp, json.dumps(kept, indent=1))
+            durable_fs.rename_path_durable(tmp, ov_path)
             row["rolled_back_patch_id"] = pid
     return row
 
@@ -179,5 +184,5 @@ def mark_consumed(claim_id_, policy_dir=POLICY_DIR):
             changed = True
     if changed:
         p = Path(str(policy_dir).replace("~", str(Path.home()))) / "claims.jsonl"
-        p.write_text("\n".join(json.dumps(r, sort_keys=True) for r in rows) + "\n")
+        durable_fs.publish_atomic(p, "\n".join(json.dumps(r, sort_keys=True) for r in rows) + "\n")
     return changed

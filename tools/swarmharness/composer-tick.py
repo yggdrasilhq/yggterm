@@ -25,6 +25,10 @@ LOG = Path.home() / ".yggterm/log/composer-tick.jsonl"
 OUTBOX_LOCK_PROTOCOL = 1
 
 sys.path.insert(0, str(KERNEL_DIR))
+try:
+    from . import durable_fs  # noqa: E402
+except ImportError:
+    import durable_fs  # noqa: E402  - installed beside the kernel
 import composer  # noqa: E402
 # Install-order dependency (review B-04): this import is UNCONDITIONAL —
 # composer_discovery.py must be installed BEFORE this wrapper goes live,
@@ -50,8 +54,8 @@ def main():
     import fcntl
     import os
 
-    STATE.mkdir(parents=True, exist_ok=True)
-    gen_lock_fd = os.open(
+    durable_fs.mkdir_entry_durable(STATE, parents=True, exist_ok=True)
+    gen_lock_fd = durable_fs.open_fd_lock(
         STATE / "miner-generation.lock",
         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
         0o600,
@@ -77,7 +81,7 @@ def _run_miner_tick(fcntl, os):
     # lock the composer review holds from its final basis check until its acceptance
     # commits, so no proposal lands between them (gate 6, item 3). The kernel file
     # itself stays byte-identical; the lock lives at this wrapper boundary.
-    outbox_lock = os.open(STATE / "outbox.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    outbox_lock = durable_fs.open_fd_lock(STATE / "outbox.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(outbox_lock, fcntl.LOCK_EX)
         rep = composer.tick(
@@ -90,8 +94,8 @@ def _run_miner_tick(fcntl, os):
         os.close(outbox_lock)
     rep["discovery"] = discovery
     rep["enrolled_by"] = "owner directive 2026-10-26"
-    LOG.parent.mkdir(parents=True, exist_ok=True)
-    with LOG.open("a") as f:
+    durable_fs.mkdir_entry_durable(LOG.parent, parents=True, exist_ok=True)
+    with durable_fs.open_nondurable(LOG, "a") as f:
         f.write(json.dumps(rep) + "\n")
     print(json.dumps({k: rep.get(k) for k in
                       ("census_sources", "gaps", "pages_read", "observations",

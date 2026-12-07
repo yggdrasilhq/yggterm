@@ -194,16 +194,16 @@ cr.MARKER = cr.STATE / "dispatch.json"
 cr.ATTEMPTS = cr.STATE / "review-attempts.json"
 cr.LEDGER = cr.STATE / "route-ledger.jsonl"
 
-orig_durable = cr.durable_write_text
-def hooked_durable(path, text, *, private=False):
+orig_durable = cr.durable_fs.publish_atomic
+def hooked_durable(path, text, *, mode=0o600, private_dir=False, stop_at=None):
     if Path(path).name == cr.MANAGED_ENROLLED_MARKER_NAME:
         tmp = Path(path).with_name(".managed-review-enrolled.json.partial.tmp")
         tmp.write_text('{{"schema": 1, "managed": ', encoding="utf-8")
         Path({str(ready_flag)!r}).write_text("ready", encoding="utf-8")
         time.sleep(30)
-    return orig_durable(path, text, private=private)
+    return orig_durable(path, text, mode=mode, private_dir=private_dir, stop_at=stop_at)
 
-cr.durable_write_text = hooked_durable
+cr.durable_fs.publish_atomic = hooked_durable
 built = cme.build_managed_dispatch({{"enrollment_path": {str(self.enrollment_path)!r}}})
 sys.exit(cr.main(
     managed_review=built.runner,
@@ -347,12 +347,12 @@ class T4AttemptsLedgerAndIntentFailureTests(_GateMatrixBase):
     def test_s2_managed_intent_write_failure_holds_explicitly_with_no_launch(self) -> None:
         self._setup_tick()
         hook = """
-orig_open = Path.open
-def fail_intent_open(path_self, mode="r", *args, **kwargs):
-    if path_self.name == cr._MANAGED_INTENT and "x" in mode:
+orig_write_excl = cr.durable_fs.write_exclusive_durable_at
+def fail_intent_open(dir_fd, name, data, *, mode=0o600):
+    if name == cr._MANAGED_INTENT:
         raise OSError(errno.EIO, "simulated intent open failure")
-    return orig_open(path_self, mode, *args, **kwargs)
-Path.open = fail_intent_open
+    return orig_write_excl(dir_fd, name, data, mode=mode)
+cr.durable_fs.write_exclusive_durable_at = fail_intent_open
 """
         proc = self._run_in_process_tick(hook)
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
@@ -442,12 +442,12 @@ class T7StorageFaultEnospcErofsTests(_GateMatrixBase):
     def _assert_intent_fault_recoverable(self, err_no: int) -> None:
         cfg = self._setup_tick()
         hook = f"""
-orig_open = Path.open
-def fail_intent(path_self, mode="r", *args, **kwargs):
-    if path_self.name == cr._MANAGED_INTENT and "x" in mode:
+orig_write_excl = cr.durable_fs.write_exclusive_durable_at
+def fail_intent(dir_fd, name, data, *, mode=0o600):
+    if name == cr._MANAGED_INTENT:
         raise OSError({err_no}, os.strerror({err_no}))
-    return orig_open(path_self, mode, *args, **kwargs)
-Path.open = fail_intent
+    return orig_write_excl(dir_fd, name, data, mode=mode)
+cr.durable_fs.write_exclusive_durable_at = fail_intent
 """
         proc = self._run_in_process_tick(hook)
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
@@ -759,3 +759,13 @@ class T8RealSigkillTransitionsTests(_GateMatrixBase):
         marker = self.composer_state / "dispatch.json"
         self._assert_effect_recovery(
             cfg, lambda: os.path.lexists(marker), started=True, cut="p14", claude_delay=0.2)
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()

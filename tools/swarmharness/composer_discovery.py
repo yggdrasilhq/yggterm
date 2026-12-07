@@ -144,6 +144,11 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
+
 STATE_FILE = "discovery.json"
 LOCK_FILE = "discovery.lock"
 STATE_VERSION = 1
@@ -611,34 +616,12 @@ def _save_state(state_dir, state, cap=None):
         raise StateOversize(
             f"discovery state save would exceed state_max_bytes "
             f"({len(payload.encode('utf-8'))} > {limit} bytes)")
-    d = str(state_dir)
-    tmp = os.path.join(d, f"{STATE_FILE}.tmp{os.getpid()}."
-                          f"{os.urandom(6).hex()}")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                 | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w") as f:
-            fd = None  # fdopen owns it now
-            f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
-        try:
-            os.replace(tmp, os.path.join(d, STATE_FILE))
-        except OSError:
-            try:
-                os.unlink(tmp)  # a failed replace leaves no tmp litter
-            except OSError:
-                pass
-            raise
-    finally:
-        if fd is not None:
-            os.close(fd)
-    dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
+    durable_fs.publish_atomic(
+        Path(state_dir) / STATE_FILE,
+        payload,
+        stop_at=Path(state_dir).parent,
+        mode=0o600,
+    )
 
 
 def _acquire_lock(state_dir, eff, report):
@@ -648,8 +631,11 @@ def _acquire_lock(state_dir, eff, report):
     block. Returns the fd or None (held)."""
     path = state_dir / LOCK_FILE
     try:
-        fd = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
-                     | os.O_CLOEXEC, 0o600)
+        fd = durable_fs.open_lock(
+            path,
+            flags=os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            file_mode=0o600,
+        )
     except OSError as exc:
         report.note(f"discovery lock unopenable ({type(exc).__name__}) — "
                     "tick held, nothing enrolled")
@@ -1334,7 +1320,7 @@ def expand_enrollments(sources, state_dir, bounds=None):
     eff, rep = resolve_bounds(bounds)
     state_dir = Path(state_dir).expanduser()
     try:
-        state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        durable_fs.make_dirs_durable(state_dir, stop_at=state_dir.parent, mode=0o700)
         if state_dir.is_symlink() or not state_dir.is_dir():
             raise NotADirectoryError(str(state_dir))
     except OSError as exc:

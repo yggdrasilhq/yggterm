@@ -43,6 +43,7 @@ import uuid
 from . import brain_route as br
 from . import broker_worker_adapter as bwa
 from . import composer_review as cr
+from . import durable_fs
 from . import review_invocation as invocation
 from . import review_jobs as jobs
 from . import review_policy as policy_module
@@ -253,7 +254,13 @@ def _thaw(value: Any) -> Any:
 
 
 def _private_mkdir(path: Path) -> None:
-    os.mkdir(path, 0o700)
+    durable_fs.make_dirs_durable(
+        path,
+        stop_at=path.parent,
+        mode=0o700,
+        exist_ok=False,
+        sync_dir_fn=cr._sync_dir_path,
+    )
     info = os.lstat(path)
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise OSError("unsafe run directory")
@@ -279,15 +286,12 @@ def _private_mkdir_durable(path: Path, *, floor: Path) -> None:
 def _write_brief(directory: Path, brief: bytes) -> Path:
     """The broker's immutable stdin artifact: 0400, one link, private directory."""
     path = directory / f"brief-{_sha(brief)}.txt"
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
-    try:
-        view = memoryview(brief)
-        while view:
-            view = view[os.write(fd, view):]
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    cr._sync_dir_path(directory)
+    durable_fs.write_exclusive_durable(
+        path,
+        brief,
+        stop_at=directory.parent,
+        mode=0o400,
+    )
     return path
 
 
@@ -300,15 +304,12 @@ def _stage_snapshot(reviews_root: Path, snapshot: bytes) -> tuple[Path, Path, tu
     cwd = reviews_root / f"review-{secrets.token_hex(8)}"
     _private_mkdir(cwd)
     path = cwd / cr.SNAPSHOT_NAME
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
-    try:
-        view = memoryview(snapshot)
-        while view:
-            view = view[os.write(fd, view):]
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    cr._sync_dir_path(cwd)
+    durable_fs.write_exclusive_durable(
+        path,
+        snapshot,
+        stop_at=cwd.parent,
+        mode=0o400,
+    )
     identity = _snapshot_identity(path, _sha(snapshot))
     if identity is None:
         raise OSError("staged snapshot does not read back")
@@ -380,11 +381,12 @@ class ClaudePreparation:
             raise AssemblyHold("dispatch_assembly_gate_unavailable") from None
         self._reviews_root = Path(self._dispatch_root) / REVIEWS_DIR
         try:
-            try:
-                os.mkdir(self._reviews_root, 0o700)
-            except FileExistsError:
-                pass
-            cr._sync_dir_path(self._reviews_root.parent)
+            durable_fs.make_dirs_durable(
+                self._reviews_root,
+                stop_at=self._reviews_root.parent,
+                mode=0o700,
+                sync_dir_fn=cr._sync_dir_path,
+            )
             info = os.lstat(self._reviews_root)
             if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
                     or info.st_mode & 0o077):
@@ -397,11 +399,12 @@ class ClaudePreparation:
         # directory; this probe root is never launched through.
         probe = Path(spec.state_root) / INVOCATION_DIR
         try:
-            try:
-                os.mkdir(probe, 0o700)
-            except FileExistsError:
-                pass
-            cr._sync_dir_path(probe.parent)
+            durable_fs.make_dirs_durable(
+                probe,
+                stop_at=probe.parent,
+                mode=0o700,
+                sync_dir_fn=cr._sync_dir_path,
+            )
             probe_broker = invocation.Broker(
                 probe, worker_workspace=self._reviews_root, qualified_local=True)
         except (invocation.Hold, OSError, ValueError):
@@ -551,13 +554,21 @@ class ClaudePreparation:
             admission=asdict(admission), admission_digest=admission.digest,
             artifact_sha256=request.snapshot_sha256, source_scope=["composer-batch"],
             review_policy_sha256=selection.policy_digest, protocol=review_stage.PROTOCOL)
+        # The attempt id is MINTED by the lease authority before the job is claimed,
+        # and the claim journals it: the authority reserves only an id it minted. A
+        # crash before the claim leaves an orphan mint that expires unreserved.
+        try:
+            attempt_id = self._lease_store.mint_attempt()
+        except Exception:  # noqa: BLE001 - nothing is reserved: a typed pre-effect hold
+            raise _fail("dispatch_assembly_authority_unavailable") from None
         try:
             store = jobs.Store(run_root / "job")
             cr._sync_dir_path(run_root)
             store.admit(envelope)
             claim = store.change(
                 "claim", operation_id=str(uuid.uuid4()), expected_revision=0,
-                generation=generation, data={"lease_seconds": _LEASE_SECONDS}).state
+                generation=generation, attempt_id=attempt_id,
+                data={"lease_seconds": _LEASE_SECONDS}).state
             token = claim["attempt"]["token"]
             staged = store.change(
                 "stage", operation_id=str(uuid.uuid4()), expected_revision=claim["revision"],
@@ -565,29 +576,12 @@ class ClaudePreparation:
                 data={"local_subject_digest": request.snapshot_sha256}).state
         except jobs.Hold:
             raise _fail("dispatch_assembly_job_unavailable") from None
-        attempt_id = claim["attempt"]["attempt_id"]
+        if claim["attempt"]["attempt_id"] != attempt_id:
+            raise _fail("dispatch_assembly_job_unavailable")
         session_id = str(uuid.uuid4())
         operation_id = str(uuid.uuid4())
 
         binding = self._binding(route["binding_ref"], route["account_id"], route["host_id"])
-        # Bind the batch to this job, attempt and operation BEFORE the lease is reserved
-        # (and again, identically, by the runner before launch): a crash anywhere after
-        # the reservation then leaves a durable record that names it, so recovery can
-        # find the reservation and cancel it instead of leaving the slot occupied.
-        try:
-            cr.write_managed_binding(self._dispatch_root, request.batch, {
-                "schema": 1, "batch": request.batch, "intent_sha256": request.digest,
-                "intent_id": getattr(request, "intent_id", "") or "",
-                "operation_id": operation_id, "job_id": staged["job_id"],
-                "attempt_id": attempt_id, "lease_binding_id": binding["binding_id"],
-                "store_root": str(store.root), "dispatch_root": str(self._dispatch_root),
-                "broker_root": os.path.realpath(run_root / INVOCATION_DIR),
-            })
-        except OSError:
-            # nothing is reserved and nothing launched: a named pre-effect hold, so the
-            # reason (the binding could not be made durable) is visible, never generic
-            raise _fail("binding_unwritten") from None
-
         observation = self._planning_observation(binding)
         if observation is None:
             raise _fail("dispatch_assembly_planning_held")
@@ -598,10 +592,48 @@ class ClaudePreparation:
             observations=[observation])
 
         controller = AdmissionController(self._lease_store)
+        lease_job_id = controller.canonical_job_id(
+            attempt_id, packet,
+            review_job_id=staged["job_id"],
+            producer_code=CLAUDE_PRODUCER_CODE,
+            producer_instance_id=self._registration.instance_id,
+        ) or staged["job_id"]
+        # Bind the batch to this job, attempt and operation BEFORE the lease is reserved
+        # (and again, identically, by the runner before launch): a crash anywhere after
+        # the reservation then leaves a durable record that names it, so recovery can
+        # find the reservation and cancel it instead of leaving the slot occupied.
+        try:
+            cr.write_managed_binding(self._dispatch_root, request.batch, {
+                "schema": 1, "batch": request.batch, "intent_sha256": request.digest,
+                "intent_id": getattr(request, "intent_id", "") or "",
+                "operation_id": operation_id, "job_id": staged["job_id"],
+                "lease_job_id": lease_job_id,
+                "attempt_id": attempt_id, "lease_binding_id": binding["binding_id"],
+                "store_root": str(store.root), "dispatch_root": str(self._dispatch_root),
+                "broker_root": os.path.realpath(run_root / INVOCATION_DIR),
+                "session_id": session_id, "provider": CLAUDE_PROVIDER,
+            })
+        except OSError:
+            # nothing is reserved and nothing launched: a named pre-effect hold, so the
+            # reason (the binding could not be made durable) is visible, never generic
+            raise _fail("binding_unwritten") from None
         unconfirmed = ManagedRunnerHold("pre_effect_refused", reason="reservation_unconfirmed")
+        # The reservation is checked against the binding AS DURABLY WRITTEN (the
+        # record recovery will use): it must name this attempt, lease job and review job.
+        # Nothing is reserved yet: an unreadable or absent binding is a typed
+        # pre-effect hold, which clears the records.
+        try:
+            raw_binding = cr._read_exact(
+                cr._batch_file(self._dispatch_root, "binding", request.batch), 65536)
+            durable_binding = json.loads(raw_binding) if raw_binding is not None else None
+        except (OSError, ValueError):
+            raise _fail("binding_invalid") from None
+        if type(durable_binding) is not dict:
+            raise _fail("binding_invalid")
         try:
             reserved = controller.reserve(
-                attempt_id, staged["job_id"], packet,
+                attempt_id, lease_job_id, packet,
+                review_job_id=staged["job_id"], binding=durable_binding,
                 producer_code=CLAUDE_PRODUCER_CODE,
                 producer_instance_id=self._registration.instance_id)
         except LeaseAuthorityUnavailable:
@@ -684,7 +716,9 @@ class ClaudePreparation:
                 account_id=route["account_id"], host_id=route["host_id"],
                 provider=CLAUDE_PROVIDER, harness=self._route_harness,
                 binding_id=binding["binding_id"], pool_id=self._pool_id),
-            expected_job_id=staged["job_id"], activation_evidence=activation,
+            expected_job_id=staged["job_id"],
+            expected_lease_job_id=lease.job_id,
+            activation_evidence=activation,
             # run by the runner once the terminal record is durable and the lease released
             cleanup=lambda: _remove_snapshot(cwd, snapshot_path))
         if self._bind_decoder:

@@ -126,10 +126,17 @@ ALLOWLIST = (
     ('auth_lease_authority.py', '_decode_hold', "Hold(HoldCause(data['cause']), data['detail'])", 'auth_run_lease.Hold is a frozen dataclass result value, not an exception (name collision with the broker Hold); cause is a HoldCause member and detail a bounded validated string'),
     ('auth_lease_authority.py', '_hold_for', 'Hold(AuthorityHoldCause.LEASE_AUTHORITY_UNAVAILABLE, detail)', 'auth_run_lease.Hold dataclass value (not an exception); detail is a TransportError kind or fixed transport code'),
     ('auth_run_lease.py', 'begin', "Hold(HoldCause.INVALID_STATE, f'state_{rec.state.value}')", 'auth_run_lease.Hold dataclass value (not an exception); rec.state is a LeaseState enum member'),
+    ('auth_run_lease.py', 'validate_reservation_success', 'Hold(HoldCause.EXPIRED, expired_detail)', 'auth_run_lease.Hold dataclass value (not an exception); expired_detail is a fixed caller deadline reason'),
+    ('auth_run_lease.py', 'validate_reservation_success', "Hold(HoldCause.INVALID_STATE, f'state_{rec.state.value}')", 'auth_run_lease.Hold dataclass value (not an exception); rec.state is a LeaseState enum member'),
+    ('auth_lease_authority.py', '_validate_nested', '_TerminalSchema(reason)', 'validate_terminal_binding returns only fixed literal refusal codes'),
+    ('durable_fs.py', 'promote_noreplace', "OSError(err, 'renameat2 failed')", 'err is an integer errno from ctypes.get_errno(); message is fixed text'),
     ('composer_managed_assembly.py', '_fail', "cr.ManagedHold('managed_dispatch_unavailable', reason=reason)", 'every _fail caller passes a string literal reason'),
     ('composer_review.py', '_verdict_schema_error', "ValueError(f'verdict_schema:{code}')", 'code is checked against _VERDICT_SCHEMA_CODES in the line above, else a fixed fallback'),
     ('review_invocation.py', 'launch', 'Hold(code, _register_pending_child(process), released)', 'Hold passes only code to Exception.__init__; code is in _LAUNCH_HOLD_CODES or invocation_unresolved; token and released are attributes'),
     ('worker_entry.py', 'guarded_spawn', "Held('entry_launch_unresolved', str(stage) if stage else None, process)", 'Held passes only the fixed code to Exception.__init__; the receipt path is an attribute, never args or traceback text'),
+    ('auth_run_lease.py', 'qualify_attempt_id', "ValueError(f'invalid {name}')", 'name is restricted to the fixed default attempt_id'),
+    ('auth_run_lease.py', 'qualify_job_id', "ValueError(f'invalid {name}')", 'name is restricted to the fixed literals job_id and expect_job_id'),
+    ('auth_run_lease.py', '_qualify_slug', "ValueError(f'invalid {name}')", 'name is restricted to fixed slug field literals binding_id, expect_binding_id, pool_id, host_id and slot_id'),
 )
 
 
@@ -277,6 +284,16 @@ class ExceptionTextLint(unittest.TestCase):
                   for v in violations(text, name, names)]
         self.assertEqual([], errors, '\n'.join(map(str, errors)))
 
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
 
 if __name__ == '__main__':
     unittest.main()

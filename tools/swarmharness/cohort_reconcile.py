@@ -28,6 +28,11 @@ import json
 import sys
 from collections import Counter
 
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
+
 
 def load(path):
     rows = []
@@ -201,9 +206,7 @@ def main():
                   "never a trend (tmp retention ~48h; older cohorts are "
                   "unreconstructable).")
     if a.json_out:
-        with open(a.json_out, "w") as f:
-            for r in rows:
-                f.write(json.dumps(r) + "\n")
+        durable_fs.write_cache(a.json_out, "".join(json.dumps(r) + "\n" for r in rows))
     return 0
 
 

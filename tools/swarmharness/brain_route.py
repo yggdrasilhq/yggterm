@@ -61,8 +61,10 @@ import re
 from pathlib import Path
 
 try:  # package import (tools.swarmharness.*)
+    from . import durable_fs as _durable_fs
     from . import swarmconfig as _sc
 except ImportError:  # script/flat import
+    import durable_fs as _durable_fs
     import swarmconfig as _sc
 
 
@@ -299,28 +301,14 @@ def save_ledger(path, ledger):
     call, so the count must survive power loss: write and fsync a sibling temp file,
     replace, then fsync the directory (and the parent of a directory just created)."""
     p = Path(path)
-    try:
-        p.parent.mkdir(parents=True)
-    except FileExistsError:
-        pass
-    else:
-        _fsync_dir(p.parent.parent)
-    # exclusive, random, private, never following a planted link; removed on failure
-    tmp = p.with_name(f".{p.name}.{os.urandom(8).hex()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(json.dumps(ledger, sort_keys=True, indent=1) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, p)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-    _fsync_dir(p.parent)
+    _durable_fs.publish_atomic(
+        p,
+        json.dumps(ledger, sort_keys=True, indent=1) + "\n",
+        stop_at=p.parent.parent,
+        make_parents=True,
+        mode=0o600,
+        sync_dir_fn=_fsync_dir,
+    )
 
 
 def _pins_match(member, pins):

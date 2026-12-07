@@ -90,7 +90,8 @@ class StageTest(unittest.TestCase):
         self.store = jobs.Store(self.base / 'job')
         self.store.admit(self.envelope)
         state = self.store.change('claim', operation_id=uid(), expected_revision=0,
-            generation=0, data=dict(lease_seconds=600)).state
+            generation=0, attempt_id=jobs.LocalAttemptMinter().mint_attempt(),
+            data=dict(lease_seconds=600)).state
         self.root = self.base / 'bridge'
         self.root.mkdir(mode=0o700)
         self.bridge = self.make_bridge()

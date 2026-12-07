@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from unittest import mock
 
 from . import auth_lease_authority as ala
@@ -30,9 +31,24 @@ from . import composer_review as cr
 from . import test_composer_managed_runner as runner_tests
 from .test_composer_managed_callsite import _CallsiteBase
 from .test_native_auth_observation import NOW as EVIDENCE_NOW, HarnessCaseMixin
+from .test_id_fixtures import ENROLLED_BINDING_IDS, fixture_binding, fixture_reserve_job_id
 
 REPO_ROOT = str(Path(__file__).resolve().parents[2])
 DIGEST = "ab" * 32
+
+
+_attempts = {}
+_attempt_store = None
+
+
+def _att(name: str) -> str:
+    if name not in _attempts:
+        _attempts[name] = _attempt_store.mint_attempt()
+    return _attempts[name]
+
+
+def _job(name: str) -> str:
+    return hashlib.sha256(f"job:{name}".encode()).hexdigest()
 INSTANCE = "cd" * 32
 PRODUCER = "codex_ro"
 CONTROLLER = "ctl-1"
@@ -57,6 +73,7 @@ class Fixture(unittest.TestCase):
     authority_id = "auth-a"
 
     def setUp(self):
+        global _attempt_store
         root = Path(os.environ.get("TMPDIR") or Path.home() / ".ygg" / "scratchpad")
         root.mkdir(parents=True, exist_ok=True)
         scratch = tempfile.TemporaryDirectory(dir=root)
@@ -65,6 +82,8 @@ class Fixture(unittest.TestCase):
         self.store_path = os.path.join(self.home, "leases.sqlite")
         self.local = LeaseStore(self.store_path)
         self.local.initialize(1, 0)
+        _attempts.clear()
+        _attempt_store = self.local
         os.chmod(self.store_path, 0o600)
         st = os.stat(self.store_path)
         self.identity = (st.st_dev, st.st_ino)
@@ -72,14 +91,16 @@ class Fixture(unittest.TestCase):
         self.routing_path = os.path.join(self.home, "routing.json")
         self.set_routes(BASE_ROUTES)
 
-    def set_routes(self, routes):
+    def set_routes(self, routes, bindings=ENROLLED_BINDING_IDS):
         self.routes = list(dict.fromkeys(routes))
+        self.bindings = tuple(dict.fromkeys(bindings))
         self.config = AuthorityConfig(self.authority_id, self.store_path, CONTROLLER,
-                                      tuple(self.routes))
+                                      tuple(self.routes), bindings=self.bindings)
         self._write_private(self.config_path, {
             "schema_version": 1, "authority_id": self.authority_id,
             "controller_id": CONTROLLER, "store_path": self.store_path,
             "routing_path": self.routing_path,
+            "bindings": list(self.bindings),
             "routes": [{"pool_id": p, "host_id": h, "slot_id": s} for p, h, s in self.routes]})
         self.write_routing(self.routes)
 
@@ -141,15 +162,20 @@ class Fixture(unittest.TestCase):
         return json.dumps(env).encode() + b"\n"
 
     @staticmethod
-    def reserve_args(attempt="attempt", job="job", pool="pool-1", host="host-1",
+    def reserve_args(attempt=None, job=None, pool="pool-1", host="host-1",
                      slot="slot-1", now=None, binding_id="binding-1"):
+        if attempt is None:
+            attempt = _att("attempt")
         now = int(time.time()) if now is None else now
-        return dict(provider="openai", pool_id=pool, host_id=host, slot_id=slot,
-                    binding_id=binding_id, evidence_digest=DIGEST, valid_until=now + 120,
-                    policy_revision=1, stop_generation=0, producer_code=PRODUCER,
-                    producer_instance_id=INSTANCE), attempt, job
+        fields = dict(provider="openai", pool_id=pool, host_id=host, slot_id=slot,
+                      binding_id=binding_id, evidence_digest=DIGEST, valid_until=now + 120,
+                      policy_revision=1, stop_generation=0, producer_code=PRODUCER,
+                      producer_instance_id=INSTANCE, review_job_id=_job("review"))
+        if job is None:
+            job = fixture_reserve_job_id({**fields, "attempt_id": attempt})
+        return fields, attempt, job
 
-    def reserve(self, remote, attempt="attempt", job="job", **kwargs):
+    def reserve(self, remote, attempt=None, job=None, **kwargs):
         args, attempt, job = self.reserve_args(attempt, job, **kwargs)
         receipt = remote.reserve(attempt, job, **args)
         self.assertTrue(receipt.ok, receipt.hold)
@@ -238,7 +264,10 @@ class BoundFlow(HarnessCaseMixin, Fixture):
 
     def _world(self):
         _name, bind, pcode, group, buckets, make_prod, make_ver = self._harness_cases()[0]
-        self.set_routes(BASE_ROUTES + [(bind["pool_id"], bind["host_id"], "slot-1")])
+        self.set_routes(
+            BASE_ROUTES + [(bind["pool_id"], bind["host_id"], "slot-1")],
+            bindings=(*ENROLLED_BINDING_IDS, bind["binding_id"]),
+        )
         clock = {"t": EVIDENCE_NOW - 60}
         transport = InProcessTransport(self.config, clock=lambda: clock["t"])
         remote = self.remote(transport)
@@ -259,27 +288,29 @@ class BoundFlow(HarnessCaseMixin, Fixture):
     def test_full_flow_through_production_admission_with_real_evidence(self):
         clock, transport, remote, controller, packet, w = self._world()
         bind, pcode, group, buckets, prod, ver, digest = w
-        reserved = controller.reserve("attempt-b", "job-b", packet, producer_code=pcode,
+        canon_job = controller.canonical_job_id(
+            _att("attempt-b"), packet, review_job_id=_job("review"), producer_code=pcode, producer_instance_id=digest)
+        reserved = controller.reserve(_att("attempt-b"), canon_job, packet, review_job_id=_job("review"), binding=fixture_binding(_att("attempt-b"), canon_job, _job("review")), producer_code=pcode,
                                       producer_instance_id=digest)
         self.assertTrue(reserved.reservation.ok, reserved.decision)
-        stored = remote.get_lease("attempt-b")
+        stored = remote.get_lease(_att("attempt-b"))
         self.assertTrue(stored.activation_challenge.startswith(f"{pcode}:{digest}:"))
         clock["t"] = EVIDENCE_NOW
         evidence = self._managed_evidence(bind, pcode, group, buckets, prod, ver, stored)
-        begun = controller.begin("attempt-b", "job-b", packet, activation_evidence=evidence)
+        begun = controller.begin(_att("attempt-b"), canon_job, packet, activation_evidence=evidence)
         self.assertTrue(begun.launch_granted, begun.decision)
         with controller.guard_start(begun):
             pass
-        again = controller.begin("attempt-b", "job-b", packet, activation_evidence=evidence)
+        again = controller.begin(_att("attempt-b"), _job("job-b"), packet, activation_evidence=evidence)
         self.assertFalse(again.launch_granted)   # the challenge is single use
-        self.assertEqual(self.local.get_lease("attempt-b").state, LeaseState.STARTING)
+        self.assertEqual(self.local.get_lease(_att("attempt-b")).state, LeaseState.STARTING)
 
     def test_code_only_reservation_never_reaches_the_authority(self):
         clock, transport, remote, controller, packet, w = self._world()
-        refused = controller.reserve("attempt-c", "job-c", packet, producer_code=w[1])
+        refused = controller.reserve(_att("attempt-c"), _job("job-c"), packet, review_job_id=_job("review"), binding=fixture_binding(_att("attempt-c"), _job("job-c"), _job("review")), producer_code=w[1])
         self.assertEqual(refused.decision.reason, "instance_binding_required")
         with self.assertRaises(ValueError):
-            remote.reserve("attempt-c", "job-c", **{k: v for k, v in self.reserve_args()[0].items()
+            remote.reserve(_att("attempt-c"), _job("job-c"), **{k: v for k, v in self.reserve_args()[0].items()
                                                     if k != "producer_instance_id"})
         self.assertEqual(transport.requests, [])
 
@@ -290,22 +321,24 @@ class AdmissionOverRemote(Fixture):
         now = int(time.time())
         controller = AdmissionController(remote)
         request = _packet(now)
-        reserved = controller.reserve("attempt", "job", request, producer_code=PRODUCER,
+        canon_job = controller.canonical_job_id(
+            _att("attempt"), request, review_job_id=_job("review"), producer_code=PRODUCER, producer_instance_id=INSTANCE)
+        reserved = controller.reserve(_att("attempt"), canon_job, request, review_job_id=_job("review"), binding=fixture_binding(_att("attempt"), canon_job, _job("review")), producer_code=PRODUCER,
                                       producer_instance_id=INSTANCE)
         self.assertTrue(reserved.reservation.ok)
         self.assertFalse(reserved.launch_granted)
         self.assertEqual(remote.bound_identity, self.identity)
         self.assertEqual(remote.verify_authority(), self.identity)
-        lease = remote.get_lease("attempt")
+        lease = remote.get_lease(_att("attempt"))
         begun = self.begin(remote, lease)
         self.assertTrue(begun.launch_granted)
         self.assertEqual(begun.lease.state, LeaseState.STARTING)
         with controller.guard_start(type(reserved)(reserved.decision, begun)):
             pass
         # The authority's own database holds the truth; the client held no copy.
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.STARTING)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.STARTING)
         # Without evidence the authority cannot verify a terminal reference.
-        refused = remote.release("attempt", terminal_ref=DIGEST)
+        refused = remote.release(_att("attempt"), terminal_ref=DIGEST)
         self.assertFalse(refused.ok)
         self.assertEqual(refused.hold.cause, HoldCause.TERMINAL_UNVERIFIED)
 
@@ -313,30 +346,30 @@ class AdmissionOverRemote(Fixture):
         remote = self.remote()
         lease = self.granted(remote)
         digest = hashlib.sha256(b"private terminal record").hexdigest()
-        evidence = {"attempt_id": "attempt", "job_id": "job", "binding_id": "binding-1",
+        evidence = {"attempt_id": _att("attempt"), "job_id": lease.job_id, "binding_id": "binding-1",
                     "terminal_digest": digest}
-        for bad, why in ((dict(evidence, attempt_id="other"), "evidence for another attempt"),
+        for bad, why in ((dict(evidence, attempt_id=_att("other")), "evidence for another attempt"),
                          (dict(evidence, terminal_digest="0" * 64), "digest of another record"),
                          (dict(evidence, exit_code=0), "more than the minimal binding"),
                          ({k: v for k, v in evidence.items() if k != "job_id"}, "no job")):
             with self.subTest(why):
-                refused = remote.release("attempt", terminal_ref=digest, terminal_evidence=bad)
+                refused = remote.release(_att("attempt"), terminal_ref=digest, terminal_evidence=bad)
                 self.assertFalse(refused.ok)
                 self.assertEqual(refused.hold.cause, HoldCause.TERMINAL_UNVERIFIED)
-                self.assertEqual(self.local.get_lease("attempt").state, LeaseState.STARTING)
-        released = remote.release("attempt", terminal_ref=digest, terminal_evidence=evidence)
+                self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.STARTING)
+        released = remote.release(_att("attempt"), terminal_ref=digest, terminal_evidence=evidence)
         self.assertTrue(released.ok and released.released)
         self.assertEqual(released.lease.terminal_ref, digest)
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.RELEASED)
-        self.assertEqual(lease.attempt_id, "attempt")
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RELEASED)
+        self.assertEqual(lease.attempt_id, _att("attempt"))
 
     def test_cancel_and_verified_release_round_trip(self):
         transport = InProcessTransport(self.config, terminal_verifier=lambda rec, ref: True)
         remote = self.remote(transport)
         self.reserve(remote)
-        cancelled = remote.release("attempt")
+        cancelled = remote.release(_att("attempt"))
         self.assertTrue(cancelled.ok and cancelled.released)
-        self.assertEqual(remote.get_lease("attempt").state, LeaseState.RELEASED)
+        self.assertEqual(remote.get_lease(_att("attempt")).state, LeaseState.RELEASED)
         self.assertEqual(remote.get_metadata().policy_revision, 1)
         self.assertEqual(remote.verify_authority(), self.identity)
 
@@ -350,8 +383,8 @@ class LaunchAuthorization(Fixture):
         remote = self.remote()
         lease = self.granted(remote)
         # The grant is in the receipt; the authority's own database already holds it.
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.STARTING)
-        self.assertEqual(self.local.get_lease("attempt"), lease)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.STARTING)
+        self.assertEqual(self.local.get_lease(_att("attempt")), lease)
         with remote.guard_start(lease):
             pass       # the only moment the caller writes the byte
 
@@ -390,11 +423,11 @@ class LaunchAuthorization(Fixture):
                                  policy_revision=2, stop_generation=1)
         with remote.guard_start(lease):          # still the granted, committed STARTING lease
             pass
-        self.assertEqual(remote.get_lease("attempt").state, LeaseState.STARTING)
+        self.assertEqual(remote.get_lease(_att("attempt")).state, LeaseState.STARTING)
         digest = cmr._canonical_digest({"private": "record"})
-        evidence = {"attempt_id": "attempt", "job_id": "job", "binding_id": "binding-1",
+        evidence = {"attempt_id": _att("attempt"), "job_id": lease.job_id, "binding_id": "binding-1",
                     "terminal_digest": digest}
-        released = remote.release("attempt", terminal_ref=digest, terminal_evidence=evidence)
+        released = remote.release(_att("attempt"), terminal_ref=digest, terminal_evidence=evidence)
         self.assertTrue(released.ok and released.released)       # terminal release settles it
 
     def test_the_guard_refuses_a_lease_this_client_was_not_granted(self):
@@ -420,6 +453,50 @@ class LaunchAuthorization(Fixture):
             with remote.guard_start(lease):
                 raise KeyError("barrier write failed")
 
+    def test_cycle21j_remote_guard_refuses_delayed_delivery_and_expiry(self):
+        # 1. Delayed delivery: monotonic time advances during begin() past remaining_ms - margin.
+        remote = self.remote()
+        reserved = self.reserve(remote)
+        mono = [1000.0]
+        orig_call = remote._call
+
+        def delayed_begin(op, args, dec):
+            res = orig_call(op, args, dec)
+            if op == "begin":
+                mono[0] += 119.6  # 119.6s transit on a 120s grant
+            return res
+
+        with mock.patch.object(ala.time, "monotonic", lambda: mono[0]), \
+                mock.patch.object(remote, "_call", side_effect=delayed_begin):
+            receipt = self.begin(remote, reserved)
+        self.assertTrue(receipt.launch_granted)
+        with mock.patch.object(ala.time, "monotonic", lambda: mono[0]):
+            with self.assertRaises(StartRefused) as raised:
+                with remote.guard_start(receipt.lease):
+                    pass
+        self.assertEqual(str(raised.exception), "starting_deadline_reached")
+
+        # 2. Expiry between grant and consumption refuses; wall clock skew is irrelevant.
+        remote2 = self.remote()
+        reserved2 = self.reserve(remote2, attempt=_att("attempt-k3-2"),
+                                 pool="pool-2", host="host-2", slot="slot-2")
+        mono2 = [2000.0]
+        with mock.patch.object(ala.time, "monotonic", lambda: mono2[0]):
+            receipt2 = self.begin(remote2, reserved2)
+        self.assertTrue(receipt2.launch_granted)
+        # Wall clock far behind or ahead does not affect guard_start while monotonic is within bound.
+        with mock.patch.object(ala.time, "monotonic", lambda: mono2[0] + 1.0), \
+                mock.patch.object(ala.time, "time", lambda: 1.0):
+            with remote2.guard_start(receipt2.lease):
+                pass
+        # Advancing monotonic past remaining_ms - margin refuses at consumption.
+        mono2[0] += 119.6
+        with mock.patch.object(ala.time, "monotonic", lambda: mono2[0]):
+            with self.assertRaises(StartRefused) as raised2:
+                with remote2.guard_start(receipt2.lease):
+                    pass
+        self.assertEqual(str(raised2.exception), "starting_deadline_reached")
+
 
 class IdempotencyAndRecovery(Fixture):
     def ledger(self):
@@ -439,13 +516,13 @@ class IdempotencyAndRecovery(Fixture):
         remote = self.remote(transport)
         reserved = self.reserve(remote)
         transport.drop_replies = 1   # reserve-like loss on a read-modify op: release a cancel
-        cancel = remote.release("attempt")
+        cancel = remote.release(_att("attempt"))
         self.assertTrue(cancel.ok and cancel.released)
         releases = [r for r in transport.requests if b'"op":"release"' in r]
         self.assertEqual(len(releases), 2)
         self.assertEqual(releases[0], releases[1])   # the SAME operation id
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.RELEASED)
-        self.assertEqual(reserved.attempt_id, "attempt")
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RELEASED)
+        self.assertEqual(reserved.attempt_id, _att("attempt"))
 
     def test_a_lost_begin_reply_never_grants_and_the_slot_stays_held(self):
         transport = InProcessTransport(self.config)
@@ -461,18 +538,18 @@ class IdempotencyAndRecovery(Fixture):
         begin_requests = [r for r in transport.requests if b'"op":"begin"' in r]
         self.assertEqual(len(begin_requests), 2)
         self.assertEqual(begin_requests[0], begin_requests[1])
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.STARTING)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.STARTING)
         with self.assertRaises(StartRefused):
-            with remote.guard_start(self.local.get_lease("attempt")):
+            with remote.guard_start(self.local.get_lease(_att("attempt"))):
                 pass
 
     def test_replay_marks_replayed_and_a_changed_request_conflicts(self):
         op_id = "op-" + "1" * 20
-        raw = self.req("release", {"attempt_id": "none"}, op_id)
+        raw = self.req("release", {"attempt_id": _att("none")}, op_id)
         first, second = self.run_server(raw), self.run_server(raw)
         self.assertEqual((first["replayed"], second["replayed"]), (False, True))
         self.assertEqual(first["result"], second["result"])
-        other = self.req("release", {"attempt_id": "other"}, op_id)
+        other = self.req("release", {"attempt_id": _att("other")}, op_id)
         self.assertEqual(self.run_server(other)["code"], "op_conflict")
 
     def test_ambiguous_failure_is_never_success(self):
@@ -485,7 +562,7 @@ class IdempotencyAndRecovery(Fixture):
         self.assertEqual(begun.hold.cause, AuthorityHoldCause.LEASE_AUTHORITY_UNAVAILABLE)
         self.assertEqual(begun.hold.detail, "timeout")
         # The authority committed it; the slot stays held pending reconciliation.
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.STARTING)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.STARTING)
 
     # -- B2: recovery re-derives only what durable state proves ---------------
 
@@ -505,10 +582,10 @@ class IdempotencyAndRecovery(Fixture):
         raw = self.begin_raw(reserved, "3")
         op_id = "op-" + "3" * 20
         self._crash_after_commit(raw)
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.STARTING)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.STARTING)
         pending = self.ledger().pending()
         self.assertEqual([(r.op_id, r.op, r.attempt_id) for r in pending],
-                         [(ala._op_key(op_id), "begin", "attempt")])  # an attempt reference exists
+                         [(ala._op_key(op_id), "begin", _att("attempt"))])  # an attempt reference exists
         state, outcome, request, pre = self.ledger_row(op_id)
         self.assertEqual((state, outcome), ("pending", None))     # request recorded, outcome not
         self.assertEqual(json.loads(request)["activation_challenge"],
@@ -526,7 +603,7 @@ class IdempotencyAndRecovery(Fixture):
         remote = self.remote()
         reserved = self.reserve(remote)
         self._crash_after_commit(self.begin_raw(reserved, "4"))
-        other = self.reserve(self.remote(), attempt="attempt-2", job="job-2",
+        other = self.reserve(self.remote(), attempt=_att("attempt-2"),
                              pool="pool-2", host="host-2", slot="slot-2")
         self.assertEqual(other.state, LeaseState.RESERVED)
         self.assertEqual(self.ledger().pending(), [])
@@ -538,10 +615,10 @@ class IdempotencyAndRecovery(Fixture):
         with mock.patch.object(ala.LeaseAuthorityServer, "_execute", side_effect=Crash()):
             with self.assertRaises(Crash):
                 serve_one(raw, self.config)
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.RESERVED)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RESERVED)
         replay = self.run_server(raw)
         self.assertEqual((replay["ok"], replay["code"]), (False, "op_outcome_unknown"))
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.RESERVED)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RESERVED)
         again = self.run_server(raw)                       # and it stays held, not deleted
         self.assertEqual(again["code"], "op_outcome_unknown")
         state, outcome, request, _pre = self.ledger_row("op-" + "5" * 20)
@@ -551,52 +628,52 @@ class IdempotencyAndRecovery(Fixture):
     def test_a_refusal_lost_before_it_was_recorded_never_executes_on_replay(self):
         remote = self.remote()
         self.reserve(remote)                               # attempt holds the slot
-        args, attempt, job = self.reserve_args(attempt="attempt-2", job="job-2")
+        args, attempt, job = self.reserve_args(attempt=_att("attempt-2"))
         raw = self.req("reserve", dict(args, attempt_id=attempt, job_id=job), "op-" + "f" * 20)
         self._crash_after_commit(raw)                      # refused (resource_in_use), unrecorded
-        self.assertIsNone(self.local.get_lease("attempt-2"))
-        self.assertTrue(remote.release("attempt").released)    # the conflict clears
+        self.assertIsNone(self.local.get_lease(_att("attempt-2")))
+        self.assertTrue(remote.release(_att("attempt")).released)    # the conflict clears
         replay = self.run_server(raw)
         self.assertEqual((replay["ok"], replay["code"]), (False, "op_outcome_unknown"))
-        self.assertIsNone(self.local.get_lease("attempt-2"))   # NEVER executed
+        self.assertIsNone(self.local.get_lease(_att("attempt-2")))   # NEVER executed
         self.assertEqual(self.ledger_row("op-" + "f" * 20)[0], "unknown")
 
     def test_a_recorded_refusal_replays_as_the_same_refusal(self):
         remote = self.remote()
         self.reserve(remote)
-        args, attempt, job = self.reserve_args(attempt="attempt-2", job="job-2")
+        args, attempt, job = self.reserve_args(attempt=_att("attempt-2"))
         raw = self.req("reserve", dict(args, attempt_id=attempt, job_id=job), "op-" + "e" * 20)
         first = self.run_server(raw)
         self.assertEqual(first["result"]["hold"]["detail"], "resource_in_use")
-        self.assertTrue(remote.release("attempt").released)
+        self.assertTrue(remote.release(_att("attempt")).released)
         replay = self.run_server(raw)
         self.assertTrue(replay["replayed"])
         self.assertEqual(replay["result"], first["result"])
-        self.assertIsNone(self.local.get_lease("attempt-2"))
+        self.assertIsNone(self.local.get_lease(_att("attempt-2")))
 
     def test_an_ownership_refusal_is_recorded_before_it_is_returned(self):
-        args, attempt, job = self.reserve_args(pool="pool-9")
+        args, attempt, job = self.reserve_args(pool="pool-1", host="host-2", slot="slot-1")
         raw = self.req("reserve", dict(args, attempt_id=attempt, job_id=job), "op-" + "d" * 20)
         self.assertEqual(self.run_server(raw)["code"], "route_not_owned")
-        self.set_routes(BASE_ROUTES + [("pool-9", "host-1", "slot-1")])   # ownership changes
+        self.set_routes(BASE_ROUTES + [("pool-1", "host-2", "slot-1")])   # ownership changes
         replay = self.run_server(raw)
         self.assertEqual((replay["ok"], replay["code"]), (False, "route_not_owned"))
         self.assertIsNone(self.local.get_lease(attempt))
 
     def test_crash_after_committed_reserve_and_release(self):
-        raw = self.req("reserve", dict(zip(
-            ("attempt_id", "job_id"), ("attempt", "job")), **self.reserve_args()[0]),
-            "op-" + "6" * 20)
+        args, attempt, job = self.reserve_args()
+        raw = self.req("reserve", dict(args, attempt_id=attempt, job_id=job),
+                       "op-" + "6" * 20)
         self._crash_after_commit(raw)
         replay = self.run_server(raw)
         self.assertTrue(replay["ok"] and replay["result"]["created"], replay)
         self.assertTrue(replay["result"]["ok"])
         self.assertEqual(replay["result"]["lease"]["state"], "reserved")
-        release = self.req("release", {"attempt_id": "attempt"}, "op-" + "7" * 20)
+        release = self.req("release", {"attempt_id": _att("attempt")}, "op-" + "7" * 20)
         self._crash_after_commit(release)
         replay = self.run_server(release)
         self.assertTrue(replay["result"]["released"], replay)
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.RELEASED)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RELEASED)
 
     def test_recovery_checks_the_reserved_deadline(self):
         args, attempt, job = self.reserve_args()
@@ -607,7 +684,7 @@ class IdempotencyAndRecovery(Fixture):
         self.assertTrue(replay["ok"])
         self.assertFalse(replay["result"]["ok"], "an expired reservation is not a recovered success")
         self.assertEqual(replay["result"]["hold"], {"cause": "expired", "detail": "deadline_reached"})
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.EXPIRED)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.EXPIRED)
         remote = self.remote(InProcessTransport(self.config, clock=lambda: late))
         self.assertFalse(remote.reserve(attempt, job, **args).ok)
 
@@ -654,14 +731,14 @@ class IdempotencyAndRecovery(Fixture):
         self.assertEqual(self.local.get_op_id(attempt), ala._op_key("op-" + "2" * 20))
         # A reservation cancelled through the authority is stamped by the release op;
         # a direct (unstamped) store write names no writer at all.
-        args2, attempt2, job2 = self.reserve_args(attempt="attempt-2", job="job-2",
+        args2, attempt2, job2 = self.reserve_args(attempt=_att("attempt-2"),
                                                   pool="pool-2", host="host-2", slot="slot-2")
         self.run_server(self.req("reserve", dict(args2, attempt_id=attempt2, job_id=job2),
                                  "op-" + "4" * 19 + "b"))
         self.run_server(self.req("release", {"attempt_id": attempt2}, "op-" + "3" * 20))
         self.assertEqual(self.local.get_op_id(attempt2), ala._op_key("op-" + "3" * 20))
-        self.assertIsNone(self.local.get_op_id("no-such-attempt"))
-        args3, attempt3, job3 = self.reserve_args(attempt="attempt-3", job="job-3",
+        self.assertIsNone(self.local.get_op_id(_att("no-such-attempt")))
+        args3, attempt3, job3 = self.reserve_args(attempt=_att("attempt-3"),
                                                   pool="pool-3", host="host-3", slot="slot-3")
         self.local.reserve(attempt3, job3, **args3)
         self.assertIsNone(self.local.get_op_id(attempt3))
@@ -681,9 +758,9 @@ class IdempotencyAndRecovery(Fixture):
         reserved = self.reserve(self.remote())
         raw = self.begin_raw(reserved, "5")
         self._crash_before_effect(raw)
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.RESERVED)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RESERVED)
         out_of_band = self.local.begin(
-            "attempt", policy_revision=1, stop_generation=0,
+            _att("attempt"), policy_revision=1, stop_generation=0,
             evidence_digest=reserved.evidence_digest, expected_reservation=reserved,
             activation_challenge=reserved.activation_challenge,
             activation_valid_until=reserved.valid_until)
@@ -693,9 +770,9 @@ class IdempotencyAndRecovery(Fixture):
 
     def test_an_out_of_band_matching_release_is_not_attributed_to_the_pending_operation(self):
         self.reserve(self.remote())
-        raw = self.req("release", {"attempt_id": "attempt"}, "op-" + "6" * 20)
+        raw = self.req("release", {"attempt_id": _att("attempt")}, "op-" + "6" * 20)
         self._crash_before_effect(raw)
-        self.assertTrue(self.local.release("attempt").released)
+        self.assertTrue(self.local.release(_att("attempt")).released)
         replay = self.run_server(raw)
         self.assertEqual((replay["ok"], replay.get("code")), (False, "op_outcome_unknown"), replay)
 
@@ -703,10 +780,10 @@ class IdempotencyAndRecovery(Fixture):
         args, _attempt, _job = self.reserve_args()
         self.reserve(self.remote())
         late = int(args["valid_until"]) + 1
-        raw = self.req("expire_if_due", {"attempt_id": "attempt", "observed_at": late},
+        raw = self.req("expire_if_due", {"attempt_id": _att("attempt"), "observed_at": late},
                        "op-" + "7" * 20)
         self._crash_before_effect(raw)
-        self.assertEqual(self.local.expire_if_due("attempt", observed_at=late).state,
+        self.assertEqual(self.local.expire_if_due(_att("attempt"), observed_at=late).state,
                          LeaseState.EXPIRED)
         replay = self.run_server(raw, clock=lambda: float(late))
         self.assertEqual((replay["ok"], replay.get("code")), (False, "op_outcome_unknown"), replay)
@@ -715,12 +792,12 @@ class IdempotencyAndRecovery(Fixture):
         args, _attempt, _job = self.reserve_args()
         self.reserve(self.remote())
         late = int(args["valid_until"]) + 1
-        raw = self.req("expire_if_due", {"attempt_id": "attempt", "observed_at": late},
+        raw = self.req("expire_if_due", {"attempt_id": _att("attempt"), "observed_at": late},
                        "op-" + "9" * 20)
         with mock.patch.object(ala._Ledger, "finish", side_effect=Crash()):
             with self.assertRaises(Crash):
                 serve_one(raw, self.config, clock=lambda: float(late))
-        self.assertEqual(self.local.get_op_id("attempt"), ala._op_key("op-" + "9" * 20))
+        self.assertEqual(self.local.get_op_id(_att("attempt")), ala._op_key("op-" + "9" * 20))
         replay = self.run_server(raw, clock=lambda: float(late))
         self.assertTrue(replay["ok"], replay)
         self.assertEqual(replay["result"]["lease"]["state"], "expired")
@@ -753,7 +830,7 @@ class IdempotencyAndRecovery(Fixture):
         self.assertFalse(replay["result"]["launch_granted"])
         self.assertEqual(replay["result"]["hold"], {"cause": "expired", "detail": "deadline_reached"})
         self.assertEqual(replay["result"]["lease"]["state"], "expired")
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.EXPIRED)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.EXPIRED)
         again = self.run_server(raw, clock=lambda: late + 5)       # and it stays expired
         self.assertFalse(again["result"]["ok"])
 
@@ -766,12 +843,12 @@ class IdempotencyAndRecovery(Fixture):
         replay = self.run_server(raw, clock=lambda: late)
         self.assertFalse(replay["result"]["ok"], replay)
         self.assertEqual(replay["result"]["hold"]["cause"], "expired")
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.EXPIRED)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.EXPIRED)
 
     def test_a_cached_reserve_success_over_a_released_lease_is_not_success(self):
         raw, _args = self._reserve_raw("e")
         self.assertTrue(self.run_server(raw)["result"]["ok"])
-        self.assertTrue(self.local.release("attempt").released)
+        self.assertTrue(self.local.release(_att("attempt")).released)
         replay = self.run_server(raw)
         self.assertFalse(replay["result"]["ok"], replay)
         self.assertEqual(replay["result"]["hold"]["detail"], "already_released")
@@ -781,7 +858,7 @@ class IdempotencyAndRecovery(Fixture):
         self.run_server(raw)
         late = float(args["valid_until"] + 1)
         remote = self.remote(InProcessTransport(self.config, clock=lambda: late))
-        receipt = remote.reserve("attempt", "job", **args)
+        receipt = remote.reserve(_att("attempt"), fixture_reserve_job_id({**args, "attempt_id": _att("attempt")}), **args)
         self.assertFalse(receipt.ok)
 
     # -- B3: a recorded grant is history; the launch token is single use --------
@@ -824,7 +901,9 @@ class Enrollment(Fixture):
     """Authority, store and controller identity are enforced by the server BEFORE
     dispatch; a fresh client trusts nothing on first use."""
 
-    def assertNoEffect(self, attempt="attempt"):
+    def assertNoEffect(self, attempt=None):
+        if attempt is None:
+            attempt = _att("attempt")
         self.assertIsNone(self.local.get_lease(attempt))
         ledger = self.store_path + ".ops.sqlite3"
         if os.path.exists(ledger):
@@ -885,7 +964,7 @@ class LedgerBinding(Fixture):
     def test_a_replaced_database_never_inherits_an_old_success(self):
         remote = self.remote()
         self.reserve(remote)
-        raw = self.req("release", {"attempt_id": "attempt"}, "op-" + "9" * 20)
+        raw = self.req("release", {"attempt_id": _att("attempt")}, "op-" + "9" * 20)
         self.assertTrue(self.run_server(raw)["result"]["released"])
         # A new database incarnation at a NEW inode, honestly re-enrolled by the client.
         fresh = os.path.join(self.home, "fresh.sqlite")
@@ -894,14 +973,14 @@ class LedgerBinding(Fixture):
         os.replace(fresh, self.store_path)
         st = os.stat(self.store_path)
         replay = self.run_server(self.req(
-            "release", {"attempt_id": "attempt"}, "op-" + "9" * 20,
+            "release", {"attempt_id": _att("attempt")}, "op-" + "9" * 20,
             db_identity=[st.st_dev, st.st_ino]))
         self.assertEqual((replay["ok"], replay["code"]), (False, "ledger_mismatch"))
 
     def test_a_database_replaced_in_place_is_a_new_incarnation_too(self):
         remote = self.remote()
         self.reserve(remote)
-        raw = self.req("release", {"attempt_id": "attempt"}, "op-" + "a" * 20)
+        raw = self.req("release", {"attempt_id": _att("attempt")}, "op-" + "a" * 20)
         self.assertTrue(self.run_server(raw)["result"]["released"])
         fresh = os.path.join(self.home, "fresh.sqlite")
         LeaseStore(fresh).initialize(1, 0)
@@ -915,7 +994,7 @@ class LedgerBinding(Fixture):
         remote = self.remote()
         self.reserve(remote)
         os.unlink(self.store_path + ".ops.sqlite3")
-        raw = self.req("release", {"attempt_id": "attempt"}, "op-" + "b" * 20)
+        raw = self.req("release", {"attempt_id": _att("attempt")}, "op-" + "b" * 20)
         self.assertEqual(self.run_server(raw)["code"], "ledger_mismatch")
 
     def test_an_interrupted_enrollment_resumes(self):
@@ -923,14 +1002,14 @@ class LedgerBinding(Fixture):
         with mock.patch.object(ala.LeaseAuthorityServer, "_write_token", side_effect=Crash()):
             with self.assertRaises(Crash):
                 server._bind_ledger()
-        self.assertTrue(self.run_server(self.req("release", {"attempt_id": "none"},
+        self.assertTrue(self.run_server(self.req("release", {"attempt_id": _att("none")},
                                                  "op-" + "c" * 20))["ok"])
 
     def test_completed_rows_are_tombstoned_never_deleted(self):
-        raw = self.req("release", {"attempt_id": "none"}, "op-" + "d" * 20)
+        raw = self.req("release", {"attempt_id": _att("none")}, "op-" + "d" * 20)
         self.assertTrue(self.run_server(raw)["ok"])
         later = float(time.time() + ala._LEDGER_KEEP_S + 60)
-        other = self.req("release", {"attempt_id": "none-2"}, "op-" + "e" * 20)
+        other = self.req("release", {"attempt_id": _att("none-2")}, "op-" + "e" * 20)
         self.assertTrue(self.run_server(other, clock=lambda: later)["ok"])    # compaction runs
         replay = self.run_server(raw, clock=lambda: later)
         self.assertEqual((replay["ok"], replay["code"]), (False, "op_expired"))
@@ -946,14 +1025,17 @@ class RouteOwnership(Fixture):
         remote = self.remote()
         for pool, host, slot in (("pool-9", "host-1", "slot-1"),
                                  ("pool-1", "host-9", "slot-1"),
-                                 ("pool-1", "host-1", "slot-9"),
-                                 ("pool-1", "host-2", "slot-2")):     # each half is owned
+                                 ("pool-1", "host-1", "slot-9")):
             with self.subTest((pool, host, slot)):
                 args, attempt, job = self.reserve_args(pool=pool, host=host, slot=slot)
-                receipt = remote.reserve(attempt, job, **args)
-                self.assertFalse(receipt.ok)
-                self.assertEqual(receipt.hold.detail, "route_not_owned")
+                with self.assertRaises(ValueError):
+                    remote.reserve(attempt, job, **args)
                 self.assertIsNone(self.local.get_lease(attempt))
+        args, attempt, job = self.reserve_args(pool="pool-1", host="host-2", slot="slot-2")
+        receipt = remote.reserve(attempt, job, **args)
+        self.assertFalse(receipt.ok)
+        self.assertEqual(receipt.hold.detail, "route_not_owned")
+        self.assertIsNone(self.local.get_lease(attempt))
 
     def test_two_authorities_cannot_both_serve_a_slot(self):
         data = {
@@ -1078,9 +1160,9 @@ class ActivationBinding(Fixture):
         other = dict(ala.encode_lease(lease), attempt_id="someone-else")
         self.assertEqual(self.run_server(self.begin_request(
             lease, expected_reservation=other))["code"], "bad_args")
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.RESERVED)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RESERVED)
         with self.assertRaises(ValueError):
-            self.remote().begin("attempt", policy_revision=1, stop_generation=0,
+            self.remote().begin(_att("attempt"), policy_revision=1, stop_generation=0,
                                 evidence_digest=DIGEST)
 
     def test_a_reservation_must_carry_the_producer_instance_binding(self):
@@ -1097,7 +1179,7 @@ class ActivationBinding(Fixture):
         short = dict(base, producer_instance_id="abc")
         self.assertEqual(self.run_server(self.req("reserve", short, "op-" + "2" * 20))["code"],
                          "bad_args")
-        self.assertIsNone(self.local.get_lease("attempt"))
+        self.assertIsNone(self.local.get_lease(_att("attempt")))
 
     # -- N1 (finding 7): the server verifies the sealed activation evidence -------
 
@@ -1105,9 +1187,9 @@ class ActivationBinding(Fixture):
         lease = self.reserve(self.remote())
         reply = self.run_server(self.begin_request(lease, ("activation_evidence",)))
         self.assertEqual((reply["ok"], reply["code"]), (False, "bad_args"))
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.RESERVED)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RESERVED)
         with self.assertRaises(ValueError):
-            self.remote().begin("attempt", policy_revision=1, stop_generation=0,
+            self.remote().begin(_att("attempt"), policy_revision=1, stop_generation=0,
                                 evidence_digest=lease.evidence_digest, expected_reservation=lease,
                                 activation_challenge=lease.activation_challenge,
                                 activation_valid_until=lease.valid_until)
@@ -1121,7 +1203,7 @@ class ActivationBinding(Fixture):
         cases = {
             "tampered fields": tampered,
             "forged digest": wrong_digest,
-            "another attempt": self.evidence(lease, lease_id="attempt-2"),
+            "another attempt": self.evidence(lease, lease_id=_att("attempt-2")),
             "another challenge": self.evidence(lease, activation_challenge=PRODUCER + ":" + INSTANCE + ":zz"),
             "another producer": self.evidence(lease, producer_code="claude_ro"),
             "another instance": self.evidence(lease, producer_instance_id="12" * 32),
@@ -1146,7 +1228,7 @@ class ActivationBinding(Fixture):
                 self.assertFalse(reply["result"]["launch_granted"], name)
                 self.assertEqual(reply["result"]["hold"]["cause"], "evidence_mismatch")
                 self.assertIsNone(reply["result"]["launch_token"])
-                self.assertEqual(self.local.get_lease("attempt").state, LeaseState.RESERVED)
+                self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RESERVED)
 
     def test_stale_evidence_is_refused_against_the_authority_clock(self):
         # A long lease, so only the evidence AGE can refuse it (not the lease deadline).
@@ -1157,17 +1239,17 @@ class ActivationBinding(Fixture):
         reply = self.run_server(self.begin_request(lease), clock=lambda: late)
         self.assertFalse(reply["result"]["launch_granted"])
         self.assertEqual(reply["result"]["hold"]["detail"], "activation_evidence_stale")
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.RESERVED)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RESERVED)
         ok = self.run_server(self.begin_request(lease), clock=lambda: fresh)
         self.assertTrue(ok["result"]["launch_granted"], ok)
 
     def test_the_client_never_stores_a_refused_grant(self):
         remote = self.remote()
         lease = self.reserve(remote)
-        refused = self.begin(remote, lease, evidence=self.evidence(lease, binding_id="other"))
+        refused = self.begin(remote, lease, evidence=self.evidence(lease, binding_id=_att("other")))
         self.assertFalse(refused.launch_granted)
         self.assertEqual(refused.hold.cause, HoldCause.EVIDENCE_MISMATCH)
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.RESERVED)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RESERVED)
         granted = self.begin(remote, lease)                 # the correct evidence still begins
         self.assertTrue(granted.launch_granted, granted.hold)
 
@@ -1243,14 +1325,16 @@ class HoldsAdmission(Fixture):
         controller = AdmissionController(remote, clock=time.time)
         request = _packet(now)
         transport.drop_all = True
-        result = controller.reserve("attempt", "job", request, producer_code=PRODUCER,
+        canon_job = controller.canonical_job_id(
+            _att("attempt"), request, review_job_id=_job("review"), producer_code=PRODUCER, producer_instance_id=INSTANCE)
+        result = controller.reserve(_att("attempt"), canon_job, request, review_job_id=_job("review"), binding=fixture_binding(_att("attempt"), canon_job, _job("review")), producer_code=PRODUCER,
                                     producer_instance_id=INSTANCE)
         self.assertFalse(result.launch_granted)
         self.assertEqual(result.reservation.hold.detail, "timeout")
         with self.assertRaises(LeaseAuthorityUnavailable):
-            controller.begin("attempt", "job", request, activation_evidence=object())
+            controller.begin(_att("attempt"), canon_job, request, activation_evidence=object())
         # The reply was lost after the effect: it is held, never reported granted.
-        self.assertEqual(self.local.get_lease("attempt").state, LeaseState.RESERVED)
+        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RESERVED)
 
 
 class ReceiptsAreCheckedAgainstTheRequest(Fixture):
@@ -1272,15 +1356,15 @@ class ReceiptsAreCheckedAgainstTheRequest(Fixture):
                   "hold": {"cause": "conflict", "detail": ""}}, "flags")):
             with self.subTest(why, result=result["ok"]):
                 receipt = self.hold_detail(
-                    lambda store: store.release("attempt", terminal_ref=DIGEST), result)
+                    lambda store: store.release(_att("attempt"), terminal_ref=DIGEST), result)
                 self.assertFalse(receipt.ok or receipt.released)
                 self.assertEqual(receipt.hold.detail, "malformed_response")
 
     def test_release_must_carry_the_requested_terminal_reference(self):
         remote = self.remote(InProcessTransport(self.config))
         self.reserve(remote)
-        released = ala.encode_lease(remote.release("attempt").lease)    # terminal_ref None
-        receipt = self.hold_detail(lambda s: s.release("attempt", terminal_ref=DIGEST),
+        released = ala.encode_lease(remote.release(_att("attempt")).lease)    # terminal_ref None
+        receipt = self.hold_detail(lambda s: s.release(_att("attempt"), terminal_ref=DIGEST),
                                    {"ok": True, "released": True, "lease": released, "hold": None})
         self.assertEqual(receipt.hold.detail, "malformed_response")
 
@@ -1290,7 +1374,7 @@ class ReceiptsAreCheckedAgainstTheRequest(Fixture):
         granted = ala.encode_lease(self.begin(remote, reserved).lease)
         token = "ab" * 16
         cases = {
-            "other attempt": dict(granted, attempt_id="attempt-2"),
+            "other attempt": dict(granted, attempt_id=_att("attempt-2")),
             "reserved state": dict(granted, state="reserved"),
             "unconsumed": dict(granted, challenge_consumed=False),
             "other challenge": dict(granted, activation_challenge="zz" * 20),
@@ -1339,30 +1423,33 @@ class ReceiptsAreCheckedAgainstTheRequest(Fixture):
 
     def test_a_reserve_success_for_other_terms_is_refused(self):
         remote = self.remote()
-        lease = self.reserve(remote, attempt="attempt-x", job="job-x")
+        lease = self.reserve(remote, attempt=_att("attempt-x"))
         for name, mutated in (("other attempt", lease),
-                              ("other job", dict(ala.encode_lease(lease), attempt_id="attempt",
-                                                 job_id="job-z"))):
+                              ("other job", dict(ala.encode_lease(lease), attempt_id=_att("attempt"),
+                                                 job_id=_job("job-z")))):
             body = mutated if isinstance(mutated, dict) else ala.encode_lease(mutated)
+            args, attempt, job = self.reserve_args()
             receipt = self.hold_detail(
-                lambda s: s.reserve("attempt", "job", **self.reserve_args()[0]),
+                lambda s: s.reserve(attempt, job, **args),
                 {"ok": True, "created": True, "launch_granted": False, "lease": body,
                  "hold": None})
             self.assertEqual(receipt.hold.detail, "malformed_response", name)
+        args, attempt, job = self.reserve_args()
         receipt = self.hold_detail(
-            lambda s: s.reserve("attempt", "job", **self.reserve_args()[0]),
+            lambda s: s.reserve(attempt, job, **args),
             {"ok": True, "created": True, "launch_granted": True,
              "lease": ala.encode_lease(lease), "hold": None})
         self.assertEqual(receipt.hold.detail, "malformed_response")
 
     def test_a_refusal_naming_another_attempt_is_refused(self):
-        other = ala.encode_lease(self.reserve(self.remote(), attempt="attempt-2", job="job-2"))
+        other = ala.encode_lease(self.reserve(self.remote(), attempt=_att("attempt-2")))
         hold = {"cause": "conflict", "detail": "resource_in_use"}
-        receipt = self.hold_detail(lambda s: s.release("attempt"),
+        receipt = self.hold_detail(lambda s: s.release(_att("attempt")),
                                    {"ok": False, "released": False, "lease": other, "hold": hold})
         self.assertEqual(receipt.hold.detail, "malformed_response")
+        args, attempt, job = self.reserve_args()
         receipt = self.hold_detail(
-            lambda s: s.reserve("attempt", "job", **self.reserve_args()[0]),
+            lambda s: s.reserve(attempt, job, **args),
             {"ok": False, "created": False, "launch_granted": False, "lease": other, "hold": hold})
         self.assertEqual(receipt.hold.detail, "malformed_response")
 
@@ -1419,7 +1506,7 @@ class ServeOneRejections(Fixture):
                 raw = self.req(op, {}, "o" * 20)
                 self.assertEqual(self.code(raw), "unknown_op")
         self.assertEqual(self.local.get_metadata().policy_revision, 1)
-        self.assertEqual(set(ala._OPS), {"reserve", "begin", "release", "expire_if_due",
+        self.assertEqual(set(ala._OPS), {"mint_attempt", "reserve", "begin", "release", "expire_if_due",
                                          "get_lease", "get_metadata", "identity"})
 
     def test_there_is_no_held_start_operation(self):
@@ -1444,7 +1531,7 @@ class ServeOneRejections(Fixture):
 
     def test_misconfiguration_answers_with_a_fixed_code_only(self):
         out = io.BytesIO()
-        self.assertEqual(ala.main(["serve-one", "--config", os.path.join(self.home, "missing")],
+        self.assertEqual(ala.main(["serve-one", "--config", os.path.join(self.home, _att("missing"))],
                                   io.BytesIO(b"{}\n"), out), 0)
         self.assertEqual(json.loads(out.getvalue()),
                          {"v": 1, "ok": False, "code": "authority_misconfigured"})
@@ -1495,9 +1582,11 @@ class Contention(Fixture):
             request = _packet(now, number=number, host="host-1", slot="slot-1")
             request["candidates"][0]["pool_id"] = f"pool-{number}"
             request["observations"][0]["pool_id"] = f"pool-{number}"
+            canon_job = controller.canonical_job_id(
+                _att(f"attempt-{number}"), request, review_job_id=_job("review"), producer_code=PRODUCER,
+                producer_instance_id=INSTANCE)
             barrier.wait()
-            results[number] = controller.reserve(
-                f"attempt-{number}", f"job-{number}", request, producer_code=PRODUCER,
+            results[number] = controller.reserve(_att(f"attempt-{number}"), canon_job, request, review_job_id=_job("review"), binding=fixture_binding(_att(f"attempt-{number}"), canon_job, _job("review")), producer_code=PRODUCER,
                 producer_instance_id=INSTANCE)
 
         threads = [threading.Thread(target=contend, args=(n,)) for n in range(clients)]
@@ -1514,7 +1603,7 @@ class Contention(Fixture):
                                  (HoldCause.CONFLICT, "resource_in_use"))
         winner = reserved[0]
         remote = self.remote()
-        lease = remote.get_lease(f"attempt-{winner}")
+        lease = remote.get_lease(_att(f"attempt-{winner}"))
         self.assertEqual(lease.state, LeaseState.RESERVED)
         # Exactly one usable launch authorization: the winner's, and nobody else's.
         begun = self.begin(remote, lease)
@@ -1523,7 +1612,7 @@ class Contention(Fixture):
             pass
         for number in results:
             if number != winner:
-                self.assertIsNone(remote.get_lease(f"attempt-{number}"))
+                self.assertIsNone(remote.get_lease(_att(f"attempt-{number}")))
         again = self.begin(remote, lease)
         self.assertFalse(again.launch_granted)
 
@@ -1628,15 +1717,19 @@ class ManagedEnrollmentOverRemote(_CallsiteBase):
 
     def setUp(self):
         super().setUp()
+        global _attempt_store
         authority_dir = self.base / "authority"
         authority_dir.mkdir(mode=0o700)
         self.store_path = str(authority_dir / "leases.sqlite")
         LeaseStore(self.store_path).initialize(1, 0)
+        _attempt_store = LeaseStore(self.store_path)
+        _attempts.clear()
         os.chmod(self.store_path, 0o600)
         st = os.stat(self.store_path)
         self.identity = (st.st_dev, st.st_ino)
         self.server_config = AuthorityConfig(
-            "auth-m", self.store_path, "ctl-m", (("pool-m", "host-m", "slot-m"),))
+            "auth-m", self.store_path, "ctl-m", (("pool-m", "host-m", "slot-m"),),
+            bindings=ENROLLED_BINDING_IDS)
         self.transport = InProcessTransport(self.server_config)
         self.routing_path = self.home / "lease-routing.json"
         self.write_routing()
@@ -1769,7 +1862,7 @@ class ManagedEnrollmentOverRemote(_CallsiteBase):
                 raise LeaseAuthorityUnavailable("timeout")
 
         with self.assertRaises(cmr.ManagedRunnerHold) as raised:
-            cmr._lease_row(Down(), "attempt", "lease_release_failed")
+            cmr._lease_row(Down(), _att("attempt"), "lease_release_failed")
         self.assertEqual(raised.exception.code, "lease_release_failed")
         self.assertEqual(raised.exception.detail["reason"], "lease_authority_unavailable")
 
@@ -1797,37 +1890,28 @@ class ManagedEnrollmentOverRemote(_CallsiteBase):
         dispatch = self.build()
         remote = dispatch.receipt_authority.lease_store
         # 1. Confirming absence of an unreserved attempt writes a cancelled tombstone:
-        att_absent = "attempt-g2a-absent"
+        att_absent = _att("attempt-g2a-absent")
         rel1 = remote.release(att_absent)
         self.assertFalse(rel1.ok)
+        args1 = dict(provider="anthropic", pool_id="pool-m", host_id="host-m", slot_id="slot-m",
+                     binding_id="bind-1", evidence_digest="a" * 64,
+                     valid_until=int(time.time()) + 600, policy_revision=1, stop_generation=0,
+                     producer_code="claude_native", producer_instance_id="0" * 64,
+                     review_job_id=_job("review"))
         late1 = remote.reserve(
-            att_absent, "job-g2a-1", provider="anthropic", pool_id="pool-m",
-            host_id="host-m", slot_id="slot-m", binding_id="bind-1",
-            evidence_digest="a" * 64, valid_until=int(time.time()) + 600,
-            policy_revision=1, stop_generation=0,
-            producer_code="claude_native", producer_instance_id="0" * 64,
+            att_absent, fixture_reserve_job_id({**args1, "attempt_id": att_absent}), **args1,
         )
         self.assertFalse(late1.ok)
         self.assertEqual(late1.hold.detail, "attempt_cancelled")
         # 2. Cancelling a reserved attempt also writes a cancelled tombstone:
-        att_res = "attempt-g2a-reserved"
-        res2 = remote.reserve(
-            att_res, "job-g2a-2", provider="anthropic", pool_id="pool-m",
-            host_id="host-m", slot_id="slot-m", binding_id="bind-2",
-            evidence_digest="a" * 64, valid_until=int(time.time()) + 600,
-            policy_revision=1, stop_generation=0,
-            producer_code="claude_native", producer_instance_id="0" * 64,
-        )
+        att_res = _att("attempt-g2a-reserved")
+        args2 = dict(args1, binding_id="bind-2")
+        job2 = fixture_reserve_job_id({**args2, "attempt_id": att_res})
+        res2 = remote.reserve(att_res, job2, **args2)
         self.assertTrue(res2.ok)
         rel2 = remote.release(att_res)
         self.assertTrue(rel2.ok)
-        late2 = remote.reserve(
-            att_res, "job-g2a-2", provider="anthropic", pool_id="pool-m",
-            host_id="host-m", slot_id="slot-m", binding_id="bind-2",
-            evidence_digest="a" * 64, valid_until=int(time.time()) + 600,
-            policy_revision=1, stop_generation=0,
-            producer_code="claude_native", producer_instance_id="0" * 64,
-        )
+        late2 = remote.reserve(att_res, job2, **args2)
         self.assertFalse(late2.ok)
         self.assertEqual(late2.hold.detail, "attempt_cancelled")
 
@@ -1868,9 +1952,10 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
         #    at (2, 0), fence advances to (3, 0), replay recovers via _derive_outcome
         #    and must also enforce the current fence.
         args2, attempt2, job2 = self.reserve_args(
-            attempt="attempt-2", job="job-2", pool="pool-2", host="host-2", slot="slot-2", now=now
+            attempt=_att("attempt-2"), job=_job("job-2"), pool="pool-2", host="host-2", slot="slot-2", now=now
         )
         args2["policy_revision"] = 2
+        job2 = fixture_reserve_job_id({**args2, "attempt_id": attempt2})
         reserve_args2 = dict(args2, attempt_id=attempt2, job_id=job2)
         op2 = "op-c15-recovered-2"
         digest2 = hashlib.sha256(ala._dumps(["reserve", reserve_args2])).hexdigest()
@@ -1884,6 +1969,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
             valid_until=args2["valid_until"], policy_revision=2, stop_generation=0,
             producer_code=args2["producer_code"],
             producer_instance_id=args2["producer_instance_id"],
+            review_job_id=args2["review_job_id"],
             op_id=ala._op_key(op2),
         )
         self.assertTrue(res2.ok)
@@ -1971,8 +2057,9 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
 
         # Legacy raw op_id stamped in the lease database still recovers.
         args2, attempt2, job2 = self.reserve_args(
-            attempt="attempt-2", job="job-2", pool="pool-2", host="host-2", slot="slot-2", now=now
+            attempt=_att("attempt-2"), job=_job("job-2"), pool="pool-2", host="host-2", slot="slot-2", now=now
         )
+        job2 = fixture_reserve_job_id({**args2, "attempt_id": attempt2})
         raw_legacy_op = "op-legacy-raw-unhashed"
         req2 = dict(args2, attempt_id=attempt2, job_id=job2)
         digest2 = hashlib.sha256(ala._dumps(["reserve", req2])).hexdigest()
@@ -1985,11 +2072,274 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
             valid_until=args2["valid_until"], policy_revision=1, stop_generation=0,
             producer_code=args2["producer_code"],
             producer_instance_id=args2["producer_instance_id"],
+            review_job_id=args2["review_job_id"],
             op_id=raw_legacy_op,
         )
         self.assertTrue(res2.ok)
         r_leg = self._call_op(authority, "reserve", raw_legacy_op, req2)
         self.assertTrue(r_leg["ok"] and r_leg["replayed"] and r_leg["result"]["ok"])
+
+    def test_cycle19b_remote_rejects_fake_starting_reserve_reply(self):
+        remote = self._remote()
+        args, attempt, job = self.reserve_args()
+        reserved = remote.reserve(attempt, job, **args)
+        self.assertTrue(reserved.ok)  # control: RESERVED succeeds
+        begun = remote.begin(
+            attempt, policy_revision=1, stop_generation=0,
+            evidence_digest=DIGEST, expected_reservation=reserved.lease,
+            activation_challenge=reserved.lease.activation_challenge,
+            activation_valid_until=reserved.lease.valid_until,
+            activation_evidence=self.evidence_fields(reserved.lease),
+        )
+        self.assertTrue(begun.launch_granted)
+        fake_reply = {
+            "ok": True, "created": False, "launch_granted": False,
+            "lease": ala.encode_lease(begun.lease), "hold": None,
+        }
+        want = {k: v for k, v in args.items() if k not in ("producer_code", "producer_instance_id", "review_job_id")}
+        want.update(attempt_id=attempt, job_id=job)
+        with self.assertRaises(ala._Malformed):
+            remote._dec_reserve(fake_reply, want)
+
+    def test_cycle19b_fresh_reserve_deadline_crossed_during_ledger_sync(self):
+        now = 1_700_000_000
+        args, attempt, job = self.reserve_args(now=now)
+        # Control: without clock jump during finish, reserve succeeds.
+        ctrl_auth = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        ctrl_args, ctrl_att, ctrl_job = self.reserve_args(
+            attempt=_att("attempt-ctrl"),
+            pool="pool-2", host="host-2", slot="slot-2", now=now,
+        )
+        ctrl_res = self._call_op(ctrl_auth, "reserve", "op-ctrl-sync-" + "a" * 16,
+                                 dict(ctrl_args, attempt_id=ctrl_att, job_id=ctrl_job))
+        self.assertTrue(ctrl_res["ok"] and ctrl_res["result"]["ok"])
+
+        cur_now = [now]
+        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: cur_now[0])
+        orig_finish = authority._ledger.finish
+
+        def advance_on_finish(op_id, outcome):
+            orig_finish(op_id, outcome)
+            cur_now[0] = args["valid_until"] + 1
+
+        authority._ledger.finish = advance_on_finish
+        res = self._call_op(authority, "reserve", "op-sync-cross-" + "b" * 16,
+                            dict(args, attempt_id=attempt, job_id=job))
+        self.assertTrue(res["ok"])
+        self.assertFalse(res["result"]["ok"])
+        self.assertEqual(res["result"]["hold"]["cause"], "expired")
+        self.assertEqual(authority._store.get_lease(attempt).state, LeaseState.EXPIRED)
+
+    def test_cycle19b_idempotent_release_with_terminal_ref_without_evidence_refused(self):
+        remote = self._remote()
+        args, attempt, job = self.reserve_args()
+        lease = remote.reserve(attempt, job, **args).lease
+        remote.begin(
+            attempt, policy_revision=1, stop_generation=0,
+            evidence_digest=DIGEST, expected_reservation=lease,
+            activation_challenge=lease.activation_challenge,
+            activation_valid_until=lease.valid_until,
+            activation_evidence=self.evidence_fields(lease),
+        )
+        digest = "44" * 32
+        ev_ok = {
+            "attempt_id": attempt, "job_id": job,
+            "binding_id": lease.binding_id, "terminal_digest": digest,
+        }
+        rel1 = remote.release(attempt, terminal_ref=digest, terminal_evidence=ev_ok)
+        self.assertTrue(rel1.ok and rel1.released)
+        # Control: idempotent release WITH complete terminal_evidence succeeds.
+        rel_ctrl = remote.release(attempt, terminal_ref=digest, terminal_evidence=ev_ok)
+        self.assertTrue(rel_ctrl.ok and not rel_ctrl.released)
+        # Defect: idempotent release with matching terminal_ref but NO evidence is refused.
+        rel_bad = remote.release(attempt, terminal_ref=digest)
+        self.assertFalse(rel_bad.ok)
+        self.assertFalse(rel_bad.released)
+        self.assertEqual(rel_bad.hold.cause, HoldCause.TERMINAL_UNVERIFIED)
+
+    def test_cycle19b_token_shaped_producer_code_refused_before_store(self):
+        now = 1_700_000_000
+        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        args, attempt, job = self.reserve_args(now=now)
+        # Control: enrolled producer_code succeeds.
+        ctrl_args, ctrl_att, ctrl_job = self.reserve_args(
+            attempt=_att("attempt-ctrl"),
+            pool="pool-2", host="host-2", slot="slot-2", now=now,
+        )
+        ctrl = self._call_op(authority, "reserve", "op-prod-ctrl-" + "c" * 16,
+                             dict(ctrl_args, attempt_id=ctrl_att, job_id=ctrl_job))
+        self.assertTrue(ctrl["ok"] and ctrl["result"]["ok"])
+        # Defect: token-shaped producer_code passes _ID_RE, must be refused before store.
+        bad = self._call_op(authority, "reserve", "op-prod-bad-" + "d" * 16,
+                            dict(args, attempt_id=attempt, job_id=job,
+                                 producer_code="tok_private_secret_123"))
+        self.assertFalse(bad["ok"])
+        self.assertEqual(bad["code"], "bad_args")
+        self.assertIsNone(authority._store.get_lease(attempt))
+
+    def test_cycle20f_begin_grant_carries_remaining_ms(self):
+        now = [1_700_000_000.25]
+        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now[0])
+        args, attempt, job = self.reserve_args(now=int(now[0]))
+        res = self._call_op(authority, "reserve", "op-rem-res-" + "a" * 16,
+                            dict(args, attempt_id=attempt, job_id=job))
+        self.assertTrue(res["ok"] and res["result"]["ok"])
+        lease = ala.decode_lease(res["result"]["lease"])
+        now[0] = 1_700_000_010.25  # 10s elapsed, 110s remaining of 120s
+        beg = self._call_op(authority, "begin", "op-rem-beg-" + "b" * 16,
+                            self.begin_args(lease))
+        self.assertTrue(beg["ok"] and beg["result"]["launch_granted"])
+        self.assertEqual(beg["result"]["remaining_ms"], 109_750)
+
+    def test_cycle20f_k5_authority_refuses_arbitrary_identifiers_before_reservation(self):
+        now = 1_700_000_000
+        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        args, attempt, job = self.reserve_args(now=now)
+        secret = "sk_live_SECRET_PAYLOAD_12345"
+        bad_reserve_cases = [
+            ("attempt_id", dict(args, attempt_id=secret, job_id=job)),
+            ("attempt_id_slug", dict(args, attempt_id="attempt-not-uuid", job_id=job)),
+            ("job_id", dict(args, attempt_id=attempt, job_id=secret)),
+            ("job_id_slug", dict(args, attempt_id=attempt, job_id="job-not-sha256")),
+            ("provider", dict(args, attempt_id=attempt, job_id=job, provider=secret)),
+            ("provider_unknown", dict(args, attempt_id=attempt, job_id=job, provider="evil-ai")),
+            ("binding_id", dict(args, attempt_id=attempt, job_id=job, binding_id=secret)),
+            ("binding_id_colon", dict(args, attempt_id=attempt, job_id=job, binding_id="b:secret")),
+            ("pool_id", dict(args, attempt_id=attempt, job_id=job, pool_id=secret)),
+            ("host_id", dict(args, attempt_id=attempt, job_id=job, host_id=secret)),
+            ("slot_id", dict(args, attempt_id=attempt, job_id=job, slot_id=secret)),
+        ]
+        for idx, (label, bad_args) in enumerate(bad_reserve_cases):
+            with self.subTest(case=label):
+                reply = self._call_op(authority, "reserve", f"op-k5-bad-{idx:02d}-" + "a" * 16, bad_args)
+                self.assertFalse(reply["ok"])
+                self.assertEqual(reply["code"], "bad_args")
+                self.assertNotIn(secret, json.dumps(reply))
+        with sqlite3.connect(self.local._path) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0], 0)
+        # Also verify release expect_job_id / expect_binding_id / get_lease reject arbitrary text
+        for idx, (op, bad_args) in enumerate((
+            ("get_lease", {"attempt_id": secret}),
+            ("expire_if_due", {"attempt_id": secret, "observed_at": now}),
+            ("release", {"attempt_id": attempt, "expect_job_id": secret}),
+            ("release", {"attempt_id": attempt, "expect_binding_id": secret}),
+        )):
+            with self.subTest(op=op, idx=idx):
+                if op == "get_lease":
+                    raw = json.dumps({
+                        "v": ala.PROTOCOL_VERSION, "op": op, "args": bad_args,
+                        "authority_id": self.authority_id, "db_identity": list(self.identity),
+                        "controller_id": CONTROLLER,
+                    }).encode()
+                    reply = json.loads(ala.serve_one(raw, self.config, clock=lambda: now))
+                else:
+                    reply = self._call_op(authority, op, f"op-k5-rel-{idx:02d}-" + "b" * 16, bad_args)
+                self.assertFalse(reply["ok"])
+                self.assertEqual(reply["code"], "bad_args")
+                self.assertNotIn(secret, json.dumps(reply))
+
+    def test_cycle21j_k5_enrolled_config_and_minted_ids(self):
+        now = 1_700_000_000
+        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        args, attempt, job = self.reserve_args(now=now)
+        # 1. Unknown config ids (even slug-shaped / secret-shaped) are refused with fixed bad_args.
+        for field, bad_val in (
+            ("pool_id", "secret-slug-pool"),
+            ("host_id", "secret-slug-host"),
+            ("slot_id", "secret-slug-slot"),
+            ("binding_id", "secret-slug-binding"),
+        ):
+            bad_args = dict(args, attempt_id=attempt, **{field: bad_val})
+            bad_args["job_id"] = fixture_reserve_job_id(bad_args)
+            res = self._call_op(authority, "reserve", f"op-k5-cfg-{field}-" + "a" * 16, bad_args)
+            self.assertFalse(res["ok"])
+            self.assertEqual(res["code"], "bad_args")
+            self.assertNotIn(bad_val, json.dumps(res))
+            self.assertIsNone(authority._store.get_lease(attempt))
+
+        # 2. Caller-asserted job_id that does not match authority recomputation is refused.
+        bad_job_args = dict(args, attempt_id=attempt, job_id=_job("caller-asserted"))
+        res_job = self._call_op(authority, "reserve", "op-k5-job-" + "a" * 16, bad_job_args)
+        self.assertFalse(res_job["ok"])
+        self.assertEqual(res_job["code"], "bad_args")
+        self.assertIsNone(authority._store.get_lease(attempt))
+
+        # 3. Valid enrolled reserve succeeds, and replay with a different op_id is rejected.
+        good_res = self._call_op(authority, "reserve", "op-k5-good-" + "a" * 16,
+                                 dict(args, attempt_id=attempt, job_id=job))
+        self.assertTrue(good_res["ok"] and good_res["result"]["ok"])
+        replay_res = self._call_op(authority, "reserve", "op-k5-replay-" + "b" * 16,
+                                   dict(args, attempt_id=attempt, job_id=job))
+        self.assertTrue(replay_res["ok"])
+        self.assertFalse(replay_res["result"]["ok"])
+        self.assertEqual(replay_res["result"]["hold"]["detail"], "attempt_id_replay")
+
+        # 4. Non-reserve expire_if_due on unknown attempt_id writes nothing to store.
+        unknown_att = _att("unknown-k5")
+        exp_res = self._call_op(authority, "expire_if_due", "op-k5-exp-" + "c" * 16,
+                                {"attempt_id": unknown_att, "observed_at": now})
+        self.assertTrue(exp_res["ok"])
+        self.assertIsNone(exp_res["result"]["lease"])
+        self.assertIsNone(authority._store.get_lease(unknown_att))
+
+    def test_cycle21j_k5_dataflow_completeness(self):
+        """Superseded by the typed boundary (cycle 22): every store write and every
+        reply goes through one sink per table/reply that accepts only qualified typed
+        values. The structural checks live in test_cycle22_authority; this keeps the
+        enrolment-order requirements of the authority's request path."""
+        import ast
+        from . import auth_run_lease as arl
+        from .test_cycle22_authority import (
+            AUTH_SRC, LEASE_SRC, lease_boundary_violations, reply_boundary_violations)
+
+        self.assertFalse(hasattr(ala, "_ID_RE"))
+        self.assertFalse(hasattr(arl, "_ID_RE"))
+        self.assertEqual(lease_boundary_violations(LEASE_SRC), [])
+        self.assertEqual(reply_boundary_violations(AUTH_SRC), [])
+
+        def _method(tree, cls_name, fn_name):
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef) and node.name == cls_name:
+                    for item in node.body:
+                        if isinstance(item, ast.FunctionDef) and item.name == fn_name:
+                            return item
+            raise AssertionError(f"Missing {cls_name}.{fn_name}")
+
+        def _enrolment_errors(a_src: str) -> list[str]:
+            tree = ast.parse(a_src)
+            errors = []
+            # handle and _mutate qualify enrolment after the schema checks and before
+            # any execution
+            for fn_name in ("handle", "_mutate"):
+                seg = ast.get_source_segment(a_src, _method(tree, "LeaseAuthorityServer", fn_name)) or ""
+                if "_qualify_enrolled(" not in seg:
+                    errors.append(f"{fn_name}: missing _qualify_enrolled")
+                    continue
+                if seg.index("_qualify_enrolled(") < seg.index("_validate_nested("):
+                    errors.append(f"{fn_name}: _qualify_enrolled before _validate_nested")
+                if seg.index("_qualify_enrolled(") > seg.index("_execute("):
+                    errors.append(f"{fn_name}: _qualify_enrolled after _execute")
+            qe = ast.get_source_segment(
+                a_src, _method(tree, "LeaseAuthorityServer", "_qualify_enrolled")) or ""
+            for expected in ("qualify_pool_id", "qualify_host_id", "qualify_slot_id",
+                             "qualify_binding_id", "compute_job_id"):
+                if expected not in qe:
+                    errors.append(f"_qualify_enrolled: missing {expected}")
+            return errors
+
+        self.assertEqual(_enrolment_errors(AUTH_SRC), [])
+        self.assertNotEqual(_enrolment_errors(
+            AUTH_SRC.replace("self._qualify_enrolled(op, args)", "pass", 1)), [])
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
 
 
 if __name__ == "__main__":

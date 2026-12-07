@@ -74,6 +74,11 @@ Publication eligibility is a kernel reading, SessionReview.adoption_state(): a r
 history. Trust boundary: the intake is hash-linked but unsigned, so the adopted marker is only
 as strong as write access to the tip-intake root (the same boundary the R7 intake already has).
 """
+
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
 import fcntl
 import hashlib
 import hmac
@@ -427,14 +432,14 @@ def _mkdir_durable(directory, mode=0o777):
             cur = cur.parent
     for target in reversed(missing):
         try:
-            os.mkdir(target, mode)
+            durable_fs.mkdir_entry_durable(target, mode)
         except FileExistsError:
             pass
         _sync_dir(target.parent)
 
 
 def _append_line(path, obj):
-    with open(path, "a") as f:
+    with durable_fs.open_stream_durable(path, "a") as f:
         f.write(json.dumps(obj, sort_keys=True) + "\n")
         f.flush()
         os.fsync(f.fileno())
@@ -508,7 +513,7 @@ def review_lock(review, *, hold_cls, busy_code='review_busy', io_code='unsafe_re
         if (pinfo.st_uid != os.getuid() or not stat.S_ISDIR(pinfo.st_mode)
                 or pinfo.st_mode & 0o022):
             raise hold_cls(io_code)
-        fd = os.open(str(review.path) + '.lock',
+        fd = durable_fs.open_fd_lock(str(review.path) + '.lock',
                      os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     except hold_cls:
         raise
@@ -564,7 +569,7 @@ def _serialized(method):
     @wraps(method)
     def transaction(self, *args, **kwargs):
         _mkdir_durable(self.path.parent)
-        with open(f"{self.path}.lock", "a+") as lock:
+        with durable_fs.open_lock(f"{self.path}.lock", "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 self._recover_intake()
@@ -618,7 +623,7 @@ class SessionReview:
                 debt_verifier=debt_verifier, exemption_verifier=exemption_verifier,
                 tips_root=tips_root)
         _mkdir_durable(r.path.parent)
-        with open(f"{r.path}.lock", "a+") as lock:
+        with durable_fs.open_lock(f"{r.path}.lock", "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             try:
                 if _strict_exists(r.path):
@@ -659,7 +664,7 @@ class SessionReview:
             raise ReviewTipIntakeError('absent', 'session_review:redacted')
         if not _strict_is_dir(self.path.parent):
             raise ReviewTipIntakeError('inconsistent', 'session_review:redacted')
-        with open(f"{self.path}.lock", "a+") as lock:
+        with durable_fs.open_lock(f"{self.path}.lock", "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
             try:
                 entries = _read_intake_file(self.review_id, self.intake_path)
@@ -693,7 +698,7 @@ class SessionReview:
             raise ReviewTipIntakeError('absent', 'session_review:redacted')
         if not _strict_is_dir(self.path.parent):
             raise ReviewTipIntakeError('inconsistent', 'session_review:redacted')
-        with open(f"{self.path}.lock", "a+") as lock:
+        with durable_fs.open_lock(f"{self.path}.lock", "a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_SH)
             try:
                 entries = _read_intake_file(self.review_id, self.intake_path)
@@ -722,7 +727,7 @@ class SessionReview:
             raise LegacyAdoptionHold('authority_unverified', 'session_review:redacted')
         if not _strict_is_dir(self.path.parent):
             raise LegacyAdoptionHold('no_legacy_chain', 'session_review:redacted')
-        with open(f"{self.path}.lock", "a+") as lock:
+        with durable_fs.open_lock(f"{self.path}.lock", "a+") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as error:

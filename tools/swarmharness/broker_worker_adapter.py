@@ -63,6 +63,7 @@ import subprocess
 import time
 import uuid
 
+from . import durable_fs
 from . import review_invocation as broker_module
 from . import review_jobs as jobs
 from . import review_snapshot as storage
@@ -339,34 +340,18 @@ def _write_marker_atomic(path, payload):
     rename over the final name, then fsync the directory. A crash or short
     write leaves no marker at the final name, or a complete one, never a
     partial file under the name recovery reads."""
-    path = Path(path)
-    temp = path.with_name('.%s.%s.tmp' % (path.name, uuid.uuid4().hex))
-    data = jobs._bytes(payload) + b'\n'
-    descriptor = os.open(str(temp), os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    try:
-        written = 0
-        while written < len(data):
-            written += os.write(descriptor, data[written:])
-        os.fsync(descriptor)
-        # The temp file's directory entry is durable before the rename, so a crash can
-        # never leave a renamed marker whose predecessor entry was never persisted.
-        storage._syncdir(str(path.parent))
-    except BaseException:
-        os.close(descriptor)
-        _discard(temp)
-        raise
-    os.close(descriptor)
-    try:
-        os.replace(str(temp), str(path))
-    except BaseException:
-        _discard(temp)
-        raise
-    storage._syncdir(str(path.parent))
+    durable_fs.publish_atomic(
+        path,
+        jobs._bytes(payload) + b'\n',
+        mode=0o600,
+        sync_temp_dir=True,
+        sync_dir_fn=storage._syncdir,
+    )
 
 
 def _discard(path):
     try:
-        os.unlink(str(path))
+        durable_fs.unlink_durable(path)
     except OSError:
         pass
 
@@ -377,8 +362,62 @@ def _mkdir_durable(path, mode=0o700):
     The parent is synced on EVERY call, whether or not this call created the
     directory: a retry after a failed parent sync finds the directory present
     and must still re-establish its durability, never skip the sync."""
-    path.mkdir(mode=mode, exist_ok=True)
-    storage._syncdir(str(path.parent))
+    durable_fs.make_dirs_durable(
+        path,
+        stop_at=Path(path).parent,
+        mode=mode,
+        sync_dir_fn=storage._syncdir,
+    )
+
+
+def _recover_store_state(store):
+    """Recover any unfinished SQLite rollback journal under the job fence
+    before reading the store state."""
+    if hasattr(store, '_recover_interrupted_transaction'):
+        store._recover_interrupted_transaction()
+    return store.get().state
+
+
+def repair_unterminated_journal_tail(path, raw=None, *, return_earlier_corrupt=False):
+    """One tail-repair rule for both ordinary recovery and cutover:
+    truncate ONLY an unterminated final fragment whose preceding rows form a
+    valid hash chain. A complete corrupt row (newline-terminated) is held for
+    reconciliation and NEVER truncated.
+    """
+    path = Path(path)
+    if raw is None:
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            return (False, None) if return_earlier_corrupt else False
+    lines = raw.splitlines(keepends=True)
+    if not lines:
+        return (False, None) if return_earlier_corrupt else False
+    previous = '0' * 64
+    valid_end = 0
+    for index, line_bytes in enumerate(lines):
+        if not line_bytes.endswith(b'\n'):
+            break
+        try:
+            record = json.loads(line_bytes)
+            if (record['seq'] != index or record['prev'] != previous
+                    or record['record_hash'] != _sha(jobs._bytes(record['row']))):
+                raise ValueError('chain_mismatch')
+            previous = record['record_hash']
+            valid_end += len(line_bytes)
+        except (ValueError, KeyError, TypeError):
+            if return_earlier_corrupt and index < len(lines) - 1:
+                return False, index
+            return (False, None) if return_earlier_corrupt else False
+    tail_state = durable_fs.classify_unterminated_jsonl_tail(
+        raw,
+        max_scan=len(raw) + 1,
+        is_complete=lambda _tail: False,
+    )
+    if tail_state is not None and tail_state[0] == "torn" and tail_state[1] == valid_end:
+        durable_fs.truncate_durable(path, tail_state[1], sync_dir_fn=storage._syncdir)
+        return (True, None) if return_earlier_corrupt else True
+    return (False, None) if return_earlier_corrupt else False
 
 
 def _sealed_stdout(evidence_directory, capture_seal, captured=None):
@@ -412,54 +451,22 @@ class Journal:
         digest = _sha(jobs._bytes(row))
         record = dict(seq=len(rows), prev=previous, row=row, record_hash=digest)
         raw = jobs._bytes(record) + b'\n'
-        descriptor = os.open(str(self.path), os.O_WRONLY | os.O_APPEND | os.O_CREAT
-                             | os.O_NOFOLLOW, 0o600)
+        descriptor = durable_fs.open_append_durable(self.path)
         try:
-            written = 0
-            while written < len(raw):
-                written += os.write(descriptor, raw[written:])
-            os.fsync(descriptor)
+            durable_fs.append_durable(descriptor, raw)
         finally:
             os.close(descriptor)
-        storage._syncdir(self.path.parent)
-        if _present_strict(self.path.parent.parent):
-            storage._syncdir(self.path.parent.parent)
+        stop = self.path.parent.parent if _present_strict(self.path.parent.parent) else self.path.parent
+        durable_fs.sync_dir_chain(self.path, stop_at=stop, sync_dir_fn=storage._syncdir)
         return digest
 
     def repair_trailing_partial(self):
         """Truncate a single partial trailing journal line under the operation lock.
-        Never truncates earlier corrupt lines."""
-        try:
-            raw = self.path.read_bytes()
-        except FileNotFoundError:
-            return False
-        lines = raw.splitlines(keepends=True)
-        if not lines:
-            return False
-        previous = '0' * 64
-        valid_end = 0
-        for index, line_bytes in enumerate(lines):
-            try:
-                if not line_bytes.endswith(b'\n'):
-                    raise ValueError('unterminated')
-                record = json.loads(line_bytes)
-                if (record['seq'] != index or record['prev'] != previous
-                        or record['record_hash'] != _sha(jobs._bytes(record['row']))):
-                    raise ValueError('chain_mismatch')
-                previous = record['record_hash']
-                valid_end += len(line_bytes)
-            except (ValueError, KeyError, TypeError):
-                if index == len(lines) - 1:
-                    fd = os.open(str(self.path), os.O_WRONLY | os.O_NOFOLLOW)
-                    try:
-                        os.ftruncate(fd, valid_end)
-                        os.fsync(fd)
-                    finally:
-                        os.close(fd)
-                    storage._syncdir(self.path.parent)
-                    return True
-                raise Hold('journal_unreadable', at=index) from None
-        return False
+        Never truncates earlier corrupt lines or complete newline-terminated rows."""
+        repaired, index = repair_unterminated_journal_tail(self.path, return_earlier_corrupt=True)
+        if index is not None:
+            raise Hold('journal_unreadable', at=index) from None
+        return repaired
 
     def _read_raw(self):
         """(rows, chain head digest) with chain and sequence verification."""
@@ -670,18 +677,18 @@ class Dispatcher:
                     authority_ref=selection.authority_ref, host_ref=selection.host_ref)
 
     def _gate_stage(self, operation_id):
-        base = self._op_dir(operation_id) / 'gate'
-        _mkdir_durable(base)
+        op_dir = self._op_dir(operation_id)
+        base = op_dir / 'gate'
+        durable_fs.make_dirs_durable(base, stop_at=op_dir, mode=0o700, sync_dir_fn=storage._syncdir)
         stage = base / ('%02d' % (len(list(base.iterdir())) + 1))
-        stage.mkdir(mode=0o700)
-        storage._syncdir(str(base))
+        durable_fs.make_dirs_durable(stage, stop_at=op_dir, mode=0o700, sync_dir_fn=storage._syncdir)
         return stage
 
     def dispatch(self, store, *, operation_id, expected_revision, token,
                  generation, command, environment, cwd, stdin_path, requested,
                  authorize=None, gate_timeout=30, gate_output_cap=65536,
                  wait_timeout=900, admission=None, admission_packet=None,
-                 activation_evidence=None):
+                 activation_evidence=None, lease_job_id=None):
         """Launch once, retaining the exact managed packet for this call."""
         managed_digest = None
         if admission is not None or admission_packet is not None:
@@ -710,7 +717,7 @@ class Dispatcher:
         try:
             return self._dispatch(store, plan, authorize, gate_timeout,
                                   gate_output_cap, wait_timeout, admission, admission_packet,
-                                  activation_evidence)
+                                  activation_evidence, lease_job_id=lease_job_id)
         except Hold:
             raise
         except jobs.Hold as held:
@@ -726,7 +733,7 @@ class Dispatcher:
 
     def _dispatch(self, store, plan, authorize, gate_timeout, gate_output_cap,
                   wait_timeout, admission=None, admission_packet=None,
-                  activation_evidence=None):
+                  activation_evidence=None, lease_job_id=None):
         journal = Journal(self._op_dir(plan.operation_id) / 'journal.jsonl')
         rows = journal.read()
         operation_ids = None
@@ -792,7 +799,8 @@ class Dispatcher:
                 command=list(plan.command), environment=plan.environment,
                 cwd=plan.cwd, stdin_path=plan.stdin_path, authorize=verifier,
                 admission=admission, admission_packet=admission_packet,
-                activation_evidence=activation_evidence, pipe_capture=True)
+                activation_evidence=activation_evidence, pipe_capture=True,
+                lease_job_id=lease_job_id)
         except broker_module.Hold as held:
             process = (broker_module.claim_pending_child(held.child_token)
                        if held.child_token is not None else None)
@@ -939,7 +947,7 @@ class Dispatcher:
                 or plan.get('operation_ids') != ids):
             return False
         if store is not None:
-            state = store.get().state
+            state = _recover_store_state(store)
             if (plan.get('job_id') != state.get('job_id')
                     or plan.get('attempt_id') != (state.get('attempt') or {}).get('attempt_id')):
                 return False
@@ -1440,7 +1448,7 @@ class Dispatcher:
         if store is None:
             return 'exit_receipt_unverifiable'
         try:
-            attempt = store.get().state.get('attempt') or {}
+            attempt = _recover_store_state(store).get('attempt') or {}
             receipt = attempt.get('reaped_exit')
         except Exception:
             return 'exit_receipt_unverifiable'

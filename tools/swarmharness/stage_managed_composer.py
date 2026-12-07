@@ -22,6 +22,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
+
 SCHEMA_VERSION = 1
 PACKAGE_NAME = "tools.swarmharness"
 MANIFEST_FILENAME = "MANIFEST.json"
@@ -46,12 +51,14 @@ TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
         "brain_observations.py",
         "brain_route.py",
         "broker_worker_adapter.py",
+        "durable_fs.py",
         "review_jobs.py",
         "swarmconfig.py",
     ),
     "composer_managed_runner.py": (
         "broker_worker_adapter.py",
         "composer_review.py",
+        "durable_fs.py",
         "review_jobs.py",
         "auth_run_lease.py",
         "native_auth_observation.py",
@@ -62,6 +69,7 @@ TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
         "composer_managed_assembly.py",
         "composer_managed_runner.py",
         "composer_review.py",
+        "durable_fs.py",
         "native_auth_observation.py",
         "native_claude_producer.py",
         "worker_entry.py",
@@ -73,6 +81,7 @@ TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
         "broker_worker_adapter.py",
         "composer_managed_runner.py",
         "composer_review.py",
+        "durable_fs.py",
         "native_auth_observation.py",
         "native_claude_producer.py",
         "review_completion.py",
@@ -84,6 +93,7 @@ TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
     ),
     "native_claude_producer.py": ("native_auth_observation.py",),
     "broker_worker_adapter.py": (
+        "durable_fs.py",
         "review_invocation.py",
         "review_jobs.py",
         "review_policy.py",
@@ -100,6 +110,7 @@ TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
         "review_stage.py",
     ),
     "review_stage.py": (
+        "durable_fs.py",
         "review_jobs.py",
         "review_snapshot.py",
         "review_completion.py",
@@ -110,15 +121,16 @@ TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
     "auth_run_lease.py": (),
     "auth_lease_authority.py": ("auth_run_lease.py", "composer_managed_entry.py"),
     "auth_pool.py": (),
-    "native_auth_observation.py": ("auth_pool_antigravity.py", "auth_pool_codex.py"),
+    "native_auth_observation.py": ("auth_pool_antigravity.py", "auth_pool_codex.py", "durable_fs.py"),
     "auth_pool_antigravity.py": (),
     "auth_pool_codex.py": (),
-    "review_snapshot.py": (),
+    "review_snapshot.py": ("durable_fs.py",),
     "review_policy.py": ("swarmconfig.py", "review_completion.py"),
-    "session_review.py": (),
-    "worker_entry.py": (),
-    "swarmconfig.py": (),
-    "brain_route.py": ("swarmconfig.py",),
+    "session_review.py": ("durable_fs.py",),
+    "worker_entry.py": ("durable_fs.py",),
+    "swarmconfig.py": ("durable_fs.py",),
+    "durable_fs.py": (),
+    "brain_route.py": ("durable_fs.py", "swarmconfig.py"),
     "brain_observations.py": ("brain_route.py",),
 }
 
@@ -233,32 +245,18 @@ def _require_real_file(path: Path) -> None:
 
 
 def _fsync_dir(path: Path) -> None:
-    fd = os.open(path, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    durable_fs.sync_dir(path)
 
 
 def _write_readonly_fsync(path: Path, data: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-    except BaseException:
-        if path.exists():
-            path.unlink(missing_ok=True)
-        raise
-    os.chmod(path, 0o444)
+    durable_fs.write_exclusive_durable(path, data, mode=0o444)
 
 
 def _rmtree_force(path: Path) -> None:
     if not path.exists() and not path.is_symlink():
         return
     if path.is_symlink():
-        path.unlink(missing_ok=True)
+        durable_fs.unlink_path_durable(path, missing_ok=True)
         return
     for root, dirs, _files in os.walk(path, topdown=True, followlinks=False):
         root_path = Path(root)
@@ -273,7 +271,7 @@ def _rmtree_force(path: Path) -> None:
                     os.chmod(dp, 0o700)
                 except OSError:
                     pass
-    shutil.rmtree(path, ignore_errors=True)
+    durable_fs.remove_tree_ephemeral(path, ignore_errors=True)
 
 
 def compute_transitive_closure(
@@ -1004,52 +1002,13 @@ def verify_staged_generation(
 def _atomic_promote_noreplace(src: Path, dst: Path, generations_dir: Path) -> None:
     """Promote ``src`` to ``dst`` without overwriting an existing file or empty directory."""
     try:
-        libc = ctypes.CDLL(None, use_errno=True)
-        renameat2 = getattr(libc, "renameat2", None)
-    except OSError:
-        renameat2 = None
-
-    if renameat2 is not None:
-        renameat2.argtypes = [
-            ctypes.c_int,
-            ctypes.c_char_p,
-            ctypes.c_int,
-            ctypes.c_char_p,
-            ctypes.c_uint,
-        ]
-        renameat2.restype = ctypes.c_int
-        ctypes.set_errno(0)
-        rc = renameat2(
-            _AT_FDCWD, os.fsencode(src), _AT_FDCWD, os.fsencode(dst), _RENAME_NOREPLACE
-        )
-        if rc == 0:
-            return
-        err = ctypes.get_errno()
-        if err in (errno.EEXIST, errno.ENOTEMPTY):
+        durable_fs.promote_noreplace(src, dst, generations_dir / ".lock")
+    except OSError as exc:
+        if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
             raise GenerationExistsError(
                 f"Final generation already exists and is immutable: {dst}"
-            )
-        if err not in (errno.ENOSYS, errno.EINVAL):
-            raise OSError(err, os.strerror(err), str(src), None, str(dst))
-
-    lock_path = generations_dir / ".lock"
-    with open(lock_path, "a+", encoding="utf-8") as lock_file:
-        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-        try:
-            if dst.exists() or dst.is_symlink():
-                raise GenerationExistsError(
-                    f"Final generation already exists and is immutable: {dst}"
-                )
-            try:
-                os.rename(src, dst)
-            except OSError as exc:
-                if exc.errno in (errno.EEXIST, errno.ENOTEMPTY):
-                    raise GenerationExistsError(
-                        f"Final generation already exists and is immutable: {dst}"
-                    ) from exc
-                raise
-        finally:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+            ) from exc
+        raise
 
 
 def stage_managed_composer(
@@ -1088,7 +1047,7 @@ def stage_managed_composer(
         raise ManifestError(f"Invalid generation_id: {gen_id!r}")
 
     generations_dir = staging_root / "generations"
-    generations_dir.mkdir(parents=True, exist_ok=True)
+    durable_fs.make_dirs_durable(generations_dir, stop_at=staging_root, mode=0o755)
     final_gen_dir = generations_dir / gen_id
     if final_gen_dir.exists() or final_gen_dir.is_symlink():
         raise GenerationExistsError(
@@ -1099,7 +1058,7 @@ def stage_managed_composer(
     try:
         tools_dir = temp_stage_dir / "tools"
         pkg_dir = tools_dir / "swarmharness"
-        pkg_dir.mkdir(parents=True, exist_ok=False)
+        durable_fs.make_dirs_durable(pkg_dir, stop_at=temp_stage_dir, mode=0o755, exist_ok=False)
 
         _write_readonly_fsync(tools_dir / "__init__.py", _TOOLS_INIT_BYTES)
         _write_readonly_fsync(pkg_dir / "__init__.py", _SWARMHARNESS_INIT_BYTES)
@@ -1209,11 +1168,7 @@ def install_bootstrap(
     try:
         for index, part in enumerate(rel.parts):
             last = index == len(rel.parts) - 1
-            try:
-                os.mkdir(part, 0o700, dir_fd=fd)
-            except FileExistsError:
-                pass
-            os.fsync(fd)
+            durable_fs.mkdir_durable_at(fd, part, exist_ok=True)
             nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = nxt
@@ -1222,25 +1177,7 @@ def install_bootstrap(
             # install directory itself: private
             if st.st_uid != os.geteuid() or (st.st_mode & (0o077 if last else 0o022)) != 0:
                 raise BootstrapInstallError("install path must be uid-owned and private")
-        tmp = f".{BOOTSTRAP_NAME}.{uuid.uuid4().hex}.tmp"
-        out = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o500, dir_fd=fd)
-        try:
-            try:
-                view = memoryview(data)
-                while view:
-                    view = view[os.write(out, view):]
-                os.fchmod(out, 0o500)
-                os.fsync(out)
-            finally:
-                os.close(out)
-            os.rename(tmp, BOOTSTRAP_NAME, src_dir_fd=fd, dst_dir_fd=fd)
-        except BaseException:
-            try:
-                os.unlink(tmp, dir_fd=fd)
-            except OSError:
-                pass
-            raise
-        os.fsync(fd)
+        durable_fs.publish_atomic_at(fd, BOOTSTRAP_NAME, data, mode=0o500)
     finally:
         os.close(fd)
     final = home_dir.joinpath(*rel.parts) / BOOTSTRAP_NAME
@@ -1296,10 +1233,11 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     if args.command == "manifest":
         manifest = build_manifest(args.source_dir, source_revision=args.source_revision)
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(
+        durable_fs.publish_atomic(
+            args.output,
             json.dumps(manifest, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
+            mode=0o644,
+            make_parents=True,
         )
         return 0
 

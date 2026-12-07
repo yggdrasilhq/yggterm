@@ -10,9 +10,9 @@ import uuid
 from pathlib import Path
 
 try:
-    from . import swarmconfig as sc
+    from . import durable_fs, swarmconfig as sc
 except ImportError:  # flat import
-    import swarmconfig as sc
+    import durable_fs, swarmconfig as sc
 
 CANDIDATE = Path(__file__).resolve().parent / "config" / "design" / "pressure-v3-adoption-candidate.yaml"
 GENESIS = "0" * 64
@@ -32,10 +32,10 @@ def fixture_config():
 def seed_native_evidence(projects_dir, model="claude-opus-5-5", effort="high"):
     """One api-request record, as an earlier native claude run would have left."""
     d = Path(projects_dir) / "seed-project"
-    d.mkdir(parents=True, exist_ok=True)
+    durable_fs.make_dirs_cache(d)
     f = d / f"{uuid.uuid4()}.jsonl"
-    f.write_text(json.dumps({"type": "api-request", "params": {
-        "model": model, "output_config": {"effort": effort}}}) + "\n", encoding="utf-8")
+    durable_fs.write_cache(f, json.dumps({"type": "api-request", "params": {
+        "model": model, "output_config": {"effort": effort}}}) + "\n")
     return f
 
 
@@ -48,7 +48,7 @@ def seed_codex_rollout(sessions_dir, session_id, turn_id, *, model="gpt-6.2-sol"
     here names a real host, account or session. extra_lines lets a test
     append further synthetic records after the turn_context."""
     d = Path(sessions_dir) / "2026" / "11" / "18"
-    d.mkdir(parents=True, exist_ok=True)
+    durable_fs.make_dirs_cache(d)
     f = d / f"rollout-2026-11-18T19-35-53-{session_id}.jsonl"
     lines = [
         json.dumps({"timestamp": "2026-11-18T19:35:53.000Z", "type": "session_meta",
@@ -58,5 +58,5 @@ def seed_codex_rollout(sessions_dir, session_id, turn_id, *, model="gpt-6.2-sol"
                                 "turn_id": turn_id}}),
     ]
     lines.extend(extra_lines)
-    f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    durable_fs.write_cache(f, "\n".join(lines) + "\n")
     return f

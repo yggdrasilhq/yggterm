@@ -15,6 +15,11 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
+
 from swarmconfig import content_hash
 
 MAX_BYTES = 12 * 1024
@@ -271,12 +276,10 @@ def build(cfg_sw, floors, queue_rows, state_dir, out_path, now=None,
         text = "\n".join(kept) + "\n"
 
     out = Path(str(out_path).replace("~", str(Path.home()))).expanduser()
-    out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.with_suffix(".tmp")
-    tmp.write_text(text)
-    tmp.replace(out)
+    durable_fs.make_dirs_cache(out.parent)
+    durable_fs.write_cache(out, text, atomic=True)
     snap = out.with_suffix(".json")
-    snap.write_text(json.dumps({
+    durable_fs.write_cache(snap, json.dumps({
         "generated_at": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "config_revision": ident or None,
         "sources": sources,
