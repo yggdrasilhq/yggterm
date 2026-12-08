@@ -15,7 +15,7 @@ from . import broker_worker_adapter as bwa
 from . import composer_review as cr
 from . import durable_fs
 from . import review_jobs as jobs
-from .auth_run_lease import LeaseState, ReleaseReceipt
+from .auth_run_lease import LeaseState, ReleaseReceipt, challenge_instance_tag
 from .native_auth_observation import (
     PRODUCER_CONTRACTS,
     producer_instance_digest,
@@ -48,6 +48,13 @@ _PUBLIC_DISPATCH_CODES = frozenset({
 _PUBLIC_OUTCOME_REASONS = _UNATTESTED_REASONS | frozenset({
     "output_cap_exceeded", "submission_authorization_unresolved:managed_admission_held",
 })
+
+
+def _instance_tag(producer_code, instance_id):
+    try:
+        return challenge_instance_tag(producer_code, instance_id)
+    except ValueError:
+        return None
 
 
 def _public_dispatch_code(value):
@@ -674,7 +681,9 @@ class ManagedComposerRunner:
         if chal_parts[0] != configured_producer:
             raise ManagedRunnerHold("pre_effect_refused", reason="producer_code_mismatch")
         if configured_instance_id is not None:
-            if len(chal_parts) != 3 or chal_parts[1] != configured_instance_id:
+            # the challenge names the instance by the store-derived tag only
+            if len(chal_parts) != 3 or chal_parts[1] != _instance_tag(
+                    configured_producer, configured_instance_id):
                 raise ManagedRunnerHold("pre_effect_refused", reason="producer_instance_mismatch")
         if activation_evidence is not None:
             ev_producer = (

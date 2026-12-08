@@ -273,7 +273,10 @@ class AdmissionTests(_MintedFixtures, unittest.TestCase):
         self.assertFalse(self._begin(self.att("attempt"), self.job("job"), request, controller=controller).launch_granted)
         self.assertEqual(reopened.get_lease(self.att("attempt")).state, LeaseState.EXPIRED)
 
-    def test_both_refusals_keep_clock_sample_across_sqlite_lock(self):
+    def test_a_fast_controller_clock_refuses_but_never_expires_at_the_store(self):
+        # Gate 8, item 10 (supersedes the cycle-era "keep the controller's clock
+        # sample" rule): the controller's clock running ahead makes ITS decision a
+        # refusal, but only the store's own clock may expire the reservation.
         request = packet()
         for name in ("reserve", "begin"):
             attempt = self.att(name)
@@ -282,18 +285,17 @@ class AdmissionTests(_MintedFixtures, unittest.TestCase):
                 chal = res.reservation.lease.activation_challenge
                 ev = _activation_evidence(binding(1), lease_id=attempt, expires_at=NOW + 120, now=NOW, challenge=chal)
 
-                def roll_back():
-                    self.now = NOW
+                def fast():
                     return NOW + 120
 
-                changed_clock = _test_only_unbound_admission(self.store, clock=roll_back)
+                changed_clock = _test_only_unbound_admission(self.store, clock=fast)
                 if name == "begin":
                     refused = changed_clock.begin(attempt, self.job("job"), request, activation_evidence=ev)
                 else:
                     refused = self.reserve_via(changed_clock, attempt, "job", request)
                 self.assertFalse(refused.launch_granted)
-                self.assertEqual(self.store.get_lease(attempt).state, LeaseState.EXPIRED)
-                self.assertFalse(self._begin(attempt, self.job("job"), request).launch_granted)
+                self.assertEqual(self.store.get_lease(attempt).state, LeaseState.RESERVED)
+                self.assertTrue(self.store.release(attempt).released)
 
     def test_digest_alone_cannot_cover_inconsistent_stored_fields(self):
         request = packet()

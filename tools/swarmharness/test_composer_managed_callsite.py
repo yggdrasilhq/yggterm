@@ -2053,7 +2053,11 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         recovery = root + "/recovery"
         for sequence in (first, synced):
             self.assertEqual(sequence[0], root)                   # the parent FIRST
-            self.assertTrue(sequence[1].startswith(recovery + "/.binding-"), sequence)
+            # cycle 23 item 6: then the root's own entry through its established
+            # ancestors (every attempt), all before the binding file
+            at = next(i for i, p in enumerate(sequence) if p.startswith(recovery + "/.binding-"))
+            self.assertTrue(all(Path(root).is_relative_to(Path(p)) for p in sequence[1:at]),
+                            sequence)
             self.assertEqual(sequence[-1], recovery)              # then the directory entry
 
     def test_a_failed_parent_sync_then_a_retry_still_syncs_before_launch(self) -> None:

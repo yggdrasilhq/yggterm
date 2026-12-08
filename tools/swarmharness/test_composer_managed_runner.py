@@ -1337,13 +1337,23 @@ class ComposerManagedRunnerTests(TestCase):
         ctx = self._prepare_context(req)
         evidence_root = ctx["dispatcher"].root.parent
         real_syncdir = bwa.storage._syncdir
+        real_confirm = bwa.Dispatcher.confirm_durable
+        # Armed AT the release barrier: first-use directory creation also syncs the
+        # evidence root's entry through its established ancestors (every attempt), so
+        # a failure armed from the start would stop the dispatch before launch instead.
+        armed = {"on": False}
 
         def fail_evidence_root_sync(path):
-            if str(path) == str(evidence_root):
+            if armed["on"] and str(path) == str(evidence_root):
                 raise OSError("injected evidence root fsync failure")
             return real_syncdir(path)
 
-        with mock.patch.object(bwa.storage, "_syncdir", side_effect=fail_evidence_root_sync):
+        def confirm_durable(self_dispatcher, operation_id):
+            armed["on"] = True
+            return real_confirm(self_dispatcher, operation_id)
+
+        with mock.patch.object(bwa.storage, "_syncdir", side_effect=fail_evidence_root_sync), \
+                mock.patch.object(bwa.Dispatcher, "confirm_durable", confirm_durable):
             with self.assertRaises(ManagedRunnerHold) as raised:
                 _runner(native_decoder=self._decode_native).run(request=req, **ctx)
         self.assertEqual(raised.exception.code, "lease_release_failed")

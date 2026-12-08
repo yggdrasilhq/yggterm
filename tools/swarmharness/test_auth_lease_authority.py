@@ -90,6 +90,8 @@ class Fixture(unittest.TestCase):
         self.config_path = os.path.join(self.home, "authority.json")
         self.routing_path = os.path.join(self.home, "routing.json")
         self.set_routes(BASE_ROUTES)
+        # a new authority is initialized EXPLICITLY (gate 8, item 7)
+        ala.initialize_authority(self.config)
 
     def set_routes(self, routes, bindings=ENROLLED_BINDING_IDS):
         self.routes = list(dict.fromkeys(routes))
@@ -184,11 +186,13 @@ class Fixture(unittest.TestCase):
     @staticmethod
     def evidence_fields(lease, **override):
         """Sealed activation evidence (wire fields) consistent with a reservation."""
-        code, instance, _nonce = lease.activation_challenge.split(":")
+        code, tag, _nonce = lease.activation_challenge.split(":")
+        # the challenge names the instance by its tag; the evidence names the instance
+        assert tag == ala.challenge_instance_tag(code, INSTANCE)
         fields = dict(
             lease_id=lease.attempt_id, lease_expires_at=lease.valid_until,
             activation_challenge=lease.activation_challenge, producer_code=code,
-            producer_instance_id=instance, report_seal="e" * 64,
+            producer_instance_id=INSTANCE, report_seal="e" * 64,
             acquired_at=lease.challenge_issued_at, observed_at=lease.challenge_issued_at,
             valid_until=lease.valid_until, binding_id=lease.binding_id)
         fields.update(override)
@@ -197,17 +201,19 @@ class Fixture(unittest.TestCase):
     def evidence(self, lease, **override):
         return ala.activation_wire(self.evidence_fields(lease, **override))
 
-    def begin(self, remote, lease, evidence=None, **kwargs):
+    def begin(self, remote, lease, evidence=None, evidence_digest=DIGEST, **kwargs):
+        # ``evidence_digest`` is the caller's PLAN digest; the lease stores the
+        # authority-derived one (gate 8, item 11)
         return remote.begin(
             lease.attempt_id, policy_revision=1, stop_generation=0,
-            evidence_digest=lease.evidence_digest, expected_reservation=lease,
+            evidence_digest=evidence_digest, expected_reservation=lease,
             activation_challenge=lease.activation_challenge,
             activation_valid_until=lease.valid_until,
             activation_evidence=self.evidence(lease) if evidence is None else evidence, **kwargs)
 
     def begin_args(self, lease, **override):
         args = dict(attempt_id=lease.attempt_id, policy_revision=1, stop_generation=0,
-                    evidence_digest=lease.evidence_digest,
+                    evidence_digest=DIGEST,
                     expected_reservation=ala.encode_lease(lease),
                     activation_challenge=lease.activation_challenge,
                     activation_valid_until=lease.valid_until,
@@ -294,7 +300,10 @@ class BoundFlow(HarnessCaseMixin, Fixture):
                                       producer_instance_id=digest)
         self.assertTrue(reserved.reservation.ok, reserved.decision)
         stored = remote.get_lease(_att("attempt-b"))
-        self.assertTrue(stored.activation_challenge.startswith(f"{pcode}:{digest}:"))
+        # the challenge binds the instance by the store's tag, never echoing it (item 11)
+        self.assertTrue(stored.activation_challenge.startswith(
+            f"{pcode}:{ala.challenge_instance_tag(pcode, digest)}:"))
+        self.assertNotIn(digest, stored.activation_challenge)
         clock["t"] = EVIDENCE_NOW
         evidence = self._managed_evidence(bind, pcode, group, buckets, prod, ver, stored)
         begun = controller.begin(_att("attempt-b"), canon_job, packet, activation_evidence=evidence)
@@ -330,7 +339,8 @@ class AdmissionOverRemote(Fixture):
         self.assertEqual(remote.bound_identity, self.identity)
         self.assertEqual(remote.verify_authority(), self.identity)
         lease = remote.get_lease(_att("attempt"))
-        begun = self.begin(remote, lease)
+        begun = self.begin(remote, lease, evidence_digest=controller._plan(
+            _att("attempt"), canon_job, request)[1]["evidence_digest"])
         self.assertTrue(begun.launch_granted)
         self.assertEqual(begun.lease.state, LeaseState.STARTING)
         with controller.guard_start(type(reserved)(reserved.decision, begun)):
@@ -466,11 +476,11 @@ class LaunchAuthorization(Fixture):
                 mono[0] += 119.6  # 119.6s transit on a 120s grant
             return res
 
-        with mock.patch.object(ala.time, "monotonic", lambda: mono[0]), \
+        with mock.patch.object(ala, "suspend_inclusive_seconds", lambda: mono[0]), \
                 mock.patch.object(remote, "_call", side_effect=delayed_begin):
             receipt = self.begin(remote, reserved)
         self.assertTrue(receipt.launch_granted)
-        with mock.patch.object(ala.time, "monotonic", lambda: mono[0]):
+        with mock.patch.object(ala, "suspend_inclusive_seconds", lambda: mono[0]):
             with self.assertRaises(StartRefused) as raised:
                 with remote.guard_start(receipt.lease):
                     pass
@@ -481,17 +491,17 @@ class LaunchAuthorization(Fixture):
         reserved2 = self.reserve(remote2, attempt=_att("attempt-k3-2"),
                                  pool="pool-2", host="host-2", slot="slot-2")
         mono2 = [2000.0]
-        with mock.patch.object(ala.time, "monotonic", lambda: mono2[0]):
+        with mock.patch.object(ala, "suspend_inclusive_seconds", lambda: mono2[0]):
             receipt2 = self.begin(remote2, reserved2)
         self.assertTrue(receipt2.launch_granted)
         # Wall clock far behind or ahead does not affect guard_start while monotonic is within bound.
-        with mock.patch.object(ala.time, "monotonic", lambda: mono2[0] + 1.0), \
+        with mock.patch.object(ala, "suspend_inclusive_seconds", lambda: mono2[0] + 1.0), \
                 mock.patch.object(ala.time, "time", lambda: 1.0):
             with remote2.guard_start(receipt2.lease):
                 pass
         # Advancing monotonic past remaining_ms - margin refuses at consumption.
         mono2[0] += 119.6
-        with mock.patch.object(ala.time, "monotonic", lambda: mono2[0]):
+        with mock.patch.object(ala, "suspend_inclusive_seconds", lambda: mono2[0]):
             with self.assertRaises(StartRefused) as raised2:
                 with remote2.guard_start(receipt2.lease):
                     pass
@@ -761,7 +771,7 @@ class IdempotencyAndRecovery(Fixture):
         self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RESERVED)
         out_of_band = self.local.begin(
             _att("attempt"), policy_revision=1, stop_generation=0,
-            evidence_digest=reserved.evidence_digest, expected_reservation=reserved,
+            evidence_digest=DIGEST, expected_reservation=reserved,
             activation_challenge=reserved.activation_challenge,
             activation_valid_until=reserved.valid_until)
         self.assertTrue(out_of_band.launch_granted)
@@ -783,8 +793,8 @@ class IdempotencyAndRecovery(Fixture):
         raw = self.req("expire_if_due", {"attempt_id": _att("attempt"), "observed_at": late},
                        "op-" + "7" * 20)
         self._crash_before_effect(raw)
-        self.assertEqual(self.local.expire_if_due(_att("attempt"), observed_at=late).state,
-                         LeaseState.EXPIRED)
+        late_store = LeaseStore(self.store_path, clock=lambda: float(late))
+        self.assertEqual(late_store.expire_if_due(_att("attempt")).state, LeaseState.EXPIRED)
         replay = self.run_server(raw, clock=lambda: float(late))
         self.assertEqual((replay["ok"], replay.get("code")), (False, "op_outcome_unknown"), replay)
 
@@ -997,13 +1007,24 @@ class LedgerBinding(Fixture):
         raw = self.req("release", {"attempt_id": _att("attempt")}, "op-" + "b" * 20)
         self.assertEqual(self.run_server(raw)["code"], "ledger_mismatch")
 
-    def test_an_interrupted_enrollment_resumes(self):
-        server = ala.LeaseAuthorityServer(self.config)
+    def test_an_interrupted_initialization_is_refused_until_init_resumes_it(self):
+        fresh = os.path.join(self.home, "fresh")
+        os.mkdir(fresh, 0o700)
+        path = os.path.join(fresh, "leases.sqlite")
+        LeaseStore(path).initialize(1, 0)
+        os.chmod(path, 0o600)
+        config = dataclasses.replace(self.config, store_path=path)
+        st = os.stat(path)
+        raw = self.req("release", {"attempt_id": _att("none")}, "op-" + "c" * 20,
+                       db_identity=[st.st_dev, st.st_ino])
+        # never initialized: reported, and nothing is created by serving
+        self.assertEqual(json.loads(serve_one(raw, config))["code"], "authority_uninitialized")
         with mock.patch.object(ala.LeaseAuthorityServer, "_write_token", side_effect=Crash()):
             with self.assertRaises(Crash):
-                server._bind_ledger()
-        self.assertTrue(self.run_server(self.req("release", {"attempt_id": _att("none")},
-                                                 "op-" + "c" * 20))["ok"])
+                ala.initialize_authority(config)
+        self.assertEqual(json.loads(serve_one(raw, config))["code"], "ledger_mismatch")
+        ala.initialize_authority(config)       # the explicit verb resumes it
+        self.assertTrue(json.loads(serve_one(raw, config))["ok"])
 
     def test_completed_rows_are_tombstoned_never_deleted(self):
         raw = self.req("release", {"attempt_id": _att("none")}, "op-" + "d" * 20)
@@ -1576,6 +1597,7 @@ class Contention(Fixture):
         barrier = threading.Barrier(clients)
         now = int(time.time())
         results = {}
+        plans = {}
 
         def contend(number):
             controller = AdmissionController(self.remote())   # production-bound, own transport
@@ -1585,6 +1607,8 @@ class Contention(Fixture):
             canon_job = controller.canonical_job_id(
                 _att(f"attempt-{number}"), request, review_job_id=_job("review"), producer_code=PRODUCER,
                 producer_instance_id=INSTANCE)
+            plans[number] = controller._plan(_att(f"attempt-{number}"), canon_job,
+                                             request)[1]["evidence_digest"]
             barrier.wait()
             results[number] = controller.reserve(_att(f"attempt-{number}"), canon_job, request, review_job_id=_job("review"), binding=fixture_binding(_att(f"attempt-{number}"), canon_job, _job("review")), producer_code=PRODUCER,
                 producer_instance_id=INSTANCE)
@@ -1606,7 +1630,7 @@ class Contention(Fixture):
         lease = remote.get_lease(_att(f"attempt-{winner}"))
         self.assertEqual(lease.state, LeaseState.RESERVED)
         # Exactly one usable launch authorization: the winner's, and nobody else's.
-        begun = self.begin(remote, lease)
+        begun = self.begin(remote, lease, evidence_digest=plans[winner])
         self.assertTrue(begun.launch_granted)
         with remote.guard_start(begun.lease):
             pass
@@ -1730,6 +1754,7 @@ class ManagedEnrollmentOverRemote(_CallsiteBase):
         self.server_config = AuthorityConfig(
             "auth-m", self.store_path, "ctl-m", (("pool-m", "host-m", "slot-m"),),
             bindings=ENROLLED_BINDING_IDS)
+        ala.initialize_authority(self.server_config)     # explicit (gate 8, item 7)
         self.transport = InProcessTransport(self.server_config)
         self.routing_path = self.home / "lease-routing.json"
         self.write_routing()
@@ -1930,6 +1955,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
     def test_cycle15_cached_and_recovered_reserve_enforce_current_fence(self):
         now = 1_700_000_000
         authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        self.enterContext(authority._incarnation_verified())
         args, attempt, job = self.reserve_args(now=now)
         reserve_args = dict(args, attempt_id=attempt, job_id=job)
 
@@ -1959,8 +1985,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
         reserve_args2 = dict(args2, attempt_id=attempt2, job_id=job2)
         op2 = "op-c15-recovered-2"
         digest2 = hashlib.sha256(ala._dumps(["reserve", reserve_args2])).hexdigest()
-        req2 = ala._ledger_projection("reserve", reserve_args2, reserve_args2, None).decode("ascii")
-        authority._bind_ledger()
+        req2 = ala._ledger_projection("reserve", reserve_args2, ala._reserve_recorded_args(reserve_args2, reserve_args2), None).decode("ascii")
         authority._ledger.begin(op2, digest2, now, "reserve", attempt2, None, req2, None)
         res2 = authority._store.reserve(
             attempt2, job2, provider=args2["provider"], pool_id=args2["pool_id"],
@@ -2019,6 +2044,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
     def test_cycle15_store_mutations_stamp_op_digest_key_and_read_legacy(self):
         now = 1_700_000_000
         authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        self.enterContext(authority._incarnation_verified())
         args, attempt, job = self.reserve_args(now=now)
         op_res = "op-caller-secret-res-1"
         r_res = self._call_op(authority, "reserve", op_res, dict(args, attempt_id=attempt, job_id=job))
@@ -2063,7 +2089,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
         raw_legacy_op = "op-legacy-raw-unhashed"
         req2 = dict(args2, attempt_id=attempt2, job_id=job2)
         digest2 = hashlib.sha256(ala._dumps(["reserve", req2])).hexdigest()
-        proj2 = ala._ledger_projection("reserve", req2, req2, None).decode("ascii")
+        proj2 = ala._ledger_projection("reserve", req2, ala._reserve_recorded_args(req2, req2), None).decode("ascii")
         authority._ledger.begin(raw_legacy_op, digest2, now, "reserve", attempt2, None, proj2, None)
         res2 = authority._store.reserve(
             attempt2, job2, provider=args2["provider"], pool_id=args2["pool_id"],
@@ -2094,18 +2120,25 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
         self.assertTrue(begun.launch_granted)
         fake_reply = {
             "ok": True, "created": False, "launch_granted": False,
-            "lease": ala.encode_lease(begun.lease), "hold": None,
+            "lease": ala.encode_lease(begun.lease), "hold": None, "remaining_ms": 60000,
         }
         want = {k: v for k, v in args.items() if k not in ("producer_code", "producer_instance_id", "review_job_id")}
-        want.update(attempt_id=attempt, job_id=job)
+        want.update(attempt_id=attempt, job_id=job, evidence_digest=reserved.lease.evidence_digest)
+        stored = {"producer_code": PRODUCER,
+                  "instance_tag": ala.challenge_instance_tag(PRODUCER, INSTANCE)}
+        sent_at = ala._suspend_clock_or_none()
+        # control: the genuine RESERVED lease decodes as a success
+        genuine = dict(fake_reply, lease=ala.encode_lease(reserved.lease))
+        self.assertTrue(remote._dec_reserve(genuine, want, stored, sent_at).ok)
         with self.assertRaises(ala._Malformed):
-            remote._dec_reserve(fake_reply, want)
+            remote._dec_reserve(fake_reply, want, stored, sent_at)
 
     def test_cycle19b_fresh_reserve_deadline_crossed_during_ledger_sync(self):
         now = 1_700_000_000
         args, attempt, job = self.reserve_args(now=now)
         # Control: without clock jump during finish, reserve succeeds.
         ctrl_auth = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        self.enterContext(ctrl_auth._incarnation_verified())
         ctrl_args, ctrl_att, ctrl_job = self.reserve_args(
             attempt=_att("attempt-ctrl"),
             pool="pool-2", host="host-2", slot="slot-2", now=now,
@@ -2116,6 +2149,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
 
         cur_now = [now]
         authority = ala.LeaseAuthorityServer(self.config, clock=lambda: cur_now[0])
+        self.enterContext(authority._incarnation_verified())
         orig_finish = authority._ledger.finish
 
         def advance_on_finish(op_id, outcome):
@@ -2160,6 +2194,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
     def test_cycle19b_token_shaped_producer_code_refused_before_store(self):
         now = 1_700_000_000
         authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        self.enterContext(authority._incarnation_verified())
         args, attempt, job = self.reserve_args(now=now)
         # Control: enrolled producer_code succeeds.
         ctrl_args, ctrl_att, ctrl_job = self.reserve_args(
@@ -2180,6 +2215,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
     def test_cycle20f_begin_grant_carries_remaining_ms(self):
         now = [1_700_000_000.25]
         authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now[0])
+        self.enterContext(authority._incarnation_verified())
         args, attempt, job = self.reserve_args(now=int(now[0]))
         res = self._call_op(authority, "reserve", "op-rem-res-" + "a" * 16,
                             dict(args, attempt_id=attempt, job_id=job))
@@ -2194,6 +2230,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
     def test_cycle20f_k5_authority_refuses_arbitrary_identifiers_before_reservation(self):
         now = 1_700_000_000
         authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        self.enterContext(authority._incarnation_verified())
         args, attempt, job = self.reserve_args(now=now)
         secret = "sk_live_SECRET_PAYLOAD_12345"
         bad_reserve_cases = [
@@ -2241,6 +2278,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
     def test_cycle21j_k5_enrolled_config_and_minted_ids(self):
         now = 1_700_000_000
         authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        self.enterContext(authority._incarnation_verified())
         args, attempt, job = self.reserve_args(now=now)
         # 1. Unknown config ids (even slug-shaped / secret-shaped) are refused with fixed bad_args.
         for field, bad_val in (
@@ -2310,7 +2348,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
             errors = []
             # handle and _mutate qualify enrolment after the schema checks and before
             # any execution
-            for fn_name in ("handle", "_mutate"):
+            for fn_name in ("_dispatch", "_mutate"):
                 seg = ast.get_source_segment(a_src, _method(tree, "LeaseAuthorityServer", fn_name)) or ""
                 if "_qualify_enrolled(" not in seg:
                     errors.append(f"{fn_name}: missing _qualify_enrolled")

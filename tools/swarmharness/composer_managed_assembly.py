@@ -58,7 +58,9 @@ from .composer_managed_runner import (
     QualifiedProducerRegistration,
 )
 from .native_auth_observation import (
+    ExecutableRefused,
     TrustedAcquisitionLog,
+    open_trusted_executable,
     observe_native_auth,
     register_provenance_verifier,
     seal_report,
@@ -163,8 +165,20 @@ def _base_environment() -> dict[str, str]:
 
 def _cli_runner(argv: list[str], env: dict[str, str]) -> tuple[int, bytes]:
     """Run one bracket call of the Claude CLI (no stdin, bounded time and output)."""
-    proc = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                          timeout=_CLI_TIMEOUT_S, check=False)
+    # The credential-bearing probe runs the VERIFIED descriptor, not the path: the
+    # file is opened through the trust check (owner, write bits, ancestry) and that
+    # open descriptor is what executes, so the bytes checked are the bytes run and a
+    # swap of the path after the check changes nothing. A refusal is a fixed code.
+    try:
+        fd, _identity = open_trusted_executable(argv[0])
+    except ExecutableRefused as refused:
+        raise OSError(refused.reason) from None
+    try:
+        proc = subprocess.run(list(argv), executable=f"/proc/self/fd/{fd}", env=env,
+                              stdin=subprocess.DEVNULL, capture_output=True,
+                              pass_fds=(fd,), timeout=_CLI_TIMEOUT_S, check=False)
+    finally:
+        os.close(fd)
     return proc.returncode, proc.stdout[:_CLI_OUTPUT_CAP]
 
 

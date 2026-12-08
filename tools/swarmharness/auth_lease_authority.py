@@ -40,9 +40,10 @@ from typing import Any, Callable, Iterator
 from .auth_run_lease import (
     BeginReceipt, Hold, HoldCause, LeaseIdentityError, LeaseRecord, LeaseSchemaError,
     LeaseState, LeaseStore, ReleaseReceipt, ReserveReceipt, StartRefused, FenceState,
-    compute_job_id, qualify_attempt_id, qualify_binding_id, qualify_host_id, qualify_job_id,
+    MAX_RESERVATION_S, challenge_instance_tag, compute_job_id, lease_evidence_digest,
+    qualify_attempt_id, qualify_binding_id, qualify_host_id, qualify_job_id,
     qualify_pool_id, qualify_producer_code, qualify_provider, qualify_slot_id,
-    validate_reservation_success, _MintedAttempt, _require_type,
+    suspend_inclusive_seconds, validate_reservation_success, _MintedAttempt, _require_type,
 )
 
 PROTOCOL_VERSION = 1
@@ -71,6 +72,9 @@ ERROR_CODES = frozenset({
     "op_outcome_unknown", "op_expired", "authority_busy", "store_unavailable",
     "authority_misconfigured", "authority_mismatch", "identity_mismatch",
     "controller_mismatch", "route_not_owned", "ledger_mismatch", "internal",
+    # gate 8: a store whose ledger was never explicitly initialized (item 7), and a
+    # config that enrols no bindings (item 15), are reported, never served
+    "authority_uninitialized", "authority_unenrolled",
 })
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _TOKEN_RE = re.compile(r"[0-9a-f]{32}")
@@ -234,7 +238,10 @@ _OPS: dict[str, _Op] = {
     # this exact tuple, checked inside the store's mutation transaction (gate 6, item 9)
     "release": _Op(True, ("attempt_id",), ("terminal_ref", "terminal_evidence",
                                             "expect_job_id", "expect_binding_id")),
-    "expire_if_due": _Op(True, ("attempt_id", "observed_at")),
+    # Expiry is decided by the AUTHORITY's clock only (gate 8, item 10). A caller's
+    # ``observed_at`` (sent by earlier clients) is accepted for compatibility and
+    # ignored: it is never a time any expiry uses.
+    "expire_if_due": _Op(True, ("attempt_id",), ("observed_at",)),
     # Reads.
     "get_lease": _Op(False, ("attempt_id",)),
     "get_metadata": _Op(False, ()),
@@ -404,6 +411,14 @@ def _validate_nested(op: str, args: dict[str, Any]) -> None:
             raise _TerminalSchema(reason)
 
 
+def _instance_tag_matches(producer_code: Any, instance: Any, tag: str) -> bool:
+    """The sealed evidence's producer instance is the one the challenge binds."""
+    try:
+        return hmac.compare_digest(challenge_instance_tag(producer_code, instance), tag)
+    except (ValueError, TypeError):
+        return False
+
+
 def _fd(value: Any) -> str:
     """The ledger's digest of a value it has NOT verified against stored state."""
     return "sha256:" + hashlib.sha256(_dumps(value)).hexdigest()
@@ -433,7 +448,9 @@ def _ledger_projection(op: str, args: dict[str, Any], raw_args: dict[str, Any],
         verified.add("attempt_id")
         if op == "begin":
             # _unbound_to_stored proved these equal to the stored lease
-            verified |= {"expected_reservation", "activation_challenge", "evidence_digest",
+            # (the begin's evidence digest is the caller's plan digest: verified by
+            # derivation, not equality, so it is kept only as a digest)
+            verified |= {"expected_reservation", "activation_challenge",
                          "policy_revision", "stop_generation"}
     keep: dict[str, Any] = {}
     for key, val in raw_args.items():
@@ -446,6 +463,15 @@ def _ledger_projection(op: str, args: dict[str, Any], raw_args: dict[str, Any],
         else:
             keep[key] = _fd(val)
     return _dumps(keep)
+
+
+def _reserve_recorded_args(raw_args: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+    """A reserve's request as the ledger records it: what the store will persist is
+    authority-derived (gate 8, item 11), so the ledger ALSO keeps (the digests of)
+    those derived values, which recovery compares with the lease row."""
+    return dict(raw_args, lease_evidence_digest=lease_evidence_digest(
+        args["evidence_digest"], args["attempt_id"], args["job_id"]),
+        instance_tag=challenge_instance_tag(args["producer_code"], args["producer_instance_id"]))
 
 
 def _skeleton(outcome: dict) -> dict:
@@ -482,12 +508,13 @@ _REPLY_HOLD_DETAILS = frozenset({
     "reservation_not_started", "transition_failed", "unknown_attempt", "non_monotonic_fence",
     "already_started", "terminal_evidence_schema", "terminal_binding_mismatch",
     "activation_evidence_unverified", "activation_evidence_mismatch",
-    "activation_evidence_stale",
+    "activation_evidence_stale", "valid_until_out_of_bounds",
     *(f"state_{state.value}" for state in LeaseState),
 })
 _REPLY_KEYS = {
     "mint_attempt": (frozenset({"attempt_id"}), frozenset()),
-    "reserve": (frozenset({"ok", "created", "launch_granted", "lease", "hold"}), frozenset()),
+    "reserve": (frozenset({"ok", "created", "launch_granted", "lease", "hold", "remaining_ms"}),
+                frozenset()),
     "begin": (frozenset({"ok", "launch_granted", "lease", "hold", "already_started",
                          "launch_token", "remaining_ms"}), frozenset()),
     "release": (frozenset({"ok", "released", "lease", "hold"}), frozenset({"cancelled"})),
@@ -500,7 +527,8 @@ _REPLY_BOOLS = frozenset({"ok", "created", "launch_granted", "released", "alread
 _LAUNCH_TOKEN_RE = re.compile(r"[0-9a-f]{32}")
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _RESERVE_REFUSALS = {"attempt_cancelled": HoldCause.INVALID_STATE,
-                     "attempt_id_replay": HoldCause.CONFLICT}
+                     "attempt_id_replay": HoldCause.CONFLICT,
+                     "valid_until_out_of_bounds": HoldCause.INVALID_STATE}
 _BEGIN_REFUSALS = frozenset({"activation_evidence_unverified", "activation_evidence_mismatch",
                              "activation_evidence_stale"})
 _RELEASE_REFUSALS = frozenset({"terminal_evidence_schema", "terminal_binding_mismatch"})
@@ -542,6 +570,12 @@ def _check_reply(op: Any, payload: Any) -> None:
             ok = False
         if not ok:
             raise ValueError("reply field")
+    # A success carries the lifetime its holder may rely on, a refusal none (item 4).
+    if op in ("reserve", "begin"):
+        success = payload["ok"] if op == "reserve" else payload["launch_granted"]
+        lifetime = payload["remaining_ms"]
+        if (success is True) != (_is_int(lifetime) and lifetime > 0):
+            raise ValueError("reply lifetime")
 
 
 @dataclass(frozen=True)
@@ -563,7 +597,8 @@ def _reply_reserve(receipt: Any) -> _Reply:
     _require_type(receipt, ReserveReceipt)
     return _Reply("reserve", {
         "ok": receipt.ok, "created": receipt.created, "launch_granted": receipt.launch_granted,
-        "lease": encode_lease(receipt.lease), "hold": _encode_hold(receipt.hold)})
+        "lease": encode_lease(receipt.lease), "hold": _encode_hold(receipt.hold),
+        "remaining_ms": receipt.remaining_ms if receipt.ok else None})
 
 
 def _reply_reserve_refused(lease: Any, refusal: Any) -> _Reply:
@@ -573,7 +608,8 @@ def _reply_reserve_refused(lease: Any, refusal: Any) -> _Reply:
         raise ValueError("reserve refusal")
     return _Reply("reserve", {
         "ok": False, "created": False, "launch_granted": False, "lease": encode_lease(lease),
-        "hold": {"cause": _RESERVE_REFUSALS[refusal].value, "detail": refusal}})
+        "hold": {"cause": _RESERVE_REFUSALS[refusal].value, "detail": refusal},
+        "remaining_ms": None})
 
 
 def _reply_begin(receipt: Any, token: Any) -> _Reply:
@@ -671,7 +707,11 @@ class AuthorityConfig:
     # when its pools or slots overlap another authority there. A config file always
     # carries it; only an in-process test may construct one without.
     routing_path: str | None = None
-    bindings: tuple[str, ...] = ()
+    # The enrolled binding ids. ``None`` is a config written before bindings were
+    # enrolled (gate 8, item 15): it is REPORTED at startup (every request is
+    # answered ``authority_unenrolled``) and upgraded with ``enroll-bindings``,
+    # which enrols the bindings of the leases the store still holds.
+    bindings: tuple[str, ...] | None = None
 
 
 _CONFIG_KEYS = frozenset({"schema_version", "authority_id", "controller_id", "store_path",
@@ -726,7 +766,7 @@ def load_authority_config(path: str) -> AuthorityConfig:
                    for item in data["routes"])
     if len(set(routes)) != len(routes):
         raise ValueError("authority_config_route")
-    bindings: tuple[str, ...] = ()
+    bindings: tuple[str, ...] | None = None
     if "bindings" in data:
         raw_bindings = data["bindings"]
         if type(raw_bindings) is not list or not 1 <= len(raw_bindings) <= 4096:
@@ -748,6 +788,14 @@ def _op_key(op_id: str | None) -> str | None:
 
 class _LedgerMismatch(Exception):
     """The ledger belongs to a different database incarnation (or is incomplete)."""
+
+
+class _Uninitialized(Exception):
+    """A store whose ledger was never explicitly initialized (``init``)."""
+
+
+class _UnverifiedStoreAccess(RuntimeError):
+    """The store was reached outside the verified entry: a defect, refused."""
 
 
 @dataclass(frozen=True)
@@ -775,6 +823,10 @@ class _Ledger:
 
     def __init__(self, path: str) -> None:
         self._path = path
+
+    @property
+    def path(self) -> str:
+        return self._path
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._path, timeout=10.0, isolation_level=None)
@@ -967,15 +1019,83 @@ class LeaseAuthorityServer:
         self._enrolled_pools = frozenset(pool for pool, _host, _slot in config.routes)
         self._enrolled_hosts = frozenset(host for _pool, host, _slot in config.routes)
         self._enrolled_slots = frozenset(slot for _pool, _host, slot in config.routes)
-        self._enrolled_bindings = frozenset(config.bindings)
+        self._enrolled_bindings = frozenset(config.bindings or ())
+        self.unenrolled = config.bindings is None
+        self.owned_routes = frozenset(config.routes)
         self.db_identity = (st.st_dev, st.st_ino)
         self._clock = clock
         self._evidence: dict | None = None
         self._injected_verifier = terminal_verifier
-        self._store = LeaseStore(path, clock=clock, terminal_verifier=self._verify_terminal,
-                                 pin_authority=True, bound_identity=self.db_identity)
+        # The store is reachable ONLY through the ``_store`` property, which refuses
+        # unless the database incarnation was verified for the request in flight
+        # (gate 8, item 7). ``_incarnation_verified`` is the one entry that sets it.
+        self.__raw_store = LeaseStore(path, clock=clock, terminal_verifier=self._verify_terminal,
+                                      pin_authority=True, bound_identity=self.db_identity)
+        self._clock_is_wall = self.__raw_store.clock_is_wall
+        self._verified_depth = 0
         self._ledger = _Ledger(path + ".ops.sqlite3")
         self._lock_path = path + ".ops.lock"
+
+    # -- the one entry: the database incarnation is verified before ANY op ------
+
+    @property
+    def _store(self) -> LeaseStore:
+        if self._verified_depth <= 0:
+            raise _UnverifiedStoreAccess()
+        return self.__raw_store
+
+    def _verify_incarnation(self) -> None:
+        """Read-only check that the database is the incarnation this ledger answers
+        for: its (dev, inode) AND the random token in its header. Never writes; a
+        ledger that was never initialized is reported, not created."""
+        token = self.__raw_store.read_header_token()
+        try:
+            os.lstat(self._ledger.path)
+        except FileNotFoundError:
+            meta = None               # never initialized (any other error propagates)
+        else:
+            meta = self._ledger.read_meta()
+        if meta is None:
+            if token == "0:0":
+                raise _Uninitialized()
+            raise _LedgerMismatch()
+        if (meta[0], meta[1]) != self.db_identity or token != meta[2]:
+            raise _LedgerMismatch()
+
+    @contextmanager
+    def _incarnation_verified(self) -> Iterator[None]:
+        self._verify_incarnation()
+        self._verified_depth += 1
+        try:
+            yield
+        finally:
+            self._verified_depth -= 1
+
+    def _enroll(self) -> None:
+        """EXPLICIT initialization of a new authority (``init``): bind the ledger to
+        this database incarnation, or finish an interrupted binding. Refuses a store
+        or ledger that already belongs to another incarnation."""
+        raw = self.__raw_store
+        with self._flock():
+            raw.upgrade()
+            dev, ino = self.db_identity
+            token = raw.read_header_token()
+            meta = self._ledger.read_meta()
+            if meta is None:
+                if self._ledger.has_rows() or token != "0:0":
+                    raise _LedgerMismatch()
+                planned = f"{secrets.randbits(31) | 1}:{secrets.randbits(31) | 1}"
+                self._ledger.write_meta(dev, ino, planned)   # ledger first: a crash resumes
+                self._write_token(planned)
+                return
+            if (meta[0], meta[1]) != (dev, ino):
+                raise _LedgerMismatch()
+            if token == "0:0":
+                if self._ledger.has_rows():
+                    raise _LedgerMismatch()
+                self._write_token(meta[2])    # finish an interrupted initialization
+            elif token != meta[2]:
+                raise _LedgerMismatch()
 
     # -- terminal verification ---------------------------------------------
 
@@ -1006,7 +1126,7 @@ class LeaseAuthorityServer:
             fields["result"] = fields["result"].payload
         body = {"v": PROTOCOL_VERSION, "authority_id": self.authority_id,
                 "db_identity": list(self.db_identity), "echo": echo,
-                "clock_is_wall": self._store.clock_is_wall}
+                "clock_is_wall": self._clock_is_wall}
         body.update(fields)
         return _dumps(body)
 
@@ -1047,6 +1167,23 @@ class LeaseAuthorityServer:
             return self._error(echo, "identity_mismatch")
         if req["controller_id"] != self.controller_id:
             return self._error(echo, "controller_mismatch")
+        if self.unenrolled:
+            # a config without enrolled bindings is reported, never half-served
+            return self._error(echo, "authority_unenrolled")
+        try:
+            with self._incarnation_verified():
+                return self._dispatch(echo, req, spec, op_id)
+        except _Uninitialized:
+            return self._error(echo, "authority_uninitialized")
+        except _LedgerMismatch:
+            return self._error(echo, "ledger_mismatch")
+        except (LeaseSchemaError, LeaseIdentityError, sqlite3.Error, OSError):
+            return self._error(echo, "store_unavailable")
+        except Exception:  # noqa: BLE001 - fixed codes only, never exception text
+            return self._error(echo, "internal")
+
+    def _dispatch(self, echo: str, req: dict, spec: "_Op", op_id: Any) -> bytes:
+        """Every operation, read or mutation, runs here, inside the verified entry."""
         if spec.mutating:
             # A mutating request binds its operation id to the digest of its RAW
             # request before any schema validation (inside _mutate): a refused,
@@ -1056,8 +1193,8 @@ class LeaseAuthorityServer:
                 return self._mutate(echo, req["op"], op_id, req["args"], spec)
             except _Busy:
                 return self._error(echo, "authority_busy")
-            except _LedgerMismatch:
-                return self._error(echo, "ledger_mismatch")
+            except (_LedgerMismatch, _Uninitialized):
+                raise
             except (LeaseSchemaError, LeaseIdentityError, sqlite3.Error, OSError):
                 return self._error(echo, "store_unavailable")
             except Exception:  # noqa: BLE001 - fixed codes only, never exception text
@@ -1085,8 +1222,8 @@ class LeaseAuthorityServer:
             return self._error(echo, "bad_args")
         except _Busy:
             return self._error(echo, "authority_busy")
-        except _LedgerMismatch:
-            return self._error(echo, "ledger_mismatch")
+        except (_LedgerMismatch, _Uninitialized):
+            raise
         except (LeaseSchemaError, LeaseIdentityError, sqlite3.Error, OSError):
             return self._error(echo, "store_unavailable")
         except Exception:  # noqa: BLE001 - fixed codes only, never exception text
@@ -1128,35 +1265,9 @@ class LeaseAuthorityServer:
 
     # -- idempotent mutation with durable settlement -------------------------
 
-    def _read_token(self) -> str:
-        return self._store.read_header_token()
-
     def _write_token(self, token: str) -> None:
         app, ver = (int(part) for part in token.split(":"))
-        self._store.write_header_token(app, ver)
-
-    def _bind_ledger(self) -> None:
-        """The ledger answers for exactly one database incarnation: the (dev, inode)
-        AND a random token stored in the database header. A replaced or restored
-        database never inherits an old success."""
-        dev, ino = self.db_identity
-        token = self._read_token()
-        meta = self._ledger.read_meta()
-        if meta is None:
-            if self._ledger.has_rows() or token != "0:0":
-                raise _LedgerMismatch()
-            planned = f"{secrets.randbits(31) | 1}:{secrets.randbits(31) | 1}"
-            self._ledger.write_meta(dev, ino, planned)   # ledger first: a crash resumes
-            self._write_token(planned)
-            return
-        if (meta[0], meta[1]) != (dev, ino):
-            raise _LedgerMismatch()
-        if token == "0:0":
-            if self._ledger.has_rows():
-                raise _LedgerMismatch()
-            self._write_token(meta[2])    # finish an interrupted enrollment
-        elif token != meta[2]:
-            raise _LedgerMismatch()
+        self.__raw_store.write_header_token(app, ver)
 
     def _snapshot(self, attempt_id: str | None) -> dict | None:
         return None if attempt_id is None else encode_lease(self._store.get_lease(attempt_id))
@@ -1202,31 +1313,21 @@ class LeaseAuthorityServer:
             return None
         if row.op == "reserve":
             parts = (post["activation_challenge"] or "").split(":")
+            # a row recorded by this version carries the digests of the values the
+            # store derived (item 11); an older pending row recorded the raw ones
+            stored_evidence = args.get("lease_evidence_digest", args["evidence_digest"])
+            stored_instance = args.get("instance_tag", args["producer_instance_id"])
             if (pre is not None or post["state"] != "reserved"
-                    or any(not _same(args[key], post[key]) for key in self._RESERVE_FIELDS)
+                    or any(not _same(args[key], post[key]) for key in self._RESERVE_FIELDS
+                           if key != "evidence_digest")
+                    or not _same(stored_evidence, post["evidence_digest"])
                     or len(parts) != 3 or not _same(args["producer_code"], parts[0])
-                    or not _same(args["producer_instance_id"], parts[1])):
+                    or not _same(stored_instance, parts[1])):
                 return None
-            meta = self._store.get_metadata()
-            lease_obj = self._store.get_lease(attempt)
-            hold = validate_reservation_success(
-                lease_obj,
-                policy_revision=meta.policy_revision,
-                stop_generation=meta.stop_generation,
-                now=now,
-            )
-            if hold is not None:
-                if hold.cause == HoldCause.EXPIRED:
-                    expired = self._store.expire_if_due(attempt, observed_at=now,
-                                                        op_id=_op_key(row.op_id))
-                    lease_obj = expired
-                return {"ok": True, "result": {
-                    "ok": False, "created": True, "launch_granted": False,
-                    "lease": encode_lease(lease_obj),
-                    "hold": _encode_hold(hold)}}
-            return {"ok": True, "result": {
-                "ok": True, "created": True, "launch_granted": False, "lease": post,
-                "hold": None}}
+            recovered = _reply_reserve(self._store.reservation_ack(
+                attempt, created=True, op_id=_op_key(row.op_id),
+                expired_detail="deadline_reached")).payload
+            return {"ok": True, "result": dict(recovered, remaining_ms=None)}
         if row.op == "begin":
             if (pre is None or pre["state"] != "reserved"
                     or not _same(args["expected_reservation"], pre)
@@ -1285,25 +1386,14 @@ class LeaseAuthorityServer:
         past ``valid_until`` the replay is a typed ``expired`` outcome, never success."""
         if op == "begin" and result.get("launch_granted") is True:
             return self._already_started(result["lease"])
-        if op == "reserve" and result.get("ok") is True and result.get("lease"):
-            lease = result["lease"]
-            current_rec = self._store.get_lease(lease["attempt_id"])
-            now = int(self._clock())
-            meta = self._store.get_metadata()
-            hold = validate_reservation_success(
-                current_rec,
-                policy_revision=meta.policy_revision,
-                stop_generation=meta.stop_generation,
-                now=now,
-            )
-            if hold is not None:
-                if (hold.cause == HoldCause.EXPIRED
-                        and current_rec is not None and current_rec.state == LeaseState.RESERVED):
-                    current_rec = self._store.expire_if_due(lease["attempt_id"], observed_at=now)
-                return {"ok": False, "created": result.get("created", False),
-                        "launch_granted": False, "lease": encode_lease(current_rec),
-                        "hold": _encode_hold(hold)}
-            return dict(result, lease=encode_lease(current_rec))
+        if op == "reserve":
+            if result.get("ok") is True and result.get("lease"):
+                # the same acknowledgement as a fresh reply (item 4)
+                return _reply_reserve(self._store.reservation_ack(
+                    result["lease"]["attempt_id"], created=result.get("created", False),
+                    expired_detail="deadline_reached")).payload
+            # a recorded refusal (written before replies carried a lifetime, too)
+            return dict(result, remaining_ms=None)
         return result
 
     def _mutate(self, echo: str, op: str, op_id: str, raw_args: Any, spec: "_Op") -> bytes:
@@ -1316,8 +1406,9 @@ class LeaseAuthorityServer:
         raw_attempt = raw_args.get("attempt_id") if isinstance(raw_args, dict) else None
         attempt_id = raw_attempt if isinstance(raw_attempt, str) else None
         with self._flock():
+            # re-verified under the mutation lock, BEFORE anything is migrated or written
+            self._verify_incarnation()
             self._store.upgrade()
-            self._bind_ledger()
             self._settle_pending()
             self._ledger.compact(int(self._clock()))
             row = self._ledger.get(op_id)
@@ -1393,7 +1484,8 @@ class LeaseAuthorityServer:
                 self._ledger.refuse_result(op_id, digest, int(self._clock()), op,
                                            attempt_key, {"ok": True, "result": result.payload})
                 return self._envelope(echo, ok=True, replayed=False, result=result)
-            request = _ledger_projection(op, args, raw_args, stored)
+            projected = _reserve_recorded_args(raw_args, args) if op == "reserve" else raw_args
+            request = _ledger_projection(op, args, projected, stored)
             pre = self._snapshot(attempt_id)
             token = secrets.token_hex(16) if op == "begin" else None
             self._ledger.begin(
@@ -1409,26 +1501,16 @@ class LeaseAuthorityServer:
             # The OUTCOME is recorded before it is returned; the token never is. Any
             # other failure may follow a commit: the row stays pending and the next
             # mutation settles it against the lease row (see _derive_outcome).
+            # A lifetime is never history: the ledger keeps none (a replay recomputes it)
             recorded_result = (dict(result.payload, launch_token=None) if op == "begin"
+                               else dict(result.payload, remaining_ms=None) if op == "reserve"
                                else result.payload)
             self._ledger.finish(op_id, {"ok": True, "result": recorded_result})
             if op == "reserve" and result.payload.get("ok") is True:
-                ack_now = int(self._clock())
-                meta = self._store.get_metadata()
-                live = self._store.get_lease(attempt_id)
-                ack_hold = validate_reservation_success(
-                    live,
-                    policy_revision=meta.policy_revision,
-                    stop_generation=meta.stop_generation,
-                    now=ack_now,
-                    expired_detail="deadline_crossed_before_ack",
-                )
-                if ack_hold is not None:
-                    if ack_hold.cause == HoldCause.EXPIRED:
-                        live = self._store.expire_if_due(attempt_id, observed_at=ack_now,
-                                                         op_id=_op_key(op_id))
-                    result = _reply_reserve(ReserveReceipt(
-                        False, result.payload["created"], False, live, ack_hold))
+                # the acknowledgement AFTER the ledger write: lease and fence read in
+                # one transaction, then the clock, then the remaining lifetime (item 4)
+                result = _reply_reserve(self._store.reservation_ack(
+                    attempt_id, created=result.payload["created"], op_id=_op_key(op_id)))
             return self._envelope(echo, ok=True, replayed=False, result=result)
 
     def _unbound_to_stored(self, op: str, args: dict[str, Any]) -> bool:
@@ -1438,7 +1520,8 @@ class LeaseAuthorityServer:
             stored = self._store.get_lease(args["attempt_id"])
             return (stored is None or args["expected_reservation"] != stored
                     or args["activation_challenge"] != stored.activation_challenge
-                    or args["evidence_digest"] != stored.evidence_digest
+                    or lease_evidence_digest(args["evidence_digest"], stored.attempt_id,
+                                             stored.job_id) != stored.evidence_digest
                     or (args["policy_revision"], args["stop_generation"])
                     != (stored.policy_revision, stored.stop_generation))
         if op == "release" and (args.get("terminal_ref") is not None
@@ -1497,7 +1580,8 @@ class LeaseAuthorityServer:
                 or not hmac.compare_digest(ev["activation_challenge"], challenge)
                 or not hmac.compare_digest(a["activation_challenge"], challenge)
                 or len(parts) != 3 or ev["producer_code"] != parts[0]
-                or ev["producer_instance_id"] != parts[1]
+                or not _instance_tag_matches(ev["producer_code"], ev["producer_instance_id"],
+                                             parts[1])
                 or _SHA256_RE.fullmatch(ev["report_seal"]) is None
                 or ev["binding_id"] != stored.binding_id):
             return "activation_evidence_mismatch"
@@ -1522,6 +1606,9 @@ class LeaseAuthorityServer:
             if _INSTANCE_DIGEST_RE.fullmatch(a["producer_instance_id"]) is None:
                 raise ValueError("instance binding")
             qualified_producer = qualify_producer_code(a["producer_code"])
+            if a["valid_until"] > int(self._clock()) + MAX_RESERVATION_S:
+                # a caller-chosen deadline is bounded by the authority's clock (item 11)
+                return _reply_reserve_refused(None, "valid_until_out_of_bounds")
             if self._ledger.is_cancelled(a["attempt_id"]):
                 return _reply_reserve_refused(s.get_lease(a["attempt_id"]), "attempt_cancelled")
             existing = s.get_lease(a["attempt_id"])
@@ -1570,9 +1657,8 @@ class LeaseAuthorityServer:
         if op == "expire_if_due":
             if s.get_lease(a["attempt_id"]) is None:
                 return _reply_lease(op, None)
-            return _reply_lease(op, s.expire_if_due(a["attempt_id"],
-                                                    observed_at=a["observed_at"],
-                                                    op_id=store_op_id))
+            # the authority's own clock decides; a caller's observed_at is ignored
+            return _reply_lease(op, s.expire_if_due(a["attempt_id"], op_id=store_op_id))
         if op == "get_lease":
             return _reply_lease(op, s.get_lease(a["attempt_id"]))
         if op == "get_metadata":
@@ -1601,6 +1687,50 @@ def verify_exclusive_routes(config: AuthorityConfig, table: "RoutingTable") -> N
             raise ValueError("routes_overlap")
 
 
+def initialize_authority(config: AuthorityConfig) -> None:
+    """EXPLICIT initialization of a new authority (gate 8, item 7): bind the
+    operation ledger to this database incarnation. ``serve-one`` never does this
+    implicitly; an uninitialized store answers ``authority_uninitialized``.
+    Idempotent on an initialized store; resumes an interrupted initialization;
+    raises ``ValueError`` for a store that belongs to another incarnation."""
+    server = LeaseAuthorityServer(config)
+    try:
+        server._enroll()
+    except _LedgerMismatch:
+        raise ValueError("authority_ledger_mismatch") from None
+
+
+def startup_report(config: AuthorityConfig) -> dict[str, Any]:
+    """What ``serve-one`` would refuse, and why, before any request (item 15)."""
+    report: dict[str, Any] = {"authority_id": config.authority_id,
+                              "bindings_enrolled": config.bindings is not None,
+                              "initialized": False, "live_leases": None,
+                              "unenrolled_live_leases": None}
+    try:
+        if config.routing_path is not None:
+            verify_exclusive_routes(config, RoutingTable.load(config.routing_path))
+        server = LeaseAuthorityServer(config)
+        with server._incarnation_verified():
+            live = server._store.active_leases()
+        report["initialized"] = True
+        report["live_leases"] = len(live)
+        enrolled = frozenset(config.bindings or ())
+        report["unenrolled_live_leases"] = sum(1 for lease in live
+                                               if lease.binding_id not in enrolled)
+    except _Uninitialized:
+        report["problem"] = "authority_uninitialized"
+    except _LedgerMismatch:
+        report["problem"] = "ledger_mismatch"
+    except (ValueError, OSError, LeaseSchemaError, LeaseIdentityError, sqlite3.Error):
+        report["problem"] = "authority_misconfigured"
+    if "problem" not in report and not report["bindings_enrolled"]:
+        report["problem"] = "authority_unenrolled"
+    elif "problem" not in report and report["unenrolled_live_leases"]:
+        report["problem"] = "live_lease_binding_unenrolled"
+    report["ok"] = "problem" not in report
+    return report
+
+
 def serve_one(raw: bytes, config: AuthorityConfig, *, clock: Callable[[], float] = time.time,
               terminal_verifier: Callable[[LeaseRecord, str], bool] | None = None) -> bytes:
     """Handle one already-read request; returns the one response line (no newline)."""
@@ -1613,14 +1743,40 @@ def serve_one(raw: bytes, config: AuthorityConfig, *, clock: Callable[[], float]
     return server.handle(raw)
 
 
+_OPERATOR_PROBLEMS = frozenset({
+    "authority_ledger_mismatch", "authority_uninitialized", "enrollment_lease_route_not_owned",
+    "enrollment_empty", "enrollment_not_durable", "authority_config_schema",
+    "authority_config_bindings", "authority_config_route", "authority_not_in_routing",
+    "routes_overlap"})
+
+
 def main(argv: list[str] | None = None, stdin=None, stdout=None, *,
          deadline_s: int | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
+    stdout = sys.stdout.buffer if stdout is None else stdout
+    if len(args) == 3 and args[1] == "--config" and args[0] in ("init", "check"):
+        # operator verbs (never reachable through the forced command, which runs
+        # serve-one): explicit initialization and the startup report. The binding
+        # upgrade is ``auth_lease_enroll`` (an operator-only module, never staged).
+        os.umask(0o077)
+        try:
+            if args[0] == "init":
+                initialize_authority(load_authority_config(args[2]))
+                out = {"ok": True}
+            else:
+                out = startup_report(load_authority_config(args[2]))
+        except ValueError as refused:
+            out = {"ok": False, "problem": str(refused) if str(refused) in _OPERATOR_PROBLEMS
+                   else "authority_misconfigured"}
+        except OSError:
+            out = {"ok": False, "problem": "authority_misconfigured"}
+        stdout.write(_dumps(out) + b"\n")
+        stdout.flush()
+        return 0 if out.get("ok") else 1
     if len(args) != 3 or args[0] != "serve-one" or args[1] != "--config":
-        sys.stderr.write("usage: auth_lease_authority serve-one --config PATH\n")
+        sys.stderr.write("usage: auth_lease_authority serve-one|init|check --config PATH\n")
         return 2
     stdin = sys.stdin.buffer if stdin is None else stdin
-    stdout = sys.stdout.buffer if stdout is None else stdout
     os.umask(0o077)
     if deadline_s is not None and hasattr(signal, "alarm"):
         signal.alarm(deadline_s)   # only the real process arms it, never a test host
@@ -1852,6 +2008,9 @@ class RemoteLeaseStore:
         for attempt in range(self._max_attempts):
             if attempt:
                 self._sleep(min(2.0, 0.2 * attempt))
+            # the start of THIS exchange on the suspend-inclusive clock: a reply's
+            # lifetime is measured from here (None: no such clock, no lifetime)
+            sent_at = _suspend_clock_or_none()
             try:
                 reply = self._transport.exchange(raw + b"\n")
             except TransportError as err:
@@ -1872,7 +2031,7 @@ class RemoteLeaseStore:
                         last = code
                         continue
                     raise LeaseAuthorityUnavailable(code)
-                value = decode(env["result"])
+                value = decode(env["result"], sent_at)
             except _Malformed:
                 last = "malformed_response"
                 continue
@@ -1940,26 +2099,44 @@ class RemoteLeaseStore:
             raise _Malformed("receipt hold")
         return ok, lease, hold
 
-    def _dec_reserve(self, data: dict, want: dict[str, Any]) -> ReserveReceipt:
+    def _dec_reserve(self, data: dict, want: dict[str, Any], stored: dict[str, Any],
+                     sent_at: float | None) -> ReserveReceipt:
+        """``want``: the request as stored values (the authority-derived evidence
+        digest); ``stored``: the derived challenge prefix the lease must carry."""
+        if type(data) is not dict or "remaining_ms" not in data:
+            raise _Malformed("receipt keys")
+        remaining_ms = data["remaining_ms"]
+        data = {k: v for k, v in data.items() if k != "remaining_ms"}
         ok, lease, hold = self._decode_receipt(
             data, {"ok", "created", "launch_granted", "lease", "hold"}, want["attempt_id"])
         if self._bool(data, "launch_granted"):
             raise _Malformed("reserve grants launch")
         created = self._bool(data, "created")
         if ok:
-            if validate_reservation_success(
+            parts = (lease.activation_challenge or "").split(":") if lease is not None else []
+            if (validate_reservation_success(
                 lease,
                 policy_revision=want["policy_revision"],
                 stop_generation=want["stop_generation"],
                 expected=want,
-            ) is not None:
+            ) is not None or len(parts) != 3
+                    or parts[0] != stored["producer_code"] or parts[1] != stored["instance_tag"]):
                 raise _Malformed("reserve lease does not match the request")
-        elif created and lease is None:
+            if not _is_int(remaining_ms) or remaining_ms <= 0:
+                raise _Malformed("reserve success without a lifetime")
+            if not _reply_lifetime_left(remaining_ms, sent_at):
+                # the authority's lifetime ran out while the reply travelled (item 4)
+                return ReserveReceipt(False, created, False, lease,
+                                      Hold(HoldCause.EXPIRED, "deadline_crossed_before_ack"))
+            return ReserveReceipt(True, created, False, lease, None, remaining_ms=remaining_ms)
+        if remaining_ms is not None:
+            raise _Malformed("a refusal carries no lifetime")
+        if created and lease is None:
             raise _Malformed("reserve created without a lease")
         return ReserveReceipt(ok, created, False, lease, hold)
 
     def _dec_begin(self, data: dict, want: dict[str, Any],
-                   reservation: LeaseRecord) -> RemoteBeginReceipt:
+                   reservation: LeaseRecord, sent_at: float | None) -> RemoteBeginReceipt:
         if type(data) is not dict:
             raise _Malformed("receipt")
         base_keys = {"ok", "launch_granted", "lease", "hold", "already_started", "launch_token"}
@@ -1981,7 +2158,8 @@ class RemoteLeaseStore:
                     or lease.activation_valid_until != want["activation_valid_until"]
                     or (lease.policy_revision, lease.stop_generation)
                     != (want["policy_revision"], want["stop_generation"])
-                    or lease.evidence_digest != want["evidence_digest"]
+                    or lease.evidence_digest != lease_evidence_digest(
+                        want["evidence_digest"], want["attempt_id"], reservation.job_id)
                     or not _same_fields(
                         lease, job_id=reservation.job_id, provider=reservation.provider,
                         pool_id=reservation.pool_id, host_id=reservation.host_id,
@@ -1992,6 +2170,11 @@ class RemoteLeaseStore:
             raise _Malformed("a refusal carries no launch token")
         if started and (lease is None or lease.state is not LeaseState.STARTING):
             raise _Malformed("already_started without a starting lease")
+        if granted and not _reply_lifetime_left(remaining_ms, sent_at):
+            # STARTING committed, but the grant's lifetime ran out before it arrived:
+            # never a grant (the lease is settled by reconciliation, item 4)
+            return RemoteBeginReceipt(False, False, lease,
+                                      Hold(HoldCause.EXPIRED, "deadline_crossed_before_ack"))
         return RemoteBeginReceipt(
             ok, granted, lease, hold,
             remaining_ms=remaining_ms if granted else None,
@@ -2038,7 +2221,7 @@ class RemoteLeaseStore:
     # -- the store interface -----------------------------------------------
 
     def mint_attempt(self) -> str:
-        def decode(data):
+        def decode(data, _sent_at):
             if type(data) is not dict or set(data) != {"attempt_id"}:
                 raise _Malformed("mint result")
             try:
@@ -2062,8 +2245,15 @@ class RemoteLeaseStore:
             policy_revision=policy_revision, stop_generation=stop_generation)
         args = dict(want, producer_code=producer_code, producer_instance_id=producer_instance_id,
                     review_job_id=review_job_id)
+        # what the lease must STORE: the authority-derived digests (item 11)
+        stored_want = dict(want, evidence_digest=lease_evidence_digest(
+            evidence_digest, attempt_id, job_id))
+        stored = {"producer_code": producer_code,
+                  "instance_tag": challenge_instance_tag(producer_code, producer_instance_id)}
         try:
-            return self._call("reserve", args, lambda data: self._dec_reserve(data, want))
+            return self._call("reserve", args,
+                              lambda data, sent_at: self._dec_reserve(data, stored_want, stored,
+                                                                      sent_at))
         except LeaseAuthorityUnavailable as down:
             return ReserveReceipt(False, False, False, None, _hold_for(down.detail))
 
@@ -2082,10 +2272,14 @@ class RemoteLeaseStore:
                     activation_valid_until=activation_valid_until)
         args = dict(want, expected_reservation=encode_lease(expected_reservation),
                     activation_evidence=activation_wire(activation_evidence))
-        sent_monotonic = time.monotonic()
+        sent_monotonic = _suspend_clock_or_none()
+        if sent_monotonic is None:
+            # no suspend-inclusive clock: a grant could never be bounded, so no begin
+            return RemoteBeginReceipt(False, False, None, _hold_for("clock_unavailable"))
         try:
             receipt = self._call("begin", args,
-                                 lambda data: self._dec_begin(data, want, expected_reservation))
+                                 lambda data, sent_at: self._dec_begin(
+                                     data, want, expected_reservation, sent_at))
         except LeaseAuthorityUnavailable as down:
             # An ambiguous begin may have committed STARTING; the slot stays held
             # until reconciliation. It is never reported as granted.
@@ -2113,7 +2307,7 @@ class RemoteLeaseStore:
             args["terminal_evidence"] = terminal_evidence
         try:
             return self._call("release", args,
-                              lambda data: self._dec_release(data, attempt_id, terminal_ref,
+                              lambda data, _sent_at: self._dec_release(data, attempt_id, terminal_ref,
                                                              terminal_evidence))
         except LeaseAuthorityUnavailable as down:
             return ReleaseReceipt(False, False, None, _hold_for(down.detail))
@@ -2121,15 +2315,16 @@ class RemoteLeaseStore:
     def get_lease(self, attempt_id: str) -> LeaseRecord | None:
         """Raises ``LeaseAuthorityUnavailable``: an outage is never 'no such lease'."""
         return self._call("get_lease", {"attempt_id": attempt_id},
-                          lambda data: self._dec_lease(data, attempt_id))
+                          lambda data, _sent_at: self._dec_lease(data, attempt_id))
 
-    def expire_if_due(self, attempt_id: str, *, observed_at: int) -> LeaseRecord | None:
-        return self._call("expire_if_due",
-                          {"attempt_id": attempt_id, "observed_at": observed_at},
-                          lambda data: self._dec_lease(data, attempt_id))
+    def expire_if_due(self, attempt_id: str) -> LeaseRecord | None:
+        """Ask the authority to expire a reservation ITS clock shows is due. No
+        controller time is sent: a fast controller clock never expires a lease."""
+        return self._call("expire_if_due", {"attempt_id": attempt_id},
+                          lambda data, _sent_at: self._dec_lease(data, attempt_id))
 
     def get_metadata(self) -> FenceState:
-        def dec(data: dict) -> FenceState:
+        def dec(data: dict, _sent_at: Any) -> FenceState:
             fence = data.get("fence") if set(data) == {"fence"} else None
             if (type(fence) is not dict
                     or set(fence) != {"schema_version", "policy_revision", "stop_generation"}
@@ -2141,7 +2336,7 @@ class RemoteLeaseStore:
 
     def verify_authority(self) -> tuple[int, int]:
         """Round-trip once; the authority has verified the enrolled identity."""
-        self._call("identity", {}, lambda data: data if data == {} else _raise_malformed())
+        self._call("identity", {}, lambda data, _sent_at: data if data == {} else _raise_malformed())
         return self._identity
 
     _GUARD_SKEW_MARGIN_MS = 500
@@ -2160,7 +2355,10 @@ class RemoteLeaseStore:
         sent_monotonic, remaining_ms = grant[2], grant[3]
         if type(remaining_ms) is not int or remaining_ms <= self._GUARD_SKEW_MARGIN_MS:
             raise StartRefused("starting_deadline_reached")
-        elapsed_ms = (time.monotonic() - sent_monotonic) * 1000.0
+        now = _suspend_clock_or_none()
+        if now is None:
+            raise StartRefused("starting_deadline_reached")
+        elapsed_ms = (now - sent_monotonic) * 1000.0
         if elapsed_ms < 0 or elapsed_ms + self._GUARD_SKEW_MARGIN_MS >= remaining_ms:
             raise StartRefused("starting_deadline_reached")
         yield
@@ -2168,6 +2366,33 @@ class RemoteLeaseStore:
 
 def _raise_malformed() -> Any:
     raise _Malformed("result")
+
+
+_REPLY_SKEW_MARGIN_MS = 500
+
+
+def _suspend_clock_or_none() -> float | None:
+    """The suspend-inclusive clock (gate 8, item 8), or None when there is none."""
+    try:
+        value = suspend_inclusive_seconds()
+    except OSError:
+        return None
+    if type(value) is not float or value != value or value < 0:
+        return None
+    return value
+
+
+def _reply_lifetime_left(remaining_ms: Any, sent_at: float | None) -> bool:
+    """A conservative reply lifetime (gate 8, item 4): the authority's remaining
+    lifetime, computed after its final reads, minus everything this client spent
+    since it SENT the request, minus a skew margin, must still be positive."""
+    if not _is_int(remaining_ms) or sent_at is None:
+        return False
+    now = _suspend_clock_or_none()
+    if now is None:
+        return False
+    elapsed_ms = (now - sent_at) * 1000.0
+    return elapsed_ms >= 0 and elapsed_ms + _REPLY_SKEW_MARGIN_MS < remaining_ms
 
 
 # --------------------------------------------------------------------------

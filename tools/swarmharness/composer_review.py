@@ -125,11 +125,27 @@ class Verified:
         return True
 
 
+class _LookupMismatchForbidden(Exception):
+    """A ``Mismatch`` was constructed while a lookup error (an ``OSError`` or an
+    authority/transport error) was being handled: a lookup failure is never a content
+    fact. The acceptance-evidence classifier turns this into ``Retryable``."""
+
+
 @dataclass(frozen=True)
 class Mismatch:
-    """Confirmed negative / mismatch — the ONLY result that may retract or settle."""
+    """Confirmed negative / mismatch — the ONLY result that may retract or settle.
+
+    RUNTIME-ENFORCED (cycle 23, gate-8 items 2 and 12): a ``Mismatch`` cannot be
+    constructed while a lookup error is being handled anywhere up the stack (the
+    ``except OSError: return Mismatch(...)`` shape). Confirmed absence (ENOENT,
+    ENOTDIR) and a record over its cap are content facts and stay allowed."""
     reason: str
     info: Any = None
+
+    def __post_init__(self):
+        handling = sys.exception()
+        if handling is not None and _is_lookup_error(handling) and not _is_content_oserror(handling):
+            raise _LookupMismatchForbidden("mismatch_from_lookup_error")
 
     def __bool__(self) -> bool:
         return False
@@ -146,6 +162,77 @@ class Retryable:
 
 
 VerificationResult = Verified | Mismatch | Retryable
+
+
+def _lookup_error_types() -> tuple:
+    """Exception types that mean "the evidence could not be READ right now": storage
+    (``OSError``, which includes ``_EvidenceUnreadable`` and ``_CutoverIncomplete``),
+    the local lease database (``sqlite3.Error``), and the lease authority, its
+    transport and the broker/job-store readers. Imported lazily (no import cycle)."""
+    import sqlite3
+    found = [OSError, sqlite3.Error]
+    for module, names in (("auth_lease_authority", ("LeaseAuthorityUnavailable", "TransportError")),
+                          ("broker_worker_adapter", ("Hold",)),
+                          ("review_jobs", ("Hold",))):
+        mod = sys.modules.get(f"{__package__}.{module}" if __package__ else module)
+        if mod is None:
+            mod = sys.modules.get(module)
+        for name in names:
+            kind = getattr(mod, name, None) if mod is not None else None
+            if isinstance(kind, type) and issubclass(kind, BaseException):
+                found.append(kind)
+    return tuple(found)
+
+
+def _is_lookup_error(exc: BaseException) -> bool:
+    return isinstance(exc, _lookup_error_types())
+
+
+def _is_content_oserror(exc: BaseException) -> bool:
+    """The two ``OSError`` shapes that ARE content facts: confirmed absence of the
+    exact path, and a record over its cap."""
+    return isinstance(exc, _RecordOversize) or (
+        type(exc) in (FileNotFoundError, NotADirectoryError)
+        or (type(exc) is OSError and getattr(exc, "errno", None) in _ABSENT_ERRNOS))
+
+
+def _acceptance_evidence_error(exc: BaseException,
+                               reason: str = "evidence_unreadable") -> VerificationResult:
+    """THE classifier for an exception raised while acceptance evidence is read
+    (cycle 23, gate-8 items 2 and 12). Every lookup failure (storage, lease database,
+    authority, transport, broker or job-store reader) is ``Retryable``: it preserves
+    the marker and the intent and is never ``Mismatch``, never a retraction and never
+    a persisted refusal. A forbidden lookup-born ``Mismatch`` is ``Retryable`` too.
+    Only a deterministic content error (``ValueError``/``TypeError`` from a qualifier
+    over persisted bytes) is ``Mismatch``. Anything else is unclassified: never a
+    verdict either way, it holds as ``Retryable``."""
+    if _is_lookup_error(exc) or isinstance(exc, _LookupMismatchForbidden):
+        return Retryable(reason)
+    if isinstance(exc, (ValueError, TypeError)):
+        return Mismatch("malformed_persisted_id")
+    return Retryable("unclassified_verifier_error")
+
+
+def _confirmed_result(check) -> VerificationResult:
+    """Run an acceptance-evidence check and, before a ``Mismatch`` may be acted on
+    durably (a persisted refusal), RETRY it: the result is ``Mismatch`` only when two
+    independent runs return the same reason. A different second answer is
+    ``Retryable`` (unstable evidence is never a confirmed refusal); an exception from
+    either run goes through THE classifier."""
+    def once():
+        try:
+            return check()
+        except Exception as exc:  # noqa: BLE001
+            return _acceptance_evidence_error(exc, "evidence_unreadable")
+    first = once()
+    if not isinstance(first, Mismatch):
+        return first
+    second = once()
+    if isinstance(second, Mismatch) and second.reason == first.reason:
+        return second
+    if isinstance(second, Retryable):
+        return second
+    return Retryable("unconfirmed_mismatch")
 
 SNAPSHOT_NAME = "outbox-snapshot.jsonl"
 MIN_REASON_CHARS = 10
@@ -1299,18 +1386,24 @@ def _mismatch_gate(verification, action, *, batch, **kwargs):
 
 
 class _MarkerWriteFailed(OSError):
-    """``write_marker`` failed; ``renamed`` says whether the new marker's rename
-    happened (only then can the visible marker be the attempted one)."""
+    """``write_marker`` failed. ``sync_failed`` is True ONLY when the new marker was
+    renamed into place and the directory fsync itself reported failure: the one
+    post-rename state in which the attempted marker is confirmed NOT durable and may be
+    rolled back. Every other failure is either pre-rename (the previous marker is
+    untouched) or leaves the published marker's durability uncertain (kept)."""
 
-    def __init__(self, renamed):
+    def __init__(self, renamed, sync_failed=False):
         super().__init__(errno.EIO, "marker write failed")
         self.renamed = renamed
+        self.sync_failed = bool(renamed and sync_failed)
 
 
 def _replace_marker(data: bytes) -> None:
     """Temp file (exclusive, 0600, fsynced) -> rename over the marker -> directory
-    fsync. Raises ``_MarkerWriteFailed(renamed=...)``: a failure BEFORE the rename
-    leaves the previous marker exactly as it was (the temp is removed)."""
+    fsync. Raises ``_MarkerWriteFailed``: a failure BEFORE the rename leaves the
+    previous marker exactly as it was (the temp is removed); only a failure OF the
+    directory fsync sets ``sync_failed``. A non-``Exception`` (KeyboardInterrupt,
+    SystemExit) propagates unchanged and carries no rollback licence at all."""
     dir_fd = _private_dir_fd(MARKER.parent, require_private=False)
     renamed = False
     def mark_renamed():
@@ -1319,11 +1412,10 @@ def _replace_marker(data: bytes) -> None:
     try:
         try:
             durable_fs.publish_atomic_at(dir_fd, MARKER.name, data, on_rename=mark_renamed)
-        except BaseException as exc:
-            if isinstance(exc, Exception):
-                raise _MarkerWriteFailed(renamed) from None
-            exc.marker_renamed = renamed
-            raise
+        except durable_fs.PublishSyncFailed:
+            raise _MarkerWriteFailed(True, sync_failed=True) from None
+        except Exception:
+            raise _MarkerWriteFailed(renamed) from None
     finally:
         os.close(dir_fd)
 
@@ -1331,14 +1423,19 @@ def _replace_marker(data: bytes) -> None:
 def write_marker(payload):
     """Atomic marker write; a corrupt previous marker is preserved as
     evidence instead of being silently destroyed. If the new marker was
-    published but cannot be proven durable, it is retracted before the error
-    propagates, so an uncommitted ``advisory-ok`` is never left to be trusted.
+    published and its directory fsync REPORTED FAILURE, it is retracted before the
+    error propagates, so a confirmed-undurable ``advisory-ok`` is never left trusted.
 
-    The retraction is bound to the EXACT attempted marker: only a failure AFTER the
-    rename, with the on-disk bytes identical to the attempted bytes, retracts. A
-    failure before the rename never touches the previous durable marker (a same-batch
-    replacement included). Reading the previous marker fails closed: any error other
-    than confirmed absence aborts the write and preserves it."""
+    The retraction is bound to the EXACT attempted marker and to the ONE confirmed
+    fault: the directory fsync after the rename failed and the on-disk bytes are
+    identical to the attempted bytes. A failure before the rename never touches the
+    previous durable marker (a same-batch replacement included). An interrupt
+    (KeyboardInterrupt, SystemExit, any BaseException) or any other uncertainty after
+    the rename NEVER rolls back: once published, and above all once synced, the marker
+    may be the only durable acceptance, so marker and intent are kept and recovery
+    verifies the exact marker, retracting it only on a confirmed ``Mismatch``.
+    Reading the previous marker fails closed: any error other than confirmed absence
+    aborts the write and preserves it."""
     try:
         prev = _read_exact(MARKER, _MANAGED_SERIALIZED_CAP)
     except _RecordOversize:
@@ -1356,11 +1453,7 @@ def write_marker(payload):
     try:
         _replace_marker(data)
     except _MarkerWriteFailed as failed:
-        if failed.renamed and payload.get("status") == "advisory-ok":
-            _rollback_marker_exact_bytes(payload.get("batch"), data)
-        raise
-    except BaseException as exc:
-        if getattr(exc, "marker_renamed", False) and payload.get("status") == "advisory-ok":
+        if failed.sync_failed and payload.get("status") == "advisory-ok":
             _rollback_marker_exact_bytes(payload.get("batch"), data)
         raise
 
@@ -1724,16 +1817,30 @@ def _journal_canonical(value):
 _JOURNAL_CAP = 64 * 1024 * 1024
 
 
-def _journal_load_result(path, *, durable=False) -> VerificationResult:
+def _journal_load_result(path, *, durable=False, repair_torn=False) -> VerificationResult:
     """``Verified(rows)`` on valid journal, ``Mismatch('absent' | 'malformed')`` on
     confirmed absence or broken history, ``Retryable('journal_unreadable')`` on OSError."""
     try:
         status, rows = _journal_load(path, durable=durable)
+        if repair_torn and status == "malformed" and _journal_tail_unterminated(path):
+            # cycle 23 item 3: for the ACCEPTANCE barrier a torn tail is a crashed
+            # WRITER, not content: it is repaired under the operation lock BEFORE the
+            # journal is judged; only a journal still malformed after that is a
+            # content mismatch. (Recovery derivation keeps JOURNAL_MALFORMED: the
+            # dispatcher repairs it under its own fence while settling.)
+            _repair_dispatch_journal_tail(path)
+            status, rows = _journal_load(path, durable=durable)
     except OSError:
         return Retryable("journal_unreadable")
     if status != "ok":
         return Mismatch(status)
     return Verified(rows)
+
+
+def _journal_tail_unterminated(path) -> bool:
+    """True when the journal's last byte is not a newline (raises on lookup error)."""
+    raw = _read_exact(path, _JOURNAL_CAP)
+    return bool(raw) and not raw.endswith(b"\n")
 
 
 def _journal_load(path, *, durable=False):
@@ -1748,9 +1855,10 @@ def _journal_load(path, *, durable=False):
 
 
 def _journal_rows_result(path, *, durable=False) -> VerificationResult:
-    """Typed journal reader: ``Verified(rows)``, ``Mismatch`` on absent/malformed,
-    or ``Retryable`` on unreadable."""
-    return _journal_load_result(path, durable=durable)
+    """Typed journal reader for the evidence BARRIER: ``Verified(rows)``, ``Mismatch``
+    on absent/malformed (after a torn tail is repaired), ``Retryable`` on unreadable
+    or on a torn tail whose operation is busy."""
+    return _journal_load_result(path, durable=durable, repair_torn=True)
 
 
 def _journal_rows(path, *, durable=False):
@@ -1794,8 +1902,8 @@ def _verify_attempt_evidence_core(state_root, binding, *,
     ``Mismatch(reason)``, or ``Retryable(reason)``)."""
     try:
         return _verify_attempt_evidence_detail_inner(state_root, binding, require=require)
-    except _EvidenceUnreadable:
-        return Retryable("evidence_unreadable")
+    except Exception as exc:  # noqa: BLE001 - THE classifier decides, never a local catch
+        return _acceptance_evidence_error(exc, "evidence_unreadable")
 
 
 def _verify_attempt_evidence(state_root, binding, *,
@@ -1804,10 +1912,9 @@ def _verify_attempt_evidence(state_root, binding, *,
     if _verify_attempt_evidence_detail is not _ORIG_VERIFY_ATTEMPT_EVIDENCE_DETAIL:
         try:
             ok, reason, info = _verify_attempt_evidence_detail(state_root, binding, require=require)
-        except _EvidenceUnreadable:
-            return Retryable("evidence_unreadable")
-        except Exception:
-            return Retryable("evidence_unreadable")
+        except Exception as exc:  # noqa: BLE001
+            res = _acceptance_evidence_error(exc, "evidence_unreadable")
+            return res if isinstance(res, Retryable) else Retryable("evidence_unreadable")
         if ok:
             return Verified(info)
         reason = reason or "evidence_unverified"
@@ -2058,8 +2165,9 @@ def _verify_attempt_evidence_detail_inner(
                 return Retryable("missing_lease_store")
             try:
                 row = lease_store.get_lease(attempt_id)
-            except Exception:
-                return Retryable("lease_read_failed")
+            except Exception as exc:  # noqa: BLE001 - an authority read is never content
+                res = _acceptance_evidence_error(exc, "lease_read_failed")
+                return res if isinstance(res, Retryable) else Retryable("lease_read_failed")
             expected_bid = lease_binding_id or (payload.get("binding_id") if isinstance(payload, dict) else None)
             if (row is None or row.attempt_id != attempt_id or row.job_id != expected_lease_job_id
                     or (expected_bid is not None and getattr(row, "binding_id", None) != expected_bid)
@@ -2077,13 +2185,12 @@ def _verify_attempt_evidence_detail_inner(
     if req_set & marker_reqs:
         if state_root is None:
             return Mismatch("missing_state_root")
+        # every lookup below RAISES on error: the barrier's classifier makes it
+        # Retryable (a resolution error is never "outside the state")
         root = Path(state_root).resolve()
         marker_path = Path(binding.get("marker_path") or (root / "dispatch.json"))
         if binding.get("check_marker_in_state", True):
-            try:
-                resolved_marker = marker_path.resolve()
-            except OSError:
-                return Mismatch("marker_outside_state")
+            resolved_marker = marker_path.resolve()
             if not resolved_marker.is_relative_to(root):
                 return Mismatch("marker_outside_state")
         if not _marker_durable_at(marker_path):
@@ -2156,10 +2263,7 @@ def _verify_attempt_evidence_detail_inner(
             directory = Path(review_dir)
             if not directory.is_absolute():
                 directory = root / directory
-            try:
-                resolved_dir = directory.resolve()
-            except OSError:
-                return Mismatch("marker_review_dir_outside_state")
+            resolved_dir = directory.resolve()      # an error RAISES: classified Retryable
             if not resolved_dir.is_relative_to(root):
                 return Mismatch("marker_review_dir_outside_state")
             if "artifact" in req_set:
@@ -2336,10 +2440,7 @@ def _read_attempt_artifacts_result(state_root, marker, payload, native_attested,
     directory = Path(review_dir)
     if not directory.is_absolute():
         directory = root / directory
-    try:
-        if not directory.resolve().is_relative_to(root):
-            return Mismatch("marker_review_dir_outside_state")
-    except OSError:
+    if not directory.resolve().is_relative_to(root):  # an error RAISES: classified Retryable
         return Mismatch("marker_review_dir_outside_state")
     names = ["verdict.md", "verdict.json"]
     version = artifacts.get("version")
@@ -2354,12 +2455,9 @@ def _read_attempt_artifacts_result(state_root, marker, payload, native_attested,
     if legacy:
         session_path = (directory / "private-evidence" / "attempts" / attempt
                         / "native-session.json")
-        try:
-            if _lookup(session_path) is not None:
-                # a session artifact exists: this attempt was recorded in format 2
-                return Mismatch("legacy_marker_with_session_artifact")
-        except OSError:
-            return Retryable("evidence_unreadable")
+        if _lookup(session_path) is not None:      # an error RAISES: classified Retryable
+            # a session artifact exists: this attempt was recorded in format 2
+            return Mismatch("legacy_marker_with_session_artifact")
     elif verified or artifacts.get("native_session_sha256") is not None:
         # a managed acceptance ALWAYS names and carries its native session (cycle 6):
         # no digest, a missing or a corrupt file is no acceptance
@@ -2459,10 +2557,9 @@ def _request_covers_result(state_root, marker, acceptance, payload) -> Verificat
         return Mismatch("acceptance_request_inputs_mismatch")
     rel = Path(batch_dir)
     roots = {os.fspath(state_root)}
-    try:
-        roots.add(os.fspath(Path(state_root).resolve()))
-    except (OSError, RuntimeError):
-        pass
+    # a resolution error RAISES (classified Retryable): dropping the resolved root
+    # could turn an unreadable path into a confirmed request mismatch
+    roots.add(os.fspath(Path(state_root).resolve()))
     candidates = {str(rel)} if rel.is_absolute() else {str(Path(r) / rel) for r in roots}
     for directory in candidates:
         values = ["composer-managed-review-v1", batch, outbox, directory,
@@ -2495,6 +2592,28 @@ def verify_attempt_evidence(
 _ORIG_VERIFY_ATTEMPT_EVIDENCE = verify_attempt_evidence
 
 
+def _path_within(path: Path, root: Path) -> bool:
+    """Lexical containment of two absolute paths (no lookup: never an error)."""
+    path, root = Path(os.path.normpath(path)), Path(os.path.normpath(root))
+    return path != root and path.is_relative_to(root)
+
+
+def enrolled_claude_projects_dir(assembly, dispatch_root):
+    """The Claude transcript directory an enrollment's ``dispatch_assembly`` binds:
+    ``<claude_config_dir>/projects`` when the enrolled config directory is an absolute
+    path inside the enrolled evidence root (the enrollment validator requires that),
+    else None. Pure: the managed entry passes it to ``ManagedReceiptAuthority``."""
+    if not isinstance(assembly, dict) or not isinstance(dispatch_root, (str, os.PathLike)):
+        return None
+    config_dir = assembly.get("claude_config_dir")
+    if type(config_dir) is not str or not os.path.isabs(config_dir):
+        return None
+    root = Path(os.fspath(dispatch_root))
+    if not root.is_absolute() or not _path_within(Path(config_dir), root):
+        return None
+    return Path(os.path.normpath(config_dir)) / "projects"
+
+
 @dataclass(frozen=True)
 class ManagedReceiptAuthority:
     """Journal and lease authorities for managed terminal receipts.
@@ -2507,12 +2626,24 @@ class ManagedReceiptAuthority:
 
     dispatch_root: Path
     lease_store: Any
+    # The ENROLLED Claude transcript directory (``<claude_config_dir>/projects``,
+    # inside the enrolled evidence root). Crash recovery of a Claude attempt reads the
+    # native attestation from it, never from the home default (cycle 23 item 13).
+    claude_projects_dir: Any = None
 
     def __post_init__(self):
         root = self.dispatch_root
         if not isinstance(root, (str, os.PathLike)) or not str(os.fspath(root)):
             raise ValueError("dispatch_root must be a path")
         object.__setattr__(self, "dispatch_root", Path(os.fspath(root)))
+        projects = self.claude_projects_dir
+        if projects is not None:
+            if not isinstance(projects, (str, os.PathLike)):
+                raise ValueError("claude_projects_dir must be a path")
+            projects = Path(os.fspath(projects))
+            if not projects.is_absolute() or not _path_within(projects, self.dispatch_root):
+                raise ValueError("claude_projects_dir must be inside the evidence root")
+            object.__setattr__(self, "claude_projects_dir", projects)
         if (not callable(getattr(self.lease_store, "get_lease", None))
                 or getattr(self.lease_store, "authority_path", None) is None):
             raise ValueError("lease_store must be a pinned lease authority")
@@ -2604,6 +2735,21 @@ class ManagedReceiptAuthority:
         if state != "released" or row.terminal_ref != term.terminal_digest:
             return Mismatch("lease_not_released")
         return Verified(True)
+
+    def verify_typed(self, term, *, request_digest=None, stdout=None, returncode=None,
+                     native=None) -> VerificationResult:
+        """``verify_result`` through THE classifier (an exception is never a verdict
+        of its own); a subclass that overrides only the boolean ``verify`` (fixture
+        authorities) is honoured as Verified/Mismatch."""
+        try:
+            if type(self).verify is not ManagedReceiptAuthority.verify:
+                ok = self.verify(term, request_digest=request_digest, stdout=stdout,
+                                 returncode=returncode, native=native)
+                return Verified(True) if ok is True else Mismatch("terminal_unverified")
+            return self.verify_result(term, request_digest=request_digest, stdout=stdout,
+                                      returncode=returncode, native=native)
+        except Exception as exc:  # noqa: BLE001
+            return _acceptance_evidence_error(exc, "evidence_unreadable")
 
     def verify(self, term, *, request_digest=None, stdout=None, returncode=None,
                native=None) -> bool:
@@ -2887,6 +3033,20 @@ class _CutoverReader:
         self.inputs[rel] = hashlib.sha256(raw).hexdigest() if raw is not None else None
         return raw
 
+    def read_ledger(self):
+        """The recovery ledger, read ONCE per plan through THE ledger reader (tail
+        repaired under the writer flock first) and recorded as a plan input."""
+        if not hasattr(self, "_ledger"):
+            path = self.root / _RECOVERY_DIR / _RECOVERY_LEDGER_NAME
+            rel = self._rel(path)
+            try:
+                raw = _read_recovery_ledger(self.root)
+            except OSError as exc:
+                raise _incomplete(rel, _error_class(exc)) from None
+            self.inputs[rel] = hashlib.sha256(raw).hexdigest() if raw is not None else None
+            self._ledger = raw
+        return self._ledger
+
     def malformed(self, path):
         return _incomplete(self._rel(path), "malformed")
 
@@ -2900,7 +3060,10 @@ def _kept_attempts_in_ledger(reader, batch, digest) -> set:
     (a bound ledger row whose outcome is a kept decision)."""
     attempts = set()
     path = reader.root / _RECOVERY_DIR / _RECOVERY_LEDGER_NAME
-    for line in (reader.read(path, 1 << 26) or b"").split(b"\n"):
+    # cycle 23 item 3: a torn tail was repaired under the writer flock BEFORE this
+    # read (``reader.read_ledger``); a newline-terminated corrupt row is preserved and
+    # holds the cutover by name for operator reconciliation
+    for line in (reader.read_ledger() or b"").split(b"\n"):
         if not line:
             continue
         try:
@@ -2941,31 +3104,44 @@ def _repair_torn_journal_tail(reader, path) -> None:
     (cycle 15, gate-6 item 1). A complete corrupt row is never cut: it stays for
     reconciliation (the cutover then holds by name). Raises ``_CutoverIncomplete``."""
     path = Path(path)
-    if _lookup(path) is None:
-        return
     rel = reader._rel(path)
     try:
-        lock = durable_fs.open_fd_lock(path.parent / ".lock",
-                       os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | _O_CLOEXEC, 0o600)
-        _fsync_directory(path.parent)
+        _repair_dispatch_journal_tail(path)
+    except _OperationBusy:
+        raise _incomplete(rel, "operation_busy") from None
     except OSError as exc:
         raise _incomplete(rel, _error_class(exc)) from None
+
+
+class _OperationBusy(OSError):
+    """The operation lock is held by a live writer: a journal tail cannot be judged."""
+
+
+def _repair_dispatch_journal_tail(path) -> bool:
+    """THE dispatch-journal tail repair for every composer reader (cycle 23 item 3):
+    under the OPERATION lock (non-blocking: ``_OperationBusy`` when a writer holds it),
+    cut a torn trailing fragment whose preceding rows form a valid chain, through the
+    broker's single K6 rule. A complete corrupt row is never cut. True when a cut was
+    made; False for an absent, empty or untorn journal. Errors raise ``OSError``."""
+    path = Path(path)
+    if _lookup(path) is None:
+        return False
+    lock = durable_fs.open_fd_lock(path.parent / ".lock",
+                                   os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | _O_CLOEXEC, 0o600)
     try:
+        _fsync_directory(path.parent)
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
-            raise _incomplete(rel, "operation_busy") from None
+            raise _OperationBusy(errno.EWOULDBLOCK, "operation busy") from None
+        raw = _read_exact(path, _JOURNAL_CAP)
+        if not raw:
+            return False
         try:
-            raw = _read_exact(path, _JOURNAL_CAP)
-            if not raw:
-                return
-            try:
-                from . import broker_worker_adapter as bwa
-            except ImportError:
-                import broker_worker_adapter as bwa
-            bwa.repair_unterminated_journal_tail(path, raw=raw)
-        except OSError as exc:
-            raise _incomplete(rel, _error_class(exc)) from None
+            from . import broker_worker_adapter as bwa
+        except ImportError:
+            import broker_worker_adapter as bwa
+        return bwa.repair_unterminated_journal_tail(path, raw=raw) is True
     finally:
         os.close(lock)
 
@@ -2975,15 +3151,9 @@ def _classify_recovery_or_verify_error(
     *,
     retryable_reason: str = "authority_unreachable",
 ) -> VerificationResult:
-    """Classify an exception caught on a recovery or verification path.
-
-    Deterministic qualifier/validation errors (e.g. ValueError/TypeError for a
-    malformed persisted id) are Mismatch-class terminal holds, never retryable
-    outages. Genuine transport/authority/storage errors stay Retryable.
-    """
-    if isinstance(exc, (ValueError, TypeError)):
-        return Mismatch("malformed_persisted_id")
-    return Retryable(retryable_reason)
+    """Classify an exception caught on a recovery or verification path: THE
+    acceptance-evidence classifier (``_acceptance_evidence_error``)."""
+    return _acceptance_evidence_error(exc, retryable_reason)
 
 
 def _attempt_reached_a_decision(reader, ops_root, binding, lease_store, *,
@@ -3041,6 +3211,10 @@ def _plan_format_cutover(receipt_authority, root) -> dict:
     reader = _CutoverReader(root)
     directory = _recovery_dir(root)
     ops_root = Path(receipt_authority.ops_root)
+    # cycle 23 item 3: repair the recovery ledger's torn tail under its writer lock
+    # BEFORE any kept decision is read or classified (else a torn tail left by an
+    # interrupted append aborts every cutover before the append path could repair it)
+    reader.read_ledger()
     markers, originals = {}, {}
     for name in sorted(os.listdir(directory)):
         kind, _, rest = name.partition("-")
@@ -3196,10 +3370,9 @@ def _legacy_operation(receipt_authority, operation_id, native_attested) -> bool:
     root = _evidence_root_of(receipt_authority)
     if root is None:
         return False
-    try:
-        record = _format_cutover_record(root)
-    except OSError:
-        return False
+    # a read error RAISES (the acceptance barrier classifies it Retryable): an
+    # unreadable cutover record is never "no legacy provenance"
+    record = _format_cutover_record(root)
     return record is not None and operation_id in record["legacy_operations"]
 
 
@@ -3431,6 +3604,45 @@ def _repair_recovery_ledger_tail(fd: int, directory: Path) -> None:
 
 
 _RECOVERY_REPAIRS_INTENT = "ledger.repairs.cut.json"
+_RECOVERY_LEDGER_CAP = 1 << 26
+
+
+def _read_recovery_ledger(root) -> bytes | None:
+    """THE recovery-ledger reader (cycle 23 item 3). Under the ledger's writer flock
+    (the one ``_record_recovery_decision`` takes), a torn tail is repaired by the K6
+    rule (recorded in the repairs log, then cut) BEFORE the bytes are read, so no
+    reader ever classifies a half-written row and no reader aborts on what the next
+    append would repair. A newline-terminated corrupt row is never cut: it is
+    preserved for operator reconciliation. None ONLY for a confirmed-absent ledger
+    (never created here); every other lookup or read error raises."""
+    directory = Path(root) / _RECOVERY_DIR
+    try:
+        # read-write WITHOUT O_CREAT (never creates the ledger): the flock and the K6
+        # tail repair need a writable descriptor
+        fd = durable_fs.open_fd_durable(directory / _RECOVERY_LEDGER_NAME,
+                                        os.O_RDWR | os.O_NOFOLLOW | _O_CLOEXEC)
+    except OSError as exc:
+        if exc.errno in _ABSENT_ERRNOS:
+            return None
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _repair_recovery_ledger_tail(fd, directory)
+        size = os.fstat(fd).st_size
+        if size > _RECOVERY_LEDGER_CAP:
+            raise _RecordOversize(errno.EFBIG, "record over cap")
+        chunks, offset = [], 0
+        while offset < size:
+            chunk = os.pread(fd, size - offset, offset)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            offset += len(chunk)
+    finally:
+        os.close(fd)
+    return b"".join(chunks)
 
 
 def _read_repairs_intent(directory: Path) -> list:
@@ -3466,7 +3678,31 @@ def _parse_json_file(path: Path, max_bytes: int) -> dict | None:
 
 
 class _BindingInvalid(Exception):
-    """Persisted binding is unreadable or does not match the verified terminal receipt."""
+    """Persisted binding does not match the verified terminal receipt (a content fact)."""
+
+
+class _BindingUnreadable(Exception):
+    """The persisted binding or terminal evidence could not be READ: a lookup failure,
+    classified ``Retryable`` (cycle 23 item 2): the tick holds pending, the intent is
+    kept, no failure is counted and nothing is refused."""
+
+
+def _read_json_strict(path: Path, cap: int):
+    """The JSON object at ``path``; None for confirmed absence or content that is not a
+    JSON object; RAISES ``_BindingUnreadable`` for every lookup or read error."""
+    try:
+        raw = _read_exact(path, cap)
+    except _RecordOversize:
+        return None
+    except OSError:
+        raise _BindingUnreadable() from None
+    if raw is None:
+        return None
+    try:
+        obj = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return None
+    return obj if isinstance(obj, dict) else None
 
 
 def _verify_job_exit_and_captures_result(
@@ -3717,10 +3953,8 @@ def _acceptance_record(runner, receipt_authority, batch, request_sha256,
     root = _evidence_root_of(receipt_authority)
     if root is None:
         raise _BindingInvalid()
-    try:
-        binding = _parse_json_file(_batch_file(root, "binding", batch), 65536)
-    except OSError:
-        raise _BindingInvalid() from None
+    # a lookup error is _BindingUnreadable (Retryable), never _BindingInvalid
+    binding = _read_json_strict(_batch_file(root, "binding", batch), 65536)
     if (not isinstance(binding, dict)
             or binding.get("schema") != 1
             or binding.get("batch") != batch
@@ -3735,15 +3969,15 @@ def _acceptance_record(runner, receipt_authority, batch, request_sha256,
                 or binding.get("job_id") != terminal_receipt.job_id
                 or binding.get("operation_id") != terminal_receipt.operation_id):
             raise _BindingInvalid()
+        evidence = _read_json_strict(
+            receipt_authority.ops_root / terminal_receipt.operation_id / _TERMINAL_EVIDENCE,
+            1 << 20,
+        )
         try:
-            evidence = _parse_json_file(
-                receipt_authority.ops_root / terminal_receipt.operation_id / _TERMINAL_EVIDENCE,
-                1 << 20,
-            )
             evidence_digest = hashlib.sha256(json.dumps(
                 evidence, sort_keys=True, separators=(",", ":"),
                 allow_nan=False).encode()).hexdigest()
-        except (OSError, TypeError, ValueError):
+        except (TypeError, ValueError):
             raise _BindingInvalid() from None
         if (not isinstance(evidence, dict)
                 or evidence_digest != terminal_receipt.terminal_digest
@@ -3757,9 +3991,12 @@ def _acceptance_record(runner, receipt_authority, batch, request_sha256,
 def _published_lease_binding_id(pub_binding):
     """The lease binding id of a terminal attempt whose runner keeps no binding
     file: read from the VERIFIED terminal evidence record (the same barrier), never
-    from the runner. None when it does not verify."""
+    from the runner. None when it does not verify; RAISES ``_BindingUnreadable`` when
+    the barrier could not read it (Retryable, cycle 23 item 2)."""
     res = _verify_attempt_evidence(
         STATE, pub_binding, require=("terminal_digest", "terminal_file"))
+    if isinstance(res, Retryable):
+        raise _BindingUnreadable()
     if not isinstance(res, Verified) or not isinstance(res.info, dict):
         return None
     return res.info["payload"].get("binding_id")
@@ -4256,16 +4493,34 @@ def _is_claude_recovery(f) -> bool:
     return False
 
 
+def _recovery_projects_dir(authority, binding):
+    """Where crash recovery reads a Claude session transcript (cycle 23 item 13): the
+    controller-pinned ENROLLED directory on the receipt authority; else a directory
+    the binding names, only when it lies inside the enrolled evidence root. Never the
+    home default: a managed Claude CLI writes its transcripts under the enrolled
+    config directory, so the default could only ever miss (or find a foreign file).
+    None when neither is bound: the readback is then unreconstructible (fail closed)."""
+    pinned = getattr(authority, "claude_projects_dir", None)
+    if pinned is not None:
+        return Path(pinned)
+    named = binding.get("claude_projects_dir") if isinstance(binding, dict) else None
+    root = getattr(authority, "dispatch_root", None)
+    if (type(named) is str and os.path.isabs(named) and root is not None
+            and _path_within(Path(named), Path(root))):
+        return Path(named)
+    return None
+
+
 def _recovery_dispatcher(f):
     from . import broker_worker_adapter as bwa
     binding = f["binding"]
     readback = None
     if _is_claude_recovery(f):
         session_id = binding.get("session_id") or binding.get("session")
-        projects_dir = binding.get("claude_projects_dir") or claude_projects_dir()
+        projects_dir = _recovery_projects_dir(f["authority"], binding)
 
         def _claude_readback(_data: bytes) -> dict[str, str]:
-            if type(session_id) is not str or not session_id:
+            if type(session_id) is not str or not session_id or projects_dir is None:
                 raise ValueError("claude_session_unreconstructible")
             try:
                 att = br.claude_attestation_for_session(session_id, projects_dir)
@@ -4827,15 +5082,19 @@ def _run_managed_review_core(runner, request, selection, receipt_authority):
     # Fields alone are never enough, and the runner's own verifier is not authority:
     # the receipt is re-derived from the journal and lease authorities the controller
     # pinned independently of the runner object.
-    try:
-        pinned = (isinstance(receipt_authority, ManagedReceiptAuthority)
-                  and receipt_authority is not runner
-                  and receipt_authority.verify(
-                      term, request_digest=request.digest, stdout=result.stdout,
-                      returncode=result.returncode, native=receipt) is True)
-    except Exception:
-        pinned = False
-    if not pinned:
+    if not isinstance(receipt_authority, ManagedReceiptAuthority) or receipt_authority is runner:
+        return refuse("hold:managed-terminal-unverified",
+                      "terminal receipt not bound to the pinned journal and lease", request.batch)
+    # cycle 23 item 12: a transient read or authority error is Retryable (hold pending,
+    # intent and binding kept, NOTHING refused); a refusal is persisted only after the
+    # same Mismatch is confirmed by a second, independent verification.
+    pin_res = _confirmed_result(lambda: receipt_authority.verify_typed(
+        term, request_digest=request.digest, stdout=result.stdout,
+        returncode=result.returncode, native=receipt))
+    if isinstance(pin_res, Retryable):
+        return None, None, _hold_exit("hold:managed-recovery-pending",
+                                      "terminal receipt verification pending", request.batch)
+    if not isinstance(pin_res, Verified):
         return refuse("hold:managed-terminal-unverified",
                                      "terminal receipt not bound to the pinned journal and lease", request.batch)
     # The verified session is carried into the batch's route record, binding the
@@ -4858,14 +5117,75 @@ OUTBOX_LOCK_NAME = "outbox.lock"        # shared with composer.py's outbox write
 _OUTBOX_WAIT_S = 10.0
 _HELD_OUTBOX_LOCKS: list = []
 
+# Cycle 23 item 5 — THE MANAGED-GENERATION OUTBOX (structural writer exclusion).
+# Every miner, lock-aware or legacy, writes the kernel's hard-coded ``outbox.jsonl``
+# (``composer.propose_claims``). A managed run never reviews, fences or accepts that
+# file: at its start it MIRRORS it, byte for byte, into ``managed-outbox.jsonl`` while
+# holding the outbox writer lock, and from then on the managed basis (parse, digest,
+# replay fence, final fence, acceptance) is ONLY the mirror. The mirror is written by
+# nothing but a managed run, which also holds the review lock, so:
+#   INVARIANT: between a managed run's final basis check and its acceptance commit,
+#   the managed basis can be changed only by a writer holding the review lock and
+#   the outbox writer lock. A legacy (unlocked) wrapper, whenever it starts (after
+#   the final probe included: a concurrent timer enable, a rollback), cannot address
+#   the managed basis at all; what it writes reaches the NEXT managed run's mirror.
+# The launcher probe, installed-bytes pin and /proc scan remain defence in depth.
+MANAGED_OUTBOX_NAME = "managed-outbox.jsonl"
 
-def _lock_outbox_writers() -> bool:
-    """Take the outbox-writer lock (bounded wait); held until ``_dispatch`` ends."""
+
+def _managed_outbox_path() -> Path:
+    return OUTBOX.parent / MANAGED_OUTBOX_NAME
+
+
+def _basis_path(managed: bool) -> Path:
+    """The outbox a run reviews and fences: the managed-generation mirror for a
+    managed run, the miners' outbox for the direct (legacy) path."""
+    return _managed_outbox_path() if managed else OUTBOX
+
+
+def _mirror_managed_outbox() -> tuple | None:
+    """Under the outbox writer lock, make the managed-generation outbox byte-identical
+    to the miners' outbox (absent mirrors absent), then release the lock. Returns
+    None, or ``(hold status, fixed reason)``. Only a managed run calls this (it holds
+    the review lock), so the mirror has exactly one kind of writer."""
+    try:
+        if not _HELD_OUTBOX_LOCKS and not _lock_outbox_writers(storage_errors=True):
+            return "hold:outbox-busy", "outbox writer lock unavailable"
+    except OSError:
+        return "hold:storage-failure", "outbox writer lock not durable"
+    mirror = _managed_outbox_path()
+    try:
+        try:
+            # the same strict lookup the direct path makes: an error is never "absent"
+            source = (None if _lookup(OUTBOX, follow=True) is None
+                      else _read_exact(OUTBOX, 1 << 30))
+        except OSError:
+            return "hold:outbox-unreadable", "outbox lookup failed"
+        try:
+            current = _read_exact(mirror, 1 << 30)
+            if source is None:
+                if current is not None:
+                    durable_fs.unlink_durable(mirror)
+            elif current != source:
+                durable_fs.publish_atomic(mirror, source, stop_at=mirror.parent, mode=0o600)
+        except OSError:
+            return "hold:storage-failure", "managed outbox mirror not durable"
+    finally:
+        _release_outbox_writers()
+    return None
+
+
+def _lock_outbox_writers(*, storage_errors=False) -> bool:
+    """Take the outbox-writer lock (bounded wait); held until ``_dispatch`` ends.
+    ``storage_errors=True`` raises an open or sync error instead of reporting it as
+    a busy lock (the caller names it a storage failure)."""
     try:
         fd = durable_fs.open_fd_lock(STATE / OUTBOX_LOCK_NAME,
                      os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | _O_CLOEXEC, 0o600)
         _fsync_directory(STATE)
     except OSError:
+        if storage_errors:
+            raise
         return False
     deadline = time.monotonic() + _OUTBOX_WAIT_S
     while True:
@@ -5015,7 +5335,7 @@ def _fence_outbox_basis(expected, batch, *, managed):
         return _hold_exit("hold:legacy-miner-running",
                           _Fixed("legacy miner running before acceptance commit"), batch)
     try:
-        changed = hashlib.sha256(OUTBOX.read_bytes()).hexdigest() != expected
+        changed = hashlib.sha256(_basis_path(managed).read_bytes()).hexdigest() != expected
     except OSError:
         return _hold_exit("hold:storage-failure", _Fixed("outbox basis re-read failed"), batch)
     if changed:
@@ -5075,8 +5395,14 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
             if pending:
                 return _hold_exit("hold:managed-recovery-pending",
                                   _Fixed("pending managed work cannot be checked"))
+    managed = managed_review is not _DIRECT_REVIEW
+    if managed:
+        mirror_failed = _mirror_managed_outbox()
+        if mirror_failed is not None:
+            return _hold_exit(mirror_failed[0], _Fixed(mirror_failed[1]))
+    basis_path = _basis_path(managed)
     try:
-        outbox_absent = _lookup(OUTBOX, follow=True) is None
+        outbox_absent = _lookup(basis_path, follow=True) is None
     except OSError:
         return _hold_exit("hold:outbox-unreadable", _Fixed("outbox lookup failed"))
     if outbox_absent:
@@ -5090,7 +5416,7 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
     # all derive from the same bytes, so a proposal appended between the parse
     # and the digest can never be silently stamped over (no parse/digest split).
     try:
-        data = OUTBOX.read_bytes()
+        data = basis_path.read_bytes()
     except OSError as e:
         return _hold_exit("hold:outbox-unreadable", str(e)[:200])
     rows, faults = load_outbox_bytes(data)
@@ -5405,7 +5731,7 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
     if not _lock_outbox_writers():
         return _hold_exit("hold:outbox-busy", _Fixed("outbox writer lock unavailable"), batch)
     try:
-        changed = (hashlib.sha256(OUTBOX.read_bytes()).hexdigest()
+        changed = (hashlib.sha256(_basis_path(managed).read_bytes()).hexdigest()
                    != outbox_bytes_digest)
     except OSError as e:
         # post-invocation storage fault: typed hold AND retry accounting,
@@ -5432,6 +5758,9 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
             acceptance = (_acceptance_record(managed_review, receipt_authority, batch, request.digest,
                                              terminal_receipt=verified_term, intent_id=verified_intent_id)
                           if managed else None)
+        except _BindingUnreadable:
+            return _hold_exit("hold:managed-recovery-pending",
+                              "managed binding read pending", batch)
         except _BindingInvalid:
             record_failure("binding_invalid", batch)
             return _hold_exit("hold:binding_invalid", _Fixed("reason=binding_invalid"), batch)
@@ -5498,7 +5827,11 @@ def _dispatch_run(host, *, managed_review=_DIRECT_REVIEW, receipt_authority=None
             lease_binding_id = (acceptance.get("lease_binding_id")
                                 if isinstance(acceptance, dict) else None)
             if pub_binding is not None and not lease_binding_id:
-                lease_binding_id = _published_lease_binding_id(pub_binding)
+                try:
+                    lease_binding_id = _published_lease_binding_id(pub_binding)
+                except _BindingUnreadable:
+                    return _hold_exit("hold:managed-recovery-pending",
+                                      "terminal evidence verification pending", batch)
             if (pub_binding is None or type(lease_binding_id) is not str
                     or not lease_binding_id):
                 record_failure("managed-terminal-unverified", batch)
@@ -5803,12 +6136,12 @@ def _reconcile_pending_name(batch: str) -> str:
 
 
 def _ledger_has(root, reconcile_id: str, outcome: str) -> bool:
-    raw = _read_exact(Path(root) / _RECOVERY_DIR / _RECOVERY_LEDGER_NAME, 1 << 26)
+    raw = _read_recovery_ledger(root)        # torn tail repaired under the flock first
     for line in (raw or b"").split(b"\n"):
         try:
             row = json.loads(line.decode("utf-8")) if line else None
         except (ValueError, UnicodeError):
-            continue                       # a torn tail is repaired by the next append
+            continue                       # a complete corrupt row: preserved, not ours
         if (isinstance(row, dict) and row.get("outcome") == outcome
                 and row.get("state") == f"OPERATOR:{reconcile_id}"):
             return True

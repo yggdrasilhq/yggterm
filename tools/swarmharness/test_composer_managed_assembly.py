@@ -29,7 +29,7 @@ from . import composer_managed_entry as cme
 from . import composer_review as cr
 from . import review_invocation as invocation
 from . import swarmconfig as sc
-from .auth_lease_authority import AuthorityConfig, RoutingTable
+from .auth_lease_authority import AuthorityConfig, RoutingTable, initialize_authority
 from .auth_run_lease import LeaseState, LeaseStore
 from .native_claude_producer import claude_account_fingerprint
 from .test_auth_lease_authority import InProcessTransport
@@ -134,6 +134,7 @@ class _AssemblyBase(_CallsiteBase):
                 "auth-m", self.store_path, str(self.routing_path), bindings=(BINDING,))))
         self.server_config = AuthorityConfig("auth-m", self.store_path, "ctl-m",
                                              ((POOL, HOST, SLOT),), bindings=(BINDING,))
+        initialize_authority(self.server_config)      # a new authority is initialized explicitly
         self.transport = InProcessTransport(self.server_config)
         # the fake ssh: runs the real server entry locally (no network)
         self.bindir = self.base / "bin"
@@ -368,7 +369,10 @@ class ProductionTickTests(_AssemblyBase):
         composer's own batch tree (its private-evidence, written before any dispatch)."""
         marker = self.proposal["pattern_id"].encode()
         allowed = (self.dispatch_root, self.composer_state / "reviews")
-        sources = (cr.OUTBOX, self.composer_state / "outbox.jsonl")
+        # the miners' outbox and its managed-generation mirror (cycle 23 item 5: the
+        # same bytes, 0600, beside it) are the proposal outbox itself
+        sources = (cr.OUTBOX, self.composer_state / "outbox.jsonl",
+                   self.composer_state / cr.MANAGED_OUTBOX_NAME)
 
         def holders() -> set[Path]:
             found = set()

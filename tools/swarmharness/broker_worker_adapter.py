@@ -310,6 +310,36 @@ def _reap_bounded(process, seconds):
         time.sleep(.02)
 
 
+# A read that FINISHED and found the evidence absent, replaced by a link or not a
+# regular file is a confirmed fact about the evidence. Any other OSError (EIO, EACCES,
+# EMFILE, ESTALE, ETIMEDOUT, ...) says nothing about it: the evidence is UNAVAILABLE.
+_CONFIRMED_ABSENT_ERRNOS = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR})
+
+
+_SEAL_READ_ATTEMPTS = 4
+
+
+def _evidence_unavailable(error):
+    """True when ``error`` is a read failure that does not settle what the evidence
+    is: it must be retried on a later tick, never recorded as a terminal outcome.
+    Our own bound checks raise ``OSError`` without an errno (confirmed)."""
+    return (isinstance(error, OSError) and error.errno is not None
+            and error.errno not in _CONFIRMED_ABSENT_ERRNOS)
+
+
+def _unavailable(cause):
+    """The one hold for unavailable evidence: nothing terminal is appended."""
+    return Hold('evidence_unavailable', cause=cause)
+
+
+def _append_outcome(journal, outcome):
+    """The ONLY place a terminal ``outcome`` row is appended (a plain name search
+    for ``append('outcome'`` finds exactly this one). Every caller reaches it only
+    after the evidence it judged was READ to completion; an unavailable read raises
+    ``_unavailable`` before this point and appends nothing."""
+    return journal.append('outcome', outcome=outcome)
+
+
 def _stream_record(path, max_bytes=OUTPUT_CAP):
     """(bytes, sha256) of one captured stream, bounded-read after its final close."""
     digest = hashlib.sha256()
@@ -1215,13 +1245,19 @@ class Dispatcher:
             for name in ('stdout', 'stderr')
         }
         streams = None
-        try:
-            on_disk = {name: _stream_record(Path(evidence_directory) / name)
-                       for name in ('stdout', 'stderr')}
-            if all(on_disk[name] == captured[name] for name in ('stdout', 'stderr')):
-                streams = captured
-        except OSError:
-            streams = None
+        # The seal recorded with this exit is permanent: a transient read error must
+        # not freeze "no seal" into the journal, so unavailable reads are retried.
+        for attempt in range(_SEAL_READ_ATTEMPTS):
+            try:
+                on_disk = {name: _stream_record(Path(evidence_directory) / name)
+                           for name in ('stdout', 'stderr')}
+                if all(on_disk[name] == captured[name] for name in ('stdout', 'stderr')):
+                    streams = captured
+                break
+            except OSError as error:
+                if not _evidence_unavailable(error):
+                    break
+                time.sleep(.05 * (attempt + 1))
         info = _proc_stat(process.pid)
         if info is None or info[0] != 'Z' or info[2] != identity['starttime']:
             raise Hold('child_identity_unverifiable', cause='leader_not_exited')
@@ -1338,7 +1374,10 @@ class Dispatcher:
             data = None
             try:
                 data = _sealed_stdout(evidence_directory, capture_seal, captured_stdout)
-            except OSError:
+            except OSError as error:
+                if _evidence_unavailable(error):
+                    # unavailable, not mismatched: append nothing terminal, retry
+                    raise _unavailable('capture_read') from None
                 report = None
             except Hold as held:
                 reasons.append(held.code)
@@ -1356,7 +1395,9 @@ class Dispatcher:
                     except Hold as held:
                         reasons.append(held.code)
                         report = None
-                    except OSError:
+                    except OSError as error:
+                        if _evidence_unavailable(error):
+                            raise _unavailable('readback_read') from None
                         report = None
                     except (Exception, SystemExit):
                         # Any decoder failure, a payload-bearing SystemExit
@@ -1419,7 +1460,7 @@ class Dispatcher:
                        evidence_directory=evidence_directory,
                        broker_cause=broker_cause,
                        native_effect=native_effect)
-        digest = journal.append('outcome', outcome=outcome)
+        digest = _append_outcome(journal, outcome)
         return Outcome(operation_id=plan.operation_id,
                        journal_digest=digest,
                        reasons=tuple(reasons), warnings=tuple(warnings),
@@ -1441,7 +1482,9 @@ class Dispatcher:
                 return 'capture_seal_missing'
             try:
                 observed = _stream_record(evidence / name)
-            except OSError:
+            except OSError as error:
+                if _evidence_unavailable(error):
+                    raise _unavailable('capture_stream_read') from None
                 return 'capture_stream_unavailable'
             if observed != (record['bytes'], record['sha256']):
                 return 'capture_seal_mismatch'
@@ -1451,7 +1494,9 @@ class Dispatcher:
             attempt = _recover_store_state(store).get('attempt') or {}
             receipt = attempt.get('reaped_exit')
         except Exception:
-            return 'exit_receipt_unverifiable'
+            # A store read that did not complete says nothing about the receipt:
+            # only a COMPLETED read that disagrees is a mismatch.
+            raise _unavailable('job_store_read') from None
         if not isinstance(receipt, dict):
             return 'exit_receipt_missing'
         expected = dict(
@@ -1637,7 +1682,7 @@ class Dispatcher:
             broker_cause=broker_cause,
             native_effect='UNKNOWN',
         )
-        digest = journal.append('outcome', outcome=outcome)
+        digest = _append_outcome(journal, outcome)
         return Outcome(
             operation_id=plan.operation_id,
             journal_digest=digest,

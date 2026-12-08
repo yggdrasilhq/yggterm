@@ -50,30 +50,23 @@ Miner-upgrade sequence:
    ``managed-tick-held:legacy-miner-running``. Once none remain, managed startup
    accepts the staged, pinned new miner.
 
-Fence ordering (why an old unlocked miner cannot race acceptance):
-1. (a) Verify the installed miner matches the lock-aware pinned digest and
-   record its ``(st_dev, st_ino, digest)``.
-2. (b) Scan ``/proc`` for any running miner not holding the shared
-   ``miner-generation.lock``.
-3. (c) Re-verify the installed miner still has the exact same
-   ``(st_dev, st_ino, digest)``, holding with
-   ``managed-tick-held:legacy-miner-changed`` if it changed.
-4. Re-run the shared ``miner-generation.lock`` / ``/proc`` check after (c),
-   and re-run it once more immediately before the acceptance commit inside
-   ``outbox.lock``.
+Outbox fence (why an old unlocked miner cannot race acceptance):
+The primary fence is structural. A managed run never reviews the kernel's
+``outbox.jsonl``: while holding the outbox writer lock it mirrors that file
+into ``managed-outbox.jsonl``, and every managed basis read afterwards (parse,
+digest, replay fence, final fence, acceptance) uses the mirror. Only a managed
+run, which also holds the review lock, writes the mirror, so a miner of any
+generation, started at any time, cannot change the managed basis between the
+final check and the acceptance commit.
 
-Any new miner launched after (a) can only execute the bytes installed at that
-moment (which (a)..(c) proved are the lock-aware pinned version), so an old
-unlocked miner must have started before (a) and is therefore visible to (b) or
-the final scan inside ``outbox.lock``.
-
-Launcher fence and D20 N-class limit:
-The primary legacy writer fence is the LAUNCHER (systemd user units
+Defence in depth: the launcher check (systemd user units
 ``composer-tick.timer`` / ``composer-tick.service`` enabled or active, or an
-active crontab line invoking ``composer-tick.py``). The installed-bytes pin and
-``/proc`` process scan remain as defence in depth. A person deliberately running
-an old copy of the miner by hand is an operator action outside the threat model,
-recorded as an N-class limit under D20.
+active crontab line invoking ``composer-tick.py``), the installed-bytes pin
+(verify, scan, re-verify the installed miner's ``(st_dev, st_ino, digest)``),
+and the ``/proc`` scan for a running miner not holding the shared
+``miner-generation.lock`` still run and still hold startup when they fire.
+A person deliberately running an old copy of the miner by hand is an operator
+action outside the threat model, recorded as an N-class limit under D20.
 """
 from __future__ import annotations
 

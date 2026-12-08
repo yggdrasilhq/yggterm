@@ -10,7 +10,9 @@ import tempfile
 import unittest
 import uuid
 
-from .auth_run_lease import HoldCause, LeaseSchemaError, LeaseState, LeaseStore, compute_job_id
+from .auth_run_lease import (
+    HoldCause, LeaseSchemaError, LeaseState, LeaseStore, compute_job_id, lease_evidence_digest,
+)
 
 EV1 = hashlib.sha256(b"ev1").hexdigest()
 _attempts = {}
@@ -83,7 +85,7 @@ class TestAuthRunLease(unittest.TestCase):
         # an unstamped writer names no operation, and a lazy expiry clears the stamp
         self.assertTrue(self._reserve(self.c1, _att("a2"), _job("j2"), op_id="op-r2", valid_until=1010).ok)
         self.clock.t = 1100
-        self.assertEqual(self.c1.expire_if_due(_att("a2"), observed_at=1100).state, LeaseState.EXPIRED)
+        self.assertEqual(self.c1.expire_if_due(_att("a2")).state, LeaseState.EXPIRED)
         self.assertIsNone(self.c1.get_op_id(_att("a2")))
         # the lazy expiry done inside another reserve clears the stamp too
         self.clock.t = 1000
@@ -179,7 +181,8 @@ class TestAuthRunLease(unittest.TestCase):
         refused = self._reserve(delayed, _att("held"), _job("job"), valid_until=1010)
         self.assertEqual(refused.hold.cause, HoldCause.CONFLICT)
         self.assertFalse(refused.created)
-        self.c1.expire_if_due(_att("held"), observed_at=1010)
+        self.clock.t = 1010          # the store's own clock reaches the deadline
+        self.c1.expire_if_due(_att("held"))
         self.assertEqual(self.c1.get_lease(_att("held")).state, LeaseState.EXPIRED)
 
     def test_starting_persists_across_reload_time_and_fence_change(self) -> None:
@@ -262,7 +265,9 @@ class TestAuthRunLease(unittest.TestCase):
         verified = LeaseStore(
             self.db_path, clock=self.clock,
             terminal_verifier=lambda lease, digest:
-                lease.attempt_id == _att("a1") and lease.evidence_digest == EV1 and digest == TERMINAL,
+                lease.attempt_id == _att("a1")
+                and lease.evidence_digest == lease_evidence_digest(EV1, lease.attempt_id, lease.job_id)
+                and digest == TERMINAL,
         )
         self._reserve(self.c1, _att("a1"), _job("j1"))
         self.c1.begin(_att("a1"), policy_revision=1, stop_generation=1, evidence_digest=EV1)
@@ -565,7 +570,7 @@ class TestAuthRunLease(unittest.TestCase):
         # Also test get_lease, begin, release, expire_if_due refuse arbitrary attempt_id
         for fn in (
             lambda: self.c1.get_lease(secret),
-            lambda: self.c1.expire_if_due(secret, observed_at=1000),
+            lambda: self.c1.expire_if_due(secret),
             lambda: self.c1.begin(secret, policy_revision=1, stop_generation=1, evidence_digest=EV1),
             lambda: self.c1.release(secret),
             lambda: self.c1.release(_att("a-k5"), expect_job_id=secret),

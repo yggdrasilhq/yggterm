@@ -1112,7 +1112,7 @@ class InvocationTests(unittest.TestCase):
         self.tearDown()
         self.setUp()
         lease2, controller2, packet2, _attempt2 = self.managed_admission(ttl_s=30, lease_ttl_s=30)
-        with patch.object(invocation.time, 'monotonic', return_value=None):
+        with patch.object(invocation._lease_clock, 'suspend_inclusive_seconds', return_value=None):
             with self.assertRaises(invocation.Hold) as caught:
                 self.launch(
                     admission=controller2, admission_packet=packet2,
@@ -1138,7 +1138,7 @@ class InvocationTests(unittest.TestCase):
 
         # Also prove _BARRIER itself does not compare time.time() against deadline_s.
         deadline_s = real_now - 3600  # already in the past on wall clock!
-        receipt_mono_ms = int(time.monotonic() * 1000)
+        receipt_mono_ms = int(invocation._lease_clock.suspend_inclusive_seconds() * 1000)
         grant = (f"PG{deadline_s:012d}:{30000:012d}:{receipt_mono_ms:016d}").encode()
         r_grant, w_grant = os.pipe()
         os.write(w_grant, grant)
@@ -1188,7 +1188,7 @@ class InvocationTests(unittest.TestCase):
 
         with patch.object(invocation.time, 'time', lambda: max(1, real_now - 86400)), \
                 patch.object(type(controller), 'clock_is_wall', new_callable=lambda: property(lambda _s: True)), \
-                patch.object(invocation.time, 'monotonic', fake_mono):
+                patch.object(invocation._lease_clock, 'suspend_inclusive_seconds', fake_mono):
             with self.assertRaises(invocation.Hold) as caught:
                 self.launch(
                     admission=controller, admission_packet=packet,
@@ -1209,7 +1209,7 @@ class InvocationTests(unittest.TestCase):
             mono[0] += 29.6  # 29.6s transit on a 30s grant leaves < 500ms margin
             return res
 
-        with patch.object(invocation.time, 'monotonic', lambda: mono[0]), \
+        with patch.object(invocation._lease_clock, 'suspend_inclusive_seconds', lambda: mono[0]), \
                 patch.object(controller, 'begin', side_effect=slow_begin):
             with self.assertRaises(invocation.Hold) as caught:
                 self.launch(

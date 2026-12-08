@@ -654,9 +654,11 @@ class ManagedComposerTests(TestCase):
         self.assertFalse(cr.MARKER.exists())
 
     def test_outbox_drift_after_managed_verdict_holds(self):
+        # cycle 23 item 5: the managed basis is the managed-generation mirror; a drift
+        # of IT during the review is stale (the miners' outbox cannot reach it)
         def stale(request):
             verdict = self.valid_result(request)
-            with cr.OUTBOX.open("ab") as out:
+            with cr._basis_path(True).open("ab") as out:
                 out.write(json.dumps({**self.proposal, "pattern_id": "later-example"}).encode() + b"\n")
             return verdict
 

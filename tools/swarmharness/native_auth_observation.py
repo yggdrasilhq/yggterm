@@ -584,19 +584,118 @@ class TrustedAcquisitionLog:
         return dict(rec) if rec is not None else None
 
 
-def resolve_executable_identity(path: object) -> dict[str, Any] | None:
-    """``{path, dev, inode}`` of the executable regular file an absolute ``path``
-    reaches after realpath resolution; None for anything else."""
+class ExecutableRefused(Exception):
+    """An executable failed the trust check. ``reason`` is one fixed code."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_TRUSTED_EXECUTABLE_MODE_MASK = 0o022  # group- and other-write
+
+
+def _trusted_owner(uid: int) -> bool:
+    return uid == os.geteuid() or uid == 0
+
+
+def _executable_dir_refusal(st: os.stat_result) -> str | None:
+    """A directory on the path to an executable may be changed only by this user or
+    root: owned by one of them and without group/other write. A sticky directory
+    (the shared temp directory) may be other-writable when the entries that matter
+    are owned by a trusted user, which the next step's own owner check enforces."""
+    if not stat.S_ISDIR(st.st_mode):
+        return "executable_ancestor_untrusted"
+    if not _trusted_owner(st.st_uid):
+        return "executable_ancestor_untrusted"
+    if st.st_mode & _TRUSTED_EXECUTABLE_MODE_MASK and not st.st_mode & stat.S_ISVTX:
+        return "executable_ancestor_writable"
+    return None
+
+
+def open_trusted_executable(path: object) -> tuple[int, dict[str, Any]]:
+    """Open the executable ``path`` reaches and return ``(fd, {path, dev, inode})``.
+
+    This is the ONLY way the fleet turns an executable path into an identity: a
+    caller that wants the identity gets the verified descriptor with it, and runs
+    that descriptor (``/proc/self/fd/<fd>``), so the bytes checked are the bytes
+    run. Refused with one fixed reason code when the file is not a regular
+    executable owned by this user or root, when group or other may write it, or
+    when any directory from the root down to it may be changed by anyone else.
+    The caller closes ``fd``."""
     if not isinstance(path, str) or not path or not os.path.isabs(path):
-        return None
+        raise ExecutableRefused("executable_not_absolute")
     try:
-        real = os.path.realpath(path)
-        st = os.stat(real)
+        real = os.path.realpath(path, strict=True)
+    except (OSError, ValueError):
+        raise ExecutableRefused("executable_unresolved") from None
+    parts = [part for part in real.split("/") if part]
+    if not parts:
+        raise ExecutableRefused("executable_not_regular")
+    try:
+        directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | _O_CLOEXEC)
     except OSError:
+        raise ExecutableRefused("executable_ancestor_untrusted") from None
+    leaf = None
+    try:
+        refusal = _executable_dir_refusal(os.fstat(directory))
+        if refusal is not None:
+            raise ExecutableRefused(refusal)
+        for part in parts[:-1]:
+            try:
+                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC,
+                              dir_fd=directory)
+            except OSError:
+                raise ExecutableRefused("executable_unresolved") from None
+            os.close(directory)
+            directory = nxt
+            refusal = _executable_dir_refusal(os.fstat(directory))
+            if refusal is not None:
+                raise ExecutableRefused(refusal)
+        try:
+            leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _O_CLOEXEC,
+                           dir_fd=directory)
+        except OSError:
+            raise ExecutableRefused("executable_unresolved") from None
+        st = os.fstat(leaf)
+        if not stat.S_ISREG(st.st_mode):
+            raise ExecutableRefused("executable_not_regular")
+        if not _trusted_owner(st.st_uid):
+            raise ExecutableRefused("executable_owner_untrusted")
+        if st.st_mode & _TRUSTED_EXECUTABLE_MODE_MASK:
+            raise ExecutableRefused("executable_writable")
+        if not os.access(f"/proc/self/fd/{leaf}", os.X_OK):
+            raise ExecutableRefused("executable_not_executable")
+        os.set_inheritable(leaf, False)
+        result, leaf = (leaf, {"path": real, "dev": st.st_dev, "inode": st.st_ino}), None
+        return result
+    finally:
+        os.close(directory)
+        if leaf is not None:
+            os.close(leaf)
+
+
+def executable_refusal(path: object) -> str | None:
+    """The fixed refusal code for ``path``, or None when it is a trusted executable."""
+    try:
+        fd, _identity = open_trusted_executable(path)
+    except ExecutableRefused as refused:
+        return refused.reason
+    os.close(fd)
+    return None
+
+
+def resolve_executable_identity(path: object) -> dict[str, Any] | None:
+    """``{path, dev, inode}`` of the TRUSTED executable regular file an absolute
+    ``path`` reaches after realpath resolution (see ``open_trusted_executable``);
+    None for anything else."""
+    try:
+        fd, identity = open_trusted_executable(path)
+    except ExecutableRefused:
         return None
-    if not stat.S_ISREG(st.st_mode) or not os.access(real, os.X_OK):
-        return None
-    return {"path": real, "dev": st.st_dev, "inode": st.st_ino}
+    os.close(fd)
+    return identity
 
 
 class TrustedProducer:

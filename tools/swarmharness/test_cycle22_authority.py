@@ -16,6 +16,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 import types
 import unittest
 import uuid
@@ -250,9 +251,11 @@ class RemoteAuthorityTests(_LocalStoreCase):
         super().setUp()
         os.chmod(self.path, 0o600)
         stat = os.stat(self.path)
-        self.server = ala.LeaseAuthorityServer(ala.AuthorityConfig(
+        config = ala.AuthorityConfig(
             "authority", str(self.path), "controller", (("pool-1", "host-1", "slot-1"),),
-            bindings=("binding-1",)), clock=lambda: self.now)
+            bindings=("binding-1",))
+        ala.initialize_authority(config)
+        self.server = ala.LeaseAuthorityServer(config, clock=lambda: self.now)
         server = self.server
 
         class Transport:
@@ -793,11 +796,14 @@ class TypedBoundaryTests(unittest.TestCase):
         path = Path(tmp.name) / "l.sqlite"
         LeaseStore(path).initialize(1, 0)
         os.chmod(path, 0o600)
-        server = module.LeaseAuthorityServer(module.AuthorityConfig(
+        config = module.AuthorityConfig(
             "authority", str(path), "controller", (("pool-1", "host-1", "slot-1"),),
-            bindings=("binding-1",)))
+            bindings=("binding-1",))
+        module.initialize_authority(config)
+        server = module.LeaseAuthorityServer(config)
         attempt = LeaseStore(path).mint_attempt()
-        fields = _fields(attempt, valid_until=2**40)
+        # within the authority's reservation bound, so the reply sink is reached
+        fields = _fields(attempt, valid_until=int(time.time()) + 600)
         fields["job_id"] = compute_job_id(fields)
         reply = json.loads(server.handle(json.dumps({
             "v": ala.PROTOCOL_VERSION, "op": "reserve", "args": fields,

@@ -90,7 +90,8 @@ from .composer_managed_runner import (
     ManagedComposerRunner,
     QualifiedProducerRegistration,
 )
-from .native_auth_observation import PRODUCER_CONTRACTS
+from .native_auth_observation import (
+    PRODUCER_CONTRACTS, executable_refusal, resolve_executable_identity)
 from .worker_entry import Gate as MemoryGate
 from .native_claude_producer import CLAUDE_PRODUCER_CODE, NativeClaudeProducer
 
@@ -465,6 +466,12 @@ def _parse_assembly_spec(raw: Any, policy: Mapping[str, Any], dispatch_root: str
         raise _Untrusted("dispatch_assembly_roots_overlap")
     allowed = {ident for ident in map(_executable_identity, policy["allowed_executables"])
                if ident is not None}
+    refusal = executable_refusal(exe)
+    if refusal in ("executable_owner_untrusted", "executable_writable",
+                   "executable_ancestor_untrusted", "executable_ancestor_writable"):
+        # an executable that others can rewrite is not allowed, whatever the
+        # allowlist says (fixed, already-public refusal code)
+        raise _Untrusted("dispatch_assembly_executable_unallowed")
     identity = _executable_identity(exe)
     if identity is None:
         raise _Untrusted("dispatch_assembly_executable_unresolved")
@@ -501,17 +508,15 @@ def _validate_policy(policy: Any) -> dict[str, Any] | None:
 
 
 def _executable_identity(path: Any) -> tuple[int, int] | None:
-    """(dev, inode) of the regular executable file ``path`` resolves to (realpath
-    first, so a symlink is judged by what it reaches); None when it does not."""
-    if type(path) is not str or not os.path.isabs(path):
+    """(dev, inode) of the TRUSTED regular executable ``path`` resolves to, or None.
+    Trust is the shared check (``open_trusted_executable``): owned by this user or
+    root, no group/other write bit on the file or on any directory from the root
+    down. A device and inode alone prove nothing about a file others may rewrite in
+    place, so an untrusted file has no identity here."""
+    found = resolve_executable_identity(path)
+    if found is None:
         return None
-    try:
-        st = os.stat(os.path.realpath(path))
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode):
-        return None
-    return st.st_dev, st.st_ino
+    return found["dev"], found["inode"]
 
 
 def build_policy_authorizer(policy: Mapping[str, Any], route_harness: str) -> Callable[[dict, dict], bool]:
@@ -700,8 +705,10 @@ def build_managed_dispatch(
                                      bound_identity=(lease_authority.dev, lease_authority.ino))
             # migrate a store an older version wrote (never creates one)
             lease_store.upgrade()
-        receipt_authority = cr.ManagedReceiptAuthority(dispatch_root=dispatch_root,
-                                                       lease_store=lease_store)
+        receipt_authority = cr.ManagedReceiptAuthority(
+            dispatch_root=dispatch_root, lease_store=lease_store,
+            claude_projects_dir=cr.enrolled_claude_projects_dir(
+                enrollment.get("dispatch_assembly"), dispatch_root))
     except _Untrusted as refused:
         return _hold("managed_not_enrolled", refused.reason)
     except (ValueError, TypeError, OSError, LeaseSchemaError, LeaseIdentityError, sqlite3.Error):

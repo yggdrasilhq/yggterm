@@ -23,7 +23,31 @@ import time
 import uuid
 from typing import Any, Callable, Iterator
 
+# --------------------------------------------------------------------------
+# The ONE suspend-inclusive clock (gate 8, item 8). A grant lifetime is a span of
+# real time: CLOCK_MONOTONIC stops while the host is suspended, so a controller
+# that resumes after the authority deadline would still see time left. Linux
+# CLOCK_BOOTTIME keeps counting through suspend; on Darwin CLOCK_MONOTONIC does
+# too. Anywhere else there is no such clock and the helper raises OSError, which
+# every caller turns into a hold (never a grant). The source text is ALSO the
+# text the start barrier embeds, so the controller and the barrier child read the
+# same clock through the same code.
+# --------------------------------------------------------------------------
+SUSPEND_CLOCK_SOURCE = '''def suspend_inclusive_seconds():
+    import sys as _sys, time as _time
+    clock_id = getattr(_time, "CLOCK_BOOTTIME", None)
+    if clock_id is None and _sys.platform == "darwin":
+        clock_id = getattr(_time, "CLOCK_MONOTONIC", None)
+    if clock_id is None:
+        raise OSError("no suspend-inclusive clock")
+    return _time.clock_gettime(clock_id)
+'''
+exec(compile(SUSPEND_CLOCK_SOURCE, "<suspend-inclusive-clock>", "exec"))
+
 SCHEMA_VERSION = 4
+# The longest reservation an authority accepts, from its own clock (item 11: a
+# caller-chosen deadline is bounded by the authority, never stored unbounded).
+MAX_RESERVATION_S = 3600
 _SQLITE_MAX_INT = (1 << 63) - 1
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -174,6 +198,19 @@ class ReserveReceipt:
     launch_granted: bool = False
     lease: LeaseRecord | None = None
     hold: Hold | None = None
+    # A success's remaining lifetime in ms, computed by the authority from a clock
+    # sample taken AFTER its final lease and fence reads (gate 8, item 4). A holder
+    # measures it from before it sent the request.
+    remaining_ms: int | None = None
+
+
+@dataclass(frozen=True)
+class AuthorityObservation:
+    """A time the store's OWN clock produced (``LeaseStore.observe``). Only such an
+    observation, issued by the same store, may stand in for the store's clock in an
+    expiry (gate 8, item 10): a caller's clock never expires a reservation."""
+    at: float
+    issuer: object = field(repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -454,9 +491,34 @@ def _require_job_binding(request: "_ReserveRequest") -> None:
         raise ValueError("job_id_mismatch")
 
 
+def lease_evidence_digest(evidence_digest: str, attempt_id: str, job_id: str) -> str:
+    """The evidence digest a lease STORES and echoes (gate 8, item 11): computed by the
+    store from the caller's admission digest, domain-separated and bound to the
+    attempt and the job, so the persisted bytes are never the caller's own."""
+    _req_sha256(evidence_digest, "evidence_digest")
+    qualify_attempt_id(attempt_id)
+    qualify_job_id(job_id)
+    raw = json.dumps(["ygg-lease-evidence-v1", attempt_id, job_id, evidence_digest],
+                     separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def challenge_instance_tag(producer_code: str, producer_instance_id: str) -> str:
+    """The producer-instance part of an activation challenge (gate 8, item 11): a
+    digest the store computes from the enrolled producer code and the instance
+    digest, never the caller's bytes. A begin binds the sealed evidence's instance
+    by recomputing this tag; nothing else names the instance."""
+    qualify_producer_code(producer_code)
+    _req_sha256(producer_instance_id, "producer_instance_id")
+    raw = json.dumps(["ygg-lease-instance-v1", producer_code, producer_instance_id],
+                     separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(raw).hexdigest()
+
+
 def _new_challenge(request: "_ReserveRequest") -> str:
     if request.producer_code is not None and request.producer_instance_id is not None:
-        return f"{request.producer_code}:{request.producer_instance_id}:{secrets.token_hex(16)}"
+        tag = challenge_instance_tag(request.producer_code, request.producer_instance_id)
+        return f"{request.producer_code}:{tag}:{secrets.token_hex(16)}"
     if request.producer_code is not None:
         return f"{request.producer_code}:{secrets.token_hex(16)}"
     return secrets.token_hex(16)
@@ -548,11 +610,14 @@ class _NewLease:
     request: _ReserveRequest
     issued_at: float
     activation_challenge: str = field(init=False)
+    evidence_digest: str = field(init=False)
 
     def __post_init__(self) -> None:
         _require_type(self.request, _ReserveRequest)
         _qualify_issued_at(self.issued_at)
         object.__setattr__(self, "activation_challenge", _new_challenge(self.request))
+        object.__setattr__(self, "evidence_digest", lease_evidence_digest(
+            self.request.evidence_digest, self.request.attempt_id, self.request.job_id))
 
 
 @dataclass(frozen=True)
@@ -681,6 +746,11 @@ class _StampedRows:
 
 
 @dataclass(frozen=True)
+class _ActiveRows:
+    """Every live (reserved or starting) lease row."""
+
+
+@dataclass(frozen=True)
 class _LegacyLeaseRows:
     from_version: int
 
@@ -699,7 +769,7 @@ def _sink_leases(conn: sqlite3.Connection, change: object) -> sqlite3.Cursor:
             "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,'reserved',NULL,?,?,0,NULL,?)",
             (change.request.attempt_id, change.request.job_id, change.request.provider,
              change.request.pool_id, change.request.host_id, change.request.slot_id,
-             change.request.binding_id, change.request.evidence_digest,
+             change.request.binding_id, change.evidence_digest,
              change.request.valid_until, change.request.policy_revision,
              change.request.stop_generation, change.activation_challenge, change.issued_at,
              change.request.op_id))
@@ -782,7 +852,7 @@ def _sink_header(conn: sqlite3.Connection, change: object) -> None:
 def _read_leases(conn: sqlite3.Connection, query: object):
     """The ONE reader of the ``leases`` table."""
     _require_type(query, _AttemptKey, _ReserveRequest, _OpStampQuery, _StampedRows,
-                  _LegacyLeaseRows)
+                  _ActiveRows, _LegacyLeaseRows)
     if type(query) is _AttemptKey:
         return conn.execute("SELECT * FROM leases WHERE attempt_id = ?",
                             (query.attempt_id,)).fetchone()
@@ -799,6 +869,9 @@ def _read_leases(conn: sqlite3.Connection, query: object):
     if type(query) is _StampedRows:
         return conn.execute("SELECT attempt_id, op_id FROM leases "
                             "WHERE op_id IS NOT NULL").fetchall()
+    if type(query) is _ActiveRows:
+        return conn.execute("SELECT * FROM leases WHERE state IN ('reserved','starting') "
+                            "ORDER BY attempt_id").fetchall()
     if query.from_version == 1:
         return conn.execute(
             "SELECT attempt_id, job_id, provider, pool_id, host_id, slot_id, binding_id, "
@@ -858,6 +931,13 @@ def _valid_meta(r, version: int) -> bool:
     )
 
 
+# The two fixed expiry details an acknowledgement may carry.
+_ACK_EXPIRED = {
+    "deadline_crossed_before_ack": Hold(HoldCause.EXPIRED, "deadline_crossed_before_ack"),
+    "deadline_reached": Hold(HoldCause.EXPIRED, "deadline_reached"),
+}
+
+
 class LeaseStore:
     """SQLite-backed single-authority lease arbiter."""
 
@@ -879,6 +959,8 @@ class LeaseStore:
             self.bind_identity(bound_identity)
         self._clock = clock
         self._terminal_verifier = terminal_verifier
+        # the issuer identity of this store's own clock observations (item 10)
+        self._observer = object()
 
     @property
     def clock_is_wall(self) -> bool:
@@ -1066,8 +1148,12 @@ class LeaseStore:
     # -- database header token (the authority's ledger binding) ------------------
 
     def read_header_token(self) -> str:
+        """The incarnation token in the database header. Readable on the current
+        schema AND on every older known schema, because the authority verifies the
+        incarnation BEFORE it migrates anything (gate 8, item 7)."""
         with self._tx(immediate=False) as conn:
-            self._read_meta(conn)
+            if _read_schema(conn) not in (_SCHEMA, _V3_SCHEMA, _V2_SCHEMA, _V1_SCHEMA):
+                raise LeaseSchemaError("uninitialized or unexpected schema")
             app, ver = _read_header(conn)
             return f"{app}:{ver}"
 
@@ -1086,6 +1172,47 @@ class LeaseStore:
         with self._tx(immediate=False) as conn:
             self._read_meta(conn)
             return self._lease_at(conn, key)
+
+    def active_leases(self) -> list[LeaseRecord]:
+        """Every live (reserved or starting) lease, for an enrollment upgrade."""
+        with self._tx(immediate=False) as conn:
+            self._read_meta(conn)
+            return [self._row_to_lease(r) for r in _read_leases(conn, _ActiveRows())]
+
+    # -- the store's own clock (gate 8, items 4 and 10) --------------------------
+
+    def observe(self) -> AuthorityObservation:
+        """One sample of THIS store's clock, usable as expiry evidence by this store."""
+        return AuthorityObservation(self._now_precise(), self._observer)
+
+    def reservation_ack(self, attempt_id: str, *, created: bool, op_id: str | None = None,
+                        expired_detail: str = "deadline_crossed_before_ack") -> ReserveReceipt:
+        """The acknowledgement of a reservation, for every reply path (fresh, cached,
+        recovered, and the store's own). The lease and the fence are read together in
+        ONE transaction; the clock is sampled AFTER those reads, and the remaining
+        lifetime is computed from that sample. A lease past its deadline is expired
+        with this store's own observation."""
+        key = _AttemptKey(attempt_id)
+        if expired_detail not in _ACK_EXPIRED:
+            raise ValueError("unknown acknowledgement detail")
+        with self._tx(immediate=False) as conn:
+            fence = self._read_meta(conn)
+            rec = self._lease_at(conn, key)
+        observed = self.observe()                   # strictly after the reads
+        hold = validate_reservation_success(
+            rec, policy_revision=fence.policy_revision,
+            stop_generation=fence.stop_generation, now=int(observed.at),
+            expired_detail=expired_detail)
+        remaining_ms = None
+        if hold is None:
+            remaining_ms = int((float(rec.valid_until) - observed.at) * 1000)
+            if remaining_ms <= 0:
+                hold = _ACK_EXPIRED[expired_detail]
+        if hold is not None:
+            if hold.cause == HoldCause.EXPIRED and rec is not None and rec.state == LeaseState.RESERVED:
+                rec = self.expire_if_due(attempt_id, observation=observed, op_id=op_id)
+            return ReserveReceipt(False, created, False, rec, hold)
+        return ReserveReceipt(True, created, False, rec, remaining_ms=remaining_ms)
 
     def attempt_for_op(self, op_id: str) -> str | None:
         """The attempt whose lease row the operation ``op_id`` last stamped, or None."""
@@ -1172,36 +1299,35 @@ class LeaseStore:
             _sink_leases(conn, _NewLease(request, issued_at))
             if _sink_minted(conn, _MintConsumption(key)).rowcount != 1:
                 raise LeaseSchemaError("minted attempt not consumable")
-            reserved = self._lease_at(conn, key)
-        ack_now = self._now()
-        gate = self.get_metadata()
-        ack_hold = validate_reservation_success(
-            reserved,
-            policy_revision=gate.policy_revision,
-            stop_generation=gate.stop_generation,
-            now=ack_now,
-            expired_detail="deadline_crossed_before_ack",
-        )
-        if ack_hold is not None:
-            if ack_hold.cause == HoldCause.EXPIRED:
-                expired = self.expire_if_due(attempt_id, observed_at=ack_now, op_id=op_id)
-                return ReserveReceipt(False, True, False, expired, ack_hold)
-            return ReserveReceipt(False, True, False, reserved, ack_hold)
-        return ReserveReceipt(True, True, False, reserved)
+            # read back INSIDE the reserving transaction: a row that cannot be read
+            # back rolls the reservation (and the mint consumption) back
+            if self._lease_at(conn, key) is None:
+                raise LeaseSchemaError("reservation not readable")
+        return self.reservation_ack(attempt_id, created=True, op_id=op_id)
 
     def _expire_reservation(self, conn, key: _AttemptKey, observed_at, op_id=None):
         _sink_leases(conn, _ExpireLease(key, observed_at, op_id))
         return self._lease_at(conn, key)
 
-    def expire_if_due(self, attempt_id: str, *, observed_at: int,
+    def expire_if_due(self, attempt_id: str, *, observation: AuthorityObservation | None = None,
                       op_id: str | None = None) -> LeaseRecord | None:
-        """Retain trusted clock evidence even if wall time moves backwards."""
+        """Expire a reservation whose deadline THIS store's clock has reached.
+
+        No caller time is accepted (gate 8, item 10): a controller whose wall clock
+        runs fast must never expire a reservation the authority still holds valid.
+        An earlier observation is kept (so a clock stepping backwards cannot revive a
+        deadline the store already saw pass) only when this same store issued it."""
         key = _AttemptKey(attempt_id)
         _qualify_op_id(op_id)
-        observed_at = _req_int(observed_at, "observed_at")
+        if observation is not None and (type(observation) is not AuthorityObservation
+                                        or observation.issuer is not self._observer):
+            raise TypeError("expiry requires this store's own clock observation")
         with self._tx(immediate=True) as conn:
             self._read_meta(conn)
-            return self._expire_reservation(conn, key, max(observed_at, self._now()), op_id)
+            now = self._now()
+            if observation is not None:
+                now = max(now, int(observation.at))
+            return self._expire_reservation(conn, key, now, op_id)
 
     def begin(
         self, attempt_id: str, *, policy_revision: int, stop_generation: int,
@@ -1235,7 +1361,9 @@ class LeaseStore:
                 return BeginReceipt(False, False, rec, Hold(HoldCause.EVIDENCE_MISMATCH, "activation_challenge_mismatch"))
             if (pol, stop) != (meta.policy_revision, meta.stop_generation) or (pol, stop) != (rec.policy_revision, rec.stop_generation):
                 return BeginReceipt(False, False, rec, Hold(HoldCause.STALE_FENCE, "fence_mismatch"))
-            if evidence_digest != rec.evidence_digest or (
+            if not hmac.compare_digest(
+                    lease_evidence_digest(evidence_digest, rec.attempt_id, rec.job_id),
+                    rec.evidence_digest) or (
                 expected_reservation is not None and rec != expected_reservation
             ):
                 return BeginReceipt(False, False, rec, Hold(HoldCause.EVIDENCE_MISMATCH, "evidence_mismatch"))
@@ -1252,14 +1380,19 @@ class LeaseStore:
                 return BeginReceipt(False, False, rec, Hold(HoldCause.INVALID_STATE, "transition_failed"))
             updated = self._lease_at(conn, key)
 
-        gate = self.get_metadata()
+        # the acknowledgement: lease and fence read together, the clock sampled after
+        with self._tx(immediate=False) as conn:
+            gate = self._read_meta(conn)
+            current = self._lease_at(conn, key)
+        now_s = self.observe().at
+        if current != updated:
+            return BeginReceipt(False, False, current, Hold(HoldCause.INVALID_STATE, "transition_failed"))
         if (pol, stop) != (gate.policy_revision, gate.stop_generation):
             return BeginReceipt(False, False, updated, Hold(HoldCause.STALE_FENCE, "fence_changed_before_ack"))
         effective_vu = (
             min(updated.valid_until, updated.activation_valid_until)
             if updated.activation_valid_until is not None else updated.valid_until
         )
-        now_s = self._now_precise()
         remaining_ms = int((float(effective_vu) - now_s) * 1000)
         if int(now_s) >= effective_vu or remaining_ms <= 0:
             return BeginReceipt(False, False, updated, Hold(HoldCause.EXPIRED, "deadline_crossed_before_ack"))

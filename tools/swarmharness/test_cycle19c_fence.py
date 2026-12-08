@@ -229,13 +229,18 @@ class Cycle19CFence(unittest.TestCase):
         self.assertEqual(result[2], "job_store_lookup_error")
 
     def test_cycle19c_write_and_exit_during_scan_changes_basis(self):
+        # cycle 23 item 5: the managed basis is the managed-generation mirror. A
+        # change to IT during the scan is stale; a miner writing the miners' outbox
+        # during the scan cannot change it (the next managed run mirrors that write)
         with tempfile.TemporaryDirectory() as d:
             outbox = Path(d) / "outbox"
             outbox.write_bytes(b"old")
+            mirror = Path(d) / cr.MANAGED_OUTBOX_NAME
+            mirror.write_bytes(b"old")
             digest = hashlib.sha256(b"old").hexdigest()
 
             def scan():
-                outbox.write_bytes(b"new")
+                mirror.write_bytes(b"new")
                 return False
 
             with mock.patch.object(cr, "OUTBOX", outbox), \
@@ -244,11 +249,23 @@ class Cycle19CFence(unittest.TestCase):
                  mock.patch.object(cr, "_hold_exit", return_value=17) as hold:
                 self.assertEqual(cr._fence_outbox_basis(digest, "batch", managed=True), 17)
                 self.assertEqual(hold.call_args.args[0], "stale-basis")
+            mirror.write_bytes(b"old")
+
+            def miner_scan():
+                outbox.write_bytes(b"new")
+                return False
+
+            with mock.patch.object(cr, "OUTBOX", outbox), \
+                 mock.patch.object(cr, "_HELD_OUTBOX_LOCKS", [123]), \
+                 mock.patch.object(cr, "_LEGACY_MINER_CHECK", miner_scan):
+                self.assertIsNone(cr._fence_outbox_basis(digest, "batch", managed=True))
+            self.assertEqual(mirror.read_bytes(), b"old")
 
     def test_cycle19c_unchanged_basis_is_accepted_after_scan(self):
         with tempfile.TemporaryDirectory() as d:
             outbox = Path(d) / "outbox"
             outbox.write_bytes(b"old")
+            (Path(d) / cr.MANAGED_OUTBOX_NAME).write_bytes(b"old")
             digest = hashlib.sha256(b"old").hexdigest()
             scan = mock.Mock(return_value=False)
             with mock.patch.object(cr, "OUTBOX", outbox), \
@@ -281,7 +298,9 @@ class Cycle19CFence(unittest.TestCase):
             runner.side_effect = AssertionError("runner must not be called on replay")
 
             def mutate_during_verify(*_args, **_kwargs):
-                outbox.write_text(json.dumps(dict(row, summary="mutated")) + "\n", encoding="utf-8")
+                # cycle 23 item 5: the replay's basis is the managed-generation mirror
+                (root / cr.MANAGED_OUTBOX_NAME).write_text(
+                    json.dumps(dict(row, summary="mutated")) + "\n", encoding="utf-8")
                 return cr.Verified({"acceptance_format": "current"})
 
             emitted = []
@@ -433,7 +452,9 @@ class Cycle19CK2(_CallsiteBase):
             disp_root.chmod(0o700)
             op_id = "00000000-0000-4000-8000-000000000010"
             sess_id = "00000000-0000-4000-8000-000000000020"
-            projects = root / "projects"
+            # the ENROLLED transcript directory lives inside the evidence root and is
+            # pinned on the receipt authority (production binding; not a binding field)
+            projects = disp_root / "claude-config" / "projects"
             proj = projects / "p1"
             proj.mkdir(parents=True)
             transcript = proj / f"{sess_id}.jsonl"
@@ -449,11 +470,12 @@ class Cycle19CK2(_CallsiteBase):
                     "operation_id": op_id,
                     "provider": "anthropic",
                     "session_id": sess_id,
-                    "claude_projects_dir": str(projects),
                     "broker_root": str(root / "broker"),
                 },
                 "authority": cr.ManagedReceiptAuthority(disp_root, mock.Mock(
-                    get_lease=mock.Mock(return_value=None), authority_path=root / "lease.db")),
+                    get_lease=mock.Mock(return_value=None), authority_path=root / "lease.db"),
+                    claude_projects_dir=cr.enrolled_claude_projects_dir(
+                        {"claude_config_dir": str(disp_root / "claude-config")}, disp_root)),
                 "batch_dir": root / "batch",
                 "intent_sha256": "a" * 64,
                 "op_dir": disp_root / "ops" / op_id,

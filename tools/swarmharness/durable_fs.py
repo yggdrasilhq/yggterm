@@ -95,7 +95,11 @@ def make_dirs_durable(
     """Create ``path`` and fsync every newly-reachable parent up to ``stop_at``.
 
     Safe on retry when some or all directories already exist: every parent from
-    ``stop_at`` down to ``path.parent`` is still fsynced.
+    ``stop_at`` down to ``path.parent`` is still fsynced, AND (cycle 23 item 6) the
+    floor's own entry is synced through an ESTABLISHED ancestor on every call
+    (``sync_through_established``): a floor that an earlier, failed first-use attempt
+    created is visible but maybe not durable, so its mere existence never makes it
+    the sync floor.
     """
     sync_fn = sync_dir if sync_dir_fn is None else sync_dir_fn
     target = Path(path)
@@ -109,6 +113,7 @@ def make_dirs_durable(
     if target == stop:
         if not exist_ok:
             raise FileExistsError("target directory exists")
+        sync_through_established(stop, sync_dir_fn=sync_fn)
         return target
     chain: list[Path] = []
     cur = target
@@ -123,7 +128,33 @@ def make_dirs_durable(
             if is_leaf and not exist_ok:
                 raise
         sync_dir(directory.parent) if sync_dir_fn is None else sync_dir_fn(directory.parent)
+    sync_through_established(stop, sync_dir_fn=sync_fn)
     return target
+
+
+def sync_through_established(floor: Path | str, *, sync_dir_fn=None) -> None:
+    """Make ``floor``'s own directory entry durable, and every ancestor entry that
+    this user may have created, up to an ESTABLISHED ancestor: one this user does
+    not own (it pre-dates any first-use setup of ours), a mount root, or ``/``.
+
+    Each step syncs ``cur.parent`` (which holds ``cur``'s entry) while ``cur`` is a
+    directory owned by this user on the same filesystem as its parent. Every lookup
+    or sync error raises (fail closed): a first-use attempt that cannot prove the
+    chain durable never acknowledges."""
+    sync_fn = sync_dir if sync_dir_fn is None else sync_dir_fn
+    # the PHYSICAL chain: a symlinked ancestor is an established entry, and the
+    # directories that hold the new entries are the real ones it points into
+    cur = Path(os.path.realpath(os.fspath(floor)))
+    euid = os.geteuid()
+    while cur.parent != cur:
+        st = os.stat(os.fspath(cur))
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != euid:
+            return
+        parent_st = os.stat(os.fspath(cur.parent))
+        if parent_st.st_dev != st.st_dev:
+            return                                  # a mount root: established
+        sync_fn(cur.parent)
+        cur = cur.parent
 
 
 def _open_parent_dir(
@@ -257,9 +288,20 @@ def mkdir_durable_at(dir_fd: int, name: str, mode: int = 0o700, *, exist_ok: boo
     os.fsync(dir_fd)
 
 
+class PublishSyncFailed(OSError):
+    """``publish_atomic_at`` renamed the new entry into place and the directory fsync
+    ITSELF reported failure. This is the only post-rename failure that is a confirmed
+    durability fault; anything else after the rename (an interrupt, a callback) leaves
+    the published entry's durability UNCERTAIN, and the caller must not undo it."""
+
+
 def publish_atomic_at(dir_fd: int, name: str, data: bytes | str, *, mode: int = 0o600,
                       on_rename=None) -> None:
-    """Publish through a pinned parent, reporting the rename before directory sync."""
+    """Publish through a pinned parent, reporting the rename before directory sync.
+
+    After the rename, a failing directory fsync raises ``PublishSyncFailed`` (an
+    ``OSError``); every other exception that escapes after the rename is propagated
+    unchanged, so callers can tell a confirmed sync failure from an interruption."""
     raw = data.encode('utf-8') if isinstance(data, str) else bytes(data)
     tmp = f'.{name}.{secrets.token_hex(8)}.tmp'
     created = False
@@ -283,7 +325,10 @@ def publish_atomic_at(dir_fd: int, name: str, data: bytes | str, *, mode: int = 
         renamed = True
         if on_rename is not None:
             on_rename()
-        os.fsync(dir_fd)
+        try:
+            os.fsync(dir_fd)
+        except OSError:
+            raise PublishSyncFailed(errno.EIO, "directory sync failed") from None
     except BaseException:
         if created and not renamed:
             try:

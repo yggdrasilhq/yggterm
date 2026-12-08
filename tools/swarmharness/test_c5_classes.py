@@ -2622,7 +2622,7 @@ class Gate6Cycle15(_AttemptWorld):
         source = (HERE / "composer_review.py").read_text()
         run = source[source.index("def _dispatch_run("):]
         self.assertLess(run.index("_lock_outbox_writers()"),
-                        run.index("changed = (hashlib.sha256(OUTBOX.read_bytes())"))
+                        run.index("changed = (hashlib.sha256(_basis_path(managed).read_bytes())"))
 
     def test_cycle15_settlement_rests_on_a_synced_exact_journal_outcome(self):
         self.bound("opened", "child_started", "outcome",

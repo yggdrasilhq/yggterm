@@ -26,6 +26,9 @@ from .stage_managed_composer import CLOSED_MODULE_SET
 # Entries are (module, function, exact raise expression, reason). Each exemption
 # must be narrow enough that a different raise cannot silently inherit it.
 ALLOWLIST = (
+    ('broker_worker_adapter.py', '_unavailable', "Hold('evidence_unavailable', cause=cause)", 'every caller passes one of the fixed literals capture_read, readback_read, capture_stream_read or job_store_read'),
+    ('composer_managed_assembly.py', '_cli_runner', 'OSError(refused.reason)', 'reason is one of the fixed ExecutableRefused code literals raised by open_trusted_executable'),
+    ('native_auth_observation.py', 'open_trusted_executable', 'ExecutableRefused(refusal)', 'refusal is one of the fixed executable_ancestor_* code literals returned by _executable_dir_refusal'),
     ('composer_managed_runner.py', '_verify_and_release', 'ManagedRunnerHold(v_hold, reason=v_reason)', 'v_hold and v_reason are restricted to _VERIFY_HOLD_CODES and _VERIFY_REASON_CODES or fixed composer_managed_runner fallbacks'),
     ('broker_worker_adapter.py', '_dispatch', "Hold('launch_reconciliation_required', broker_code=_public_invocation_code(held.code), native_effect=_public_invocation_effect(held.native_effect))", '_public_invocation_code restricts to _INVOCATION_HOLD_CODES or fixed fallback; _public_invocation_effect selects UNKNOWN, NOT_RELEASED or fixed fallback'),
     ('composer_review.py', '__call__', 'ManagedHold(code, reason=reason)', 'code and reason are restricted to _TYPED_RUNNER_HOLDS and _FIXED_HOLD_REASONS or their fixed composer_review fallbacks'),

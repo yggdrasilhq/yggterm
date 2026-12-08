@@ -347,10 +347,53 @@ durably, and then the verdict artifacts (in a managed run, in `private-evidence/
 and the dispatch marker are each written to a temp file, fsynced, renamed, and
 the directory fsynced, in that order; `advisory-ok` is reported only afterwards.
 Any fsync/rename failure is a `hold:storage-failure` that enters retry
-accounting. If the marker was already renamed into place when a later fsync
-fails, it is **retracted** (replaced by a `storage-uncommitted` marker, or
-removed) before the error propagates, so an uncommitted `advisory-ok` is never
-left for the next review to trust.
+accounting. If the marker was already renamed into place and the directory
+fsync of that rename itself REPORTS FAILURE, the marker is **retracted** (replaced
+by a `storage-uncommitted` marker, or removed, and only while the on-disk bytes are
+exactly the attempted ones) before the error propagates, so a confirmed-undurable
+`advisory-ok` is never left for the next review to trust. That reported sync
+failure is the ONLY rollback licence. An interruption (KeyboardInterrupt,
+SystemExit, any exception other than the failed directory sync) after the rename,
+and every failure once the rename is synced, keeps the marker AND the intent: the
+marker may be the only durable acceptance, so recovery re-verifies the exact marker
+against the pinned authority and retracts it only on a confirmed mismatch.
+
+Every lookup failure while acceptance evidence is read (marker path resolution,
+the artifact directory, legacy provenance, the lease and job-store reads, the
+binding and terminal-evidence reads before publication, the first post-release
+check) is a retryable hold that preserves marker and intent; it is never a
+mismatch, a retraction or a persisted refusal. One classifier decides, and a
+mismatch cannot be constructed while a lookup error is being handled. A refusal is
+persisted only after a second, independent verification returns the same mismatch.
+
+First use of any state, enrollment or evidence directory makes the new entry
+durable through an ESTABLISHED ancestor (one this user does not own, a mount root,
+or `/`) on every attempt, retries included, so a directory an earlier failed attempt
+created is never taken as already durable.
+
+A torn tail of the recovery ledger is repaired (recorded in the repairs log, then
+cut) under the ledger's writer lock before any reader, the format cutover included,
+reads kept decisions; a complete corrupt row is preserved and holds by name for
+operator reconciliation. The acceptance verifier likewise repairs a torn dispatch
+journal tail under the operation lock before judging the journal.
+
+Crash recovery of a Claude attempt reads the session transcript from the ENROLLED
+`claude_config_dir/projects`, pinned on the controller's receipt authority, never
+from the home default.
+
+## Outbox fence (managed-generation outbox)
+
+Every miner, lock-aware or legacy, writes the kernel's `outbox.jsonl`. A managed run
+never reviews, fences or accepts that file: at its start it mirrors it byte for byte
+into `managed-outbox.jsonl` (mode `0600`, beside it) while holding the outbox writer
+lock, and every managed basis read after that (parse, digest, replay fence, final
+fence, acceptance) uses the mirror. Only a managed run, which also holds the review
+lock, writes the mirror. **Invariant:** between a managed run's final basis check and
+its acceptance commit, the managed basis can change only by a writer holding the
+review lock and the outbox writer lock. A legacy (unlocked) miner, whenever it
+starts (a concurrent timer enable or a rollback to an unlocked wrapper included),
+cannot address it; its writes reach the next managed run's mirror. The launcher
+probe, the installed-miner pin and the `/proc` scan remain as defence in depth.
 
 Every write goes through one routine: the temp file has a RANDOM name
 (`.<name>.<16 hex>.tmp`), is created `O_CREAT|O_EXCL|O_NOFOLLOW` mode `0600`

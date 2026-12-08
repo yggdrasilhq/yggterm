@@ -59,7 +59,8 @@ def _mask_signals():
         signal.pthread_sigmask(signal.SIG_SETMASK, previous)
 from . import review_snapshot as storage
 from .auth_run_admission import AdmissionController
-from .auth_run_lease import StartRefused
+from . import auth_run_lease as _lease_clock
+from .auth_run_lease import SUSPEND_CLOCK_SOURCE, StartRefused
 from .review_stage import PROTOCOL
 
 
@@ -171,7 +172,12 @@ _CLOCK_SKEW_MARGIN_S = _CLOCK_SKEW_MARGIN_MS / 1000.0
 # working-directory descriptor included); the one allowlisted descriptor is the
 # executable's own, close-on-exec unless the file is an interpreter (#!) script,
 # whose interpreter re-opens /proc/self/fd/N (judged from the same inode's bytes).
-_BARRIER = '''import os,sys,json,time
+_BARRIER = SUSPEND_CLOCK_SOURCE + '''import os,sys,json
+def grant_lifetime_left(remaining_ms,receipt_mono_ms):
+ try:now_ms=int(suspend_inclusive_seconds()*1000)
+ except Exception:return False
+ elapsed_ms=now_ms-receipt_mono_ms
+ return elapsed_ms>=0 and elapsed_ms+500<remaining_ms
 fd=int(sys.argv[1])
 expected=sys.argv[4].encode()
 grant=b''
@@ -187,8 +193,7 @@ if expected==b'PG':
  parts=tail.split(b':')
  if len(parts)!=3 or len(parts[0])!=12 or len(parts[1])!=12 or len(parts[2])!=16 or not all(p.isdigit() for p in parts):os._exit(125)
  deadline_s,remaining_ms,receipt_mono_ms=int(parts[0]),int(parts[1]),int(parts[2])
- elapsed_ms=int(time.monotonic()*1000)-receipt_mono_ms
- if elapsed_ms<0 or elapsed_ms+500>=remaining_ms:os._exit(125)
+ if not grant_lifetime_left(remaining_ms,receipt_mono_ms):os._exit(125)
 elif tail:os._exit(125)
 environment_fd=int(sys.argv[2])
 environment=json.loads(os.read(environment_fd,262145))
@@ -203,14 +208,19 @@ try:
  rfd=os.open('/proc/self/fd/%d'%exec_fd,os.O_RDONLY|os.O_CLOEXEC);head=os.read(rfd,2);os.close(rfd)
 except OSError:head=b''
 os.set_inheritable(exec_fd,head==b'#!')
+if expected==b'PG' and not grant_lifetime_left(remaining_ms,receipt_mono_ms):os._exit(125)
 os.execve('/proc/self/fd/%d'%exec_fd,sys.argv[5:],environment)
 '''
 
 
 def _read_monotonic() -> float:
-    """Read controller monotonic clock; hold with fixed reason if unavailable."""
+    """Read the controller's grant clock: the SAME suspend-inclusive clock the
+    barrier child reads (``auth_run_lease.suspend_inclusive_seconds``; gate 8,
+    item 8). CLOCK_MONOTONIC would stop during suspend and let a resumed
+    controller consume a grant whose authority deadline passed while it slept.
+    Holds with a fixed reason when no such clock exists."""
     try:
-        val = time.monotonic()
+        val = _lease_clock.suspend_inclusive_seconds()
     except Exception:
         raise Hold('grant_receipt_time_unverifiable') from None
     if type(val) not in (int, float) or not math.isfinite(val) or val < 0:

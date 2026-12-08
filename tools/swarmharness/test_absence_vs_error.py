@@ -88,7 +88,6 @@ ALLOWLIST = {
     ("broker_worker_adapter.py", "_group_running"): (2, "unknown"),
     ("broker_worker_adapter.py", "_supervise"): (1, "verifier"),
     ("composer_managed_assembly.py", "_snapshot_identity"): (2, "verifier"),
-    ("composer_managed_entry.py", "_executable_identity"): (1, "verifier"),
     ("composer_managed_entry.py", "matches_path"): (1, "verifier"),
     ("composer_managed_entry.py", "reconcile_main"): (1, "hold"),   # an unopenable review lock refuses the reconcile (rc 2)
     ("composer_managed_runner.py", "_authorize"): (2, "verifier"),   # + resolve error refuses the grant
@@ -111,11 +110,9 @@ ALLOWLIST = {
     ("composer_review.py", "_read_capped"): (1, "verifier"),
     ("composer_review.py", "_read_verified_result"): (1, "verifier"),
     ("composer_review.py", "_persist_refusal"): (1, "hold"),   # unreadable binding/intent: refusal unpersisted -> hold
-    ("composer_review.py", "_read_attempt_artifacts_result"): (2, "verifier"),   # unresolvable dir refuses; legacy session lookup error refuses
-    ("composer_review.py", "_request_covers_result"): (1, "verifier"),   # an unresolvable root only drops a candidate
+    ("composer_review.py", "_mirror_managed_outbox"): (2, "hold"),   # unreadable miners' outbox: hold:outbox-unreadable; unwritable mirror: hold:storage-failure
     ("composer_review.py", "_recover_pending_managed_intents"): (1, "hold"),
     ("composer_review.py", "_retract_marker"): (1, "best_effort"),
-    ("composer_review.py", "_verify_attempt_evidence_detail_inner"): (2, "verifier"),
     ("composer_review.py", "_verify_job_exit_and_captures_result"): (1, "verifier"),
     ("composer_review.py", "attempts_ledger_usable"): (1, "hold"),
     ("composer_review.py", "load_outbox"): (1, "report"),
@@ -125,7 +122,6 @@ ALLOWLIST = {
     ("composer_review.py", "post_board"): (1, "report"),
     ("composer_review.py", "record_hold"): (1, "best_effort"),
     ("composer_review.py", "resource_bound"): (1, "report"),
-    ("native_auth_observation.py", "resolve_executable_identity"): (1, "verifier"),
     ("swarmconfig.py", "_committed_hashes"): (1, "contain"),
     ("swarmconfig.py", "_accept_locked"): (1, "hold"),
     ("swarmconfig.py", "acks"): (1, "report"),
