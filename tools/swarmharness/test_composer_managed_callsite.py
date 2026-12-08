@@ -907,7 +907,7 @@ class DurableVerdictCommitTests(_ManagedRunBase):
 
         md = next(i for i, name in enumerate(names) if name == "verdict.md")
         js = next(i for i, name in enumerate(names) if name == "verdict.json")
-        mk = first(".dispatch.json.")
+        mk = first(cr.durable_fs.atomic_temp_prefix("dispatch.json"))
         self.assertLess(md, js)
         self.assertLess(js, mk)
         # the marker's directory entry is made durable too (a directory fsync after it)
@@ -922,15 +922,21 @@ class DurableVerdictCommitTests(_ManagedRunBase):
         _rc, _emitted, _marker, fsynced, _state = self._fresh_run("count")
         self.assertGreaterEqual(len(fsynced), 6)
         marker_dir_fsync = max(i for i, p in enumerate(fsynced, 1)
-                               if Path(p).name.startswith(".dispatch.json.")) + 1
+                               if Path(p).name.startswith(cr.durable_fs.atomic_temp_prefix("dispatch.json"))) + 1
         for index in range(1, len(fsynced) + 1):
             with self.subTest(fail_at=index):
                 rc, emitted, marker, _f, _s = self._fresh_run(f"fail-{index}", fail_at=index)
                 self.assertNotEqual(rc, 0)
                 self.assertTrue(all(row.get("review") != "advisory-ok" for row in emitted), emitted)
-                if index <= marker_dir_fsync:
-                    # failure before or during the marker's own durability sync retracts it
+                if index < marker_dir_fsync:
+                    # a failure before the marker rename never publishes it
                     self.assertNotEqual(marker.get("status"), "advisory-ok")
+                elif index == marker_dir_fsync:
+                    # the rename was issued: a failed directory sync of it is NOT proof
+                    # it is undurable, so the marker (and the intent) are kept and the
+                    # run holds for recovery to verify (cycle 24 item 1)
+                    self.assertEqual(marker.get("status"), "advisory-ok")
+                    self.assertEqual(emitted[-1]["status"], "hold:managed-recovery-pending")
                 else:
                     # K2: a retryable error during post-marker verification or cleanup
                     # preserves the valid marker and holds pending
@@ -980,7 +986,7 @@ class Round3ManagedRunTests(_ManagedRunBase):
         names = []
 
         def plant(state: Path) -> None:
-            squatter = state / f".dispatch.json.{fixed}.tmp"
+            squatter = state / f"{cr.durable_fs.atomic_temp_prefix('dispatch.json')}{fixed}.tmp"
             squatter.write_text("squatter")
             names.append(squatter)
 
@@ -1013,16 +1019,19 @@ class Round3ManagedRunTests(_ManagedRunBase):
         self.assertIn(state / "reviews", before, "reviews directory entry for the batch not synced")
         self.assertIn(self._batch_dir(state), before)
 
-    def test_a_marker_that_may_not_be_durable_is_retracted_even_under_persistent_failure(self) -> None:
+    def test_a_published_marker_is_kept_even_under_persistent_sync_failure(self) -> None:
         _rc, _e, _m, fsynced, _s = self._fresh_run("count2")
         marker_index = max(i for i, p in enumerate(fsynced, 1)
-                           if Path(p).name.startswith(".dispatch.json."))
-        # marker_index + 1 is the marker's own directory fsync (uncommitted marker retraction);
+                           if Path(p).name.startswith(cr.durable_fs.atomic_temp_prefix("dispatch.json")))
+        # marker_index + 1 is the marker's own directory fsync: the rename was issued, so
+        # the marker and intent are kept and the run holds for recovery (cycle 24 item 1);
         # len(fsynced) is the post-verification cleanup fsync (K2: preserves marker, holds pending).
-        rc, emitted, marker, _f, _state = self._fresh_run(
-            "retract-persistent-from-marker", fail_from=marker_index + 1)
+        rc, emitted, marker, _f, state = self._fresh_run(
+            "keep-persistent-from-marker", fail_from=marker_index + 1)
         self.assertNotEqual(rc, 0)
-        self.assertNotEqual(marker.get("status"), "advisory-ok", marker)
+        self.assertEqual(marker.get("status"), "advisory-ok", marker)
+        self.assertEqual(emitted[-1]["status"], "hold:managed-recovery-pending")
+        self.assertTrue((self._batch_dir(state) / cr._MANAGED_INTENT).exists())
         self.assertTrue(all(row.get("review") != "advisory-ok" for row in emitted))
 
         rc2, emitted2, marker2, _f2, _state2 = self._fresh_run(
@@ -2055,7 +2064,7 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
             self.assertEqual(sequence[0], root)                   # the parent FIRST
             # cycle 23 item 6: then the root's own entry through its established
             # ancestors (every attempt), all before the binding file
-            at = next(i for i, p in enumerate(sequence) if p.startswith(recovery + "/.binding-"))
+            at = next(i for i, p in enumerate(sequence) if p.startswith(recovery + "/" + cr.durable_fs.ATOMIC_TEMP_PREFIX + "binding-"))
             self.assertTrue(all(Path(root).is_relative_to(Path(p)) for p in sequence[1:at]),
                             sequence)
             self.assertEqual(sequence[-1], recovery)              # then the directory entry

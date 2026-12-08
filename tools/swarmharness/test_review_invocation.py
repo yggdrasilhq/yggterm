@@ -19,7 +19,7 @@ import uuid
 from . import review_jobs as jobs
 from . import review_invocation as invocation
 from .auth_run_admission import AdmissionController, _test_only_unbound_admission
-from .auth_run_lease import LeaseState, LeaseStore
+from .auth_run_lease import LeaseState, LeaseStore, read_boot_id
 from .native_auth_observation import (
     TrustedAcquisitionLog,
     TrustedProducer,
@@ -79,7 +79,9 @@ class InvocationTests(unittest.TestCase):
         LeaseStore(self.lease_path).initialize(1, 0)
         state = self.store.change('claim', operation_id=uid(), expected_revision=0,
             generation=0,
-            attempt_id=mint_attempt_id(LeaseStore(self.lease_path, clock=lambda: time.time())),
+            attempt_id=mint_attempt_id(LeaseStore(
+                self.lease_path, boot_clock=lambda: time.clock_gettime(time.CLOCK_BOOTTIME),
+                boot_id=read_boot_id)),
             data=dict(lease_seconds=30)).state
         self.store.change('stage', operation_id=uid(), expected_revision=1,
             token=state['attempt']['token'], generation=0, data=dict(local_subject_digest='7'*64))
@@ -233,11 +235,25 @@ class InvocationTests(unittest.TestCase):
     def managed_admission(self, *, ttl_s=30, lease_ttl_s=30, clock=None):
         # Wall-clock epoch: the start barrier enforces the activation deadline with time.time().
         self.now = int(time.time())
+        self._now0 = self.now
         active_clock = time.time if clock is None else clock
         state = self.store.get().state
-        lease = LeaseStore(self.lease_path, clock=active_clock)
+        # The lease LIFETIME runs on the host's boot clock (gate 9, item 6). Tests that
+        # move ``self.now`` forward to let a lease run out move this clock by the same
+        # span; the real boot clock is read unpatched.
+        boot_now = time.clock_gettime(time.CLOCK_BOOTTIME)
+        lease = LeaseStore(self.lease_path, clock=active_clock,
+                           boot_clock=lambda: boot_now + (self.now - self._now0),
+                           boot_id=read_boot_id)
         lease.initialize(1, 0)
         controller = _test_only_unbound_admission(lease, clock=active_clock)
+        # the barrier's own gate requires the real boot-clock contract; this fixture
+        # stands in for it so the SIMULATED lifetime can be moved (the gate itself is
+        # exercised by test_the_barrier_refuses_a_wall_lifetime_authority)
+        patcher = patch.object(type(controller), 'lifetime_clock_is_boot',
+                               new_callable=lambda: property(lambda _s: True))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         binding = dict(binding_id="example", provider="openai", account_id="example-account",
                        host_id="example-host", pool_id="example-pool", harness="codex")
         packet = dict(
@@ -889,7 +905,9 @@ class InvocationTests(unittest.TestCase):
 
     def test_non_wall_authority_clock_holds_before_spawn(self):
         injected_now = int(time.time()) + 100
-        lease = LeaseStore(self.lease_path, clock=lambda: injected_now)
+        lease = LeaseStore(self.lease_path, clock=lambda: injected_now,
+                           boot_clock=lambda: time.clock_gettime(time.CLOCK_BOOTTIME),
+                           boot_id=read_boot_id)
         lease.initialize(1, 0)
         controller = _test_only_unbound_admission(lease, clock=lambda: injected_now)
         binding = dict(binding_id="example", provider="openai", account_id="example-account",
@@ -911,6 +929,35 @@ class InvocationTests(unittest.TestCase):
         self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
         self.assertIsNone(caught.exception.child_token)
         self.assertFalse(self.marker.exists())
+
+    def test_the_barrier_refuses_a_wall_lifetime_authority(self):
+        """Gate 9, item 6: a grant is released only against an authority that judges
+        lifetimes on its boot-time clock under the boot id. A store on the real wall
+        clock whose lifetime clock is anything else holds before any spawn."""
+        now = int(time.time())
+        lease = LeaseStore(self.lease_path,                 # real wall clock, not the boot clock
+                           boot_clock=lambda: time.clock_gettime(time.CLOCK_BOOTTIME),
+                           boot_id=read_boot_id)
+        lease.initialize(1, 0)
+        controller = _test_only_unbound_admission(lease)
+        self.assertTrue(controller.clock_is_wall)
+        self.assertFalse(controller.lifetime_clock_is_boot)
+        binding = dict(binding_id="example", provider="openai", account_id="example-account",
+                       host_id="example-host", pool_id="example-pool", harness="codex")
+        packet = dict(
+            current="example", candidates=[binding], pool_witnesses=[],
+            slots={"example": "example-slot"}, policy_revision=1, stop_generation=0,
+            observations=[dict(binding, auth="valid", capacity="available",
+                               observed_at=now, valid_until=now + 30, reset_at=None)],
+        )
+        self.assertTrue(self.reserve_claimed(controller, packet).reservation.ok)
+        with self.assertRaises(invocation.Hold) as caught:
+            self.launch(admission=controller, admission_packet=packet, activation_evidence=None)
+        self.assertEqual(caught.exception.code, "incompatible_authority_clock")
+        self.assertFalse(self.marker.exists())
+        # the production default is the contract: nothing to inject, nothing refused
+        default = _test_only_unbound_admission(LeaseStore(self.base / 'default-leases.sqlite'))
+        self.assertTrue(default.clock_is_wall and default.lifetime_clock_is_boot)
 
     def test_real_sigint_deferred_around_managed_grant_until_settlement(self):
         lease, controller, packet, attempt = self.managed_admission()

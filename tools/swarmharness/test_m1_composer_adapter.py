@@ -845,9 +845,6 @@ class M1JoinedPilot(unittest.TestCase):
         cases = {
             # snapshot bytes change proposal identity, so the batch id moves
             'snapshot-bytes': lambda s: self._rewrite_snapshot(s, batch),
-            # outbox digest recorded in verdict.json no longer matches the outbox
-            'outbox-bytes': lambda s: (s / 'outbox.jsonl').write_bytes(
-                (s / 'outbox.jsonl').read_bytes() + b'\n'),
             'verdict-batch-id': lambda s: self._edit_verdict(s, batch, 'batch', '0' * 16),
             'verdict-snapshot-digest': lambda s: self._edit_verdict(
                 s, batch, 'snapshot_sha256', '0' * 64),
@@ -866,6 +863,17 @@ class M1JoinedPilot(unittest.TestCase):
                 with self.assertRaises(pilot.Hold) as held:
                     pilot.load_reviewed_batch(copy, self.authority)
                 self.assertEqual(held.exception.code, 'batch_identity_mismatch')
+        # NOT a tamper (cycle 24 item 17): the miners' outbox may grow after
+        # acceptance; the loader binds to the accepted basis, never the live file
+        copy = self.base / 'late-legacy-append'
+        shutil.copytree(state, copy)
+        marker_path = copy / 'dispatch.json'
+        marker = json.loads(marker_path.read_text())
+        marker['review_dir'] = marker['acceptance']['batch_dir'] = str(self.batch_dir(copy, batch))
+        marker_path.write_text(json.dumps(marker))
+        (copy / 'outbox.jsonl').write_bytes((copy / 'outbox.jsonl').read_bytes() + b'\n')
+        loaded = pilot.load_reviewed_batch(copy, self.authority)
+        self.assertEqual(loaded['outbox_sha256'], marker['acceptance']['outbox_sha256'])
 
     def test_copied_state_cannot_read_original_artifact(self):
         state, batch = self.composer_reviewed_batch()

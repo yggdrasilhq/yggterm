@@ -73,6 +73,16 @@ class _TickBase(asm._AssemblyBase):
     def _lease(self, attempt_id: str):
         return LeaseStore(self.store_path).get_lease(attempt_id)
 
+    def _terminal_digest(self, attempt_id: str) -> str:
+        """The controller's digest of the attempt's terminal record: the one candidate
+        (the canonical digest of the journalled evidence) the lease reference derives from."""
+        row = self._lease(attempt_id)
+        evidence = json.loads((self._ops()[0] / cr._TERMINAL_EVIDENCE).read_text())
+        digest = hashlib.sha256(json.dumps(
+            evidence, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        self.assertEqual(row.terminal_ref, digest)      # recomputed, not copied
+        return digest
+
     def _failures(self) -> int:
         path = self.composer_state / "review-attempts.json"
         return json.loads(path.read_text()).get("consecutive_failures", 0) if path.exists() else 0
@@ -337,7 +347,9 @@ class CrashWindowTests(_TickBase):
         }
         acceptance = dict(old_acceptance,
                           operation_id=binding["operation_id"], job_id=binding["job_id"],
-                          terminal_digest=self._lease(binding["attempt_id"]).terminal_ref,
+                          # the marker names the CONTROLLER's terminal digest (the lease
+                          # row holds only the authority-derived reference of it)
+                          terminal_digest=self._terminal_digest(binding["attempt_id"]),
                           batch_dir=str(batch_dir), outbox_sha256=outbox_sha)
         # A MATCHING marker without the attempt's artifacts is not an acceptance: the
         # evidence barrier verifies them at every accept point.

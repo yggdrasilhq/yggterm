@@ -70,6 +70,7 @@ from . import review_snapshot as storage
 from . import review_policy as policy_module
 from . import worker_entry as entry
 from .auth_run_admission import AdmissionController
+from .native_auth_observation import executable_refusal
 
 GATE_TIMEOUT_LIMIT = 120
 GATE_OUTPUT_CAP_LIMIT = 1024 * 1024
@@ -369,14 +370,29 @@ def _write_marker_atomic(path, payload):
     """Durable unresolved marker: temp file in the same directory, fsync,
     rename over the final name, then fsync the directory. A crash or short
     write leaves no marker at the final name, or a complete one, never a
-    partial file under the name recovery reads."""
+    partial file under the name recovery reads.
+
+    Its temp is CRASH EVIDENCE (recovery reads a leftover temp as an interrupted
+    exit receipt), so it carries the evidence prefix that the shared stale-temp
+    sweep never matches; recovery discards it once the outcome is settled."""
     durable_fs.publish_atomic(
         path,
         jobs._bytes(payload) + b'\n',
         mode=0o600,
         sync_temp_dir=True,
         sync_dir_fn=storage._syncdir,
+        temp_is_evidence=True,
     )
+
+
+def _unresolved_marker_temp(name, entry):
+    """A leftover temp of the unresolved marker ``name``: the evidence-prefixed temp
+    this version writes, or the ``.<name>.<16 hex>.tmp`` temp a deployed earlier
+    version wrote (an upgrade must still recognize its crash evidence)."""
+    if not entry.endswith('.tmp'):
+        return False
+    return (entry.startswith(durable_fs.atomic_temp_prefix(name, evidence=True))
+            or entry.startswith('.%s.' % name))
 
 
 def _discard(path):
@@ -534,6 +550,49 @@ class Journal:
         return None
 
 
+_EXIT_ENVELOPE_KEYS = frozenset(('at', 'event', 'capture_pending', 'capture_seal',
+                                 'sealed_pending_sha256'))
+
+
+def authoritative_child_exit(rows):
+    """The exit rows of a journal when, and only when, they have a settled shape.
+
+    Returns a tuple whose LAST element is the authoritative row: the one every
+    reader takes (``Journal.last('child_exited')``) and the one a job-store exit
+    receipt binds. Exactly two shapes are accepted, anything else returns None:
+
+    - one sealed row: no ``capture_pending``, no ``sealed_pending_sha256``;
+    - one pending row (``capture_pending`` set, ``capture_seal`` empty) followed by
+      one sealed row that finishes the SAME exit: its ``capture_seal`` equals the
+      pending row's observed hashes, ``sealed_pending_sha256`` is the digest of
+      the pending row, and every other fact (child, exit, timeout, reasons,
+      causes) is identical.
+
+    Two sealed rows, a pending row after a sealed one, a pending row for a
+    different child or exit, and a pending row alone are all refused."""
+    exits = [row for row in rows if isinstance(row, dict) and row.get('event') == 'child_exited']
+    if len(exits) == 1:
+        row = exits[0]
+        if row.get('capture_pending') is None and 'sealed_pending_sha256' not in row:
+            return (row,)
+        return None
+    if len(exits) != 2:
+        return None
+    pending, sealed = exits
+    if (not isinstance(pending.get('capture_pending'), dict)
+            or pending.get('capture_seal') is not None
+            or 'sealed_pending_sha256' in pending
+            or sealed.get('capture_pending') is not None
+            or not isinstance(sealed.get('capture_seal'), dict)
+            or sealed['capture_seal'] != pending['capture_pending']
+            or sealed.get('sealed_pending_sha256') != _sha(jobs._bytes(pending))):
+        return None
+    facts = lambda row: {k: v for k, v in row.items() if k not in _EXIT_ENVELOPE_KEYS}
+    if facts(pending) != facts(sealed):
+        return None
+    return (pending, sealed)
+
+
 @dataclass(frozen=True)
 class _Plan:
     """Frozen trusted-controller dispatch inputs; compared on every retry."""
@@ -662,6 +721,11 @@ class Dispatcher:
             raise Hold('invalid_dispatch_input', field='command')
         if type(environment) is not dict:
             raise Hold('invalid_dispatch_input', field='environment')
+        # The command's executable chain (the file and every shebang interpreter behind
+        # it) must be bindable before anything is journaled: a script whose
+        # interpreter cannot be verified is refused here, pre-effect, with a fixed code.
+        if executable_refusal(command[0]) is not None:
+            raise Hold('invalid_dispatch_input', field='command')
         _bounded(cwd, 4096)
         _bounded(stdin_path, 4096)
         if (type(requested) is not dict or set(requested) != set(REQUESTED_KEYS)):
@@ -932,29 +996,106 @@ class Dispatcher:
 
         def record_exit(exit_code, exit_digest, streams):
             attempt = receipt.job_state['attempt']
-            request = dict(
-                operation_id=str(uuid.uuid5(uuid.UUID(plan.operation_id), 'reaped-exit')),
+            self._store_record_exit(
+                store, plan.operation_id,
                 expected_revision=receipt.job_state['revision'],
                 generation=plan.generation, token=plan.token,
-                data=dict(dispatch_operation_id=plan.operation_id,
-                          invocation_sha256=receipt.invocation_digest,
-                          start_receipt_sha256=attempt['receipt_sha256'],
-                          child_exit_sha256=exit_digest, exit_code=exit_code,
-                          stdout_bytes=streams['stdout'][0], stdout_sha256=streams['stdout'][1],
-                          stderr_bytes=streams['stderr'][0], stderr_sha256=streams['stderr'][1]))
-            for delay in (*EXIT_STORE_BACKOFF, None):
-                try:
-                    store.change('record_exit', **request)
-                    return
-                except jobs.Hold as held:
-                    if str(held) != 'store_busy' or delay is None:
-                        raise Hold('exit_receipt_unrecorded', store_code='broker_worker_adapter:store_held') from None
-                    time.sleep(delay)
+                invocation_sha256=receipt.invocation_digest,
+                start_receipt_sha256=attempt['receipt_sha256'],
+                exit_code=exit_code, exit_digest=exit_digest, streams=streams)
 
         return self._supervise(journal, plan, identity, receipt.process,
                                receipt.evidence_directory, reasons=(),
                                wait_timeout=wait_timeout, record_exit=record_exit,
                                native_effect='RELEASED')
+
+    @staticmethod
+    def _store_record_exit(store, operation_id, *, expected_revision, generation, token,
+                           invocation_sha256, start_receipt_sha256, exit_code,
+                           exit_digest, streams):
+        """The ONE writer of the job store's reaped-exit receipt. ``streams`` is
+        ``{name: (bytes, sha256)}`` of the SEALED capture."""
+        request = dict(
+            operation_id=str(uuid.uuid5(uuid.UUID(operation_id), 'reaped-exit')),
+            expected_revision=expected_revision,
+            generation=generation, token=token,
+            data=dict(dispatch_operation_id=operation_id,
+                      invocation_sha256=invocation_sha256,
+                      start_receipt_sha256=start_receipt_sha256,
+                      child_exit_sha256=exit_digest, exit_code=exit_code,
+                      stdout_bytes=streams['stdout'][0], stdout_sha256=streams['stdout'][1],
+                      stderr_bytes=streams['stderr'][0], stderr_sha256=streams['stderr'][1]))
+        for delay in (*EXIT_STORE_BACKOFF, None):
+            try:
+                store.change('record_exit', **request)
+                return
+            except jobs.Hold as held:
+                if str(held) != 'store_busy' or delay is None:
+                    raise Hold('exit_receipt_unrecorded', store_code='broker_worker_adapter:store_held') from None
+                time.sleep(delay)
+
+    def _finish_pending_seal(self, journal, plan, started, exited, store):
+        """Finish sealing the SAME exit whose capture could not be read when it was
+        reaped (``capture_pending`` holds the stream hashes the supervisor observed
+        on the pipes). Returns ``(exited_row, extra_reasons)``.
+
+        - a read that is UNAVAILABLE raises ``evidence_unavailable`` and appends
+          nothing: the pending state is retried on the next tick;
+        - files that read back EQUAL to the observed hashes are sealed: the exit row
+          is re-journaled with the seal (the row every reader takes is the last), and
+          the job store's exit receipt is recorded if the original run owed it;
+        - a confirmed absence or mismatch leaves the exit unsealed and says why."""
+        pending = exited.get('capture_pending')
+        if (not isinstance(pending, dict)
+                or any(not isinstance(pending.get(name), dict)
+                       or type(pending[name].get('bytes')) is not int
+                       or not isinstance(pending[name].get('sha256'), str)
+                       for name in ('stdout', 'stderr'))):
+            return exited, ()
+        evidence = Path(str(started.get('broker_evidence') or ''))
+        observed = {}
+        for name in ('stdout', 'stderr'):
+            try:
+                observed[name] = _stream_record(evidence / name)
+            except OSError as error:
+                if _evidence_unavailable(error):
+                    raise _unavailable('capture_seal_read') from None
+                return exited, ('capture_stream_unavailable',)
+        if any(observed[name] != (pending[name]['bytes'], pending[name]['sha256'])
+               for name in ('stdout', 'stderr')):
+            return exited, ('capture_seal_mismatch',)
+        seal = {name: dict(bytes=observed[name][0], sha256=observed[name][1])
+                for name in ('stdout', 'stderr')}
+        row = {key: value for key, value in exited.items()
+               if key not in ('at', 'event', 'capture_pending', 'capture_seal')}
+        journal.append('child_exited', capture_seal=seal,
+                       sealed_pending_sha256=_sha(jobs._bytes(exited)), **row)
+        return journal.last('child_exited'), ()
+
+    def _ensure_exit_receipt(self, store, started, exited, plan):
+        """A sealed exit whose run owed the job store its exit receipt (the pending
+        marker) records it now, once, when the store lacks it. A store that cannot be
+        read is unavailable, never a settled absence."""
+        seal = exited.get('capture_seal')
+        if (not exited.get('record_exit_pending') or store is None
+                or not isinstance(seal, dict)):
+            return
+        try:
+            state = _recover_store_state(store)
+        except Exception:
+            raise _unavailable('job_store_read') from None
+        attempt = state.get('attempt') or {}
+        if ('reaped_exit' in attempt or state.get('state') != 'invocation-started'
+                or attempt.get('intent_sha256') != started.get('invocation_digest')):
+            return
+        self._store_record_exit(
+            store, plan.operation_id, expected_revision=state['revision'],
+            generation=state['generation'], token=attempt['token'],
+            invocation_sha256=started['invocation_digest'],
+            start_receipt_sha256=attempt['receipt_sha256'],
+            exit_code=exited['exit'], exit_digest=_sha(jobs._bytes(exited)),
+            streams={name: (seal[name]['bytes'], seal[name]['sha256'])
+                     for name in ('stdout', 'stderr')})
 
     def _broker_record_bound(self, meta, opened, store):
         """True when ``broker.json`` belongs to THIS operation: its invocation digest
@@ -1245,8 +1386,11 @@ class Dispatcher:
             for name in ('stdout', 'stderr')
         }
         streams = None
+        seal_unavailable = False
         # The seal recorded with this exit is permanent: a transient read error must
-        # not freeze "no seal" into the journal, so unavailable reads are retried.
+        # not freeze "no seal" into the journal, so unavailable reads are retried and,
+        # when they stay unavailable, the observed hashes are journaled as a PENDING
+        # seal that recovery finishes for this same exit.
         for attempt in range(_SEAL_READ_ATTEMPTS):
             try:
                 on_disk = {name: _stream_record(Path(evidence_directory) / name)
@@ -1258,6 +1402,12 @@ class Dispatcher:
                 if not _evidence_unavailable(error):
                     break
                 time.sleep(.05 * (attempt + 1))
+        else:
+            seal_unavailable = True
+        capture_pending = None
+        if seal_unavailable and not capture_error and all(eof_seen.values()):
+            capture_pending = {name: dict(bytes=captured[name][0], sha256=captured[name][1])
+                               for name in ('stdout', 'stderr')}
         info = _proc_stat(process.pid)
         if info is None or info[0] != 'Z' or info[2] != identity['starttime']:
             raise Hold('child_identity_unverifiable', cause='leader_not_exited')
@@ -1272,7 +1422,10 @@ class Dispatcher:
                                          timed_out=timed_out, reasons=list(reasons),
                                          broker_cause=broker_cause,
                                          native_effect=native_effect,
-                                         capture_seal=capture_seal)
+                                         capture_seal=capture_seal,
+                                         **({} if capture_pending is None else dict(
+                                             capture_pending=capture_pending,
+                                             record_exit_pending=record_exit is not None)))
         except Exception:
             unresolved_path = journal.path.with_suffix('.unresolved.json')
             payload = dict(
@@ -1290,6 +1443,10 @@ class Dispatcher:
             )
             _write_marker_atomic(unresolved_path, payload)
             raise Hold('exit_receipt_unrecorded', pid=process.pid, exit_code=exit_code) from None
+        if capture_pending is not None:
+            # the exit is journaled with its observed stream hashes; nothing terminal
+            # is appended until recovery reads the capture files and finishes the seal
+            raise _unavailable('capture_seal_read')
         if record_exit is not None:
             if streams is None:
                 raise Hold('capture_unreadable', pid=process.pid)
@@ -1560,6 +1717,13 @@ class Dispatcher:
             if row_reasons is None:
                 row_reasons = (['supervision_timeout']
                                if exited.get('timed_out') else [])
+            extra_reasons = ()
+            if exited.get('capture_pending') is not None and not isinstance(
+                    exited.get('capture_seal'), dict):
+                exited, extra_reasons = self._finish_pending_seal(
+                    journal, plan, started, exited, store)
+                row_reasons = list(row_reasons or ()) + list(extra_reasons)
+            self._ensure_exit_receipt(store, started, exited, plan)
             return self._evaluate(journal, plan, exited['child'],
                                   exited['exit'], started['broker_evidence'],
                                   tuple(row_reasons),
@@ -1767,10 +1931,9 @@ class Dispatcher:
                 # bound to the child identity the journal recorded at start (pid,
                 # starttime, boot), never to a live process that merely holds the pid.
                 # strict listing: glob would read a directory error as "no temps"
-                prefix = '.%s.' % unresolved_path.name
                 temps = [journal.path.parent / name
                          for name in sorted(os.listdir(journal.path.parent))
-                         if name.startswith(prefix) and name.endswith('.tmp')]
+                         if _unresolved_marker_temp(unresolved_path.name, name)]
                 if temps:
                     recorded_child = started_row.get('child')
                     child = (dict(recorded_child) if isinstance(recorded_child, dict)

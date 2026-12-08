@@ -1117,7 +1117,10 @@ class ManagedComposerRunner:
                 attempt_id=attempt_id,
                 operation_id=operation_id,
                 lease_state=durable.state.value,
-                lease_terminal_ref=durable.terminal_ref,
+                # the authority row's reference was just verified to derive from this
+                # digest (``durable.terminal_ref == terminal_digest`` above); the receipt
+                # carries the controller's own digest as plain text, never the row object
+                lease_terminal_ref=terminal_digest,
                 lease_job_id=durable.job_id,
             )
             self._issued[terminal_digest] = dict(receipt=terminal_receipt,
@@ -1254,6 +1257,7 @@ class ManagedComposerRunner:
                     "exit_receipt_unrecorded",
                     "child_identity_unverifiable",
                     "recorded_child_pid_reused",
+                    "evidence_unavailable",
                 }
                 or isinstance(exc, OSError)
                 or "unresolved" in code
@@ -1263,7 +1267,7 @@ class ManagedComposerRunner:
                 public_code = code if code in {
                     "launch_reconciliation_required", "launch_effect_unresolved", "dispatch_unresolved",
                     "recovery_hold", "exit_receipt_unrecorded", "child_identity_unverifiable",
-                    "recorded_child_pid_reused",
+                    "recorded_child_pid_reused", "evidence_unavailable",
                 } else "composer_managed_runner:ambiguous_dispatch"
                 raise ManagedRunnerHold("ambiguous_launch", dispatcher_code=public_code) from None
             raise ManagedRunnerHold("dispatch_failed", dispatcher_code="composer_managed_runner:dispatch_failed") from None

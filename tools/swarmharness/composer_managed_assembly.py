@@ -60,7 +60,7 @@ from .composer_managed_runner import (
 from .native_auth_observation import (
     ExecutableRefused,
     TrustedAcquisitionLog,
-    open_trusted_executable,
+    open_trusted_launch,
     observe_native_auth,
     register_provenance_verifier,
     seal_report,
@@ -132,6 +132,23 @@ class AssemblyHold(Exception):
         self.reason = reason
 
 
+# The authority's STARTUP codes: states an operator fixes on the authority host (a store
+# never initialized, a config enrolling no bindings). They are fixed strings, so the
+# scheduler's hold output carries them as they are; every other authority answer, and a
+# transport failure, stays the one generic ``lease_authority_unavailable``. Each must
+# also be a member of ``composer_review._FIXED_HOLD_REASONS``, the scheduler's allowlist.
+AUTHORITY_STARTUP_CODES = frozenset({"authority_uninitialized", "authority_unenrolled"})
+
+
+def authority_hold_reason(unavailable: BaseException) -> str:
+    """The fixed hold reason for an unavailable authority: its allowlisted startup code
+    when it answered one, otherwise the generic code. Never exception text."""
+    detail = getattr(unavailable, "detail", None)
+    if type(detail) is str and detail in AUTHORITY_STARTUP_CODES:
+        return detail
+    return "lease_authority_unavailable"
+
+
 def _fail(reason: str) -> cr.ManagedHold:
     """Prepare-time refusal: a typed pre-effect hold with a fixed reason."""
     return cr.ManagedHold("managed_dispatch_unavailable", reason=reason)
@@ -165,20 +182,22 @@ def _base_environment() -> dict[str, str]:
 
 def _cli_runner(argv: list[str], env: dict[str, str]) -> tuple[int, bytes]:
     """Run one bracket call of the Claude CLI (no stdin, bounded time and output)."""
-    # The credential-bearing probe runs the VERIFIED descriptor, not the path: the
-    # file is opened through the trust check (owner, write bits, ancestry) and that
-    # open descriptor is what executes, so the bytes checked are the bytes run and a
-    # swap of the path after the check changes nothing. A refusal is a fixed code.
+    # The credential-bearing probe runs the VERIFIED chain, not the path: the file and
+    # every shebang interpreter behind it are opened through the trust check (owner,
+    # write bits, ancestry) and the open descriptors are what executes (the verified
+    # interpreter descriptor, the verified script descriptor as its argument), so the
+    # bytes checked are the bytes run and a swap of any path after the check changes
+    # nothing. A chain that cannot be bound is refused with a fixed code.
     try:
-        fd, _identity = open_trusted_executable(argv[0])
+        launch = open_trusted_launch(argv[0])
     except ExecutableRefused as refused:
         raise OSError(refused.reason) from None
     try:
-        proc = subprocess.run(list(argv), executable=f"/proc/self/fd/{fd}", env=env,
-                              stdin=subprocess.DEVNULL, capture_output=True,
-                              pass_fds=(fd,), timeout=_CLI_TIMEOUT_S, check=False)
+        proc = subprocess.run(launch.argv(argv), executable=f"/proc/self/fd/{launch.exec_fd}",
+                              env=env, stdin=subprocess.DEVNULL, capture_output=True,
+                              pass_fds=launch.pass_fds, timeout=_CLI_TIMEOUT_S, check=False)
     finally:
-        os.close(fd)
+        launch.close()
     return proc.returncode, proc.stdout[:_CLI_OUTPUT_CAP]
 
 
@@ -505,8 +524,12 @@ class ClaudePreparation:
             return self._prepare(request)
         except (cr.ManagedHold, ManagedRunnerHold):
             raise
-        except LeaseAuthorityUnavailable:
-            raise _fail("dispatch_assembly_authority_unavailable") from None
+        except LeaseAuthorityUnavailable as unavailable:
+            # an allowlisted startup code (never initialized, nothing enrolled) names
+            # the operator action and is preserved; anything else is the generic reason
+            startup = authority_hold_reason(unavailable)
+            raise _fail(startup if startup in AUTHORITY_STARTUP_CODES
+                        else "dispatch_assembly_authority_unavailable") from None
         except (OSError, UnicodeError):
             raise _fail("dispatch_assembly_storage_failed") from None
         except Exception:  # noqa: BLE001 - only a fixed reason leaves this module
@@ -573,8 +596,10 @@ class ClaudePreparation:
         # crash before the claim leaves an orphan mint that expires unreserved.
         try:
             attempt_id = self._lease_store.mint_attempt()
-        except Exception:  # noqa: BLE001 - nothing is reserved: a typed pre-effect hold
-            raise _fail("dispatch_assembly_authority_unavailable") from None
+        except Exception as unavailable:  # noqa: BLE001 - nothing is reserved: a typed pre-effect hold
+            startup = authority_hold_reason(unavailable)
+            raise _fail(startup if startup in AUTHORITY_STARTUP_CODES
+                        else "dispatch_assembly_authority_unavailable") from None
         try:
             store = jobs.Store(run_root / "job")
             cr._sync_dir_path(run_root)
@@ -661,6 +686,15 @@ class ClaudePreparation:
                 # intent and the binding stay (a non-typed hold), and the next tick's
                 # recovery asks the authority for this attempt and releases it.
                 raise unconfirmed
+            if (reservation is not None and (getattr(reservation, "created", False) is True
+                                             or reservation.lease is not None)
+                    and not self._reservation_settled(attempt_id)):
+                # A refusal can still carry a COMMITTED reservation the authority
+                # considers live (a conservative client deadline refusal, for one). The
+                # typed hold below clears the intent and binding, so it is only taken once the
+                # authority has confirmed cancellation or expiry of this exact lease;
+                # otherwise both stay and the next tick's recovery settles it.
+                raise unconfirmed
             raise _fail("dispatch_assembly_reservation_held")
         lease = reservation.lease
         try:
@@ -681,6 +715,24 @@ class ClaudePreparation:
                 raise ManagedRunnerHold("pre_effect_refused",
                                         reason="reservation_cancel_failed") from None
             raise
+
+    def _reservation_settled(self, attempt_id) -> bool:
+        """True only when the authority CONFIRMS the exact attempt's lease is cancelled or
+        expired: a release it accepted (or acknowledged as a cancellation tombstone), or
+        a lease it reports as released or expired. An outage, a refusal and an
+        unreadable answer are all "not settled"."""
+        try:
+            receipt = self._lease_store.release(attempt_id)
+            if getattr(receipt, "ok", False) is True or getattr(receipt, "cancelled", False) is True:
+                return True
+        except Exception:  # noqa: BLE001 - an unanswered release confirms nothing
+            pass
+        try:
+            current = self._lease_store.get_lease(attempt_id)
+        except Exception:  # noqa: BLE001 - an outage is never "settled"
+            return False
+        return (current is not None and current.attempt_id == attempt_id
+                and getattr(current.state, "value", current.state) in ("released", "expired"))
 
     def _context(self, request, route, binding, packet, controller, lease, store, staged,
                  token, generation, attempt_id, operation_id, session_id, run_root, stdin_path):

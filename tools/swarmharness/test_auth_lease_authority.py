@@ -20,6 +20,7 @@ from .auth_lease_authority import (
     RemoteLeaseStore, RouteError, RoutingTable, TransportError, serve_one,
 )
 from .auth_run_admission import AdmissionController
+from . import auth_run_lease as arl
 from .auth_run_lease import HoldCause, LeaseRecord, LeaseState, LeaseStore, StartRefused
 from .native_auth_observation import (
     TrustedAcquisitionLog, producer_instance_digest, register_provenance_verifier,
@@ -35,6 +36,24 @@ from .test_id_fixtures import ENROLLED_BINDING_IDS, fixture_binding, fixture_res
 
 REPO_ROOT = str(Path(__file__).resolve().parents[2])
 DIGEST = "ab" * 32
+
+
+class _BootDomain:
+    """The authority's lease-lifetime clock in tests: the host's real boot-time clock
+    plus a movable offset. A test that wants time to pass for a lease moves THIS; a
+    test that wants the wall clock to jump passes a different ``clock=`` and leaves
+    this alone (gate 9, item 6: wall time decides no expiry)."""
+    offset = 0.0
+
+
+BOOT = _BootDomain()
+
+
+def _boot_clock() -> float:
+    return arl.suspend_inclusive_seconds() + BOOT.offset
+
+
+REAL_BOOT = dict(boot_clock=_boot_clock, boot_id=arl.read_boot_id)
 
 
 _attempts = {}
@@ -83,6 +102,7 @@ class Fixture(unittest.TestCase):
         self.local = LeaseStore(self.store_path)
         self.local.initialize(1, 0)
         _attempts.clear()
+        BOOT.offset = 0.0
         _attempt_store = self.local
         os.chmod(self.store_path, 0o600)
         st = os.stat(self.store_path)
@@ -150,12 +170,15 @@ class Fixture(unittest.TestCase):
         return json.dumps(body).encode()
 
     def run_server(self, raw: bytes, **kwargs) -> dict:
+        for key, value in REAL_BOOT.items():
+            kwargs.setdefault(key, value)
         return json.loads(serve_one(raw, self.config, **kwargs))
 
     def forge(self, request, *, ok=True, result=None, code=None):
         """A syntactically perfect reply to ``request`` carrying chosen content."""
         env = {"v": 1, "ok": ok, "authority_id": self.authority_id,
                "db_identity": list(self.identity), "clock_is_wall": True,
+               "lifetime_clock_is_boot": True,
                "echo": hashlib.sha256(request.rstrip(b"\n")).hexdigest()}
         if ok:
             env.update(replayed=False, result=result)
@@ -242,7 +265,8 @@ class InProcessTransport:
         self.drop_all = False
 
     def _serve(self, raw):
-        return serve_one(raw, self.config, clock=self.clock, terminal_verifier=self.verifier)
+        return serve_one(raw, self.config, clock=self.clock, terminal_verifier=self.verifier,
+                         **REAL_BOOT)
 
     def exchange(self, request):
         self.requests.append(request)
@@ -689,13 +713,13 @@ class IdempotencyAndRecovery(Fixture):
         args, attempt, job = self.reserve_args()
         raw = self.req("reserve", dict(args, attempt_id=attempt, job_id=job), "op-" + "9" * 20)
         self._crash_after_commit(raw)
-        late = float(args["valid_until"] + 1)
-        replay = self.run_server(raw, clock=lambda: late)
+        BOOT.offset += 200.0               # the lease's 120 s run out on the authority's own clock
+        replay = self.run_server(raw)
         self.assertTrue(replay["ok"])
         self.assertFalse(replay["result"]["ok"], "an expired reservation is not a recovered success")
         self.assertEqual(replay["result"]["hold"], {"cause": "expired", "detail": "deadline_reached"})
         self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.EXPIRED)
-        remote = self.remote(InProcessTransport(self.config, clock=lambda: late))
+        remote = self.remote(InProcessTransport(self.config))
         self.assertFalse(remote.reserve(attempt, job, **args).ok)
 
     def test_a_cached_reserve_replay_never_outlives_the_reserved_row(self):
@@ -793,9 +817,10 @@ class IdempotencyAndRecovery(Fixture):
         raw = self.req("expire_if_due", {"attempt_id": _att("attempt"), "observed_at": late},
                        "op-" + "7" * 20)
         self._crash_before_effect(raw)
-        late_store = LeaseStore(self.store_path, clock=lambda: float(late))
+        BOOT.offset += 200.0
+        late_store = LeaseStore(self.store_path, **REAL_BOOT)
         self.assertEqual(late_store.expire_if_due(_att("attempt")).state, LeaseState.EXPIRED)
-        replay = self.run_server(raw, clock=lambda: float(late))
+        replay = self.run_server(raw)
         self.assertEqual((replay["ok"], replay.get("code")), (False, "op_outcome_unknown"), replay)
 
     def test_a_committed_expiry_is_recovered_only_through_its_own_stamp(self):
@@ -804,11 +829,12 @@ class IdempotencyAndRecovery(Fixture):
         late = int(args["valid_until"]) + 1
         raw = self.req("expire_if_due", {"attempt_id": _att("attempt"), "observed_at": late},
                        "op-" + "9" * 20)
+        BOOT.offset += 200.0
         with mock.patch.object(ala._Ledger, "finish", side_effect=Crash()):
             with self.assertRaises(Crash):
-                serve_one(raw, self.config, clock=lambda: float(late))
+                serve_one(raw, self.config, **REAL_BOOT)
         self.assertEqual(self.local.get_op_id(_att("attempt")), ala._op_key("op-" + "9" * 20))
-        replay = self.run_server(raw, clock=lambda: float(late))
+        replay = self.run_server(raw)
         self.assertTrue(replay["ok"], replay)
         self.assertEqual(replay["result"]["lease"]["state"], "expired")
 
@@ -833,15 +859,16 @@ class IdempotencyAndRecovery(Fixture):
         self.assertTrue(first["result"]["ok"], first)
         early = self.run_server(raw)
         self.assertTrue(early["replayed"] and early["result"]["ok"], early)   # before expiry: success
-        late = float(args["valid_until"] + 1)
-        replay = self.run_server(raw, clock=lambda: late)
+        BOOT.offset += 200.0
+        replay = self.run_server(raw)
         self.assertTrue(replay["ok"] and replay["replayed"], replay)
         self.assertFalse(replay["result"]["ok"], "a cached success must not outlive its deadline")
         self.assertFalse(replay["result"]["launch_granted"])
         self.assertEqual(replay["result"]["hold"], {"cause": "expired", "detail": "deadline_reached"})
         self.assertEqual(replay["result"]["lease"]["state"], "expired")
         self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.EXPIRED)
-        again = self.run_server(raw, clock=lambda: late + 5)       # and it stays expired
+        BOOT.offset += 5.0
+        again = self.run_server(raw)                               # and it stays expired
         self.assertFalse(again["result"]["ok"])
 
     def test_a_recovered_reserve_success_is_expired_on_a_later_replay(self):
@@ -849,8 +876,8 @@ class IdempotencyAndRecovery(Fixture):
         self._crash_after_commit(raw)
         recovered = self.run_server(raw)
         self.assertTrue(recovered["result"]["ok"], recovered)
-        late = float(args["valid_until"] + 1)
-        replay = self.run_server(raw, clock=lambda: late)
+        BOOT.offset += 200.0
+        replay = self.run_server(raw)
         self.assertFalse(replay["result"]["ok"], replay)
         self.assertEqual(replay["result"]["hold"]["cause"], "expired")
         self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.EXPIRED)
@@ -866,8 +893,8 @@ class IdempotencyAndRecovery(Fixture):
     def test_the_remote_client_never_reads_a_cached_expired_success_as_a_grant(self):
         raw, args = self._reserve_raw("f")
         self.run_server(raw)
-        late = float(args["valid_until"] + 1)
-        remote = self.remote(InProcessTransport(self.config, clock=lambda: late))
+        BOOT.offset += 200.0
+        remote = self.remote(InProcessTransport(self.config))
         receipt = remote.reserve(_att("attempt"), fixture_reserve_job_id({**args, "attempt_id": _att("attempt")}), **args)
         self.assertFalse(receipt.ok)
 
@@ -1257,11 +1284,14 @@ class ActivationBinding(Fixture):
         lease = self.remote().reserve(attempt, job, **args).lease
         fresh = lease.challenge_issued_at + ala._MAX_ACTIVATION_AGE_S - 1
         late = lease.challenge_issued_at + ala._MAX_ACTIVATION_AGE_S + 1
-        reply = self.run_server(self.begin_request(lease), clock=lambda: late)
+        # the authority's WALL clock moves (evidence freshness is wall time); its lease
+        # lifetime clock is the host's own boot clock and does not
+        boot = {"boot_clock": arl.suspend_inclusive_seconds, "boot_id": arl.read_boot_id}
+        reply = self.run_server(self.begin_request(lease), clock=lambda: late, **boot)
         self.assertFalse(reply["result"]["launch_granted"])
         self.assertEqual(reply["result"]["hold"]["detail"], "activation_evidence_stale")
         self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RESERVED)
-        ok = self.run_server(self.begin_request(lease), clock=lambda: fresh)
+        ok = self.run_server(self.begin_request(lease), clock=lambda: fresh, **boot)
         self.assertTrue(ok["result"]["launch_granted"], ok)
 
     def test_the_client_never_stores_a_refused_grant(self):
@@ -1487,7 +1517,7 @@ class ServeOneRejections(Fixture):
         self.assertFalse(reply["ok"])
         self.assertIn(reply["code"], ala.ERROR_CODES)
         self.assertEqual(set(reply) - {"v", "ok", "authority_id", "db_identity", "echo",
-                                        "clock_is_wall", "code"}, set())
+                                        "clock_is_wall", "lifetime_clock_is_boot", "code"}, set())
         return reply["code"]
 
     def test_malformed_and_oversized_requests(self):
@@ -1954,7 +1984,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
 
     def test_cycle15_cached_and_recovered_reserve_enforce_current_fence(self):
         now = 1_700_000_000
-        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now, **REAL_BOOT)
         self.enterContext(authority._incarnation_verified())
         args, attempt, job = self.reserve_args(now=now)
         reserve_args = dict(args, attempt_id=attempt, job_id=job)
@@ -2043,7 +2073,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
 
     def test_cycle15_store_mutations_stamp_op_digest_key_and_read_legacy(self):
         now = 1_700_000_000
-        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now, **REAL_BOOT)
         self.enterContext(authority._incarnation_verified())
         args, attempt, job = self.reserve_args(now=now)
         op_res = "op-caller-secret-res-1"
@@ -2137,7 +2167,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
         now = 1_700_000_000
         args, attempt, job = self.reserve_args(now=now)
         # Control: without clock jump during finish, reserve succeeds.
-        ctrl_auth = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        ctrl_auth = ala.LeaseAuthorityServer(self.config, clock=lambda: now, **REAL_BOOT)
         self.enterContext(ctrl_auth._incarnation_verified())
         ctrl_args, ctrl_att, ctrl_job = self.reserve_args(
             attempt=_att("attempt-ctrl"),
@@ -2148,13 +2178,13 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
         self.assertTrue(ctrl_res["ok"] and ctrl_res["result"]["ok"])
 
         cur_now = [now]
-        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: cur_now[0])
+        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: cur_now[0], **REAL_BOOT)
         self.enterContext(authority._incarnation_verified())
         orig_finish = authority._ledger.finish
 
         def advance_on_finish(op_id, outcome):
             orig_finish(op_id, outcome)
-            cur_now[0] = args["valid_until"] + 1
+            BOOT.offset += 200.0
 
         authority._ledger.finish = advance_on_finish
         res = self._call_op(authority, "reserve", "op-sync-cross-" + "b" * 16,
@@ -2193,7 +2223,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
 
     def test_cycle19b_token_shaped_producer_code_refused_before_store(self):
         now = 1_700_000_000
-        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now, **REAL_BOOT)
         self.enterContext(authority._incarnation_verified())
         args, attempt, job = self.reserve_args(now=now)
         # Control: enrolled producer_code succeeds.
@@ -2214,22 +2244,23 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
 
     def test_cycle20f_begin_grant_carries_remaining_ms(self):
         now = [1_700_000_000.25]
-        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now[0])
+        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now[0], **REAL_BOOT)
         self.enterContext(authority._incarnation_verified())
         args, attempt, job = self.reserve_args(now=int(now[0]))
         res = self._call_op(authority, "reserve", "op-rem-res-" + "a" * 16,
                             dict(args, attempt_id=attempt, job_id=job))
         self.assertTrue(res["ok"] and res["result"]["ok"])
         lease = ala.decode_lease(res["result"]["lease"])
-        now[0] = 1_700_000_010.25  # 10s elapsed, 110s remaining of 120s
+        BOOT.offset += 10.0  # 10s elapsed on the authority's lifetime clock, 110s of 120s remain
         beg = self._call_op(authority, "begin", "op-rem-beg-" + "b" * 16,
                             self.begin_args(lease))
         self.assertTrue(beg["ok"] and beg["result"]["launch_granted"])
-        self.assertEqual(beg["result"]["remaining_ms"], 109_750)
+        # 119.75 s lease minus 10 s offset, less the real milliseconds the test took
+        self.assertTrue(109_000 < beg["result"]["remaining_ms"] <= 109_750, beg["result"])
 
     def test_cycle20f_k5_authority_refuses_arbitrary_identifiers_before_reservation(self):
         now = 1_700_000_000
-        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now, **REAL_BOOT)
         self.enterContext(authority._incarnation_verified())
         args, attempt, job = self.reserve_args(now=now)
         secret = "sk_live_SECRET_PAYLOAD_12345"
@@ -2268,7 +2299,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
                         "authority_id": self.authority_id, "db_identity": list(self.identity),
                         "controller_id": CONTROLLER,
                     }).encode()
-                    reply = json.loads(ala.serve_one(raw, self.config, clock=lambda: now))
+                    reply = json.loads(ala.serve_one(raw, self.config, clock=lambda: now, **REAL_BOOT))
                 else:
                     reply = self._call_op(authority, op, f"op-k5-rel-{idx:02d}-" + "b" * 16, bad_args)
                 self.assertFalse(reply["ok"])
@@ -2277,7 +2308,7 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
 
     def test_cycle21j_k5_enrolled_config_and_minted_ids(self):
         now = 1_700_000_000
-        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now)
+        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now, **REAL_BOOT)
         self.enterContext(authority._incarnation_verified())
         args, attempt, job = self.reserve_args(now=now)
         # 1. Unknown config ids (even slug-shaped / secret-shaped) are refused with fixed bad_args.

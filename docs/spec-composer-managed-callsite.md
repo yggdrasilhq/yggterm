@@ -346,17 +346,68 @@ parent: state, `reviews/`, batch directory), the snapshot and brief are written
 durably, and then the verdict artifacts (in a managed run, in `private-evidence/`)
 and the dispatch marker are each written to a temp file, fsynced, renamed, and
 the directory fsynced, in that order; `advisory-ok` is reported only afterwards.
-Any fsync/rename failure is a `hold:storage-failure` that enters retry
-accounting. If the marker was already renamed into place and the directory
-fsync of that rename itself REPORTS FAILURE, the marker is **retracted** (replaced
-by a `storage-uncommitted` marker, or removed, and only while the on-disk bytes are
-exactly the attempted ones) before the error propagates, so a confirmed-undurable
-`advisory-ok` is never left for the next review to trust. That reported sync
-failure is the ONLY rollback licence. An interruption (KeyboardInterrupt,
-SystemExit, any exception other than the failed directory sync) after the rename,
-and every failure once the rename is synced, keeps the marker AND the intent: the
-marker may be the only durable acceptance, so recovery re-verifies the exact marker
-against the pinned authority and retracts it only on a confirmed mismatch.
+Any fsync/rename failure is a hold that enters retry accounting. A failure
+BEFORE the marker rename is a `hold:storage-failure` that leaves the previous
+marker untouched. Once the rename over the marker has been ISSUED, the publishing
+path never rolls back or retracts that marker, for ANY reason: a directory fsync
+that reports an error, an interruption (KeyboardInterrupt, SystemExit, any other
+exception) and every later failure all keep the marker AND the intent. An fsync
+error does not prove the rename was not durable, and the marker may be the only
+durable acceptance. A managed run holds retryably (`hold:managed-recovery-pending`)
+and the next tick's recovery re-verifies the exact marker against the pinned
+authority. There is no rollback licence: the marker is retracted only through the
+verified-mismatch gate, which requires a confirmed `Mismatch` from the acceptance
+verifier and refuses at runtime any other input.
+
+**A replacement never discards the prior acceptance.** Before a managed marker
+replaces the current one, the current ACCEPTED marker's exact bytes are kept in the
+new batch's `private-evidence/prior-marker.json`. A retraction acts only when the
+marker on disk is the retracted batch's own (a lost rename leaves the prior
+generation in place, and it is left untouched), and it RESTORES the preserved prior
+acceptance; only when there was none is the candidate replaced by a
+`storage-uncommitted` marker (or, failing that, removed). If the marker or the
+prior record cannot be read, nothing is touched. Recovery decides which generation
+committed by reading the marker: the marker naming THIS attempt and failing the
+full verifier is a confirmed mismatch (retracted, prior restored, settled as never
+accepted); any other marker means the candidate never committed, and its
+publication is RESUMED (below).
+
+**Recovery resumes a released attempt's publication.** Before any post-release
+check can hold, the forward path records, in the batch's private evidence, what the
+released attempt returned (`released-<request>.json`: the exact output bytes, the
+native session and attestation, the route record and the basis digests). When a
+later tick's recovery finds that attempt RELEASED and no committed marker for it,
+it re-derives the publication from durable evidence: the record is believed only
+where the VERIFIED terminal evidence agrees (output digest, session), the verdict
+is parsed again from the snapshot's ids, the binding is compared in full, the same
+outbox fence runs on the real outbox under the writer lock, and the shared
+publication builder, `write_marker` and the full acceptance verifier publish and
+verify it, after which the intent is cleared (`published_on_recovery`). Only a
+confirmed non-acceptance (a changed outbox, an output the evidence does not
+confirm, a schema rejection, a verifier mismatch) records `released_unaccepted`;
+an unreadable record, marker, snapshot or binding holds pending. An attempt whose
+runner never returned (a crash before the release) has no record and is settled as
+before.
+
+**The persisted binding is compared in full.** The shared acceptance check (the
+same function behind live acceptance, replay, recovery and every reader) compares
+the batch's persisted binding, when present, with the terminal attempt it
+verified: request, operation, job, LEASE job, attempt and lease binding. The
+pre-publication acceptance record makes the same comparison through the same
+function. Cleanup (`_clear_verified`) refuses unless the verification carries that
+comparison's proof for the batch and the binding on disk is still exactly the bytes
+compared.
+
+**Recovery storage errors never become a successful noop.** A transient storage
+error while building the recovery dispatcher, and an unavailable transcript or
+capture during settlement (`Hold("evidence_unavailable")`), hold
+`hold:managed-recovery-pending` (nonzero) before the outbox is examined; recovery
+reads the transcript itself and re-raises a read error that does not settle what
+the transcript is, so it is never folded into a decoder failure. And a tick never
+reports `noop` (outbox absent, empty, or already reviewed) while recovery left a
+batch on hold: that hold is reported instead. The same holds for every publisher that uses the shared
+atomic publish helpers: `PublishSyncFailed` reports an unconfirmed publication,
+never a confirmed undurable one.
 
 Every lookup failure while acceptance evidence is read (marker path resolution,
 the artifact directory, legacy provenance, the lease and job-store reads, the
@@ -381,24 +432,46 @@ Crash recovery of a Claude attempt reads the session transcript from the ENROLLE
 `claude_config_dir/projects`, pinned on the controller's receipt authority, never
 from the home default.
 
-## Outbox fence (managed-generation outbox)
+## Outbox fence (the miners' real outbox)
 
 Every miner, lock-aware or legacy, writes the kernel's `outbox.jsonl`. A managed run
-never reviews, fences or accepts that file: at its start it mirrors it byte for byte
-into `managed-outbox.jsonl` (mode `0600`, beside it) while holding the outbox writer
-lock, and every managed basis read after that (parse, digest, replay fence, final
-fence, acceptance) uses the mirror. Only a managed run, which also holds the review
-lock, writes the mirror. **Invariant:** between a managed run's final basis check and
-its acceptance commit, the managed basis can change only by a writer holding the
-review lock and the outbox writer lock. A legacy (unlocked) miner, whenever it
-starts (a concurrent timer enable or a rollback to an unlocked wrapper included),
-cannot address it; its writes reach the next managed run's mirror. The launcher
-probe, the installed-miner pin and the `/proc` scan remain as defence in depth.
+reads it ONCE, under the outbox writer lock, at its start; those bytes are parsed and
+digested in memory and the only durable copy of the proposals is the batch snapshot
+written under the verified private review ancestry (no copy beside the outbox: the
+cycle-23 `managed-outbox.jsonl` mirror is retired, and one left behind is removed
+under the writer lock). Every later basis check re-reads the REAL `outbox.jsonl`:
+the post-review check (which takes the writer lock and holds it until the dispatch
+ends) and the final fence immediately before the marker is written hold
+`stale-basis` when it differs from the snapshot (absence included). A lock-aware
+miner cannot write between the final check and the acceptance commit (it waits on
+the lock); a legacy, unlocked append before the final fence is DETECTED by that
+recheck; one after the commit belongs to the next batch. The launcher probe, the
+installed-miner pin and the `/proc` scan remain as defence in depth.
 
-Every write goes through one routine: the temp file has a RANDOM name
-(`.<name>.<16 hex>.tmp`), is created `O_CREAT|O_EXCL|O_NOFOLLOW` mode `0600`
-relative to an `O_NOFOLLOW` directory descriptor (so a planted link or
-pre-existing temp is never followed or reused), and is unlinked on any failure.
+**Downstream consumers bind to the accepted basis.** Once a batch is accepted,
+the miners' `outbox.jsonl` no longer describes it: it may grow (a late legacy
+append after the commit is permitted). Every consumer of an accepted batch (the M1 reviewed-batch loader included)
+obtains the verified `verdict.json` and its basis from one door,
+`read_accepted_verdict`, which returns the outbox digest the acceptance recorded
+(equal to the marker's, and bound to the terminal request), and compares the
+verdict against that digest. No consumer reads or hashes a live outbox file; a
+plain name search over the non-producer modules enforces it.
+
+Every write goes through one routine: the temp file has a RANDOM name with a
+recognizable prefix (`.ygg-atomic.<name>.<16 hex>.tmp`), is created
+`O_CREAT|O_EXCL|O_NOFOLLOW` mode `0600` relative to an `O_NOFOLLOW` directory
+descriptor (so a planted link or pre-existing temp is never followed or reused),
+is held under an exclusive `flock` by its writer until after the rename, and is
+unlinked on any failure the process survives. A process death between creation
+and rename leaves the temp; the next atomic write in that directory sweeps every
+temp that matches the prefix, is a regular file owned by this user, is older than
+`STALE_TEMP_AGE_S` (one hour) and is not locked by a live writer, and fsyncs the
+directory before it writes its own (the lock keeps clock skew from reaping an
+in-flight temp). A temp that is crash evidence (the broker's unresolved-marker
+temp) uses the `.ygg-atomic-evidence.` prefix, which the sweep never matches; its
+reader settles and removes it. Temps that earlier deployed versions named
+`.<name>.<16 hex>.tmp` are not swept (bounded: at most one per write that died);
+the broker still recognizes that form as crash evidence.
 In a managed run the batch directory is a verified private directory (uid-owned,
 `0700`; tightened if looser, refused if not uid-owned) holding the brief and the
 snapshot, and ALL reviewer payload (`verdict.md`, `verdict.json`,

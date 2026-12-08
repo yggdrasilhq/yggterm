@@ -40,7 +40,8 @@ from typing import Any, Callable, Iterator
 from .auth_run_lease import (
     BeginReceipt, Hold, HoldCause, LeaseIdentityError, LeaseRecord, LeaseSchemaError,
     LeaseState, LeaseStore, ReleaseReceipt, ReserveReceipt, StartRefused, FenceState,
-    MAX_RESERVATION_S, challenge_instance_tag, compute_job_id, lease_evidence_digest,
+    MAX_RESERVATION_S, TerminalReference, challenge_instance_tag, compute_job_id,
+    lease_evidence_digest, lease_terminal_reference, read_header_token_in,
     qualify_attempt_id, qualify_binding_id, qualify_host_id, qualify_job_id,
     qualify_pool_id, qualify_producer_code, qualify_provider, qualify_slot_id,
     suspend_inclusive_seconds, validate_reservation_success, _MintedAttempt, _require_type,
@@ -156,6 +157,8 @@ def encode_lease(rec: LeaseRecord | None) -> dict | None:
         return None
     out = {key: getattr(rec, key) for key in _RECORD_KEYS}
     out["state"] = rec.state.value
+    if out["terminal_ref"] is not None:
+        out["terminal_ref"] = str.__str__(out["terminal_ref"])   # the wire carries plain text
     return out
 
 
@@ -186,6 +189,15 @@ def decode_lease(data: Any) -> LeaseRecord:
         raise _Malformed("activation_valid_until")
     fields = {key: data[key] for key in _RECORD_KEYS}
     fields["state"] = state
+    if fields["terminal_ref"] is not None:
+        # the reference is the authority-derived text; it remembers the tuple it was
+        # derived under so a controller can recompute it from its own digest
+        try:
+            fields["terminal_ref"] = TerminalReference(
+                fields["terminal_ref"], fields["attempt_id"], fields["job_id"],
+                fields["binding_id"])
+        except ValueError:
+            raise _Malformed("terminal_ref") from None
     return LeaseRecord(**fields)
 
 
@@ -462,6 +474,12 @@ def _ledger_projection(op: str, args: dict[str, Any], raw_args: dict[str, Any],
                              else _fd(val[k])) for k in sorted(val)}
         else:
             keep[key] = _fd(val)
+    if (op == "release" and stored is not None and type(raw_args.get("terminal_ref")) is str):
+        # the reference the store will persist is authority-derived (gate 9, item 9),
+        # so the ledger keeps THAT (it is bound to the stored tuple and names nothing
+        # the caller chose); recovery compares it with the released row
+        keep["terminal_reference"] = lease_terminal_reference(
+            raw_args["terminal_ref"], stored.attempt_id, stored.job_id, stored.binding_id)
     return _dumps(keep)
 
 
@@ -1002,7 +1020,9 @@ class _Busy(Exception):
 
 class LeaseAuthorityServer:
     def __init__(self, config: AuthorityConfig, *, clock: Callable[[], float] = time.time,
-                 terminal_verifier: Callable[[LeaseRecord, str], bool] | None = None) -> None:
+                 terminal_verifier: Callable[[LeaseRecord, str], bool] | None = None,
+                 boot_clock: Callable[[], float] | None = None,
+                 boot_id: Callable[[], str] | None = None) -> None:
         path = config.store_path
         try:
             st = os.lstat(path)
@@ -1027,12 +1047,21 @@ class LeaseAuthorityServer:
         self._evidence: dict | None = None
         self._injected_verifier = terminal_verifier
         # The store is reachable ONLY through the ``_store`` property, which refuses
-        # unless the database incarnation was verified for the request in flight
-        # (gate 8, item 7). ``_incarnation_verified`` is the one entry that sets it.
+        # unless a request is in flight (gate 8, item 7), and the incarnation is
+        # verified INSIDE every transaction the store opens (gate 9, item 5): the
+        # store runs ``_tx_gate`` first in each one, so every byte of every reply, read
+        # or mutation, comes from a transaction that proved its own database is the
+        # incarnation this ledger answers for. ``_incarnation_verified`` is the one
+        # entry that sets the depth and loads the ledger side of that comparison.
         self.__raw_store = LeaseStore(path, clock=clock, terminal_verifier=self._verify_terminal,
-                                      pin_authority=True, bound_identity=self.db_identity)
+                                      pin_authority=True, bound_identity=self.db_identity,
+                                      boot_clock=boot_clock, boot_id=boot_id,
+                                      tx_gate=self._tx_gate)
         self._clock_is_wall = self.__raw_store.clock_is_wall
+        self._lifetime_clock_is_boot = self.__raw_store.lifetime_clock_is_boot
         self._verified_depth = 0
+        self._enrolling = False
+        self._expected: tuple[int, int, str] | None = None
         self._ledger = _Ledger(path + ".ops.sqlite3")
         self._lock_path = path + ".ops.lock"
 
@@ -1044,17 +1073,29 @@ class LeaseAuthorityServer:
             raise _UnverifiedStoreAccess()
         return self.__raw_store
 
-    def _verify_incarnation(self) -> None:
-        """Read-only check that the database is the incarnation this ledger answers
-        for: its (dev, inode) AND the random token in its header. Never writes; a
-        ledger that was never initialized is reported, not created."""
-        token = self.__raw_store.read_header_token()
+    def _load_expected(self) -> None:
+        """The LEDGER side of the incarnation check: the (dev, inode, token) this
+        ledger was initialized for, or None when it never was. It reads only the
+        ledger; the store side is compared inside each store transaction (``_tx_gate``).
+        A ledger that was never initialized is reported, not created."""
         try:
             os.lstat(self._ledger.path)
         except FileNotFoundError:
-            meta = None               # never initialized (any other error propagates)
+            self._expected = None         # never initialized (any other error propagates)
         else:
-            meta = self._ledger.read_meta()
+            self._expected = self._ledger.read_meta()
+
+    def _tx_gate(self, conn: sqlite3.Connection) -> None:
+        """Runs first inside EVERY store transaction: the header token of the very
+        database this transaction reads must be the one the ledger was bound to. A
+        restore in place between two operations, or inside one, is therefore refused
+        by the transaction that would have answered from it. Never writes."""
+        if self._enrolling:
+            return                       # the explicit initialization binds the ledger itself
+        if self._verified_depth <= 0:
+            raise _UnverifiedStoreAccess()
+        token = read_header_token_in(conn)
+        meta = self._expected
         if meta is None:
             if token == "0:0":
                 raise _Uninitialized()
@@ -1064,7 +1105,7 @@ class LeaseAuthorityServer:
 
     @contextmanager
     def _incarnation_verified(self) -> Iterator[None]:
-        self._verify_incarnation()
+        self._load_expected()
         self._verified_depth += 1
         try:
             yield
@@ -1076,6 +1117,13 @@ class LeaseAuthorityServer:
         this database incarnation, or finish an interrupted binding. Refuses a store
         or ledger that already belongs to another incarnation."""
         raw = self.__raw_store
+        self._enrolling = True
+        try:
+            self._enroll_bound(raw)
+        finally:
+            self._enrolling = False
+
+    def _enroll_bound(self, raw: LeaseStore) -> None:
         with self._flock():
             raw.upgrade()
             dev, ino = self.db_identity
@@ -1126,7 +1174,8 @@ class LeaseAuthorityServer:
             fields["result"] = fields["result"].payload
         body = {"v": PROTOCOL_VERSION, "authority_id": self.authority_id,
                 "db_identity": list(self.db_identity), "echo": echo,
-                "clock_is_wall": self._clock_is_wall}
+                "clock_is_wall": self._clock_is_wall,
+                "lifetime_clock_is_boot": self._lifetime_clock_is_boot}
         body.update(fields)
         return _dumps(body)
 
@@ -1338,15 +1387,25 @@ class LeaseAuthorityServer:
             return {"ok": True, "result": self._already_started(post)}
         if row.op == "release":
             if (pre is None or pre["state"] not in ("reserved", "starting")
-                    or post["state"] != "released"
-                    or not _same(args.get("terminal_ref"), post["terminal_ref"])):
+                    or post["state"] != "released"):
+                return None
+            if _recorded_none(args.get("terminal_ref")):
+                if post["terminal_ref"] is not None:
+                    return None
+            elif (type(args.get("terminal_reference")) is not str
+                    or not hmac.compare_digest(args["terminal_reference"].encode("utf-8"),
+                                               str(post["terminal_ref"]).encode("utf-8"))):
+                # a row recorded before references were derived names no reference to
+                # compare: it stays held as unknown rather than being trusted
                 return None
             if not _recorded_none(args.get("terminal_ref")):
                 lease_obj = self._store.get_lease(attempt)
-                if validate_terminal_binding(
-                    attempt, post["terminal_ref"], args.get("terminal_evidence"),
-                    stored=lease_obj, require_stored=True, digested_evidence=True,
-                ) is not None:
+                ev = args.get("terminal_evidence")
+                if (lease_obj is None or type(ev) is not dict
+                        or ev.get("attempt_id") != attempt
+                        or ev.get("job_id") != lease_obj.job_id
+                        or ev.get("binding_id") != lease_obj.binding_id
+                        or ev.get("terminal_digest") != args.get("terminal_ref")):
                     return None
             result = {"ok": True, "released": True, "lease": post, "hold": None}
             if _recorded_none(args.get("terminal_ref")):
@@ -1406,8 +1465,10 @@ class LeaseAuthorityServer:
         raw_attempt = raw_args.get("attempt_id") if isinstance(raw_args, dict) else None
         attempt_id = raw_attempt if isinstance(raw_attempt, str) else None
         with self._flock():
-            # re-verified under the mutation lock, BEFORE anything is migrated or written
-            self._verify_incarnation()
+            # the ledger side is re-read under the mutation lock; the store side is
+            # compared inside the very first transaction (the upgrade), BEFORE
+            # anything is migrated, recorded or written
+            self._load_expected()
             self._store.upgrade()
             self._settle_pending()
             self._ledger.compact(int(self._clock()))
@@ -1732,12 +1793,15 @@ def startup_report(config: AuthorityConfig) -> dict[str, Any]:
 
 
 def serve_one(raw: bytes, config: AuthorityConfig, *, clock: Callable[[], float] = time.time,
-              terminal_verifier: Callable[[LeaseRecord, str], bool] | None = None) -> bytes:
+              terminal_verifier: Callable[[LeaseRecord, str], bool] | None = None,
+              boot_clock: Callable[[], float] | None = None,
+              boot_id: Callable[[], str] | None = None) -> bytes:
     """Handle one already-read request; returns the one response line (no newline)."""
     try:
         if config.routing_path is not None:
             verify_exclusive_routes(config, RoutingTable.load(config.routing_path))
-        server = LeaseAuthorityServer(config, clock=clock, terminal_verifier=terminal_verifier)
+        server = LeaseAuthorityServer(config, clock=clock, terminal_verifier=terminal_verifier,
+                                      boot_clock=boot_clock, boot_id=boot_id)
     except (ValueError, OSError):
         return _dumps({"v": PROTOCOL_VERSION, "ok": False, "code": "authority_misconfigured"})
     return server.handle(raw)
@@ -1955,6 +2019,7 @@ class RemoteLeaseStore:
         self._sleep = sleep
         self._new_op_id = op_id_factory or (lambda: secrets.token_hex(16))
         self._clock_is_wall = False
+        self._lifetime_clock_is_boot = False
         # attempt -> (granted lease, token): what THIS client was granted. A replay
         # never appears here, so it can never pass the local guard.
         self._grants: dict[str, tuple[LeaseRecord, str]] = {}
@@ -1982,6 +2047,12 @@ class RemoteLeaseStore:
     @property
     def clock_is_wall(self) -> bool:
         return self._clock_is_wall
+
+    @property
+    def lifetime_clock_is_boot(self) -> bool:
+        """True when the authority judges every lease deadline on its boot-time
+        clock under its boot id (the only contract a grant lifetime may rely on)."""
+        return self._lifetime_clock_is_boot
 
     # -- transport core -----------------------------------------------------
 
@@ -2054,9 +2125,10 @@ class RemoteLeaseStore:
         ok = env.get("ok")
         if ok is True:
             want = {"v", "ok", "authority_id", "db_identity", "echo", "clock_is_wall",
-                    "replayed", "result"}
+                    "lifetime_clock_is_boot", "replayed", "result"}
         elif ok is False:
-            want = {"v", "ok", "authority_id", "db_identity", "echo", "clock_is_wall", "code"}
+            want = {"v", "ok", "authority_id", "db_identity", "echo", "clock_is_wall",
+                    "lifetime_clock_is_boot", "code"}
         else:
             raise _Malformed("ok")
         if set(env) != want:
@@ -2069,7 +2141,8 @@ class RemoteLeaseStore:
             raise _Malformed("db_identity")
         if (ident[0], ident[1]) != self._identity:
             raise LeaseAuthorityUnavailable("authority_identity_changed")
-        if env["echo"] != echo or type(env["clock_is_wall"]) is not bool:
+        if (env["echo"] != echo or type(env["clock_is_wall"]) is not bool
+                or type(env["lifetime_clock_is_boot"]) is not bool):
             raise _Malformed("echo")
         if ok:
             if type(env["replayed"]) is not bool or type(env["result"]) is not dict:
@@ -2077,6 +2150,7 @@ class RemoteLeaseStore:
         elif type(env["code"]) is not str or env["code"] not in ERROR_CODES:
             raise _Malformed("code")
         self._clock_is_wall = env["clock_is_wall"]
+        self._lifetime_clock_is_boot = env["lifetime_clock_is_boot"]
         return env
 
     # -- decoders (each checks the receipt against the REQUEST it answers) ---

@@ -100,12 +100,15 @@ class Item1PublishedMarkerIsKept(_Tick):
         self.assertEqual(marker["status"], "advisory-ok", marker)
         self.assertTrue(intent.exists())
 
-    def test_item1_only_a_confirmed_directory_sync_failure_retracts(self):
+    def test_item1_no_post_rename_failure_retracts_not_even_a_sync_error(self):
+        # cycle 24 item 1 superseded the sync-failure rollback licence: a directory
+        # fsync error after the rename keeps the marker exactly like an interrupt
         calls = []
-        real = cr._rollback_marker_exact_bytes
-        with mock.patch.object(cr, "_rollback_marker_exact_bytes",
-                               side_effect=lambda *a: (calls.append(a), real(*a))[1]):
-            for exc in (KeyboardInterrupt(), SystemExit(1), RuntimeError("callback")):
+        real = cr._retract_marker
+        with mock.patch.object(cr, "_retract_marker",
+                               side_effect=lambda *a, **k: (calls.append(a), real(*a, **k))[1]):
+            for exc in (KeyboardInterrupt(), SystemExit(1), RuntimeError("callback"),
+                        durable_fs.PublishSyncFailed(errno.EIO, "x")):
                 with self.subTest(exc=type(exc).__name__), tempfile.TemporaryDirectory() as d:
                     marker = Path(d) / "dispatch.json"
                     with mock.patch.object(cr, "MARKER", marker), \
@@ -114,17 +117,7 @@ class Item1PublishedMarkerIsKept(_Tick):
                             self.assertRaises(BaseException):
                         cr.write_marker({"status": "advisory-ok", "batch": "b"})
                     self.assertEqual(json.loads(marker.read_text())["status"], "advisory-ok")
-            self.assertEqual(calls, [])
-            with tempfile.TemporaryDirectory() as d:
-                marker = Path(d) / "dispatch.json"
-                with mock.patch.object(cr, "MARKER", marker), \
-                        mock.patch.object(cr.durable_fs, "publish_atomic_at",
-                                          side_effect=self._after_rename(
-                                              durable_fs.PublishSyncFailed(errno.EIO, "x"))), \
-                        self.assertRaises(OSError):
-                    cr.write_marker({"status": "advisory-ok", "batch": "b"})
-                self.assertEqual(json.loads(marker.read_text())["status"], "storage-uncommitted")
-            self.assertEqual(len(calls), 1)
+        self.assertEqual(calls, [])
 
     @staticmethod
     def _after_rename(exc):
@@ -337,14 +330,15 @@ class Items2And12LookupFailuresAreRetryable(_Tick):
         self.assertIsInstance(cr._confirmed_result(boom), cr.Retryable)
 
 
-# --- item 5 (B3): a legacy writer cannot address the managed basis ------------------
+# --- item 5 (B3), as redesigned by cycle 25 items 2/8: the managed basis is a snapshot
+# of the miners' outbox held in memory; acceptance rechecks the REAL outbox ----------
 
 class Item5ManagedGenerationOutbox(_Tick):
 
     def _legacy_writer_after_final_probe(self, state_box, appended):
         """Wrap ``write_marker`` so a legacy (unlocked) miner writes the miners'
         outbox AFTER the final fence (probe, scan and basis re-read) passed and
-        before the acceptance commits: the window the launcher probe cannot close."""
+        before the acceptance commits: the window no recheck can close."""
         real = cr.write_marker
 
         def write_marker(payload):
@@ -353,7 +347,7 @@ class Item5ManagedGenerationOutbox(_Tick):
             with open(cr.OUTBOX, "ab") as f:               # no lock: a legacy writer
                 f.write(line)
             appended.append(line)
-            state_box["basis_at_commit"] = cr._basis_path(True).read_bytes()
+            state_box["outbox_at_commit"] = cr.OUTBOX.read_bytes()
             return real(payload)
         return mock.patch.object(cr, "write_marker", side_effect=write_marker)
 
@@ -364,37 +358,38 @@ class Item5ManagedGenerationOutbox(_Tick):
         self.assertEqual(rc, 0, emitted)
         self.assertEqual(marker["status"], "advisory-ok")
         self.assertTrue(appended, "the legacy writer never ran")
-        # the INVARIANT: the basis the acceptance names is exactly the managed basis on
-        # disk at (and after) the commit, whatever the legacy writer did
-        mirror = state / cr.MANAGED_OUTBOX_NAME
-        self.assertEqual(hashlib.sha256(box["basis_at_commit"]).hexdigest(),
-                         marker["outbox_sha256"])
-        self.assertEqual(hashlib.sha256(mirror.read_bytes()).hexdigest(),
-                         marker["outbox_sha256"])
-        self.assertNotIn(appended[0], mirror.read_bytes())
-        self.assertIn(appended[0], (state / "outbox.jsonl").read_bytes())
-        # and the legacy write is not lost: the next managed run mirrors it and the new
-        # basis is a NEW batch (never replayed as already reviewed)
+        # the acceptance names exactly the REVIEWED basis (the snapshot), never the
+        # bytes the late writer produced; no managed copy of the outbox exists
+        reviewed = json.dumps(self.proposal).encode("utf-8") + b"\n"
+        self.assertEqual(hashlib.sha256(reviewed).hexdigest(), marker["outbox_sha256"])
+        self.assertNotEqual(hashlib.sha256(box["outbox_at_commit"]).hexdigest(),
+                            marker["outbox_sha256"])
+        self.assertFalse((state / cr.MANAGED_OUTBOX_NAME).exists())
+        # and the legacy write is not lost: the next managed run reviews a NEW batch
         rc2, emitted2, _m2 = self._tick(state)
-        self.assertIn(appended[0], mirror.read_bytes())
+        self.assertIn(appended[0], (state / "outbox.jsonl").read_bytes())
         self.assertNotEqual(emitted2[-1].get("why"), "already-reviewed", emitted2)
 
-    def test_item5_the_mirror_is_written_only_under_the_outbox_writer_lock(self):
+    def test_item5_the_snapshot_is_read_under_the_outbox_writer_lock_and_copied_nowhere(self):
         with tempfile.TemporaryDirectory() as d:
             st = Path(d)
             (st / "outbox.jsonl").write_bytes(b'{"a": 1}\n')
+            (st / cr.MANAGED_OUTBOX_NAME).write_bytes(b'{"a": 1}\n')   # a retired mirror
             held = []
-            real_publish = durable_fs.publish_atomic
+            real_read = cr._read_exact
 
-            def publish(path, data, *a, **k):
-                held.append(bool(cr._HELD_OUTBOX_LOCKS))
-                return real_publish(path, data, *a, **k)
+            def read(path, *a, **k):
+                if Path(path) == st / "outbox.jsonl":
+                    held.append(bool(cr._HELD_OUTBOX_LOCKS))
+                return real_read(path, *a, **k)
             with mock.patch.multiple(cr, **_state_patches(st)), \
-                    mock.patch.object(cr.durable_fs, "publish_atomic", side_effect=publish):
-                self.assertIsNone(cr._mirror_managed_outbox())
+                    mock.patch.object(cr, "_read_exact", side_effect=read):
+                data, failed = cr._snapshot_managed_basis()
                 self.assertEqual(cr._HELD_OUTBOX_LOCKS, [])
+            self.assertIsNone(failed)
+            self.assertEqual(data, b'{"a": 1}\n')
             self.assertEqual(held, [True])
-            self.assertEqual((st / cr.MANAGED_OUTBOX_NAME).read_bytes(), b'{"a": 1}\n')
+            self.assertFalse((st / cr.MANAGED_OUTBOX_NAME).exists())   # removed, not refreshed
 
     def test_item5_the_kernel_writes_only_the_miners_outbox(self):
         # the structural premise: no miner code path names the managed-generation file

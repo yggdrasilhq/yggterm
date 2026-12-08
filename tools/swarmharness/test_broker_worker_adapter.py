@@ -1765,9 +1765,9 @@ class DispatchTests(unittest.TestCase):
             with self.assertRaises(adapter.Hold):
                 self.dispatcher.dispatch(self.store, **options)
         self.assertEqual(len(renames), 1)
-        self.assertTrue(renames[0].startswith('.journal.unresolved.json.'))
+        self.assertTrue(renames[0].startswith(adapter.durable_fs.atomic_temp_prefix('journal.unresolved.json', evidence=True)))
         self.assertTrue(renames[0].endswith('.tmp'))
-        self.assertEqual(list(op_dir.glob('.journal.unresolved.json.*.tmp')), [])
+        self.assertEqual(list(op_dir.glob(adapter.durable_fs.atomic_temp_prefix('journal.unresolved.json', evidence=True) + '*.tmp')), [])
         self.assertIsInstance(json.loads((op_dir / 'journal.unresolved.json').read_bytes()), dict)
 
     def test_recovery_readback_is_sealed_against_temporary_stdout_replacement(self):
@@ -1859,7 +1859,7 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(worker.exitcode, 23)
         op_dir = self.dispatcher._op_dir(options['operation_id'])
         self.assertFalse((op_dir / 'journal.unresolved.json').exists())
-        self.assertEqual(len(list(op_dir.glob('.journal.unresolved.json.*.tmp'))), 1)
+        self.assertEqual(len(list(op_dir.glob(adapter.durable_fs.atomic_temp_prefix('journal.unresolved.json', evidence=True) + '*.tmp'))), 1)
         return options, lease, attempt
 
     def test_leftover_temp_marker_settles_unresolved_with_lease_starting(self):
@@ -1875,10 +1875,34 @@ class DispatchTests(unittest.TestCase):
         self.assertIn('unresolved_marker_incomplete', recovered.reasons)
         self.assertEqual(recovered.child, recorded_child)
         self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
-        self.assertEqual(list(op_dir.glob('.journal.unresolved.json.*.tmp')), [])
+        self.assertEqual(list(op_dir.glob(adapter.durable_fs.atomic_temp_prefix('journal.unresolved.json', evidence=True) + '*.tmp')), [])
         replayed = self.dispatcher.recover(op_id)
         self.assertEqual(replayed.journal_digest, recovered.journal_digest)
         self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+
+    def test_c24_item18_evidence_temp_survives_the_sweep_and_a_deployed_temp_is_recognized(self):
+        options, _lease, _attempt = self._crash_before_marker_rename()
+        op_id = options['operation_id']
+        op_dir = self.dispatcher._op_dir(op_id)
+        prefix = adapter.durable_fs.atomic_temp_prefix('journal.unresolved.json', evidence=True)
+        [temp] = list(op_dir.glob(prefix + '*.tmp'))
+        old = time.time() - 10 * adapter.durable_fs.STALE_TEMP_AGE_S
+        os.utime(temp, (old, old))
+        # the shared stale-temp sweep runs at the next atomic write in this directory;
+        # the crash evidence must survive it
+        fd = os.open(op_dir, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            self.assertEqual(adapter.durable_fs.sweep_stale_temps_at(fd), [])
+        finally:
+            os.close(fd)
+        self.assertTrue(temp.exists())
+        # a deployed earlier version named the same temp without the evidence prefix
+        legacy = op_dir / ('.journal.unresolved.json.%s.tmp' % ('ab' * 8))
+        temp.rename(legacy)
+        recovered = self.dispatcher.recover(op_id)
+        self.assertEqual(recovered.result_status, 'unresolved')
+        self.assertIn('unresolved_marker_incomplete', recovered.reasons)
+        self.assertFalse(legacy.exists())
 
     def test_reused_child_pid_cannot_be_confused_with_the_recorded_child(self):
         options, lease, attempt = self._crash_before_marker_rename()
@@ -1945,7 +1969,7 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(worker.exitcode, 23)
         op_dir = self.dispatcher._op_dir(options['operation_id'])
         self.assertFalse((op_dir / 'journal.unresolved.json').exists())
-        self.assertEqual(list(op_dir.glob('.journal.unresolved.json.*.tmp')), [])
+        self.assertEqual(list(op_dir.glob(adapter.durable_fs.atomic_temp_prefix('journal.unresolved.json', evidence=True) + '*.tmp')), [])
         return options, lease, attempt
 
     def test_reused_pid_without_any_marker_settles_unresolved_with_lease_starting(self):

@@ -676,25 +676,180 @@ def open_trusted_executable(path: object) -> tuple[int, dict[str, Any]]:
             os.close(leaf)
 
 
-def executable_refusal(path: object) -> str | None:
-    """The fixed refusal code for ``path``, or None when it is a trusted executable."""
+# The shebang interpreter chain. The kernel resolves a script's interpreter BY PATH
+# at exec time, so binding the script inode alone leaves the interpreter free to be
+# swapped. The launch API below therefore resolves the whole chain up front, runs
+# every hop through the same trust check, and executes the last NON-script program
+# through its verified descriptor with the verified script descriptors as arguments
+# (the kernel never reads a shebang at launch).
+_SHEBANG_MAX_DEPTH = 4        # script -> interpreter hops followed before refusing
+_SHEBANG_LINE_MAX = 256       # bytes read looking for the end of the shebang line
+_SHEBANG_SEARCH_PATH = ("/usr/bin", "/bin")  # the only PATH an env-style hop resolves on
+
+
+def _read_shebang(fd: int) -> tuple[str, str] | None:
+    """``(interpreter, optional_arg)`` when the open file starts with ``#!``; None for
+    a native program. Refused with a fixed code when the line cannot be bound."""
     try:
-        fd, _identity = open_trusted_executable(path)
+        head = os.pread(fd, _SHEBANG_LINE_MAX + 1, 0)
+    except OSError:
+        raise ExecutableRefused("executable_unresolved") from None
+    if not head.startswith(b"#!"):
+        return None
+    line, newline, _rest = head[2:].partition(b"\n")
+    if not newline and len(head) > _SHEBANG_LINE_MAX:
+        raise ExecutableRefused("shebang_unbindable")
+    try:
+        text = line.decode("utf-8").strip(" \t\r")
+    except UnicodeDecodeError:
+        raise ExecutableRefused("shebang_unbindable") from None
+    if not text or "\0" in text:
+        raise ExecutableRefused("shebang_unbindable")
+    interpreter, _sep, argument = text.partition(" ")
+    interpreter = interpreter.split("\t", 1)[0]
+    argument = argument.strip(" \t")
+    if not os.path.isabs(interpreter):
+        raise ExecutableRefused("shebang_unbindable")
+    return interpreter, argument
+
+
+def _resolve_env_hop(argument: str) -> str:
+    """An ``env``-style shebang names its program on a PATH search. Resolve it here, on
+    the fixed trusted search path, to an absolute path that is then verified like any
+    other hop; the unresolved lookup is never left to the launch. Options and a
+    multi-word argument are refused."""
+    if (not argument or argument.startswith("-") or " " in argument or "\t" in argument
+            or "=" in argument):
+        raise ExecutableRefused("shebang_env_unresolved")
+    if "/" in argument:
+        if not os.path.isabs(argument):
+            raise ExecutableRefused("shebang_env_unresolved")
+        return argument
+    for directory in _SHEBANG_SEARCH_PATH:
+        candidate = os.path.join(directory, argument)
+        try:
+            present = _strict_lexists(candidate)
+        except OSError:
+            # a lookup error is not "absent": the chain cannot be bound
+            raise ExecutableRefused("shebang_env_unresolved") from None
+        if present:
+            return candidate
+    raise ExecutableRefused("shebang_env_unresolved")
+
+
+class TrustedLaunch:
+    """A verified executable chain held open as descriptors.
+
+    ``exec_fd`` is the verified native program (never a script); ``script_fds`` are the
+    verified scripts, outermost (``command[0]``) first. ``argv(command)`` is the argument
+    vector that runs the chain with those descriptors; ``pass_fds`` are the descriptors
+    the child must inherit; ``chain`` is the identity of every hop, script first. The
+    caller closes the launch (``close()``) once the child is started."""
+
+    def __init__(self, hops: list[tuple[int, dict[str, Any], str]]) -> None:
+        # hops: (fd, identity, shebang argument) outermost script first, program last
+        self._hops = hops
+        self.exec_fd = hops[-1][0]
+        self.exec_path = hops[-1][1]["path"]
+        self.script_fds = tuple(hop[0] for hop in hops[:-1])
+        self.chain = tuple(dict(hop[1]) for hop in hops)
+
+    @property
+    def pass_fds(self) -> tuple[int, ...]:
+        return (self.exec_fd, *self.script_fds)
+
+    def argv(self, command: Any) -> list[str]:
+        """``[program, <hop argument, /proc/self/fd/<script>> innermost first, *rest]``."""
+        argv = [self.exec_path]
+        for fd, _identity, argument in reversed(self._hops[:-1]):
+            if argument:
+                argv.append(argument)
+            argv.append(f"/proc/self/fd/{fd}")
+        argv.extend(command[1:])
+        return argv
+
+    def close(self) -> None:
+        hops, self._hops = self._hops, []
+        for fd, _identity, _argument in hops:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __enter__(self) -> "TrustedLaunch":
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+
+def open_trusted_launch(path: object) -> TrustedLaunch:
+    """Verify ``path`` AND its whole shebang interpreter chain; return the open chain.
+
+    Every hop passes ``open_trusted_executable``. An ``env``-style hop is resolved on
+    the fixed search path and the program it names is the hop that is verified (env
+    itself is not run). More than ``_SHEBANG_MAX_DEPTH`` hops, a relative or
+    unparseable shebang, or an unresolvable env lookup is refused with one fixed code.
+    The launch never lets the kernel resolve an interpreter by path."""
+    hops: list[tuple[int, dict[str, Any], str]] = []
+    try:
+        current: object = path
+        while True:
+            fd, identity = open_trusted_executable(current)
+            try:
+                shebang = _read_shebang(fd)
+            except BaseException:
+                os.close(fd)
+                raise
+            if shebang is None:
+                hops.append((fd, identity, ""))
+                break
+            interpreter, argument = shebang
+            if len(hops) >= _SHEBANG_MAX_DEPTH:
+                os.close(fd)
+                raise ExecutableRefused("shebang_depth")
+            if (os.path.basename(interpreter) == "env"
+                    or os.path.basename(os.path.realpath(interpreter)) == "env"):
+                # env is not run: the program it would look up is the next hop, and
+                # its name (the shebang argument) is consumed by that resolution
+                hops.append((fd, identity, ""))
+                current = _resolve_env_hop(argument)
+            else:
+                hops.append((fd, identity, argument))
+                current = interpreter
+        launch = TrustedLaunch(hops)
+        hops = []
+        return launch
+    finally:
+        for fd, _identity, _argument in hops:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def executable_refusal(path: object) -> str | None:
+    """The fixed refusal code for ``path`` (its whole interpreter chain included), or
+    None when every hop is a trusted executable."""
+    try:
+        launch = open_trusted_launch(path)
     except ExecutableRefused as refused:
         return refused.reason
-    os.close(fd)
+    launch.close()
     return None
 
 
 def resolve_executable_identity(path: object) -> dict[str, Any] | None:
     """``{path, dev, inode}`` of the TRUSTED executable regular file an absolute
     ``path`` reaches after realpath resolution (see ``open_trusted_executable``);
-    None for anything else."""
+    None for anything else, including a script whose interpreter chain cannot be
+    bound (see ``open_trusted_launch``)."""
     try:
-        fd, identity = open_trusted_executable(path)
+        launch = open_trusted_launch(path)
     except ExecutableRefused:
         return None
-    os.close(fd)
+    identity = dict(launch.chain[0])
+    launch.close()
     return identity
 
 

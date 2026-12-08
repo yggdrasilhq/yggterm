@@ -50,14 +50,14 @@ Miner-upgrade sequence:
    ``managed-tick-held:legacy-miner-running``. Once none remain, managed startup
    accepts the staged, pinned new miner.
 
-Outbox fence (why an old unlocked miner cannot race acceptance):
-The primary fence is structural. A managed run never reviews the kernel's
-``outbox.jsonl``: while holding the outbox writer lock it mirrors that file
-into ``managed-outbox.jsonl``, and every managed basis read afterwards (parse,
-digest, replay fence, final fence, acceptance) uses the mirror. Only a managed
-run, which also holds the review lock, writes the mirror, so a miner of any
-generation, started at any time, cannot change the managed basis between the
-final check and the acceptance commit.
+Outbox fence (why an old unlocked miner cannot race acceptance unnoticed):
+A managed run reads the kernel's ``outbox.jsonl`` once, under the outbox writer
+lock, and reviews those bytes from memory (no copy is written outside the
+private review tree). Acceptance re-checks the REAL ``outbox.jsonl`` after the
+review (taking the writer lock, held until the dispatch ends) and again right
+before the marker is written; a change, a legacy unlocked append included, is
+``stale-basis``. A lock-aware miner waits on the lock until the acceptance has
+committed.
 
 Defence in depth: the launcher check (systemd user units
 ``composer-tick.timer`` / ``composer-tick.service`` enabled or active, or an

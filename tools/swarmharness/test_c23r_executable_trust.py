@@ -175,7 +175,7 @@ class ProbeRunsTheVerifiedDescriptor(_Base):
     def test_only_one_probe_launch_site_and_it_uses_the_descriptor(self):
         source = inspect.getsource(cma)
         self.assertEqual(source.count('subprocess.run('), 1)
-        self.assertIn('executable=f"/proc/self/fd/{fd}"', source)
+        self.assertIn('executable=f"/proc/self/fd/{launch.exec_fd}"', source)
 
 
 def setUpModule():

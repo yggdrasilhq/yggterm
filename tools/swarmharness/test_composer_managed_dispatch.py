@@ -506,7 +506,7 @@ class ManagedComposerTests(TestCase):
                 operation_id=outcome.operation_id,
                 lease_job_id=lease_job,
                 lease_state=durable_lease.state.value,
-                lease_terminal_ref=durable_lease.terminal_ref,
+                lease_terminal_ref=terminal_digest,   # verified equal above
             )
             receipt = cr.ManagedNativeReceipt(
                 native["session"], native["account_id"], native["host_id"],
@@ -654,12 +654,12 @@ class ManagedComposerTests(TestCase):
         self.assertFalse(cr.MARKER.exists())
 
     def test_outbox_drift_after_managed_verdict_holds(self):
-        # cycle 23 item 5: the managed basis is the managed-generation mirror; a drift
-        # of IT during the review is stale (the miners' outbox cannot reach it)
+        # cycle 25 items 2/8 (frozen scenario E4, restored): the miner updates its REAL
+        # outbox through its REAL writer, under the writer lock, while the review runs;
+        # acceptance rechecks that outbox and holds stale-basis
         def stale(request):
             verdict = self.valid_result(request)
-            with cr._basis_path(True).open("ab") as out:
-                out.write(json.dumps({**self.proposal, "pattern_id": "later-example"}).encode() + b"\n")
+            _real_miner_append(cr.OUTBOX.parent, "later-example")
             return verdict
 
         self.assertNotEqual(self._main(_PinnedFixtureRunner(stale)), 0)
@@ -858,3 +858,27 @@ def setUpModule():
 
 def tearDownModule():
     _scheduler_fixture.close()
+
+
+def _real_miner_append(state, pattern_id, *, locked=True):
+    """Frozen scenario E4: the miner's REAL writer (``composer.propose_claims``)
+    appends to the real ``outbox.jsonl``, under the outbox-writer lock exactly as the
+    installed wrapper takes it (``locked=False`` is a legacy, unlocked miner)."""
+    import fcntl
+    import os
+    from . import composer
+    from . import durable_fs
+    state = Path(state)
+    ranked = [{"pattern_id": pattern_id, "detector_id": "invented-detector",
+               "detector_version": 1, "independent_incidents": 2, "opportunities": 3,
+               "strata": ["invented"], "lane": "demand", "evidence": []}]
+    fd = (durable_fs.open_fd_lock(state / "outbox.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
+                                  0o600) if locked else None)
+    try:
+        if fd is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        emitted, _report = composer.propose_claims(str(state), ranked, cap=1)
+    finally:
+        if fd is not None:
+            os.close(fd)
+    assert emitted, "the real writer appended nothing"

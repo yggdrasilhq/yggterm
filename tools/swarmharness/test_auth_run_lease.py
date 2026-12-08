@@ -39,6 +39,16 @@ def _scratch_root() -> Path:
     return scratch
 
 
+def from_arl_legacy(kind, attempt, job, value):
+    from . import auth_run_lease as arl
+    return arl._legacy_digest(kind, attempt, job, value)
+
+
+def from_arl_terminal(rec):
+    from . import auth_run_lease as arl
+    return arl.lease_terminal_reference(TERMINAL, rec.attempt_id, rec.job_id, rec.binding_id)
+
+
 class FakeClock:
     def __init__(self, t: int = 1000) -> None:
         self.t = t
@@ -121,10 +131,13 @@ class TestAuthRunLease(unittest.TestCase):
                      "reserved", None, "code:inst:abc", 1000, 0, None))
         store = LeaseStore(v2_db, clock=self.clock)
         meta = store.initialize(99, 99)
-        self.assertEqual((meta.schema_version, meta.policy_revision, meta.stop_generation), (4, 3, 5))
+        self.assertEqual((meta.schema_version, meta.policy_revision, meta.stop_generation), (5, 3, 5))
         rec = store.get_lease(_att("a-res"))
+        # the producer instance the caller once named is replaced by an authority-derived
+        # value at migration (gate 9, item 9): the raw ``inst`` is never served again
+        projected = "code:" + from_arl_legacy("instance", _att("a-res"), _job("j-res"), "inst") + ":abc"
         self.assertEqual((rec.state, rec.activation_challenge, rec.challenge_issued_at),
-                         (LeaseState.RESERVED, "code:inst:abc", 1000))
+                         (LeaseState.RESERVED, projected, 1000))
         self.assertIsNone(store.get_op_id(_att("a-res")))
         self.assertEqual(store.initialize(99, 99), meta)
 
@@ -472,7 +485,7 @@ class TestAuthRunLease(unittest.TestCase):
             terminal_verifier=lambda rec, ref: ref == TERMINAL,
         )
         meta = v2_store.initialize(99, 99)
-        self.assertEqual((meta.schema_version, meta.policy_revision, meta.stop_generation), (4, 3, 5))
+        self.assertEqual((meta.schema_version, meta.policy_revision, meta.stop_generation), (5, 3, 5))
         # Idempotent re-initialize
         meta2 = v2_store.initialize(99, 99)
         self.assertEqual(meta2, meta)
@@ -480,6 +493,10 @@ class TestAuthRunLease(unittest.TestCase):
         rel_rec = v2_store.get_lease(_att("a-rel"))
         self.assertIsNotNone(rel_rec)
         self.assertEqual(rel_rec.state, LeaseState.RELEASED)  # type: ignore[union-attr]
+        # the stored text is the authority-derived reference, never the caller's digest;
+        # the controller still compares its own digest by recomputing the derivation
+        self.assertEqual(str(rel_rec.terminal_ref), from_arl_terminal(rel_rec))
+        self.assertNotEqual(str.__str__(rel_rec.terminal_ref), TERMINAL)
         self.assertEqual(rel_rec.terminal_ref, TERMINAL)  # type: ignore[union-attr]
 
         res_rec = v2_store.get_lease(_att("a-res"))

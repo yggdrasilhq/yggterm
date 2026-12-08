@@ -124,6 +124,12 @@ class AdmissionController:
     def clock_is_wall(self) -> bool:
         return self._clock is time.time and bool(getattr(self._store, "clock_is_wall", False))
 
+    @property
+    def lifetime_clock_is_boot(self) -> bool:
+        """The authority judges every lease deadline on its boot-time clock under its
+        boot id (never the wall clock); a grant lifetime is only relied on then."""
+        return bool(getattr(self._store, "lifetime_clock_is_boot", False))
+
     def freeze_for_dispatch(self, packet):
         """Bind a detached packet to this local authority without exporting its path."""
         authority = self._store.authority_path

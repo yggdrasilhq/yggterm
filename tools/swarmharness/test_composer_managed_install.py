@@ -113,6 +113,7 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "from .auth_pool_codex import codex_observation\n"
         "PRODUCER_CONTRACTS = {}\n"
         "def require_activation_evidence(*args, **kwargs):\n    return {}\n"
+        "def executable_refusal(path):\n    return None\n"
     ),
     "auth_run_lease.py": (
         "class StartRefused(Exception):\n    pass\n"
@@ -172,6 +173,7 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "from . import review_snapshot as storage\n"
         "from . import worker_entry as entry\n"
         "from .auth_run_admission import AdmissionController\n"
+        "from .native_auth_observation import executable_refusal\n"
     ),
 }
 

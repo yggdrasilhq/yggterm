@@ -369,10 +369,10 @@ class ProductionTickTests(_AssemblyBase):
         composer's own batch tree (its private-evidence, written before any dispatch)."""
         marker = self.proposal["pattern_id"].encode()
         allowed = (self.dispatch_root, self.composer_state / "reviews")
-        # the miners' outbox and its managed-generation mirror (cycle 23 item 5: the
-        # same bytes, 0600, beside it) are the proposal outbox itself
-        sources = (cr.OUTBOX, self.composer_state / "outbox.jsonl",
-                   self.composer_state / cr.MANAGED_OUTBOX_NAME)
+        # the miners' outbox is the proposal outbox itself; NOTHING else outside the
+        # private roots, with no exemption (cycle 25 item 8: the managed basis is held
+        # in memory, the only durable copy is the private batch snapshot)
+        sources = (cr.OUTBOX, self.composer_state / "outbox.jsonl")
 
         def holders() -> set[Path]:
             found = set()
@@ -825,6 +825,9 @@ class ProductionTickRecoveryTests(_AssemblyBase):
             "store_root": str(list(self.state_root.glob("run-*"))[0] / "job"),
             "dispatch_root": str(self.dispatch_root), "broker_root": "",
         })
+        # a crash BEFORE the release: the runner never returned, so no released
+        # result was recorded (cycle 25 item 10 resumes only a recorded one)
+        (bdir / "private-evidence" / cr._released_record_name(evidence["request_sha256"])).unlink()
         proc2 = self._run_real_tick(cfg)
         # the release is finished once, with the exact digest ...
         self.assertEqual(self._recovered(proc2)["outcome"], "released_unaccepted")
@@ -861,6 +864,9 @@ class ProductionTickRecoveryTests(_AssemblyBase):
             "store_root": str(list(self.state_root.glob("run-*"))[0] / "job"),
             "dispatch_root": str(self.dispatch_root), "broker_root": "",
         })
+        # a crash BEFORE the release: the runner never returned, so no released
+        # result was recorded (cycle 25 item 10 resumes only a recorded one)
+        (bdir / "private-evidence" / cr._released_record_name(evidence["request_sha256"])).unlink()
         ssh = self.bindir / "ssh"
         orig_ssh = ssh.read_text()
         ssh.write_text("#!/bin/sh\nexit 255\n")
@@ -1031,6 +1037,9 @@ class ProductionTickRecoveryTests(_AssemblyBase):
             "store_root": str(list(self.state_root.glob("run-*"))[0] / "job"),
             "dispatch_root": str(self.dispatch_root), "broker_root": "",
         })
+        # a crash BEFORE the release: the runner never returned, so no released
+        # result was recorded (cycle 25 item 10 resumes only a recorded one)
+        (bdir / "private-evidence" / cr._released_record_name(evidence["request_sha256"])).unlink()
         # Append a torn partial row to the acquisition log AND break executable so new acquisition is held
         acq_log = self.state_root / "claude-acquisitions.jsonl"
         with acq_log.open("ab") as fh:
@@ -1112,6 +1121,79 @@ class ProductionTickRecoveryTests(_AssemblyBase):
         self.assertEqual(rcs, [0, 3], f"expected [0, 3], got {(p1.returncode, out1, err1)} and {(p2.returncode, out2, err2)}")
         loser_out = out1 if p1.returncode == 3 else out2
         self.assertEqual(json.loads(loser_out.strip().splitlines()[-1])["review"], "busy")
+
+
+class ConservativeRefusalKeepsTheBindingTests(ProductionTickRecoveryTests):
+    """A reserve the client refuses conservatively (the reply's lifetime ran out on the
+    wire) can still be COMMITTED at the authority. The typed hold clears the intent and
+    binding, so it is only taken once the authority confirms the exact lease is gone."""
+
+    def _prepare_with_refused_reserve(self, release_fails: bool):
+        from .auth_run_admission import AdmissionResult
+        from .auth_run_lease import Hold, HoldCause, ReserveReceipt
+        cfg = self._setup_tick()
+        enrollment_path = json.loads(cfg.read_text())["enrollment_path"]
+        with mock.patch.dict(os.environ, {"HOME": str(self.home),
+                                          "PATH": f"{self.bindir}:{os.environ.get('PATH', '')}"}):
+            dispatch = cme.build_managed_dispatch({"enrollment_path": enrollment_path})
+            store = dispatch.receipt_authority.lease_store
+            real_reserve = cma.AdmissionController.reserve
+            seen = {}
+
+            def refused(controller, *args, **kwargs):
+                result = real_reserve(controller, *args, **kwargs)
+                lease = result.reservation.lease
+                seen["attempt_id"] = lease.attempt_id
+                return AdmissionResult(result.decision, ReserveReceipt(
+                    False, True, False, lease, Hold(HoldCause.EXPIRED, "deadline_crossed_before_ack")))
+
+            snap = b"{}"
+            request = cr.ManagedReviewRequest(
+                "b-c25r-1", self._batch_dir(), "a" * 64, hashlib.sha256(snap).hexdigest(), snap,
+                cr.embed_snapshot_in_brief(b"brief", snap),
+                json.dumps({"harness": "claude", "host_id": HOST, "native_source": "claude_output_config",
+                            "binding_ref": BINDING, "account_id": ACCOUNT, "model": "claude-opus-4-6",
+                            "native_effort": "high"}).encode(), intent_id="i-c25r-1")
+            patches = [mock.patch.object(cma.AdmissionController, "reserve", refused)]
+            if release_fails:
+                from .auth_lease_authority import LeaseAuthorityUnavailable
+
+                def down(*_a, **_k):
+                    raise LeaseAuthorityUnavailable("timeout")
+                patches += [mock.patch.object(store, "release", down),
+                            mock.patch.object(store, "get_lease", down)]
+            for patch in patches:
+                patch.start()
+                self.addCleanup(patch.stop)
+            try:
+                dispatch.runner.prepare(request)
+            except Exception as raised:  # noqa: BLE001 - the test inspects the exact type
+                held = raised
+            else:
+                self.fail("prepare accepted a refused reservation")
+            lease_state = None
+            if not release_fails:
+                lease_state = store.get_lease(seen["attempt_id"]).state
+            return held, seen["attempt_id"], lease_state
+
+    def test_refused_reserve_is_cancelled_before_the_typed_hold(self) -> None:
+        held, _attempt_id, lease_state = self._prepare_with_refused_reserve(release_fails=False)
+        self.assertIsInstance(held, cr.ManagedHold)
+        self.assertEqual(held.detail["reason"], "dispatch_assembly_reservation_held")
+        # the authority no longer considers the exact lease live
+        self.assertIs(lease_state, LeaseState.RELEASED)
+
+    def test_unconfirmed_cancellation_keeps_the_binding_with_a_non_typed_hold(self) -> None:
+        from .composer_managed_runner import ManagedRunnerHold
+        held, _attempt_id, _store = self._prepare_with_refused_reserve(release_fails=True)
+        self.assertIsInstance(held, ManagedRunnerHold)
+        self.assertEqual(held.code, "pre_effect_refused")
+        self.assertEqual(held.detail["reason"], "reservation_unconfirmed")
+
+
+for _name in dir(ProductionTickRecoveryTests):
+    if _name.startswith("test_") and _name not in vars(ConservativeRefusalKeepsTheBindingTests):
+        setattr(ConservativeRefusalKeepsTheBindingTests, _name, None)
 
 
 def _digest(payload) -> str:

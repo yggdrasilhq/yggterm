@@ -504,21 +504,18 @@ class Gate3Items(_World):
                 cr._replace_marker(b'{"batch": "new"}\n')
         self.assertFalse(caught.exception.renamed)
         self.assertEqual(cr.MARKER.read_bytes(), previous)
-        cr._retract_marker(BATCH, attempted=b'{"batch": "new"}\n')
-        self.assertEqual(cr.MARKER.read_bytes(), previous)    # not ours: untouched
 
-    def test_item16_after_the_rename_only_the_exact_marker_is_retracted(self):
+    def test_item16_after_the_rename_no_bytes_match_licenses_retraction(self):
+        # cycle 24 item 1: the attempted-bytes retraction licence is gone; only a
+        # confirmed Mismatch retracts, and anything else refuses before touching it
         attempted = b'{"batch": "new"}\n'
         cr._replace_marker(attempted)
         self.assertEqual(cr.MARKER.read_bytes(), attempted)
-        cr._retract_marker("new", attempted=attempted)
-        self.assertIn(b"storage-uncommitted", cr.MARKER.read_bytes())
-
-    def test_item16_retraction_never_proceeds_on_a_marker_lookup_error(self):
-        cr.MARKER.write_bytes(b"previous\n")
-        with mock.patch.object(cr, "_read_exact", side_effect=OSError(errno.EIO, "injected")):
-            cr._retract_marker("new", attempted=b"previous\n")
-        self.assertEqual(cr.MARKER.read_bytes(), b"previous\n")
+        with self.assertRaises(TypeError):
+            cr._retract_marker("new", attempted=attempted)
+        with self.assertRaises(ValueError):
+            cr._retract_marker("new", verification=None)
+        self.assertEqual(cr.MARKER.read_bytes(), attempted)
 
 
 class DispatcherAuthorityStateItem15(unittest.TestCase):

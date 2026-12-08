@@ -13,11 +13,8 @@ fixes the store path. Config (strict, trusted read): `authority_id`,
 `controller_id`, `store_path`, `routing_path`, `routes` (the exact
 `pool_id`/`host_id`/`slot_id` tuples this authority owns).
 
-- Closed allowlist: `mint_attempt`, `reserve`, `begin`, `release`, `expire_if_due`,
-  `get_lease`, `get_metadata`, `identity`. `mint_attempt` takes no arguments and
-  answers a fresh attempt id; `reserve` accepts only an id this authority minted
-  (see `spec-auth-run-lease.md`, attempt provenance) and carries `review_job_id`,
-  which the recomputed `job_id` hashes. Fence advance stays local. There is no long-lived
+- Closed allowlist: `reserve`, `begin`, `release`, `expire_if_due`, `get_lease`,
+  `get_metadata`, `identity`. Fence advance stays local. There is no long-lived
   or held operation: every exchange is one request and one reply.
 - Strict schema: exact keys; duplicate keys, unknown keys, NaN and bool
   versions are rejected; requests are capped at 64 KiB.
@@ -60,16 +57,14 @@ without it `begin` is `bad_args`, with bad evidence it is a recorded refusal
 lives on the controller, so the authority binds the evidence; it cannot re-derive it.
 
 ## Idempotent mutations, settled crashes
-`mint_attempt`, `reserve`, `begin`, `release` and `expire_if_due` carry a caller
-`op_id` (a replayed `mint_attempt` answers the same id; a mint whose outcome a crash
-left unknown is an orphan that expires unreserved). The
+`reserve`, `begin`, `release` and `expire_if_due` carry a caller `op_id`. The
 ledger (`<store>.ops.sqlite3`) records the REQUEST (arguments and lease pre-image)
 before any effect and the OUTCOME separately. A replay returns the recorded
 outcome; a changed request is `op_conflict`. Refusals are recorded before they
 are returned, so a replay cannot execute what was refused.
 **Operation stamp.** Every mutation writes its `op_id` on the lease row it changes
-(`leases.op_id`, lease schema v3 and later; a v1, v2 or v3 store migrates on
-`initialize` or `upgrade` to v4, its rows unstamped). A direct store call, a lazy expiry or a migrated row carries no
+(`leases.op_id`, lease schema v3; a v1 or v2 store migrates on `initialize`, its
+rows unstamped). A direct store call, a lazy expiry or a migrated row carries no
 stamp, and the next writer replaces the previous one.
 After a crash the next mutation settles each pending row. An outcome is attributed
 to a pending operation ONLY if the lease row carries that operation's id AND shows
@@ -157,3 +152,34 @@ authority and holds if it is down. Nothing is opened until the enrollment's
 - Local out-of-band edits of the store bypass the ledger (same-UID trust, R6).
 - Tombstones and `unknown` rows grow without bound (ids and digests; N2).
 - **Cancelled attempt tombstones (G2-A item 11):** cancelling a reservation (`release` with `terminal_ref=None`) or confirming absence of an attempt (`NOT_FOUND` on `release` with `terminal_ref=None`) records a durable `cancelled` tombstone for `attempt_id` in the authority ledger; any later `reserve` for a tombstoned `attempt_id` is refused (`attempt_cancelled`).
+
+## Gate 9: incarnation inside the transaction, boot-clock lifetimes, derived references
+
+- **Incarnation (item 5).** The database incarnation (bound inode and header token)
+  is verified inside every SQLite transaction the store opens: the store runs the
+  authority's gate first in the one transaction helper, and the gate compares the
+  header token of the very database that transaction reads with the ledger's
+  binding. A restore in place between the entry and a read or a mutation is
+  therefore refused by the transaction that would have answered from it
+  (`ledger_mismatch`). The ledger side is read once per request; the store side is
+  never read in a separate transaction.
+- **Lifetime (item 6).** Wall-clock time decides no expiry. A lease deadline, a
+  minted attempt's deadline and an activation deadline are stored on the authority's
+  suspend-inclusive (boot-time) clock in `attempt_clock` (schema version 5) together
+  with the kernel boot id. A deadline is live only under the same boot id and below
+  the clock; a reboot invalidates every deadline at once. The wall clock is read only
+  to convert the caller's epoch deadline into a lifetime, once at `reserve` and once
+  at `begin`. A reply's `remaining_ms` comes from the boot clock; the envelope states
+  `lifetime_clock_is_boot`, and the barrier (`review_invocation`) refuses an authority
+  that does not. Ledger retention (7 days, `op_expired`) is a record-keeping window,
+  not a lease lifetime, and still uses the wall clock; a reserve needs a live mint
+  (300 s), so a retention-expired tombstone can never admit a late reserve.
+- **References (item 9).** A released lease stores and returns
+  `lease_terminal_reference(terminal_digest, attempt, job, binding)`, never the
+  caller's digest; a controller compares its own digest by recomputing the
+  reference (`TerminalReference`). The schema-5 migration projects every older row's
+  evidence digest, challenge instance part and terminal reference in the migrating
+  transaction, so a version-5 database holds no raw caller value and no read serves
+  one. Older rows carry no boot deadline: reserved ones expire at the next sweep and
+  starting ones never pass the start guard until released. A pending release written
+  before the upgrade names no derived reference and stays held as `unknown`.

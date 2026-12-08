@@ -293,7 +293,11 @@ class Broker:
                 admission is not None and not isinstance(admission, AdmissionController)
             ):
                 raise Hold('invalid_managed_admission')
-            if admission is not None and not getattr(admission, 'clock_is_wall', False):
+            if admission is not None and not (
+                    getattr(admission, 'clock_is_wall', False)
+                    and getattr(admission, 'lifetime_clock_is_boot', False)):
+                # the admission's evidence clock is the wall clock, but a grant's
+                # LIFETIME must be judged on the authority's boot-time clock (item 6)
                 raise Hold('incompatible_authority_clock')
             if (not callable(authorize) or type(command) not in (list, tuple)
                     or not command or any(type(x) is not str or '\0' in x for x in command)

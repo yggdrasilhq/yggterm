@@ -83,6 +83,7 @@ from . import review_snapshot as capture
 from . import review_stage
 from . import worker_entry as entry
 from .broker_worker_adapter import (Dispatcher, Journal, READBACK_CAP,
+                                    authoritative_child_exit,
                                     WAIT_LIMIT, Hold as DispatchHold)
 from .review_completion import (Admission, Decision, Fault, Job, Observation,
                                 Status, _parse, assess)
@@ -164,6 +165,11 @@ def load_reviewed_batch(composer_state, receipt_authority=None):
     composer_review's own pure functions and checks every recorded digest.
     Any mismatch is a typed hold: a reviewed batch is trusted only through
     its own recorded bytes.
+
+    The outbox the verdict covers is the ACCEPTED BASIS returned with the
+    verified verdict (``read_accepted_verdict``: the digest the acceptance
+    recorded), never a live outbox file. The miners' outbox may grow
+    after acceptance; that never invalidates an accepted batch.
     """
     from . import composer_review as cr
     state = Path(composer_state)
@@ -184,11 +190,10 @@ def load_reviewed_batch(composer_state, receipt_authority=None):
             raise ValueError('marker_snapshot_outside_state')
         # Only an ACCEPTED attempt yields a verdict: the marker's managed acceptance
         # is verified in full against the controller's pinned receipt authority.
-        verdict = json.loads(cr.read_managed_artifact('verdict.json', marker=marker,
-                                                       state_root=state,
-                                                       receipt_authority=receipt_authority))
+        verdict_text, accepted_outbox = cr.read_accepted_verdict(
+            marker=marker, state_root=state, receipt_authority=receipt_authority)
+        verdict = json.loads(verdict_text)
         snapshot_bytes = snapshot_path.read_bytes()
-        outbox_bytes = (state / 'outbox.jsonl').read_bytes()
     except (OSError, ValueError) as e:
         raise Hold('batch_artifacts_unreadable', detail=str(e)[:120]) from None
     rows, faults = cr.load_outbox_bytes(snapshot_bytes)
@@ -199,7 +204,7 @@ def load_reviewed_batch(composer_state, receipt_authority=None):
     if (verdict.get('batch') != batch or marker.get('batch') != batch
             or verdict.get('proposal_ids') != ids
             or verdict.get('snapshot_sha256') != _sha(snapshot_bytes)
-            or verdict.get('outbox_sha256') != _sha(outbox_bytes)
+            or verdict.get('outbox_sha256') != accepted_outbox
             or verdict.get('protocol') != cr.REVIEW_PROTOCOL):
         raise Hold('batch_identity_mismatch', batch=batch)
     return dict(batch=batch, proposal_ids=ids, counts=verdict.get('counts'),
@@ -334,14 +339,17 @@ def _reaped_exit(state, handoff, dispatch_operation_id, journal):
     try:
         rows = Journal(journal).read()
         started = [row for row in rows if row.get('event') == 'child_started']
-        exited = [row for row in rows if row.get('event') == 'child_exited']
+        exit_rows = authoritative_child_exit(rows)
         outcomes = [row for row in rows if row.get('event') == 'outcome']
-        if len(started) != 1 or len(exited) != 1 or len(outcomes) != 1:
+        if len(started) != 1 or exit_rows is None or len(outcomes) != 1:
             return False
-        started, exited, outcome = started[0], exited[0], outcomes[0]
+        # the sealed (last) row is the one the receipt binds and every check reads;
+        # a pending row before it only has to follow the start
+        started, exited, outcome = started[0], exit_rows[-1], outcomes[0]
         child = started['child']
         result = outcome['outcome']
-        return (rows.index(started) < rows.index(exited) < rows.index(outcome)
+        return (rows.index(started) < rows.index(exit_rows[0])
+                <= rows.index(exited) < rows.index(outcome)
                 and started['invocation_digest'] == receipt['invocation_sha256']
                 and child['operation_id'] == dispatch_operation_id
                 and child == exited['child'] == result['child']

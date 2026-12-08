@@ -391,7 +391,13 @@ def _open_remote_authority(table: RoutingTable, endpoint: AuthorityEndpoint,
                              controller_id=table.controller_id)
     try:
         store.verify_authority()
-    except LeaseAuthorityUnavailable:
+    except LeaseAuthorityUnavailable as unavailable:
+        # fixed literals only: each allowlisted startup code is raised as itself
+        startup = cma.authority_hold_reason(unavailable)
+        if startup == "authority_unenrolled":
+            raise _Untrusted("authority_unenrolled") from None
+        if startup == "authority_uninitialized":
+            raise _Untrusted("authority_uninitialized") from None
         raise _Untrusted("lease_authority_unavailable") from None
     return RemoteLeaseAuthority(store.authority_path, *endpoint.db_identity), store
 

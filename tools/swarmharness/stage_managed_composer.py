@@ -100,6 +100,7 @@ TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
         "review_snapshot.py",
         "worker_entry.py",
         "auth_run_admission.py",
+        "native_auth_observation.py",
     ),
     "review_jobs.py": ("review_completion.py",),
     "review_invocation.py": (

@@ -321,7 +321,6 @@ class Cycle20ELauncherFenceTests(unittest.TestCase):
             _write_exe(bindir, "crontab", crontab_body)
             outbox = Path(tmp) / "outbox.jsonl"
             outbox.write_bytes(b"row\n")
-            (Path(tmp) / cr.MANAGED_OUTBOX_NAME).write_bytes(b"row\n")   # the managed basis
             digest = hashlib.sha256(b"row\n").hexdigest()
             with mock.patch.dict(os.environ, {"PATH": f"{bindir}:/bin:/usr/bin"}):
                 tick_active = tick_mod._legacy_miner_launcher_active()

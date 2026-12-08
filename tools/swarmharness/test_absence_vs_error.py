@@ -95,14 +95,13 @@ ALLOWLIST = {
     ("composer_managed_runner.py", "_terminal_evidence_digest"): (1, "verifier"),
     ("composer_managed_runner.py", "run"): (1, "hold"),
     ("composer_review.py", "_derive_attempt_state"): (1, "hold"),
-    ("composer_review.py", "_dispatch_run"): (6, "hold"),   # + another batch's pending acceptance lookup error holds
+    ("composer_review.py", "_dispatch_run"): (5, "hold"),   # + another batch's pending acceptance lookup error holds (cycle 25: the managed outbox lookup moved into _snapshot_managed_basis)
     ("composer_review.py", "_legacy_lock_held"): (1, "contain"),
     ("composer_review.py", "_managed_presence_check"): (1, "contain"),   # probe-lock open error reads as legacy ACTIVE
     ("composer_review.py", "_legacy_timer_marked"): (1, "contain"),
     ("composer_review.py", "_systemd_user_unit_linked"): (1, "contain"),
     ("composer_review.py", "_main"): (2, "hold"),
     ("composer_review.py", "_accepted_durably_result"): (1, "hold"),   # a marker lookup error is unverifiable (pending), never non-acceptance
-    ("composer_review.py", "_fence_outbox_basis"): (1, "hold"),
     ("composer_review.py", "_journal_load_result"): (1, "verifier"),
     ("composer_review.py", "_lock_outbox_writers"): (1, "hold"),  # an unopenable outbox lock holds (outbox-busy)
     ("composer_review.py", "_marker_durable_at"): (1, "verifier"),
@@ -110,17 +109,20 @@ ALLOWLIST = {
     ("composer_review.py", "_read_capped"): (1, "verifier"),
     ("composer_review.py", "_read_verified_result"): (1, "verifier"),
     ("composer_review.py", "_persist_refusal"): (1, "hold"),   # unreadable binding/intent: refusal unpersisted -> hold
-    ("composer_review.py", "_mirror_managed_outbox"): (2, "hold"),   # unreadable miners' outbox: hold:outbox-unreadable; unwritable mirror: hold:storage-failure
+    ("composer_review.py", "_snapshot_managed_basis"): (2, "hold"),   # unreadable miners' outbox: hold:outbox-unreadable; unremovable retired mirror: hold:storage-failure
+    ("composer_review.py", "_retract_marker"): (2, "contain"),   # an unreadable marker or prior record leaves the marker untouched (never discards a generation)
+    ("composer_review.py", "_marker_generation"): (1, "hold"),   # an unreadable marker is Retryable: recovery holds pending
+    ("composer_review.py", "_verify_persisted_binding"): (1, "verifier"),   # an unreadable binding is Retryable, never a match
     ("composer_review.py", "_recover_pending_managed_intents"): (1, "hold"),
-    ("composer_review.py", "_retract_marker"): (1, "best_effort"),
     ("composer_review.py", "_verify_job_exit_and_captures_result"): (1, "verifier"),
     ("composer_review.py", "attempts_ledger_usable"): (1, "hold"),
-    ("composer_review.py", "load_outbox"): (1, "report"),
     ("composer_review.py", "managed_enrolled"): (1, "contain"),
     ("composer_review.py", "needs_state"): (1, "report"),
     ("composer_review.py", "observation_count"): (1, "report"),
     ("composer_review.py", "post_board"): (1, "report"),
     ("composer_review.py", "record_hold"): (1, "best_effort"),
+    ("durable_fs.py", "sweep_stale_temps_at"): (4, "best_effort"),   # an unreadable temp is SKIPPED (kept), never removed
+    ("durable_fs.py", "write_cache"): (1, "best_effort"),   # an unopenable cache dir skips the stale-temp sweep only
     ("composer_review.py", "resource_bound"): (1, "report"),
     ("swarmconfig.py", "_committed_hashes"): (1, "contain"),
     ("swarmconfig.py", "_accept_locked"): (1, "hold"),

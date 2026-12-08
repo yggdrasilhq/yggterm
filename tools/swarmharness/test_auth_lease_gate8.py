@@ -209,8 +209,16 @@ class ReplyLifetimeItem4(tala.Fixture):
                                    "remaining_ms": 5})
 
 
+_CLOCK_START = {}
+
+
 def serve_one_clocked(raw, config, clock):
-    return ala.serve_one(raw, config, clock=lambda: clock[0])
+    """Serve with ``clock`` as the wall clock; the lifetime (boot) clock follows the
+    same elapsed time on the host's real boot clock, so a stall is a stall on both."""
+    start = _CLOCK_START.setdefault(id(clock), clock[0])
+    return ala.serve_one(raw, config, clock=lambda: clock[0],
+                         boot_clock=lambda: arl.suspend_inclusive_seconds() + (clock[0] - start),
+                         boot_id=arl.read_boot_id)
 
 
 class IncarnationItem7(tala.Fixture):

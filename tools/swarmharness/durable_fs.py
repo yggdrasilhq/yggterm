@@ -4,10 +4,13 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import errno
+import fcntl
 import json
 import os
+import re
 import secrets
 import stat
+import time
 from pathlib import Path
 
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -157,6 +160,99 @@ def sync_through_established(floor: Path | str, *, sync_dir_fn=None) -> None:
         cur = cur.parent
 
 
+# Cycle 24 item 18 -- ATOMIC-WRITE TEMP FILES ARE RECOGNIZABLE AND SWEPT.
+# Every temp an atomic write here creates is named ``.ygg-atomic.<name>.<16 hex>.tmp``
+# and is held under an exclusive ``flock`` by its writer from creation until after
+# its rename. A process death between creation and rename leaves the temp behind;
+# the NEXT atomic write in that directory sweeps every temp that matches the
+# prefix, is a regular file owned by this user, is older than ``STALE_TEMP_AGE_S``
+# and is not locked by a live writer (the lock is what keeps clock skew from
+# reaping an in-flight temp), then fsyncs the directory before writing its own.
+# A temp that is CRASH EVIDENCE (a reader infers an interrupted write from it) uses
+# ``.ygg-atomic-evidence.``, which the sweep never matches: its reader removes it
+# once settled.
+ATOMIC_TEMP_PREFIX = ".ygg-atomic."
+EVIDENCE_TEMP_PREFIX = ".ygg-atomic-evidence."
+STALE_TEMP_AGE_S = 3600.0
+_SWEEPABLE_TEMP_RE = re.compile(r"\A\.ygg-atomic\..+\.[0-9a-f]{16}\.tmp\Z", re.DOTALL)
+
+
+def atomic_temp_prefix(name: str, *, evidence: bool = False) -> str:
+    """The prefix every temp for target ``name`` starts with."""
+    return f"{EVIDENCE_TEMP_PREFIX if evidence else ATOMIC_TEMP_PREFIX}{name}."
+
+
+def _atomic_temp_name(name: str, *, evidence: bool = False) -> str:
+    return f"{atomic_temp_prefix(name, evidence=evidence)}{secrets.token_hex(8)}.tmp"
+
+
+def _hold_temp(fd: int) -> None:
+    """The writer's claim on its temp until the rename: a sweeper that cannot take
+    this lock leaves the temp alone, whatever its age says."""
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def is_sweepable_temp_name(name: str) -> bool:
+    return _SWEEPABLE_TEMP_RE.match(name) is not None
+
+
+def sweep_stale_temps_at(dir_fd: int, *, max_age: float | None = None,
+                         now: float | None = None, durable: bool = True) -> list[str]:
+    """Remove the stale atomic-write temps a dead writer left in ``dir_fd``.
+
+    A temp is removed only when ALL hold: its name matches the sweepable prefix
+    pattern, it is a regular file (never followed) owned by this user, its mtime is
+    at least ``max_age`` seconds in the past (a future mtime is never stale), and a
+    non-blocking exclusive ``flock`` on it succeeds (no live writer holds it). Each
+    entry is best effort (an entry that vanished, changed or cannot be opened is
+    skipped); when anything was removed the directory is fsynced and an fsync error
+    raises, so a sweep that reports removal is durable. Returns the removed names."""
+    limit = STALE_TEMP_AGE_S if max_age is None else float(max_age)
+    clock = time.time() if now is None else float(now)
+    euid = os.geteuid()
+    removed: list[str] = []
+    try:
+        names = os.listdir(dir_fd)
+    except OSError:
+        return removed
+    for name in names:
+        if not is_sweepable_temp_name(name):
+            continue
+        try:
+            st = os.lstat(name, dir_fd=dir_fd)
+        except OSError:
+            continue
+        if (not stat.S_ISREG(st.st_mode) or st.st_uid != euid
+                or clock - st.st_mtime < limit):
+            continue
+        try:
+            fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
+                         dir_fd=dir_fd)
+        except OSError:
+            continue
+        try:
+            held = os.fstat(fd)
+            if (held.st_ino, held.st_dev) != (st.st_ino, st.st_dev):
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                continue                       # a live writer holds it
+            try:
+                again = os.lstat(name, dir_fd=dir_fd)
+                if (again.st_ino, again.st_dev) != (st.st_ino, st.st_dev):
+                    continue
+                os.unlink(name, dir_fd=dir_fd)
+            except OSError:
+                continue
+            removed.append(name)
+        finally:
+            os.close(fd)
+    if removed and durable:
+        os.fsync(dir_fd)
+    return removed
+
+
 def _open_parent_dir(
     parent: Path,
     *,
@@ -187,16 +283,22 @@ def publish_atomic(
     sync_temp_dir: bool = False,
     make_parents: bool = False,
     sync_dir_fn=None,
+    temp_is_evidence: bool = False,
 ) -> Path:
-    """Write a sibling temp file, fsync it, replace ``path``, and sync the chain."""
+    """Write a sibling temp file, fsync it, replace ``path``, and sync the chain.
+
+    The directory's stale temps are swept first (``sweep_stale_temps_at``); the new
+    temp is ``.ygg-atomic.<name>.<16 hex>.tmp`` (``temp_is_evidence``: the
+    never-swept evidence prefix), held under ``flock`` until the replace."""
     sync_fn = sync_dir if sync_dir_fn is None else sync_dir_fn
     target = Path(path)
     raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
     if make_parents:
         make_dirs_durable(target.parent, stop_at=stop_at, sync_dir_fn=sync_fn)
     dir_fd = _open_parent_dir(target.parent, private_dir=private_dir)
-    tmp_name = f".{target.name}.{secrets.token_hex(8)}.tmp"
     try:
+        sweep_stale_temps_at(dir_fd)
+        tmp_name = _atomic_temp_name(target.name, evidence=temp_is_evidence)
         fd = os.open(
             tmp_name,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC,
@@ -205,6 +307,7 @@ def publish_atomic(
         )
         try:
             try:
+                _hold_temp(fd)
                 view = memoryview(raw)
                 while view:
                     written = os.write(fd, view)
@@ -213,14 +316,14 @@ def publish_atomic(
                     view = view[written:]
                 os.fchmod(fd, mode)
                 os.fsync(fd)
+                if sync_temp_dir:
+                    sync_fn(target.parent) if sync_dir_fn is not None else os.fsync(dir_fd)
+                if private_dir:
+                    os.replace(tmp_name, target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                else:
+                    os.replace(os.fspath(target.parent / tmp_name), os.fspath(target))
             finally:
-                os.close(fd)
-            if sync_temp_dir:
-                sync_fn(target.parent) if sync_dir_fn is not None else os.fsync(dir_fd)
-            if private_dir:
-                os.replace(tmp_name, target.name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-            else:
-                os.replace(os.fspath(target.parent / tmp_name), os.fspath(target))
+                os.close(fd)              # the writer's lock lasts until after the replace
         except BaseException:
             try:
                 os.unlink(tmp_name, dir_fd=dir_fd)
@@ -289,10 +392,12 @@ def mkdir_durable_at(dir_fd: int, name: str, mode: int = 0o700, *, exist_ok: boo
 
 
 class PublishSyncFailed(OSError):
-    """``publish_atomic_at`` renamed the new entry into place and the directory fsync
-    ITSELF reported failure. This is the only post-rename failure that is a confirmed
-    durability fault; anything else after the rename (an interrupt, a callback) leaves
-    the published entry's durability UNCERTAIN, and the caller must not undo it."""
+    """``publish_atomic_at`` ISSUED the rename of the new entry and the directory
+    fsync then reported failure. The entry's durability is UNKNOWN, not refuted: an
+    fsync error does not prove the rename was lost. It is NOT a licence to undo the
+    publication. Like every other post-rename failure, the caller keeps the published
+    entry and holds retryably; only a verified mismatch found by reading the entry
+    back may justify replacing it."""
 
 
 def publish_atomic_at(dir_fd: int, name: str, data: bytes | str, *, mode: int = 0o600,
@@ -301,9 +406,13 @@ def publish_atomic_at(dir_fd: int, name: str, data: bytes | str, *, mode: int = 
 
     After the rename, a failing directory fsync raises ``PublishSyncFailed`` (an
     ``OSError``); every other exception that escapes after the rename is propagated
-    unchanged, so callers can tell a confirmed sync failure from an interruption."""
+    unchanged. ``on_rename`` fires once the rename is issued; from then on the entry
+    is published and no failure, sync errors included, licenses undoing it. Stale
+    temps are swept first and the new temp is held under ``flock`` until the rename,
+    as in ``publish_atomic``."""
     raw = data.encode('utf-8') if isinstance(data, str) else bytes(data)
-    tmp = f'.{name}.{secrets.token_hex(8)}.tmp'
+    sweep_stale_temps_at(dir_fd)
+    tmp = _atomic_temp_name(name)
     created = False
     renamed = False
     try:
@@ -311,6 +420,7 @@ def publish_atomic_at(dir_fd: int, name: str, data: bytes | str, *, mode: int = 
                      mode, dir_fd=dir_fd)
         created = True
         try:
+            _hold_temp(fd)
             view = memoryview(raw)
             while view:
                 n = os.write(fd, view)
@@ -319,12 +429,12 @@ def publish_atomic_at(dir_fd: int, name: str, data: bytes | str, *, mode: int = 
                 view = view[n:]
             os.fchmod(fd, mode)
             os.fsync(fd)
+            os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+            renamed = True
+            if on_rename is not None:
+                on_rename()
         finally:
-            os.close(fd)
-        os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
-        renamed = True
-        if on_rename is not None:
-            on_rename()
+            os.close(fd)                  # the writer's lock lasts until after the rename
         try:
             os.fsync(dir_fd)
         except OSError:
@@ -410,15 +520,18 @@ def write_exclusive_durable_at(dir_fd: int, name: str, data: bytes, *, mode: int
 
 
 def replace_best_effort_at(dir_fd: int, name: str, data: bytes) -> None:
-    """Last-resort retraction when durable publication is unavailable."""
-    tmp = f'.{name}.{secrets.token_hex(8)}.tmp'
+    """Last-resort retraction when durable publication is unavailable. It does not
+    sweep (it must not add failure points), but its temp carries the sweepable
+    prefix, so the next atomic write in the directory reaps it after a crash."""
+    tmp = _atomic_temp_name(name)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC,
                  0o600, dir_fd=dir_fd)
     try:
+        _hold_temp(fd)
         os.write(fd, data)
+        os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     finally:
         os.close(fd)
-    os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
 
 
 def promote_noreplace(src: Path | str, dst: Path | str, lock_path: Path | str) -> None:
@@ -580,7 +693,16 @@ def write_cache(
         target.parent.mkdir(parents=True, exist_ok=True)
     raw = data.encode(encoding) if isinstance(data, str) else bytes(data)
     if atomic:
-        tmp = target.parent / f".{target.name}.{secrets.token_hex(8)}.tmp"
+        try:
+            dir_fd = os.open(os.fspath(target.parent), os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
+        except OSError:
+            dir_fd = None
+        if dir_fd is not None:
+            try:
+                sweep_stale_temps_at(dir_fd, durable=False)    # a cache: no fsync owed
+            finally:
+                os.close(dir_fd)
+        tmp = target.parent / _atomic_temp_name(target.name)
         tmp.write_bytes(raw)
         if mode is not None:
             os.chmod(tmp, mode)

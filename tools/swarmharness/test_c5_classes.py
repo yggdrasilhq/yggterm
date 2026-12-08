@@ -45,6 +45,7 @@ from . import test_auth_lease_authority as tala
 from . import test_composer_managed_callsite as callsite
 from . import test_composer_managed_dispatch as dispatch_tests
 from . import test_composer_managed_runner as rt
+from . import auth_run_lease as arl
 from .auth_run_lease import LeaseState
 
 HERE = Path(__file__).resolve().parent
@@ -1221,7 +1222,11 @@ class AuthorityPersistsOnlyApprovedProjectionItem8(tala.Fixture):
         self.assertEqual(len(rows), 1)
         # exactly the approved projection: ids VERIFIED against the stored lease are
         # kept, the claimed digests (not yet verified) only as digests (cycle 5c)
-        self.assertEqual(set(rows[0]), {"attempt_id", "terminal_ref", "terminal_evidence"})
+        self.assertEqual(set(rows[0]), {"attempt_id", "terminal_ref", "terminal_evidence",
+                                        "terminal_reference"})
+        # the one kept value is the authority-DERIVED reference (gate 9, item 9)
+        self.assertEqual(rows[0]["terminal_reference"], arl.lease_terminal_reference(
+            digest, att, job, "binding-1"))
         self.assertEqual({k: rows[0]["terminal_evidence"][k]
                           for k in ("attempt_id", "job_id", "binding_id")},
                          {k: evidence[k] for k in ("attempt_id", "job_id", "binding_id")})
@@ -2622,7 +2627,7 @@ class Gate6Cycle15(_AttemptWorld):
         source = (HERE / "composer_review.py").read_text()
         run = source[source.index("def _dispatch_run("):]
         self.assertLess(run.index("_lock_outbox_writers()"),
-                        run.index("changed = (hashlib.sha256(_basis_path(managed).read_bytes())"))
+                        run.index("changed = _outbox_differs(outbox_bytes_digest)"))   # the REAL outbox (cycle 25)
 
     def test_cycle15_settlement_rests_on_a_synced_exact_journal_outcome(self):
         self.bound("opened", "child_started", "outcome",

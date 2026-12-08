@@ -318,6 +318,7 @@ class RemoteAuthorityTests(_LocalStoreCase):
     def test_authority_upgrades_a_version_three_store_before_serving(self):
         with sqlite3.connect(self.path) as db:
             db.execute("DROP TABLE minted_attempts")
+            db.execute("DROP TABLE attempt_clock")
             db.execute("UPDATE lease_meta SET schema_version = 3")
         self.assertEqual(self.remote.mint_attempt().count("-"), 4)
         self.assertEqual(self.store.get_metadata().schema_version, arl.SCHEMA_VERSION)
@@ -333,7 +334,7 @@ _QUALIFIERS = frozenset({
     "qualify_producer_instance_id", "_qualify_optional_producer_code", "_req_sha256",
     "_req_int", "_req_str", "_qualify_op_id", "_qualify_optional_sha256",
     "_qualify_optional_epoch", "_qualify_issued_at", "_qualify_header_int",
-    "_qualify_legacy_version", "_qualify_schema_names", "_require_type",
+    "_qualify_legacy_version", "_qualify_schema_names", "_qualify_boot_id", "_require_type",
 })
 _RAW_CALLER = frozenset({"a", "args", "raw_args", "req"})
 _TX_CONTROL = ("PRAGMA ", "BEGIN", "COMMIT", "ROLLBACK")
@@ -548,6 +549,10 @@ def lease_boundary_violations(src: str) -> list[str]:
         text = ast.unparse(call.func)
         if text in ("object.__new__", "object.__setattr__") or text.endswith(".__new__"):
             owner = scope.split(".")[0]
+            # TerminalReference is a read-side str wrapper, not a sink value: its
+            # constructor qualifies every field and nothing writes it to a table
+            if scope == "TerminalReference.__new__":
+                continue
             if not (owner in classes and scope.endswith("__post_init__")):
                 errors.append(f"{scope}: forges a typed value")
     return errors
@@ -754,8 +759,8 @@ class TypedBoundaryTests(unittest.TestCase):
                          "                         (pool_id, attempt_id))\n")
         self.assertTrue(any(e.startswith("LeaseStore.reserve: executes SQL outside the sinks")
                             for e in lease_boundary_violations(direct)))
-        raw_param = _mutate(LEASE_SRC, "(change.key.attempt_id,))\n    return conn.execute(\"DELETE",
-                            "(attempt_id,))\n    return conn.execute(\"DELETE")
+        raw_param = _mutate(LEASE_SRC, "(change.key.attempt_id,))\n    return conn.execute(\n        \"DELETE FROM minted",
+                            "(attempt_id,))\n    return conn.execute(\n        \"DELETE FROM minted")
         self.assertIn("_sink_minted: parameter not taken from the typed value",
                       lease_boundary_violations(raw_param))
         unasserted = _mutate(LEASE_SRC, "    _require_type(change, _MintedAttempt, _MintConsumption, _MintSweep)\n", "")
