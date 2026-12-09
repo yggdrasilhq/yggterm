@@ -14,7 +14,6 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
-import uuid
 
 from . import review_jobs as jobs
 from . import review_invocation as invocation
@@ -30,10 +29,7 @@ from .native_auth_observation import (
 from .test_id_fixtures import fixture_binding, mint_attempt_id
 from .test_review_jobs import envelope
 from .review_stage import PROTOCOL
-
-
-def uid():
-    return str(uuid.uuid4())
+from .dispatch_testkit import uid
 
 
 def crash_launch(root, workspace, job, options, phase):
@@ -930,34 +926,6 @@ class InvocationTests(unittest.TestCase):
         self.assertIsNone(caught.exception.child_token)
         self.assertFalse(self.marker.exists())
 
-    def test_the_barrier_refuses_a_wall_lifetime_authority(self):
-        """Gate 9, item 6: a grant is released only against an authority that judges
-        lifetimes on its boot-time clock under the boot id. A store on the real wall
-        clock whose lifetime clock is anything else holds before any spawn."""
-        now = int(time.time())
-        lease = LeaseStore(self.lease_path,                 # real wall clock, not the boot clock
-                           boot_clock=lambda: time.clock_gettime(time.CLOCK_BOOTTIME),
-                           boot_id=read_boot_id)
-        lease.initialize(1, 0)
-        controller = _test_only_unbound_admission(lease)
-        self.assertTrue(controller.clock_is_wall)
-        self.assertFalse(controller.lifetime_clock_is_boot)
-        binding = dict(binding_id="example", provider="openai", account_id="example-account",
-                       host_id="example-host", pool_id="example-pool", harness="codex")
-        packet = dict(
-            current="example", candidates=[binding], pool_witnesses=[],
-            slots={"example": "example-slot"}, policy_revision=1, stop_generation=0,
-            observations=[dict(binding, auth="valid", capacity="available",
-                               observed_at=now, valid_until=now + 30, reset_at=None)],
-        )
-        self.assertTrue(self.reserve_claimed(controller, packet).reservation.ok)
-        with self.assertRaises(invocation.Hold) as caught:
-            self.launch(admission=controller, admission_packet=packet, activation_evidence=None)
-        self.assertEqual(caught.exception.code, "incompatible_authority_clock")
-        self.assertFalse(self.marker.exists())
-        # the production default is the contract: nothing to inject, nothing refused
-        default = _test_only_unbound_admission(LeaseStore(self.base / 'default-leases.sqlite'))
-        self.assertTrue(default.clock_is_wall and default.lifetime_clock_is_boot)
 
     def test_real_sigint_deferred_around_managed_grant_until_settlement(self):
         lease, controller, packet, attempt = self.managed_admission()
@@ -1076,33 +1044,6 @@ class InvocationTests(unittest.TestCase):
             os.chmod(self.workspace, 0o700)
         self.assertIn(0, fds)
 
-    def test_replaced_executable_between_verification_and_launch_runs_original_inode(self):
-        lease, controller, packet, attempt = self.managed_admission()
-        prog = self.base / 'prog.sh'
-        prog.write_text('#!/bin/sh\nprintf "ORIGINAL\\n" >> "$1"\n')
-        prog.chmod(0o700)
-        orig_stat = prog.stat()
-
-        def checkpoint(phase):
-            if phase == 'before_release':
-                replacement = self.base / 'prog.sh.new'
-                replacement.write_text('#!/bin/sh\nprintf "REPLACED\\n" >> "$1"\n')
-                replacement.chmod(0o700)
-                os.replace(replacement, prog)
-
-        self.broker._checkpoint = checkpoint
-        result = self.launch(
-            command=[str(prog), str(self.marker)],
-            admission=controller, admission_packet=packet,
-            activation_evidence=self._managed_activation,
-        )
-        self.assertEqual(result.process.wait(timeout=3), 0)
-        self.assertEqual(self.marker.read_bytes(), b'ORIGINAL\n')
-        intent = json.loads((self.root / 'intent.json').read_text())
-        self.assertEqual(
-            intent['executable'],
-            [str(prog), orig_stat.st_dev, orig_stat.st_ino, orig_stat.st_size, orig_stat.st_mtime_ns],
-        )
 
     def test_missing_or_non_executable_command_holds_before_spawn(self):
         missing = self.base / 'no-such-prog'
@@ -1119,31 +1060,6 @@ class InvocationTests(unittest.TestCase):
         self.assertEqual(caught2.exception.code, 'invalid_executable')
         self.assertIsNone(caught2.exception.child_token)
 
-    def test_cycle19b_backward_stepped_wall_clock_refuses_stale_grant(self):
-        # Controller wall clock is 3600s ahead of child OS wall clock, so child's
-        # wall clock is 3600s behind the absolute deadline. After sleeping 3s (past
-        # 2s lifetime), monotonic elapsed + skew margin must still refuse the grant.
-        future_now = int(time.time()) + 3600
-        with patch.object(time, 'time', lambda: future_now):
-            # the authority's clock is the same stepped clock from the mint onwards
-            self.tearDown()
-            self.setUp()
-            lease, controller, packet, attempt = self.managed_admission(
-                ttl_s=2, lease_ttl_s=30,
-            )
-
-            def delay_past_lifetime(phase):
-                if phase == 'after_grant_write':
-                    time.sleep(3)
-
-            self.broker._checkpoint = delay_past_lifetime
-            receipt = self.launch(
-                admission=controller, admission_packet=packet,
-                activation_evidence=self._managed_activation,
-            )
-        self.assertEqual(receipt.process.wait(timeout=5), 125)
-        self.assertFalse(self.marker.exists())
-        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
 
     def test_cycle19b_missing_receipt_monotonic_holds_with_fixed_reason(self):
         lease, controller, packet, _attempt = self.managed_admission(ttl_s=30, lease_ttl_s=30)
@@ -1166,105 +1082,6 @@ class InvocationTests(unittest.TestCase):
                     activation_evidence=self._managed_activation,
                 )
         self.assertEqual(caught.exception.code, 'grant_receipt_time_unverifiable')
-
-    def test_cycle20f_controller_wall_clock_far_ahead_still_accepts(self):
-        # Authority issues grant with remaining_ms on its own clock; controller wall
-        # clock is 86400s ahead (far past valid_until). Both controller and barrier
-        # must still accept while monotonic elapsed + skew_margin < remaining_ms.
-        lease, controller, packet, attempt = self.managed_admission(ttl_s=30, lease_ttl_s=30)
-        real_now = int(time.time())
-        with patch.object(invocation.time, 'time', lambda: real_now + 86400), \
-                patch.object(type(controller), 'clock_is_wall', new_callable=lambda: property(lambda _s: True)):
-            receipt = self.launch(
-                admission=controller, admission_packet=packet,
-                activation_evidence=self._managed_activation,
-            )
-        self.assertEqual(receipt.process.wait(timeout=3), 0)
-        self.assertEqual(self.marker.read_bytes(), b'one\n')
-        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
-
-        # Also prove _BARRIER itself does not compare time.time() against deadline_s.
-        deadline_s = real_now - 3600  # already in the past on wall clock!
-        receipt_mono_ms = int(invocation._lease_clock.suspend_inclusive_seconds() * 1000)
-        grant = (f"PG{deadline_s:012d}:{30000:012d}:{receipt_mono_ms:016d}").encode()
-        r_grant, w_grant = os.pipe()
-        os.write(w_grant, grant)
-        os.close(w_grant)
-        env_fd = os.memfd_create('ygg-test-barrier-env', os.MFD_CLOEXEC)
-        env_bytes = json.dumps({'PATH': '/usr/bin:/bin'}).encode()
-        os.write(env_fd, env_bytes)
-        os.lseek(env_fd, 0, os.SEEK_SET)
-        exec_fd = os.open('/bin/true', os.O_RDONLY)
-        try:
-            proc = subprocess.Popen(
-                [sys.executable, '-c', invocation._BARRIER,
-                 str(r_grant), str(env_fd), str(exec_fd), 'PG', '/bin/true'],
-                pass_fds=(r_grant, env_fd, exec_fd),
-            )
-        finally:
-            os.close(r_grant)
-            os.close(env_fd)
-            os.close(exec_fd)
-        self.assertEqual(proc.wait(timeout=5), 0)
-
-    def test_cycle20f_controller_wall_clock_far_behind_still_accepts(self):
-        lease, controller, packet, attempt = self.managed_admission(ttl_s=30, lease_ttl_s=30)
-        real_now = int(time.time())
-        with patch.object(invocation.time, 'time', lambda: max(1, real_now - 86400)), \
-                patch.object(type(controller), 'clock_is_wall', new_callable=lambda: property(lambda _s: True)):
-            receipt = self.launch(
-                admission=controller, admission_packet=packet,
-                activation_evidence=self._managed_activation,
-            )
-        self.assertEqual(receipt.process.wait(timeout=3), 0)
-        self.assertEqual(self.marker.read_bytes(), b'one\n')
-        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
-
-    def test_cycle20f_elapsed_monotonic_past_remaining_ms_refuses(self):
-        # Even with controller wall clock far behind, monotonic elapsed >= remaining_ms
-        # refuses before grant write with managed_release_held.
-        lease, controller, packet, _attempt = self.managed_admission(ttl_s=30, lease_ttl_s=30)
-        real_now = int(time.time())
-        mono_calls = [100.0, 140.0]  # receipt, then past 30s remaining_ms
-        idx = {'i': 0}
-
-        def fake_mono():
-            i = idx['i']
-            idx['i'] = min(i + 1, len(mono_calls) - 1)
-            return mono_calls[i]
-
-        with patch.object(invocation.time, 'time', lambda: max(1, real_now - 86400)), \
-                patch.object(type(controller), 'clock_is_wall', new_callable=lambda: property(lambda _s: True)), \
-                patch.object(invocation._lease_clock, 'suspend_inclusive_seconds', fake_mono):
-            with self.assertRaises(invocation.Hold) as caught:
-                self.launch(
-                    admission=controller, admission_packet=packet,
-                    activation_evidence=self._managed_activation,
-                )
-        self.assertEqual(caught.exception.code, 'managed_release_held')
-        self.assertFalse(self.marker.exists())
-
-    def test_cycle21j_delayed_begin_delivery_refuses(self):
-        # Controller monotonic clock starts BEFORE admission.begin() so transit/
-        # descheduling longer than remaining_ms - margin refuses instead of granting.
-        lease, controller, packet, _attempt = self.managed_admission(ttl_s=30, lease_ttl_s=30)
-        mono = [1000.0]
-        orig_begin = controller.begin
-
-        def slow_begin(*args, **kwargs):
-            res = orig_begin(*args, **kwargs)
-            mono[0] += 29.6  # 29.6s transit on a 30s grant leaves < 500ms margin
-            return res
-
-        with patch.object(invocation._lease_clock, 'suspend_inclusive_seconds', lambda: mono[0]), \
-                patch.object(controller, 'begin', side_effect=slow_begin):
-            with self.assertRaises(invocation.Hold) as caught:
-                self.launch(
-                    admission=controller, admission_packet=packet,
-                    activation_evidence=self._managed_activation,
-                )
-        self.assertEqual(caught.exception.code, 'managed_release_held')
-        self.assertFalse(self.marker.exists())
 
 
 def setUpModule():

@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import base64
 import ctypes
 import errno
 import fcntl
@@ -69,7 +68,6 @@ TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
         "composer_managed_assembly.py",
         "composer_managed_runner.py",
         "composer_review.py",
-        "durable_fs.py",
         "native_auth_observation.py",
         "native_claude_producer.py",
         "worker_entry.py",
@@ -144,9 +142,6 @@ _LAYOUT_RELPATHS: tuple[str, str] = (
     "tools/swarmharness/__init__.py",
 )
 
-_AT_FDCWD = -100
-_RENAME_NOREPLACE = 1
-
 
 class StagingError(Exception):
     """Base error for managed composer staging and verification."""
@@ -161,7 +156,7 @@ class ManifestError(StagingError):
 
 
 class ManifestTickUnpinnedError(ManifestError):
-    """A manifest that does not pin the managed tick finder source inside its
+    """A manifest that does not pin the managed tick bootstrap source inside its
     authenticated package digest (a pre-pin manifest) is refused, typed."""
 
     code = "manifest_tick_unpinned"
@@ -243,10 +238,6 @@ def _require_real_file(path: Path) -> None:
         raise ConsistencyError(f"Symlink file is forbidden: {path}")
     if not stat.S_ISREG(mode):
         raise ConsistencyError(f"Expected regular file: {path}")
-
-
-def _fsync_dir(path: Path) -> None:
-    durable_fs.sync_dir(path)
 
 
 def _write_readonly_fsync(path: Path, data: bytes) -> None:
@@ -535,7 +526,7 @@ def _compute_package_digest(
     miner_sha256: str | None = None,
 ) -> str:
     """The canonical digest the external pin covers. It binds the managed tick
-    finder source hash and the lock-aware miner wrapper hash."""
+    bootstrap source hash and the lock-aware miner wrapper hash."""
     payload: dict[str, Any] = {
         "schema_version": schema_version,
         "layout": layout,
@@ -793,7 +784,7 @@ def _verify_miner_capability(miner_source: bytes) -> None:
 
 
 def _read_tick_source_once() -> bytes:
-    """The managed tick finder source, read exactly once from the sibling file."""
+    """The managed tick bootstrap source, read exactly once from the sibling file."""
     tick_path = Path(__file__).resolve().with_name(_TICK_FILENAME)
     try:
         return tick_path.read_bytes()
@@ -811,65 +802,35 @@ def _read_miner_source_once() -> bytes:
 
 
 _SMOKE_CHILD = (
-    "import base64, importlib, json, sys, types\n"
+    "import importlib, json, sys, types\n"
     "assert sys.dont_write_bytecode is True\n"
     "payload = json.loads(sys.stdin.read())\n"
     "tick = types.ModuleType('verified_tick')\n"
     "exec(compile(payload['tick'], '<managed-tick>', 'exec'), tick.__dict__)\n"
-    "sources = {name: (base64.b64decode(data), bool(pkg))\n"
-    "           for name, (data, pkg) in payload['modules'].items()}\n"
-    "tick.install_verified_finder(sources)\n"
+    "tick.activate_generation(payload['root'])\n"
     "importlib.import_module('tools.swarmharness')\n"
     "for name in payload['names']:\n"
     "    mod = importlib.import_module('tools.swarmharness.' + name)\n"
-    "    if not str(mod.__spec__.origin).startswith('<verified:'):\n"
-    "        raise RuntimeError('Module ' + name + ' imported outside verified bytes')\n"
+    "    if not str(mod.__spec__.origin).startswith(payload['root'] + '/'):\n"
+    "        raise RuntimeError('Module ' + name + ' imported from outside the staged generation')\n"
 )
 
 
-def _read_stage_bytes_once(stage_root: Path) -> dict[str, tuple[bytes, bool]]:
-    """Every staged module's bytes, read once (used only when the caller has no
-    manifest-verified bytes of its own)."""
-    pkg_dir = stage_root / "tools" / "swarmharness"
-    files: dict[str, tuple[bytes, bool]] = {
-        "tools": ((stage_root / "tools" / "__init__.py").read_bytes(), True),
-        "tools.swarmharness": ((pkg_dir / "__init__.py").read_bytes(), True),
-    }
-    for name in sorted(CLOSED_MODULE_SET):
-        files["tools.swarmharness." + name[:-3]] = ((pkg_dir / name).read_bytes(), False)
-    return files
-
-
-def run_import_smoke(
-    stage_root: Path,
-    verified: dict[str, tuple[bytes, bool]] | None = None,
-    tick_source: bytes | None = None,
-) -> None:
-    """Import ``tools.swarmharness`` and every closed-set module in an isolated ``-B -I``
-    subprocess, from IN-MEMORY bytes only.
-
-    ``verified`` maps each dotted module name to the (bytes, is_package) the caller
-    hashed against the manifest, and ``tick_source`` is the managed tick finder source
-    the caller hashed against the manifest pin. The child serves exactly those bytes
-    through that finder, so replacing a staged file, a directory or the sibling tick
-    file after verification cannot make the smoke test execute unverified bytes.
-    Without them the tree and the sibling are read once here and those bytes are used."""
-    if verified is None:
-        verified = _read_stage_bytes_once(stage_root)
+def run_import_smoke(stage_root: Path, tick_source: bytes | None = None) -> None:
+    """Import ``tools.swarmharness`` and every closed-set module from ``stage_root`` in
+    an isolated ``-B -I`` subprocess, activated exactly as the tick activates a
+    verified generation. ``tick_source`` is the managed tick source the caller hashed
+    against the manifest pin; the child runs those bytes."""
     if tick_source is None:
         tick_source = _read_tick_source_once()
     try:
         tick_text = bytes(tick_source).decode("utf-8")
     except UnicodeError as exc:
-        raise SmokeTestError("Managed tick finder source is not valid UTF-8") from exc
-    names = sorted(m[:-3] for m in CLOSED_MODULE_SET)
+        raise SmokeTestError("Managed tick source is not valid UTF-8") from exc
     request = json.dumps({
         "tick": tick_text,
-        "names": names,
-        "modules": {
-            name: [base64.b64encode(data).decode("ascii"), is_pkg]
-            for name, (data, is_pkg) in verified.items()
-        },
+        "names": sorted(m[:-3] for m in CLOSED_MODULE_SET),
+        "root": str(Path(os.path.abspath(stage_root))),
     })
     proc = subprocess.run(
         [sys.executable, "-B", "-I", "-c", _SMOKE_CHILD],
@@ -959,7 +920,6 @@ def verify_staged_generation(
         "tools/__init__.py": (tools_dir / "__init__.py", _TOOLS_INIT_BYTES),
         "tools/swarmharness/__init__.py": (pkg_dir / "__init__.py", _SWARMHARNESS_INIT_BYTES),
     }
-    verified_sources: dict[str, tuple[bytes, bool]] = {}
     for relpath, (init_path, canonical_bytes) in expected_inits.items():
         _require_real_file(init_path)
         data = init_path.read_bytes()
@@ -970,7 +930,6 @@ def verify_staged_generation(
             or _sha256_hex(data) != meta["sha256"]
         ):
             raise ByteMismatchError(f"Byte/hash mismatch for staged initializer {relpath}")
-        verified_sources[relpath[: -len("/__init__.py")].replace("/", ".")] = (data, True)
 
     for filename, meta in manifest["modules"].items():
         staged_file = pkg_dir / filename
@@ -978,24 +937,22 @@ def verify_staged_generation(
         data = staged_file.read_bytes()
         if len(data) != meta["size"] or _sha256_hex(data) != meta["sha256"]:
             raise ByteMismatchError(f"Byte/hash mismatch for staged module {filename}")
-        verified_sources["tools.swarmharness." + filename[:-3]] = (data, False)
 
     if run_smoke:
-        # The smoke runs ONLY the bytes hashed above, never the filesystem again:
-        # the tick finder source is read once and hash-checked against the pin the
-        # manifest carries INSIDE its package digest. That digest equals the
-        # caller's expected one (checked above), so replacing the staged pin and the
-        # sibling tick together cannot pass.
+        # The tick source is read once and hash-checked against the pin the manifest
+        # carries INSIDE its package digest. That digest equals the caller's expected
+        # one (checked above), so replacing the staged pin and the sibling tick
+        # together cannot pass.
         tick_pin = manifest["provenance"]["tick_sha256"]
         tick_source = _read_tick_source_once()
         if _sha256_hex(tick_source) != tick_pin:
-            raise ByteMismatchError("Managed tick finder source does not match its manifest pin")
+            raise ByteMismatchError("Managed tick source does not match its manifest pin")
         miner_pin = manifest["provenance"]["miner_sha256"]
         miner_source = _read_miner_source_once()
         if _sha256_hex(miner_source) != miner_pin:
             raise ByteMismatchError("Lock-aware miner wrapper source does not match its manifest pin")
         _verify_miner_capability(miner_source)
-        run_import_smoke(generation_dir, verified_sources, tick_source)
+        run_import_smoke(generation_dir, tick_source)
 
     return manifest
 
@@ -1072,9 +1029,9 @@ def stage_managed_composer(
         ).encode("utf-8")
         _write_readonly_fsync(temp_stage_dir / MANIFEST_FILENAME, manifest_bytes)
 
-        _fsync_dir(pkg_dir)
-        _fsync_dir(tools_dir)
-        _fsync_dir(temp_stage_dir)
+        durable_fs.sync_dir(pkg_dir)
+        durable_fs.sync_dir(tools_dir)
+        durable_fs.sync_dir(temp_stage_dir)
 
         os.chmod(pkg_dir, 0o555)
         os.chmod(tools_dir, 0o555)
@@ -1087,12 +1044,12 @@ def stage_managed_composer(
 
         _atomic_promote_noreplace(temp_stage_dir, final_gen_dir, generations_dir)
         abs_generations = Path(os.path.abspath(generations_dir))
-        _fsync_dir(abs_generations)
-        _fsync_dir(abs_generations.parent)
-        _fsync_dir(abs_generations.parent.parent)
+        durable_fs.sync_dir(abs_generations)
+        durable_fs.sync_dir(abs_generations.parent)
+        durable_fs.sync_dir(abs_generations.parent.parent)
         for ancestor in abs_generations.parent.parent.parents:
             try:
-                _fsync_dir(ancestor)
+                durable_fs.sync_dir(ancestor)
             except OSError as exc:
                 if exc.errno in (errno.EACCES, errno.EPERM, errno.EINVAL):
                     break
@@ -1119,6 +1076,33 @@ class BootstrapInstallError(StagingError):
     """The bootstrap cannot be installed at a trusted absolute path."""
 
 
+LEGACY_MINER_UNITS = ("composer-tick.timer", "composer-tick.service")
+_UNIT_ABSENT_MARKERS = ("not-found", "does not exist", "could not be found", "not loaded")
+
+
+def stop_legacy_miner_units() -> None:
+    """Stop and disable the old miner's systemd user timer and service, so no
+    unlocked miner starts beside the managed run. Each unit is stopped by its own
+    ``systemctl`` call, so one unit's refusal can never be hidden behind another
+    unit's absence. A host without ``systemctl`` has nothing to stop, and a unit that
+    the service manager reports as absent needs no stopping; any other failure of any
+    unit refuses the install."""
+    for unit in LEGACY_MINER_UNITS:
+        try:
+            proc = subprocess.run(
+                ["systemctl", "--user", "disable", "--now", unit],
+                capture_output=True, text=True, timeout=30, check=False)
+        except FileNotFoundError:
+            return
+        except (OSError, subprocess.SubprocessError):
+            raise BootstrapInstallError("legacy miner units could not be stopped") from None
+        if proc.returncode == 0:
+            continue
+        output = (proc.stdout + proc.stderr).lower()
+        if not any(marker in output for marker in _UNIT_ABSENT_MARKERS):
+            raise BootstrapInstallError("legacy miner units could not be stopped")
+
+
 def _bootstrap_home(home: Path | None) -> Path:
     raw = home if home is not None else Path(os.environ.get("HOME") or Path.home())
     return Path(os.path.realpath(raw))
@@ -1139,7 +1123,8 @@ def install_bootstrap(
     group/world writable (the install directory itself must be private), with no
     symlink component. The bootstrap bytes are written to a random
     ``O_EXCL`` temp file (``0500``), fsynced, renamed into place and the directory
-    fsynced. Returns the absolute ``path``, its ``sha256`` and the exact absolute
+    fsynced. The old miner's systemd user units are stopped and disabled first
+    (``stop_legacy_miner_units``). Returns the absolute ``path``, its ``sha256`` and the exact absolute
     ``exec_start`` line for the managed systemd unit.
     """
     home_dir = _bootstrap_home(home)
@@ -1165,6 +1150,7 @@ def install_bootstrap(
         raise BootstrapInstallError("bootstrap must carry the isolated shebang")
     compile(data, BOOTSTRAP_NAME, "exec")
 
+    stop_legacy_miner_units()
     fd = os.open(home_dir, os.O_RDONLY | os.O_DIRECTORY)
     try:
         for index, part in enumerate(rel.parts):

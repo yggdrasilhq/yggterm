@@ -227,37 +227,29 @@ class Cycle19CFence(unittest.TestCase):
             request_digest="a" * 64)
         self.assertEqual(result[2], "job_store_lookup_error")
 
-    def test_cycle19c_write_and_exit_during_scan_changes_basis(self):
-        # cycle 25 items 2/8: the fence re-reads the miners' REAL outbox; a write to it
-        # during the scan is stale (no mirror exists to hide it behind)
+    def test_cycle19c_a_miner_rewrite_changes_basis(self):
+        # the fence re-reads the miners' REAL outbox; a write to it after the snapshot
+        # is stale (no mirror exists to hide it behind)
         with tempfile.TemporaryDirectory() as d:
             outbox = Path(d) / "outbox"
             outbox.write_bytes(b"old")
             digest = hashlib.sha256(b"old").hexdigest()
-
-            def miner_scan():
-                outbox.write_bytes(b"new")
-                return False
-
+            outbox.write_bytes(b"new")
             with mock.patch.object(cr, "OUTBOX", outbox), \
                  mock.patch.object(cr, "_HELD_OUTBOX_LOCKS", [123]), \
-                 mock.patch.object(cr, "_LEGACY_MINER_CHECK", miner_scan), \
                  mock.patch.object(cr, "_hold_exit", return_value=17) as hold:
-                self.assertEqual(cr._fence_outbox_basis(digest, "batch", managed=True), 17)
+                self.assertEqual(cr._fence_outbox_basis(digest, "batch"), 17)
                 self.assertEqual(hold.call_args.args[0], "stale-basis")
             self.assertFalse((Path(d) / cr.MANAGED_OUTBOX_NAME).exists())
 
-    def test_cycle19c_unchanged_basis_is_accepted_after_scan(self):
+    def test_cycle19c_unchanged_basis_is_accepted(self):
         with tempfile.TemporaryDirectory() as d:
             outbox = Path(d) / "outbox"
             outbox.write_bytes(b"old")
             digest = hashlib.sha256(b"old").hexdigest()
-            scan = mock.Mock(return_value=False)
             with mock.patch.object(cr, "OUTBOX", outbox), \
-                 mock.patch.object(cr, "_HELD_OUTBOX_LOCKS", [123]), \
-                 mock.patch.object(cr, "_LEGACY_MINER_CHECK", scan):
-                self.assertIsNone(cr._fence_outbox_basis(digest, "batch", managed=True))
-                scan.assert_called_once()
+                 mock.patch.object(cr, "_HELD_OUTBOX_LOCKS", [123]):
+                self.assertIsNone(cr._fence_outbox_basis(digest, "batch"))
 
     def test_cycle19c_outbox_change_blocks_already_reviewed(self):
         with tempfile.TemporaryDirectory() as d:
@@ -295,7 +287,6 @@ class Cycle19CFence(unittest.TestCase):
                  mock.patch.object(cr, "LOCK", root / "review.lock"), \
                  mock.patch.object(cr, "ATTEMPTS", root / "attempts.json"), \
                  mock.patch.object(cr, "REVIEWS", root / "reviews"), \
-                 mock.patch.object(cr, "_LEGACY_MINER_CHECK", return_value=False), \
                  mock.patch.object(cr, "_verify_attempt_evidence", side_effect=mutate_during_verify), \
                  mock.patch.object(cr, "_emit", side_effect=emitted.append):
                 rc = cr._dispatch("host", managed_review=runner, receipt_authority=authority)

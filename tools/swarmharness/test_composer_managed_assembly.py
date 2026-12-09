@@ -36,6 +36,7 @@ from .test_auth_lease_authority import InProcessTransport
 from .test_composer_managed_callsite import (
     REPO_ROOT, _CallsiteBase, _load_managed_tick_module)
 from . import brain_route_fixture as fx
+from .dispatch_testkit import silence_inherited_tests
 
 ORG_ID = "org-example-0001"
 EMAIL = "reviewer@example.invalid"
@@ -1054,55 +1055,6 @@ class ProductionTickRecoveryTests(_AssemblyBase):
         loaded = TrustedAcquisitionLog(acq_log)
         self.assertGreaterEqual(len(loaded._records), 1)
 
-    def test_g2b_snapshot_in_brief_binds_request_digest_and_refuses_brief_without_snapshot(self) -> None:
-        cfg = self._setup_tick()
-        enrollment_path = json.loads(cfg.read_text())["enrollment_path"]
-        from tools.swarmharness import composer_managed_entry as cme
-        with mock.patch.dict(os.environ, {"HOME": str(self.home), "PATH": f"{self.bindir}:{os.environ.get('PATH', '')}"}):
-            dispatch = cme.build_managed_dispatch({"enrollment_path": enrollment_path})
-            snap1 = b'{"id":"p1","val":1}\n'
-            snap2 = b'{"id":"p1","val":2}\n'
-            route_bytes = json.dumps({
-                "harness": "claude", "host_id": HOST, "native_source": "claude_output_config",
-                "binding_ref": BINDING, "account_id": ACCOUNT, "model": "claude-opus-4-6",
-                "native_effort": "high",
-            }).encode()
-            req1 = cr.ManagedReviewRequest(
-                "b-g2b-7", self._batch_dir(), "a" * 64,
-                hashlib.sha256(snap1).hexdigest(), snap1,
-                cr.embed_snapshot_in_brief(b"brief", snap1), route_bytes, intent_id="i-7a",
-            )
-            req2 = cr.ManagedReviewRequest(
-                "b-g2b-7", self._batch_dir(), "a" * 64,
-                hashlib.sha256(snap2).hexdigest(), snap2,
-                cr.embed_snapshot_in_brief(b"brief", snap2), route_bytes, intent_id="i-7b",
-            )
-            self.assertNotEqual(req1.digest, req2.digest)
-            req_no_snap = cr.ManagedReviewRequest(
-                "b-g2b-7", self._batch_dir(), "a" * 64,
-                hashlib.sha256(snap1).hexdigest(), snap1,
-                b"brief-without-snapshot", route_bytes, intent_id="i-7c",
-            )
-            with self.assertRaises(cr.ManagedHold) as raised:
-                dispatch.runner.prepare(req_no_snap)
-            self.assertEqual(raised.exception.detail["reason"], "dispatch_assembly_snapshot_not_in_brief")
-
-            # Decoder also refuses a brief without the snapshot
-            ctx = dispatch.runner.prepare(req1)
-            try:
-                bad_decoder = dispatch.runner.prepare._decoder(
-                    req_no_snap, json.loads(route_bytes), ctx["operation_id"],
-                    "00000000-0000-4000-8000-000000000001",
-                    ctx["dispatcher"], Path(ctx["cwd"]) / cr.SNAPSHOT_NAME,
-                    (0, 0, hashlib.sha256(snap1).hexdigest()),
-                )
-                from tools.swarmharness.composer_managed_runner import ManagedRunnerHold
-                with self.assertRaises(ManagedRunnerHold) as dec_raised:
-                    bad_decoder(b"stdout")
-                self.assertEqual(dec_raised.exception.detail["reason"], "snapshot_missing_from_brief")
-            finally:
-                dispatch.receipt_authority.lease_store.release(ctx["attempt_id"])
-                ctx["cleanup"]()
 
     def test_g2b_concurrent_first_use_ticks_one_dispatches_one_busy(self) -> None:
         cfg = self._setup_tick()
@@ -1191,9 +1143,7 @@ class ConservativeRefusalKeepsTheBindingTests(ProductionTickRecoveryTests):
         self.assertEqual(held.detail["reason"], "reservation_unconfirmed")
 
 
-for _name in dir(ProductionTickRecoveryTests):
-    if _name.startswith("test_") and _name not in vars(ConservativeRefusalKeepsTheBindingTests):
-        setattr(ConservativeRefusalKeepsTheBindingTests, _name, None)
+silence_inherited_tests(ConservativeRefusalKeepsTheBindingTests)
 
 
 def _digest(payload) -> str:

@@ -246,16 +246,6 @@ def _nonempty_str(value: Any) -> bool:
     return isinstance(value, str) and bool(value)
 
 
-def _verify_streams(reaped_exit: dict[str, Any], stdout: bytes, stderr: bytes) -> None:
-    """Both captured streams must be exactly those recorded at reap."""
-    for name, raw in (("stdout", stdout), ("stderr", stderr)):
-        size = reaped_exit.get(f"{name}_bytes")
-        digest = reaped_exit.get(f"{name}_sha256")
-        if type(size) is not int or not _is_sha256(digest):
-            raise ManagedRunnerHold("waiter_receipt_unverified", reason="missing_stream_digests")
-        if size != len(raw) or digest != _sha256(raw):
-            raise ManagedRunnerHold("waiter_receipt_mismatch", reason="capture_mismatch")
-
 
 _CREDENTIAL_PREFIXES = ("CLAUDE_", "ANTHROPIC_")
 
@@ -981,7 +971,7 @@ class ManagedComposerRunner:
                         attestation_sha256=attestation_sha256,
                         terminal_digest=terminal_digest,
                         store_root=str(store.root),
-                        # the artifact format is a JOURNAL fact (cycle 8): legacy
+                        # the artifact format is a JOURNAL fact: legacy
                         # acceptance provenance never rests on the marker
                         artifacts_format=cr.JOURNAL_ARTIFACTS_FORMAT,
                     )

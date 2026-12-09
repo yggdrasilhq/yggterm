@@ -20,11 +20,7 @@ from . import test_composer_managed_dispatch as dispatch_tests
 from .test_composer_managed_dispatch import _real_miner_append
 from .test_cycle23p import _Tick, _state_patches
 from .test_m1_batch_guard import reviewed_state
-
-
-def _is_advisory_marker(name, data) -> bool:
-    raw = data if isinstance(data, bytes) else data.encode()
-    return name == "dispatch.json" and b'"advisory-ok"' in raw
+from .dispatch_testkit import is_advisory_marker as _is_advisory_marker
 
 
 def _open_fds() -> set:
@@ -48,7 +44,6 @@ class _TwoBatches(_Tick):
 # --- item 1 (B2): a replacement never discards the prior acceptance ----------------
 
 class Item1ReplacementPreservesThePriorAcceptance(_TwoBatches):
-
     @staticmethod
     def _failing_marker_dir_sync():
         real_publish = cr.durable_fs.publish_atomic_at
@@ -66,20 +61,6 @@ class Item1ReplacementPreservesThePriorAcceptance(_TwoBatches):
                 return real_publish(dir_fd, name, data, mode=mode, on_rename=on_rename)
         return mock.patch.object(cr.durable_fs, "publish_atomic_at", side_effect=publish)
 
-    def test_item1_a_replacement_sync_error_keeps_candidate_intent_and_prior(self):
-        state, a_bytes, _marker_a = self._accepted_a_then_b("replace-sync")
-        rc, emitted, marker = self._tick(state, extra_patches=[self._failing_marker_dir_sync()])
-        self.assertNotEqual(rc, 0)
-        self.assertEqual(emitted[-1]["status"], "hold:managed-recovery-pending", emitted)
-        # the published candidate is kept ...
-        batch_b = cr.build_batch([self.proposal])[0]
-        self.assertEqual((marker.get("batch"), marker.get("status")), (batch_b, "advisory-ok"))
-        # ... with its intent ...
-        b_dir = self._batch_dir(state)
-        self.assertTrue((b_dir / cr._MANAGED_INTENT).exists())
-        # ... and the PRIOR acceptance, byte for byte, in B's private evidence
-        record = json.loads((b_dir / "private-evidence" / "prior-marker.json").read_text())
-        self.assertEqual(record["prior"].encode(), a_bytes)
 
     def test_item1_a_retracted_replacement_restores_the_prior_acceptance(self):
         state, a_bytes, _marker_a = self._accepted_a_then_b("replace-mismatch")
@@ -98,7 +79,6 @@ class Item1ReplacementPreservesThePriorAcceptance(_TwoBatches):
 
 
 class Item1RetractionNeverDiscardsAGeneration(unittest.TestCase):
-
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -140,7 +120,6 @@ class Item1RetractionNeverDiscardsAGeneration(unittest.TestCase):
 # --- items 2 and 8 (B3/B5): E4 against the REAL outbox; no copy outside private ------
 
 class Items2And8RealOutboxFence(_Tick):
-
     def test_item2_the_real_writer_updating_the_outbox_during_review_is_stale(self):
         stub = self._stub_runner()
 
@@ -206,7 +185,6 @@ class Items2And8RealOutboxFence(_Tick):
 # --- item 3 (B3): the full persisted binding, lease job id included -----------------
 
 class Item3PersistedBindingAgreesInFull(unittest.TestCase):
-
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -298,7 +276,6 @@ class Item3PersistedBindingAgreesInFull(unittest.TestCase):
 # --- item 4 (B3): dispatcher storage errors are pending; no success over a hold -----
 
 class Item4DispatcherStorageErrorsArePending(unittest.TestCase):
-
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -324,7 +301,6 @@ class Item4DispatcherStorageErrorsArePending(unittest.TestCase):
 
 
 class Item4NoSuccessfulNoopOverARecoveryHold(_Tick):
-
     def _deferred(self):
         hold = cr._RecoveryHold("hold:managed-reconciliation", "invented", "zz-example")
         return mock.patch.object(cr, "_recover_pending_managed_intents",
@@ -423,7 +399,6 @@ class Item10ResumePublication(_recovery_base()):
 # --- item 11 (N1): an unavailable transcript is retried, never settled --------------
 
 class Item11TranscriptUnavailableIsNotInvalid(unittest.TestCase):
-
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -481,7 +456,6 @@ class Item11TranscriptUnavailableIsNotInvalid(unittest.TestCase):
 # --- item 15 (N2): the outbox-lock descriptor never leaks ---------------------------
 
 class Item15OutboxLockDescriptorNeverLeaks(unittest.TestCase):
-
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

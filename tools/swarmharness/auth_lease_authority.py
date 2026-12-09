@@ -73,8 +73,8 @@ ERROR_CODES = frozenset({
     "op_outcome_unknown", "op_expired", "authority_busy", "store_unavailable",
     "authority_misconfigured", "authority_mismatch", "identity_mismatch",
     "controller_mismatch", "route_not_owned", "ledger_mismatch", "internal",
-    # gate 8: a store whose ledger was never explicitly initialized (item 7), and a
-    # config that enrols no bindings (item 15), are reported, never served
+    # a store whose ledger was never explicitly initialized, and a
+    # config that enrols no bindings, are reported, never served
     "authority_uninitialized", "authority_unenrolled",
 })
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
@@ -247,10 +247,10 @@ _OPS: dict[str, _Op] = {
                         "expected_reservation", "activation_challenge",
                         "activation_valid_until", "activation_evidence")),
     # expect_job_id / expect_binding_id: the cancellation (or release) applies ONLY to
-    # this exact tuple, checked inside the store's mutation transaction (gate 6, item 9)
+    # this exact tuple, checked inside the store's mutation transaction
     "release": _Op(True, ("attempt_id",), ("terminal_ref", "terminal_evidence",
                                             "expect_job_id", "expect_binding_id")),
-    # Expiry is decided by the AUTHORITY's clock only (gate 8, item 10). A caller's
+    # Expiry is decided by the AUTHORITY's clock only. A caller's
     # ``observed_at`` (sent by earlier clients) is accepted for compatibility and
     # ignored: it is never a time any expiry uses.
     "expire_if_due": _Op(True, ("attempt_id",), ("observed_at",)),
@@ -271,7 +271,7 @@ _EVIDENCE_KEYS = frozenset({
 _ENVELOPE_KEYS = frozenset({"v", "op", "args", "authority_id", "db_identity", "controller_id"})
 
 
-# Closed value formats (cycle 5b / cycle 20f): every string an authority request
+# Closed value formats: every string an authority request
 # carries matches the exact system-minted shape via the shared qualifiers in
 # auth_run_lease, a sha256 digest, or a challenge. Free text or arbitrary
 # identifier-shaped text is refused before anything persists.
@@ -475,7 +475,7 @@ def _ledger_projection(op: str, args: dict[str, Any], raw_args: dict[str, Any],
         else:
             keep[key] = _fd(val)
     if (op == "release" and stored is not None and type(raw_args.get("terminal_ref")) is str):
-        # the reference the store will persist is authority-derived (gate 9, item 9),
+        # the reference the store will persist is authority-derived,
         # so the ledger keeps THAT (it is bound to the stored tuple and names nothing
         # the caller chose); recovery compares it with the released row
         keep["terminal_reference"] = lease_terminal_reference(
@@ -485,7 +485,7 @@ def _ledger_projection(op: str, args: dict[str, Any], raw_args: dict[str, Any],
 
 def _reserve_recorded_args(raw_args: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     """A reserve's request as the ledger records it: what the store will persist is
-    authority-derived (gate 8, item 11), so the ledger ALSO keeps (the digests of)
+    authority-derived, so the ledger ALSO keeps (the digests of)
     those derived values, which recovery compares with the lease row."""
     return dict(raw_args, lease_evidence_digest=lease_evidence_digest(
         args["evidence_digest"], args["attempt_id"], args["job_id"]),
@@ -588,7 +588,7 @@ def _check_reply(op: Any, payload: Any) -> None:
             ok = False
         if not ok:
             raise ValueError("reply field")
-    # A success carries the lifetime its holder may rely on, a refusal none (item 4).
+    # A success carries the lifetime its holder may rely on, a refusal none.
     if op in ("reserve", "begin"):
         success = payload["ok"] if op == "reserve" else payload["launch_granted"]
         lifetime = payload["remaining_ms"]
@@ -726,7 +726,7 @@ class AuthorityConfig:
     # carries it; only an in-process test may construct one without.
     routing_path: str | None = None
     # The enrolled binding ids. ``None`` is a config written before bindings were
-    # enrolled (gate 8, item 15): it is REPORTED at startup (every request is
+    # enrolled: it is REPORTED at startup (every request is
     # answered ``authority_unenrolled``) and upgraded with ``enroll-bindings``,
     # which enrols the bindings of the leases the store still holds.
     bindings: tuple[str, ...] | None = None
@@ -1047,8 +1047,8 @@ class LeaseAuthorityServer:
         self._evidence: dict | None = None
         self._injected_verifier = terminal_verifier
         # The store is reachable ONLY through the ``_store`` property, which refuses
-        # unless a request is in flight (gate 8, item 7), and the incarnation is
-        # verified INSIDE every transaction the store opens (gate 9, item 5): the
+        # unless a request is in flight, and the incarnation is
+        # verified INSIDE every transaction the store opens: the
         # store runs ``_tx_gate`` first in each one, so every byte of every reply, read
         # or mutation, comes from a transaction that proved its own database is the
         # incarnation this ledger answers for. ``_incarnation_verified`` is the one
@@ -1125,7 +1125,7 @@ class LeaseAuthorityServer:
 
     def _enroll_bound(self, raw: LeaseStore) -> None:
         with self._flock():
-            raw.upgrade()
+            raw.verify_open()
             dev, ino = self.db_identity
             token = raw.read_header_token()
             meta = self._ledger.read_meta()
@@ -1264,7 +1264,7 @@ class LeaseAuthorityServer:
         except ValueError:
             return self._error(echo, "bad_args")
         try:
-            self._store.upgrade()
+            self._store.verify_open()
             return self._envelope(echo, ok=True, replayed=False,
                                   result=self._execute(req["op"], args))
         except ValueError:
@@ -1363,7 +1363,7 @@ class LeaseAuthorityServer:
         if row.op == "reserve":
             parts = (post["activation_challenge"] or "").split(":")
             # a row recorded by this version carries the digests of the values the
-            # store derived (item 11); an older pending row recorded the raw ones
+            # store derived; an older pending row recorded the raw ones
             stored_evidence = args.get("lease_evidence_digest", args["evidence_digest"])
             stored_instance = args.get("instance_tag", args["producer_instance_id"])
             if (pre is not None or post["state"] != "reserved"
@@ -1447,7 +1447,7 @@ class LeaseAuthorityServer:
             return self._already_started(result["lease"])
         if op == "reserve":
             if result.get("ok") is True and result.get("lease"):
-                # the same acknowledgement as a fresh reply (item 4)
+                # the same acknowledgement as a fresh reply
                 return _reply_reserve(self._store.reservation_ack(
                     result["lease"]["attempt_id"], created=result.get("created", False),
                     expired_detail="deadline_reached")).payload
@@ -1469,7 +1469,7 @@ class LeaseAuthorityServer:
             # compared inside the very first transaction (the upgrade), BEFORE
             # anything is migrated, recorded or written
             self._load_expected()
-            self._store.upgrade()
+            self._store.verify_open()
             self._settle_pending()
             self._ledger.compact(int(self._clock()))
             row = self._ledger.get(op_id)
@@ -1569,7 +1569,7 @@ class LeaseAuthorityServer:
             self._ledger.finish(op_id, {"ok": True, "result": recorded_result})
             if op == "reserve" and result.payload.get("ok") is True:
                 # the acknowledgement AFTER the ledger write: lease and fence read in
-                # one transaction, then the clock, then the remaining lifetime (item 4)
+                # one transaction, then the clock, then the remaining lifetime
                 result = _reply_reserve(self._store.reservation_ack(
                     attempt_id, created=result.payload["created"], op_id=_op_key(op_id)))
             return self._envelope(echo, ok=True, replayed=False, result=result)
@@ -1668,7 +1668,7 @@ class LeaseAuthorityServer:
                 raise ValueError("instance binding")
             qualified_producer = qualify_producer_code(a["producer_code"])
             if a["valid_until"] > int(self._clock()) + MAX_RESERVATION_S:
-                # a caller-chosen deadline is bounded by the authority's clock (item 11)
+                # a caller-chosen deadline is bounded by the authority's clock
                 return _reply_reserve_refused(None, "valid_until_out_of_bounds")
             if self._ledger.is_cancelled(a["attempt_id"]):
                 return _reply_reserve_refused(s.get_lease(a["attempt_id"]), "attempt_cancelled")
@@ -1749,7 +1749,7 @@ def verify_exclusive_routes(config: AuthorityConfig, table: "RoutingTable") -> N
 
 
 def initialize_authority(config: AuthorityConfig) -> None:
-    """EXPLICIT initialization of a new authority (gate 8, item 7): bind the
+    """EXPLICIT initialization of a new authority: bind the
     operation ledger to this database incarnation. ``serve-one`` never does this
     implicitly; an uninitialized store answers ``authority_uninitialized``.
     Idempotent on an initialized store; resumes an interrupted initialization;
@@ -1762,7 +1762,7 @@ def initialize_authority(config: AuthorityConfig) -> None:
 
 
 def startup_report(config: AuthorityConfig) -> dict[str, Any]:
-    """What ``serve-one`` would refuse, and why, before any request (item 15)."""
+    """What ``serve-one`` would refuse, and why, before any request."""
     report: dict[str, Any] = {"authority_id": config.authority_id,
                               "bindings_enrolled": config.bindings is not None,
                               "initialized": False, "live_leases": None,
@@ -2199,7 +2199,7 @@ class RemoteLeaseStore:
             if not _is_int(remaining_ms) or remaining_ms <= 0:
                 raise _Malformed("reserve success without a lifetime")
             if not _reply_lifetime_left(remaining_ms, sent_at):
-                # the authority's lifetime ran out while the reply travelled (item 4)
+                # the authority's lifetime ran out while the reply travelled
                 return ReserveReceipt(False, created, False, lease,
                                       Hold(HoldCause.EXPIRED, "deadline_crossed_before_ack"))
             return ReserveReceipt(True, created, False, lease, None, remaining_ms=remaining_ms)
@@ -2246,7 +2246,7 @@ class RemoteLeaseStore:
             raise _Malformed("already_started without a starting lease")
         if granted and not _reply_lifetime_left(remaining_ms, sent_at):
             # STARTING committed, but the grant's lifetime ran out before it arrived:
-            # never a grant (the lease is settled by reconciliation, item 4)
+            # never a grant
             return RemoteBeginReceipt(False, False, lease,
                                       Hold(HoldCause.EXPIRED, "deadline_crossed_before_ack"))
         return RemoteBeginReceipt(
@@ -2319,7 +2319,7 @@ class RemoteLeaseStore:
             policy_revision=policy_revision, stop_generation=stop_generation)
         args = dict(want, producer_code=producer_code, producer_instance_id=producer_instance_id,
                     review_job_id=review_job_id)
-        # what the lease must STORE: the authority-derived digests (item 11)
+        # what the lease must STORE: the authority-derived digests
         stored_want = dict(want, evidence_digest=lease_evidence_digest(
             evidence_digest, attempt_id, job_id))
         stored = {"producer_code": producer_code,
@@ -2446,7 +2446,7 @@ _REPLY_SKEW_MARGIN_MS = 500
 
 
 def _suspend_clock_or_none() -> float | None:
-    """The suspend-inclusive clock (gate 8, item 8), or None when there is none."""
+    """The suspend-inclusive clock, or None when there is none."""
     try:
         value = suspend_inclusive_seconds()
     except OSError:
@@ -2457,7 +2457,7 @@ def _suspend_clock_or_none() -> float | None:
 
 
 def _reply_lifetime_left(remaining_ms: Any, sent_at: float | None) -> bool:
-    """A conservative reply lifetime (gate 8, item 4): the authority's remaining
+    """A conservative reply lifetime: the authority's remaining
     lifetime, computed after its final reads, minus everything this client spent
     since it SENT the request, minus a skew margin, must still be positive."""
     if not _is_int(remaining_ms) or sent_at is None:
@@ -2584,17 +2584,6 @@ class RoutingTable:
         if bindings:
             cfg["bindings"] = list(bindings)
         return cfg
-
-    def remote_store(self, pool_id: str, host_id: str, slot_id: str, *,
-                     timeout_s: float = 15.0,
-                     transport_factory: Callable[[AuthorityEndpoint], Any] | None = None,
-                     **store_kwargs: Any) -> RemoteLeaseStore:
-        endpoint = self.resolve(pool_id, host_id, slot_id)
-        transport = (transport_factory(endpoint) if transport_factory is not None
-                     else ProcessTransport(endpoint.ssh_argv(), timeout_s=timeout_s))
-        return RemoteLeaseStore(transport, endpoint.authority_id,
-                                expected_identity=endpoint.db_identity,
-                                controller_id=self.controller_id, **store_kwargs)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 """Operator-only upgrade for a lease authority whose config predates enrolled
-bindings (gate 8, item 15). Never staged to controllers and never reachable
+bindings. Never staged to controllers and never reachable
 through the authority's forced command (``serve-one``): run on the authority host
 
     python3 -m tools.swarmharness.auth_lease_enroll enroll-bindings --config PATH [binding ...]
@@ -16,8 +16,7 @@ from . import durable_fs
 
 
 def enroll_bindings(config_path: str, extra: tuple[str, ...] = ()) -> tuple[str, ...]:
-    """The verified upgrade for a config written before bindings were enrolled
-    (gate 8, item 15). The store's incarnation is verified first; every LIVE lease
+    """The verified upgrade for a config written before bindings were enrolled. The store's incarnation is verified first; every LIVE lease
     (reserved or starting) must sit on a route this authority owns, and its binding
     id must qualify; those bindings (plus any the operator names) are enrolled by
     rewriting the config atomically. A starting lease is then released by the

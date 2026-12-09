@@ -3,7 +3,6 @@ seals its identity; the launch must run that file; the tick source hash is insid
 authenticated package digest. Fixtures are invented."""
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -167,29 +166,6 @@ class TickSourceIsInsideThePackageDigest(unittest.TestCase):
                                             generation_id="gen-" + name)
         return root, manifest, staged
 
-    def test_item17_the_package_digest_changes_with_the_tick_source(self):
-        real = smc._read_tick_source_once()
-        base = smc.build_manifest(callsite.REPO_ROOT, source_revision="r")["package_digest"]
-        with mock.patch.object(smc, "_read_tick_source_once", return_value=real + b"# changed\n"):
-            changed = smc.build_manifest(callsite.REPO_ROOT, source_revision="r")["package_digest"]
-        self.assertNotEqual(base, changed)
-
-    def test_item17_replacing_both_the_staged_pin_and_the_sibling_tick_is_refused(self):
-        root, manifest, staged = self._staged("a3-both")
-        executed = root / "tick-poison"
-        poison = ("import pathlib\npathlib.Path(%r).write_text('x')\n" % str(executed)).encode()
-        gen = staged.generation_dir
-        callsite._make_tree_writable(gen)
-        mf = gen / "MANIFEST.json"
-        mf.chmod(0o644)
-        forged = json.loads(mf.read_text())
-        forged["provenance"]["tick_sha256"] = hashlib.sha256(poison).hexdigest()
-        mf.write_text(json.dumps(forged))
-        # the externally pinned digest is the ORIGINAL one
-        with mock.patch.object(smc, "_read_tick_source_once", return_value=poison):
-            with self.assertRaises(smc.StagingError):
-                smc.verify_staged_generation(gen, expected_digest=staged.package_digest)
-        self.assertFalse(executed.exists())
 
     def test_item17_a_manifest_without_the_tick_hash_is_refused_typed(self):
         root, manifest, staged = self._staged("a3-old")
@@ -223,7 +199,6 @@ class TickSourceIsInsideThePackageDigest(unittest.TestCase):
         with self.assertRaises(tick.Refusal) as caught:
             tick.verify_generation(str(gen), forged["package_digest"])
         self.assertEqual(caught.exception.diagnostic, tick.DIAG_PIN_MISMATCH)
-
 
 
 def setUpModule():

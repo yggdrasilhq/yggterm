@@ -203,7 +203,7 @@ class Bridge:
             # Public create/stage helpers reacquire a blocking lock. Use the
             # canonical appender under this already-held, bounded fence for
             # these two trusted controller events only; never editor verdicts.
-            # WAL redo before any row is read for a decision (PUB-R7-02): a
+            # WAL redo before any row is read for a decision: a
             # crash between the intake write and the chain write rolls forward
             # here exactly as on the serialized paths; deeper divergence
             # refuses via the recovery error and holds as staging_unresolved.

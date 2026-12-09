@@ -83,7 +83,7 @@ class Hold(Exception):
 
     before_transaction is True only for a store_busy raised by lock acquisition, before any
     transaction opened, so the write provably did not commit. Any other busy code, including one
-    raised by the after_commit seam, does not carry it (R16 item 5).
+    raised by the after_commit seam, does not carry it.
     """
 
     def __init__(self, code, *, before_transaction=False):
@@ -346,8 +346,6 @@ def _apply(s, request, generated):
 _SQL = 'CREATE TABLE records (n INTEGER PRIMARY KEY, payload TEXT NOT NULL, digest TEXT NOT NULL)'
 _MAX_EVENTS = 1024
 _MAX_BYTES = 8 * 1024 * 1024
-# Canonical bytes bound for one record_applied or suspend event (a few hundred in practice).
-_TERMINAL_EVENT_RESERVE = 2048
 
 
 _JOURNAL_MAGIC = bytes((0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7))

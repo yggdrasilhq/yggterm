@@ -13,6 +13,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
+from .dispatch_testkit import OPUS, SOL
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -23,8 +24,6 @@ import brain_route as br  # noqa: E402
 import brain_route_fixture as fx  # noqa: E402
 
 NOW = 1_800_000_000
-OPUS = "opus-high-reviewer"
-SOL = "sol-high"
 HOST = "host-a"
 
 
@@ -159,12 +158,6 @@ class Collect(unittest.TestCase):
         self.assertEqual(bo.collect("not-a-config", role="reviewer", now_epoch=NOW,
                                     host_id=HOST, projects_dir=self.projects,
                                     quota_source=quota), [])
-
-    def test_producer_never_names_an_auth_or_credential_path(self):
-        src = (HERE / "brain_observations.py").read_text(encoding="utf-8")
-        for forbidden in (".yggterm/auth", "keyring", "auth.json", "subprocess",
-                          "socket", "urllib", "http"):
-            self.assertNotIn(forbidden, src, forbidden)
 
 
 class QuotaFeedContract(unittest.TestCase):

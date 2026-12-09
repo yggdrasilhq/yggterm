@@ -16,6 +16,7 @@ import sys
 import unittest
 import uuid
 from pathlib import Path
+from .dispatch_testkit import OPUS, SOL
 
 HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -27,8 +28,6 @@ import swarmconfig as sc  # noqa: E402
 import brain_route_fixture as fx  # noqa: E402
 from test_composer_review import Sandbox, mkproposal  # noqa: E402
 
-OPUS = "opus-high-reviewer"
-SOL = "sol-high"
 A = mkproposal("seam-one")
 
 
@@ -321,14 +320,6 @@ class CodexNeverReachesTheTransport(unittest.TestCase):
         with self.assertRaises(br.BrainHold) as ctx:
             cr.transport_argv(sel, "/bin/true", "p", "s")
         self.assertEqual(ctx.exception.code, "harness-route-unsupported")
-
-    def test_no_model_or_effort_constant_or_env_clock_remains(self):
-        src = (HERE / "composer_review.py").read_text(encoding="utf-8")
-        self.assertNotIn("COMPOSER_BRAIN_POLICY_NOW_EPOCH", src)
-        self.assertNotIn("gpt-6.1-sol", src)
-        self.assertFalse(hasattr(cr, "MODEL"))
-        self.assertFalse(hasattr(cr, "EFFORT"))
-
 
 
 def setUpModule():

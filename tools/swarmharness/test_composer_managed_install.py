@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from tools.swarmharness import stage_managed_composer as smc
+from .dispatch_testkit import make_tree_writable as _make_tree_writable
 
 FAKE_MODULE_SOURCES: dict[str, str] = {
     "durable_fs.py": "def sync_dir(path):\n    pass\n",
@@ -64,7 +65,6 @@ FAKE_MODULE_SOURCES: dict[str, str] = {
         "class RemoteLeaseStore:\n    pass\n"
     ),
     "composer_managed_entry.py": (
-        "from . import durable_fs\n"
         "from . import auth_lease_authority as ala\n"
         "from . import composer_review as cr\n"
         "from .auth_run_lease import LeaseStore\n"
@@ -189,17 +189,6 @@ def _populate_fake_source(root: Path) -> Path:
     return pkg_src
 
 
-def _make_tree_writable(root: Path) -> None:
-    if not root.exists():
-        return
-    for cur, dirs, _files in os.walk(root, topdown=True, followlinks=False):
-        cur_path = Path(cur)
-        os.chmod(cur_path, 0o755)
-        for d in dirs:
-            dp = cur_path / d
-            if not dp.is_symlink():
-                os.chmod(dp, 0o755)
-
 
 class ManagedComposerInstallTests(unittest.TestCase):
     def _tempdir(self) -> Path:
@@ -275,6 +264,24 @@ class ManagedComposerInstallTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(os.lstat(pkg_dir / "swarmconfig.py").st_mode), 0o444)
 
         smc.verify_staged_generation(result.generation_dir, manifest, run_smoke=True)
+
+    def test_stage_and_verify_work_from_any_working_directory(self) -> None:
+        tmp_path = self._tempdir()
+        src_root = tmp_path / "src"
+        _populate_fake_source(src_root)
+        manifest = smc.build_manifest(src_root, source_revision="rev-test-rel")
+        previous = os.getcwd()
+        self.addCleanup(os.chdir, previous)
+        os.chdir(tmp_path)
+        result = smc.stage_managed_composer(
+            Path("src"), Path("staging"), manifest, generation_id="gen-rel"
+        )
+        self.assertEqual(result.generation_id, "gen-rel")
+        self.assertFalse(result.generation_dir.is_absolute())
+        verified = smc.verify_staged_generation(
+            result.generation_dir, manifest, run_smoke=True
+        )
+        self.assertEqual(verified["package_digest"], manifest["package_digest"])
 
     def test_missing_source_input_fails_closed(self) -> None:
         tmp_path = self._tempdir()
@@ -713,6 +720,69 @@ class ManagedComposerInstallTests(unittest.TestCase):
                 with self.assertRaises(smc.ManifestError):
                     smc.build_manifest(src_root)
 
+
+    def _fake_systemctl(self, body: str, log: Path) -> None:
+        """The scheduler fixture's shim, replaced for one test by one that records its
+        arguments (never the real service manager)."""
+        shim = Path(os.environ["PATH"].split(os.pathsep)[0]) / "systemctl"
+        original = shim.read_text(encoding="utf-8")
+        shim.write_text(f'#!/bin/sh\necho "$@" >> {log}\n{body}', encoding="utf-8")
+        self.addCleanup(lambda: shim.write_text(original, encoding="utf-8"))
+
+    def _install_fixture(self) -> tuple[Path, Path, Path]:
+        home = self._tempdir() / "home"
+        home.mkdir(mode=0o700)
+        tick_src = Path(smc.__file__).resolve().with_name(smc.BOOTSTRAP_NAME)
+        return home, tick_src, home / "bin"
+
+    def test_install_stops_and_disables_the_old_miner_units_first(self) -> None:
+        home, tick_src, install_dir = self._install_fixture()
+        log = home.parent / "systemctl.log"
+        self._fake_systemctl("exit 0\n", log)
+        seen_before_publish = []
+        real_publish = smc.durable_fs.publish_atomic_at
+
+        def publish_after_check(*args, **kwargs):
+            seen_before_publish.append(log.read_text(encoding="utf-8"))
+            return real_publish(*args, **kwargs)
+
+        with mock.patch.object(smc.durable_fs, "publish_atomic_at", side_effect=publish_after_check):
+            installed = smc.install_bootstrap(tick_src, install_dir, home=home)
+        self.assertTrue(Path(installed["path"]).exists())
+        expected = ("--user disable --now composer-tick.timer\n"
+                    "--user disable --now composer-tick.service\n")
+        self.assertEqual(seen_before_publish, [expected])
+
+    def test_install_tolerates_a_host_without_the_old_units(self) -> None:
+        home, tick_src, install_dir = self._install_fixture()
+        self._fake_systemctl("echo 'Failed to disable unit: Unit file composer-tick.timer does not exist.' >&2; exit 1\n",
+                             home.parent / "systemctl.log")
+        installed = smc.install_bootstrap(tick_src, install_dir, home=home)
+        self.assertTrue(Path(installed["path"]).exists())
+
+    def test_a_missing_unit_never_hides_another_unit_that_failed_to_stop(self) -> None:
+        home, tick_src, install_dir = self._install_fixture()
+        log = home.parent / "systemctl.log"
+        # the timer is absent; the service refuses to stop
+        self._fake_systemctl(
+            'case "$*" in\n'
+            '  *composer-tick.timer*) echo "Unit file composer-tick.timer does not exist." >&2; exit 1;;\n'
+            '  *) echo "Failed to stop composer-tick.service: Access denied" >&2; exit 1;;\n'
+            'esac\n', log)
+        with self.assertRaises(smc.BootstrapInstallError):
+            smc.install_bootstrap(tick_src, install_dir, home=home)
+        self.assertFalse((install_dir / smc.BOOTSTRAP_NAME).exists())
+        self.assertEqual(
+            log.read_text(encoding="utf-8").splitlines(),
+            ["--user disable --now composer-tick.timer",
+             "--user disable --now composer-tick.service"])
+
+    def test_install_refuses_and_writes_nothing_when_the_units_cannot_be_stopped(self) -> None:
+        home, tick_src, install_dir = self._install_fixture()
+        self._fake_systemctl("echo 'Access denied' >&2; exit 1\n", home.parent / "systemctl.log")
+        with self.assertRaises(smc.BootstrapInstallError):
+            smc.install_bootstrap(tick_src, install_dir, home=home)
+        self.assertFalse((install_dir / smc.BOOTSTRAP_NAME).exists())
 
 
 def setUpModule():

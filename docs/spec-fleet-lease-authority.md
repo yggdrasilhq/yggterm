@@ -13,8 +13,8 @@ fixes the store path. Config (strict, trusted read): `authority_id`,
 `controller_id`, `store_path`, `routing_path`, `routes` (the exact
 `pool_id`/`host_id`/`slot_id` tuples this authority owns).
 
-- Closed allowlist: `reserve`, `begin`, `release`, `expire_if_due`, `get_lease`,
-  `get_metadata`, `identity`. Fence advance stays local. There is no long-lived
+- Closed allowlist: `mint_attempt`, `reserve`, `begin`, `release`, `expire_if_due`,
+  `get_lease`, `get_metadata`, `identity`. Fence advance stays local. There is no long-lived
   or held operation: every exchange is one request and one reply.
 - Strict schema: exact keys; duplicate keys, unknown keys, NaN and bool
   versions are rejected; requests are capped at 64 KiB.
@@ -24,7 +24,7 @@ fixes the store path. Config (strict, trusted read): `authority_id`,
   mismatch before the ledger or the store is touched. Responses echo them too.
 - **Ownership.** A `reserve` outside the configured routes is `route_not_owned`
   (recorded in the ledger like any other refusal).
-- **Startup exclusivity (N1).** Before it serves, the server loads the routing
+- **Startup exclusivity.** Before it serves, the server loads the routing
   file named in its config and refuses (`authority_misconfigured`) if its
   authority is not listed there, or if any configured pool, or any (host, slot),
   is also served by another authority listed in that file. Two servers whose
@@ -63,9 +63,8 @@ before any effect and the OUTCOME separately. A replay returns the recorded
 outcome; a changed request is `op_conflict`. Refusals are recorded before they
 are returned, so a replay cannot execute what was refused.
 **Operation stamp.** Every mutation writes its `op_id` on the lease row it changes
-(`leases.op_id`, lease schema v3; a v1 or v2 store migrates on `initialize`, its
-rows unstamped). A direct store call, a lazy expiry or a migrated row carries no
-stamp, and the next writer replaces the previous one.
+(`leases.op_id`, part of the one supported lease schema). A direct store call or a
+lazy expiry carries no stamp, and the next writer replaces the previous one.
 After a crash the next mutation settles each pending row. An outcome is attributed
 to a pending operation ONLY if the lease row carries that operation's id AND shows
 exactly its effect (same request, pre-image to post-image: reserve, begin, release,
@@ -83,6 +82,13 @@ Past 7 days a completed row compacts to a tombstone and answers `op_expired`.
 **Incarnation.** The ledger is bound to the store's `(dev, inode)` and a random
 token in the database header; a replaced, restored or ledger-less store answers
 `ledger_mismatch` (operator: reset both together).
+**Schema.** Before a mutation settles pending rows, compacts the ledger or replays a
+recorded reply, the authority opens the store (`LeaseStore.verify_open`), which
+refuses a store whose schema is not the current one. A non-current store is answered
+`store_unavailable` and is neither migrated nor written: a fresh mint, and the replay
+of an earlier mint, both refuse, and neither the store nor the ledger changes. A store
+of an older schema version is replaced by a new one and its authority initialized
+again (`init`); there is no upgrade path.
 
 ## Client: `RemoteLeaseStore(transport, authority_id, expected_identity=, controller_id=)`
 Same interface as `LeaseStore` over an injected transport (`ProcessTransport`:
@@ -116,26 +122,24 @@ authority and holds if it is down. Nothing is opened until the enrollment's
 
 ## Out of scope, known limits (non-blocking, recorded)
 - No consensus or failover: one authority by design; an unreachable one holds.
-- **The local enrollment form is refused (O5).** Only `lease_authority_remote` is
+- **The local enrollment form is refused.** Only `lease_authority_remote` is
   audited. `lease_authority_path` holds `lease_authority_local_refused` on the
   installed path; only the test seam `ManagedDependencies.allow_local_lease_authority`
   admits it.
-- **The authority accepts a caller-supplied terminal digest (N1, ruling R7).** A
+- **The authority accepts a caller-supplied terminal digest.** A
   release carries `terminal_digest` and the authority checks that it equals the
   `terminal_ref` and that the attempt, job and binding identifiers are the lease's
   own; it does not bind the digest to a terminal record it can read. A caller who can
   reach the forced command (an ssh key holder in the fleet trust domain) can supply
-  any SHA-256 as both and release a STARTING lease. This is classified N1, not B4,
-  because the check it replaced was equally caller-supplied: the caller sent the
-  record AND its digest, so a forger could always send a self-consistent pair naming
-  the lease's identifiers; it never protected against that caller. It protected
-  against nothing the identifier match does not, while it put the controller's
-  private record (the native session) into the authority's ledger (HM-1, B5). Real
-  protection needs the fleet signing key of R7 (the authority verifying a
-  controller-signed receipt), which is deferred with the independent native signing
-  item. The controller itself still re-derives the terminal record from its own
-  journal and lease row before it ever asks for the release.
-- **Evidence authentication is not the authority's job (N1, ruling R7).** Authenticating
+  any SHA-256 as both and release a STARTING lease. A check on a caller-supplied
+  record would not change that: the caller would send the record AND its digest, so a
+  forger could always send a self-consistent pair naming the lease's identifiers, and
+  the record would put the controller's private native session into the authority's
+  ledger. Real protection needs a fleet signing key (the authority verifying a
+  controller-signed receipt), which is deferred with independent native signing.
+  The controller itself still re-derives the terminal record from its own journal and
+  lease row before it ever asks for the release.
+- **Evidence authentication is not the authority's job.** Authenticating
   producer activation evidence across hosts needs a fleet signing key, which is the open
   independent-native-signing item. Until it exists, the controller's AdmissionController
   verifies the evidence in-process, and the authority binds the evidence digest to the
@@ -149,23 +153,23 @@ authority and holds if it is down. Nothing is opened until the enrollment's
 - A begin whose reply is lost, or a crash after its commit, leaves STARTING with no
   delivered token; only a verified terminal release (operator reconciliation)
   frees the slot. There is no automatic expiry of STARTING.
-- Local out-of-band edits of the store bypass the ledger (same-UID trust, R6).
-- Tombstones and `unknown` rows grow without bound (ids and digests; N2).
-- **Cancelled attempt tombstones (G2-A item 11):** cancelling a reservation (`release` with `terminal_ref=None`) or confirming absence of an attempt (`NOT_FOUND` on `release` with `terminal_ref=None`) records a durable `cancelled` tombstone for `attempt_id` in the authority ledger; any later `reserve` for a tombstoned `attempt_id` is refused (`attempt_cancelled`).
+- Local out-of-band edits of the store bypass the ledger (same-UID trust).
+- Tombstones and `unknown` rows grow without bound (ids and digests).
+- **Cancelled attempt tombstones:** cancelling a reservation (`release` with `terminal_ref=None`) or confirming absence of an attempt (`NOT_FOUND` on `release` with `terminal_ref=None`) records a durable `cancelled` tombstone for `attempt_id` in the authority ledger; any later `reserve` for a tombstoned `attempt_id` is refused (`attempt_cancelled`).
 
-## Gate 9: incarnation inside the transaction, boot-clock lifetimes, derived references
+## Incarnation, lifetimes and derived references
 
-- **Incarnation (item 5).** The database incarnation (bound inode and header token)
+- **Incarnation.** The database incarnation (bound inode and header token)
   is verified inside every SQLite transaction the store opens: the store runs the
   authority's gate first in the one transaction helper, and the gate compares the
   header token of the very database that transaction reads with the ledger's
   binding. A restore in place between the entry and a read or a mutation is
   therefore refused by the transaction that would have answered from it
-  (`ledger_mismatch`). The ledger side is read once per request; the store side is
-  never read in a separate transaction.
-- **Lifetime (item 6).** Wall-clock time decides no expiry. A lease deadline, a
+  (`ledger_mismatch`). The ledger side is read when a request enters and again under
+  the mutation lock; the store side is never read in a separate transaction.
+- **Lifetime.** Wall-clock time decides no expiry. A lease deadline, a
   minted attempt's deadline and an activation deadline are stored on the authority's
-  suspend-inclusive (boot-time) clock in `attempt_clock` (schema version 5) together
+  suspend-inclusive (boot-time) clock in `attempt_clock` together
   with the kernel boot id. A deadline is live only under the same boot id and below
   the clock; a reboot invalidates every deadline at once. The wall clock is read only
   to convert the caller's epoch deadline into a lifetime, once at `reserve` and once
@@ -174,12 +178,9 @@ authority and holds if it is down. Nothing is opened until the enrollment's
   that does not. Ledger retention (7 days, `op_expired`) is a record-keeping window,
   not a lease lifetime, and still uses the wall clock; a reserve needs a live mint
   (300 s), so a retention-expired tombstone can never admit a late reserve.
-- **References (item 9).** A released lease stores and returns
+- **References.** A released lease stores and returns
   `lease_terminal_reference(terminal_digest, attempt, job, binding)`, never the
   caller's digest; a controller compares its own digest by recomputing the
-  reference (`TerminalReference`). The schema-5 migration projects every older row's
-  evidence digest, challenge instance part and terminal reference in the migrating
-  transaction, so a version-5 database holds no raw caller value and no read serves
-  one. Older rows carry no boot deadline: reserved ones expire at the next sweep and
-  starting ones never pass the start guard until released. A pending release written
-  before the upgrade names no derived reference and stays held as `unknown`.
+  reference (`TerminalReference`). The store holds one schema (version 5) and
+  refuses any other (`LeaseSchemaError`); older rows are never projected into it,
+  so a store that is served holds no raw caller value.

@@ -79,7 +79,6 @@ import sys
 from typing import Any, Callable
 
 from . import composer_review as cr
-from . import durable_fs
 from .auth_lease_authority import (
     AuthorityEndpoint, LeaseAuthorityUnavailable, ProcessTransport, RemoteLeaseStore,
     RouteError, RoutingTable,
@@ -515,7 +514,7 @@ def _validate_policy(policy: Any) -> dict[str, Any] | None:
 
 def _executable_identity(path: Any) -> tuple[int, int] | None:
     """(dev, inode) of the TRUSTED regular executable ``path`` resolves to, or None.
-    Trust is the shared check (``open_trusted_executable``): owned by this user or
+    Trust is the shared check (``executable_refusal``): owned by this user or
     root, no group/other write bit on the file or on any directory from the root
     down. A device and inode alone prove nothing about a file others may rewrite in
     place, so an untrusted file has no identity here."""
@@ -709,8 +708,8 @@ def build_managed_dispatch(
         else:
             lease_store = LeaseStore(lease_authority.path, pin_authority=True,
                                      bound_identity=(lease_authority.dev, lease_authority.ino))
-            # migrate a store an older version wrote (never creates one)
-            lease_store.upgrade()
+            # open the pinned store once; it refuses a non-current schema (never creates one)
+            lease_store.verify_open()
         receipt_authority = cr.ManagedReceiptAuthority(
             dispatch_root=dispatch_root, lease_store=lease_store,
             claude_projects_dir=cr.enrolled_claude_projects_dir(
@@ -831,52 +830,19 @@ def build_managed_runner(
     return built.runner if isinstance(built, ManagedDispatch) else built
 
 
-def reconcile_main(argv) -> int:
-    """``python3 -m tools.swarmharness.composer_managed_entry reconcile --enrollment
-    PATH --batch B --settle keep|release --reason TEXT``: the operator path for
-    ``hold:managed-legacy-decision-unidentified`` (cycle 10). Runs under the review
-    lock against the ENROLLED receipt authority; the settlement and its reason are
-    journaled in the recovery ledger (``cr.reconcile_legacy_decision``)."""
-    import argparse
-    import fcntl
-    import os
-    parser = argparse.ArgumentParser(prog="composer_managed_entry reconcile")
-    parser.add_argument("--enrollment", required=True)
-    parser.add_argument("--batch", required=True)
-    parser.add_argument("--settle", required=True, choices=("keep", "release"))
-    parser.add_argument("--reason", required=True)
-    args = parser.parse_args(argv)
-    built = build_managed_dispatch({"enrollment_path": args.enrollment})
-    authority = getattr(built, "receipt_authority", None)
-    if not isinstance(authority, cr.ManagedReceiptAuthority):
-        cr._emit({"review": "reconcile-refused", "why": "managed authority unavailable"})
-        return 2
-    try:
-        fd = durable_fs.open_lock(cr.LOCK, flags=os.O_RDWR | os.O_NOFOLLOW)    # never creates state
-    except OSError:
-        cr._emit({"review": "reconcile-refused", "why": "review lock unavailable"})
-        return 2
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            cr._emit({"review": "busy", "why": "another dispatch holds the review lock"})
-            return 3
-        try:
-            outcome = cr.reconcile_legacy_decision(authority, args.batch, args.settle,
-                                                   args.reason)
-        except ValueError:
-            cr._emit({"review": "reconcile-refused", "why": "no such unidentified decision"
-                      " or invalid request"})
-            return 2
-    finally:
-        os.close(fd)
-    cr._emit({"review": "reconciled", "outcome": outcome, "batch": args.batch})
-    return 0
+# The module has no command line. A format cutover and its ``reconcile`` verb are
+# not supported: a journal written before the artifacts format is held by the tick,
+# never converted. Running the module as a script is therefore a refusal with a
+# fixed nonzero status, never a successful no-op.
+RETIRED_INVOCATION_EXIT = 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Refuse every command-line invocation (including the retired ``reconcile``)."""
+    print("composer_managed_entry has no command line; the reconcile verb is retired",
+          file=sys.stderr)
+    return RETIRED_INVOCATION_EXIT
 
 
 if __name__ == "__main__":
-    import sys
-    if sys.argv[1:2] == ["reconcile"]:
-        sys.exit(reconcile_main(sys.argv[2:]))
-    sys.exit(2)
+    sys.exit(main(sys.argv[1:]))

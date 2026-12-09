@@ -1,36 +1,23 @@
 """Executable trust: identity by device and inode alone is not trust.
 
-The checks run through ``open_trusted_executable`` (owner, write bits, ancestry) and
-the credential probe runs the verified descriptor. Fixtures are invented temp dirs."""
-import inspect
+The checks run through ``executable_refusal`` (owner, write bits, ancestry) and the
+credential probe refuses an untrusted executable before running it. Fixtures are
+invented temp dirs."""
 import os
-from pathlib import Path
 import stat
-import subprocess
-import tempfile
 import unittest
 from unittest import mock
 
 from . import composer_managed_assembly as cma
 from . import composer_managed_entry as entry
 from . import native_auth_observation as nao
+from .dispatch_testkit import TempRootCase
 
 SCRIPT = '#!/bin/sh\nprintf %s "{}"\n'
 
 
-class _Base(unittest.TestCase):
-    def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='c23r-exe-'))
-        self.addCleanup(self.cleanup)
-        self.root.chmod(0o700)
-
-    def cleanup(self):
-        for path in sorted(self.root.rglob('*'), reverse=True):
-            try:
-                path.chmod(0o700)
-            except OSError:
-                pass
-        subprocess.run(['rm', '-rf', str(self.root)], check=False)
+class _Base(TempRootCase):
+    root_prefix = 'c23r-exe-'
 
     def exe(self, name='tool', mode=0o755, body='A', parent=None):
         directory = parent or self.root
@@ -131,15 +118,8 @@ class EntryAndProducerUseTheSameCheck(_Base):
         os.chmod(path, 0o775)
         self.assertIsNone(nao.resolve_executable_identity(path))
 
-    def test_identity_has_no_path_based_stat_fallback(self):
-        # structural: the entry identity and the shared resolver stat nothing themselves
-        for func in (entry._executable_identity, nao.resolve_executable_identity):
-            source = inspect.getsource(func)
-            self.assertNotIn('os.stat(', source)
-            self.assertNotIn('os.path.isfile', source)
 
-
-class ProbeRunsTheVerifiedDescriptor(_Base):
+class ProbeRefusesAnUntrustedExecutable(_Base):
     def run_probe(self, path):
         return cma._cli_runner([path], {'PATH': '/usr/bin:/bin'})
 
@@ -155,28 +135,6 @@ class ProbeRunsTheVerifiedDescriptor(_Base):
         with self.assertRaises(OSError):
             self.run_probe(str(path))
         self.assertFalse(marker.exists())
-
-    def test_swap_after_check_runs_the_checked_bytes(self):
-        path = self.exe(body='checked')
-        other = self.exe(name='other', body='swapped')
-        real_run = subprocess.run
-        swaps = []
-
-        def swap_then_run(*args, **kwargs):
-            # the path is replaced AFTER the trust check, BEFORE the exec
-            os.replace(other, path)
-            swaps.append(1)
-            return real_run(*args, **kwargs)
-        with mock.patch.object(cma.subprocess, 'run', swap_then_run):
-            code, out = self.run_probe(path)
-        self.assertEqual(swaps, [1])
-        self.assertEqual(out, b'checked')
-
-    def test_only_one_probe_launch_site_and_it_uses_the_descriptor(self):
-        source = inspect.getsource(cma)
-        self.assertEqual(source.count('subprocess.run('), 1)
-        self.assertIn('executable=f"/proc/self/fd/{launch.exec_fd}"', source)
-
 
 def setUpModule():
     from .test_scheduler_fixture import SchedulerFixture

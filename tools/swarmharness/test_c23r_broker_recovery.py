@@ -4,50 +4,25 @@ Each case failed on the pre-fix adapter: a transient read error on the capture, 
 the job store or in the readback decoder became a durable ``not_accepted`` or
 ``unresolved`` outcome that every later recovery replayed. Fixtures are invented."""
 import builtins
-import errno
 import json
-import multiprocessing
-import os
 from pathlib import Path
 import unittest
 from unittest import mock
 
 from . import broker_worker_adapter as adapter
 from . import test_broker_worker_adapter as tbw
+from .dispatch_testkit import eio as _eio
+from .dispatch_testkit import CrashAfterExitRowMixin, silence_inherited_tests
 
 
 class _Fixture(tbw.DispatchTests):
     """Reuses the dispatch fixture without re-running its inherited cases."""
 
-
-for _name in dir(tbw.DispatchTests):
-    if _name.startswith('test_'):
-        setattr(_Fixture, _name, None)
+silence_inherited_tests(_Fixture)
 
 
-def _eio():
-    return OSError(errno.EIO, 'invented transient read error')
 
-
-class UnavailableEvidenceIsRetried(_Fixture):
-    def crash_after_exit_row(self):
-        context = multiprocessing.get_context('fork')
-
-        def child(options, store, dispatcher):
-            original = adapter.Journal.append
-
-            def patched(target, event, **data):
-                if event == 'outcome':
-                    os._exit(23)
-                return original(target, event, **data)
-            adapter.Journal.append = patched
-            dispatcher.dispatch(store, **options)
-
-        worker = context.Process(target=child,
-                                 args=(self.options, self.store, self.dispatcher))
-        worker.start()
-        worker.join(15)
-        self.assertEqual(worker.exitcode, 23)
+class UnavailableEvidenceIsRetried(CrashAfterExitRowMixin, _Fixture):
 
     def journal(self):
         return adapter.Journal(self.controller / 'ops' / self.options['operation_id']

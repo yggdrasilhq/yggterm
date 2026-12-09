@@ -58,9 +58,8 @@ from .composer_managed_runner import (
     QualifiedProducerRegistration,
 )
 from .native_auth_observation import (
-    ExecutableRefused,
     TrustedAcquisitionLog,
-    open_trusted_launch,
+    executable_refusal,
     observe_native_auth,
     register_provenance_verifier,
     seal_report,
@@ -83,7 +82,6 @@ _CLI_OUTPUT_CAP = 1024 * 1024
 _LEASE_SECONDS = 3600
 _MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024
 _PARENT_REF = "composer-managed-review"
-_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "urn:yggterm:composer-managed-assembly:v1")
 _BATCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -182,22 +180,15 @@ def _base_environment() -> dict[str, str]:
 
 def _cli_runner(argv: list[str], env: dict[str, str]) -> tuple[int, bytes]:
     """Run one bracket call of the Claude CLI (no stdin, bounded time and output)."""
-    # The credential-bearing probe runs the VERIFIED chain, not the path: the file and
-    # every shebang interpreter behind it are opened through the trust check (owner,
-    # write bits, ancestry) and the open descriptors are what executes (the verified
-    # interpreter descriptor, the verified script descriptor as its argument), so the
-    # bytes checked are the bytes run and a swap of any path after the check changes
-    # nothing. A chain that cannot be bound is refused with a fixed code.
-    try:
-        launch = open_trusted_launch(argv[0])
-    except ExecutableRefused as refused:
-        raise OSError(refused.reason) from None
-    try:
-        proc = subprocess.run(launch.argv(argv), executable=f"/proc/self/fd/{launch.exec_fd}",
-                              env=env, stdin=subprocess.DEVNULL, capture_output=True,
-                              pass_fds=launch.pass_fds, timeout=_CLI_TIMEOUT_S, check=False)
-    finally:
-        launch.close()
+    # The credential-bearing probe runs the executable by its absolute path, after the
+    # file and every shebang interpreter behind it pass the trust check (owner, write
+    # bits, ancestry). A chain that cannot be bound is refused with a fixed code.
+    refusal = executable_refusal(argv[0])
+    if refusal is not None:
+        raise OSError(refusal)
+    proc = subprocess.run(argv, executable=os.path.realpath(argv[0]), env=env,
+                          stdin=subprocess.DEVNULL, capture_output=True,
+                          timeout=_CLI_TIMEOUT_S, check=False)
     return proc.returncode, proc.stdout[:_CLI_OUTPUT_CAP]
 
 

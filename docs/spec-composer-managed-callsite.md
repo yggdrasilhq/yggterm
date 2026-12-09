@@ -9,7 +9,7 @@ keeps working only until a managed enrollment exists for the same state.
 ## Trust model
 
 Everything the bootstrap trusts before verification is in the bootstrap file
-itself: the closed 24-module set (the lane's managed review modules, `composer_managed_entry.py`, `composer_managed_assembly.py` and `native_claude_producer.py`), the canonical initializer bytes and the
+itself: the closed 25-module set (the lane's managed review modules, `composer_managed_entry.py`, `composer_managed_assembly.py` and `native_claude_producer.py`), the canonical initializer bytes and the
 trusted-file rules. It runs as `python3 -I -B composer-managed-tick.py`
 (isolated: no user site, no `PYTHON*` environment, no working or script
 directory on `sys.path`, no bytecode). A unit that launches it without `-I -B`
@@ -34,6 +34,11 @@ ran, so the bootstrap checks itself FIRST, before importing anything beyond
   must be byte-identical to the verified generation's `composer_review.py`;
   otherwise refuse `legacy-wrapper-stale` (exit 5): a stale copy lacks the
   enrollment guard. No installed copy means nothing to guard.
+- if `~/.local/bin/composer-tick.py` (the installed miner) exists it must be the
+  lock-aware miner whose sha256 the verified manifest pins; otherwise refuse
+  `legacy-miner-stale` (exit 5): an older miner appends to the outbox without taking
+  `outbox.lock`. An unreadable or non-regular installed file refuses too; only an
+  absent file means nothing to guard.
 
 **Reading untrusted paths** (config, enrollment, lease authority, every module
 under the generation): each leaf is opened `O_NOFOLLOW|O_NONBLOCK` and its type
@@ -42,12 +47,19 @@ planted at a read path refuses (`config-invalid`, `generation-unverified`,
 `enrollment_not_regular_file`, `lease_authority_not_regular_file`) and can never
 hang the tick.
 
-**Trusted file rule** (callsite config and enrollment): uid-owned, `mode &
+**Trusted file rule, callsite config** (`read_private_file`): a regular file owned
+by this user with `mode & 0o077 == 0`, whose resolved parent directory and every
+ancestor above it only root or this user may change (a root-owned sticky directory
+such as `/tmp` is accepted only above the parent); the leaf
+is opened `O_NOFOLLOW` and read from the validated descriptor. The config need not
+sit under `$HOME`. JSON duplicate keys, unknown keys and non-finite numbers are
+rejected.
+
+**Trusted file rule, enrollment** (`_open_trusted_file`): uid-owned, `mode &
 0o077 == 0`, under `$HOME`, every directory from `$HOME` to the parent
 uid-owned and not group/world-writable, each step opened with `O_NOFOLLOW`
 relative to the previous descriptor, and the leaf read from the validated
-descriptor. JSON duplicate keys, unknown keys and non-finite numbers are
-rejected.
+descriptor. The same JSON strictness applies.
 
 **Callsite config** (`~/.yggterm/config/swarm/composer-managed.json` or
 `--config`) has its own schema, distinct from the generation `MANIFEST.json`;
@@ -62,25 +74,43 @@ A manifest (or any other file) used as the config is refused `config-invalid`.
 
 ## Verify-before-load
 
-1. The bootstrap opens the generation with `O_NOFOLLOW`, reads each module's
-   bytes ONCE into memory through directory-fd-relative `O_NOFOLLOW` opens, and
-   verifies: exact root/`tools`/package listings, manifest recomputation,
-   `package_digest == expected_digest`, the module set equals the EMBEDDED
-   closed set (an extra, missing or renamed module refuses), and both
-   initializers equal the EMBEDDED canonical bytes.
-2. A `meta_path` finder installed first serves ONLY those verified bytes for
-   `tools` and `tools.swarmharness.*`. Any other name in that namespace, and
-   any flat import of a closed-set module name, is refused. The filesystem is
-   never consulted again for package code, so replacing a file after
-   verification cannot change what executes. No bytecode is written.
-3. Only then does the tick import `composer_review` and `composer_managed_entry`.
+1. The bootstrap opens the generation with `O_NOFOLLOW` and verifies the install
+   manifest (`MANIFEST.json`: the path, size and sha256 of every installed file)
+   against the files on disk and the external pin (`verify_generation`): the
+   generation root, `tools` and the package directory, and every ancestor, may be
+   changed only by root or this user, and every file is owned by root or this user
+   and not group/world writable; exact root/`tools`/package listings; manifest
+   recomputation; `package_digest == expected_digest`; the manifest's module set
+   equals the EMBEDDED closed set (an extra, missing or renamed module refuses);
+   both initializers equal the EMBEDDED canonical bytes; every module's size and
+   sha256 match the manifest; and the bootstrap's own bytes match the
+   `tick_sha256` the manifest pins inside its digest. A mixed or half-installed
+   generation (an install or upgrade interrupted halfway) fails this check.
+2. The installed legacy copies are compared (`legacy-wrapper-stale`,
+   `legacy-miner-stale`, above).
+3. Only then does `activate_generation` drop any `tools` modules already loaded,
+   put the verified generation first on `sys.path` and let the tick import
+   `composer_review` and `composer_managed_entry` from it by absolute path. The
+   tick takes the serialized legacy-presence check before it dispatches.
+
+**Same-user limit.** These are checks by path at the time they run. Another user
+cannot change a file or directory that passes them, and installs are expected to
+replace files atomically. The import system reads the verified files from disk again after
+verification, so a process running as the same OS user can rewrite a verified file
+in place between the check and the import and change what executes; that is the
+documented same-user trust boundary and is not defended. The same holds for the
+executables the managed run launches: `native_auth_observation._check_executable`
+(and the interpreter chain `executable_refusal` walks, a shebang or `env` hop
+resolved on the fixed search path) refuses a file or any directory above it that
+another user or the group may change, and the probe then runs the checked path.
 
 Refusals print one fixed code on stderr and nothing else (no exception text,
 path or input-derived name): `managed-tick-refused:` + `config-invalid` |
 `pin-missing` | `pin-mismatch` | `generation-unverified` |
-`legacy-review-active` | `legacy-wrapper-stale` | `not-isolated` |
-`bootstrap-untrusted` | `config-env-removed` | `internal-error`. Exit `4`, except
-`legacy-review-active` and `legacy-wrapper-stale` (`5`) and `internal-error` (`6`).
+`legacy-review-active` | `legacy-wrapper-stale` | `legacy-miner-stale` |
+`not-isolated` | `bootstrap-untrusted` | `config-env-removed` | `internal-error`.
+Exit `4`, except `legacy-review-active`, `legacy-wrapper-stale` and
+`legacy-miner-stale` (`5`) and `internal-error` (`6`).
 
 ## Enrollment (default-deny, strict schema)
 
@@ -133,7 +163,7 @@ The enrollment file follows the trusted file rule. Allowed keys only:
   `composer_review.main(managed_review=runner, receipt_authority=...)` NEXT TO
   the runner, never through it. `build_managed_runner` returns only the runner
   (or the typed hold) for callers that do not dispatch.
-- **Production dispatch assembly (`composer_managed_assembly.py`, round D1).** The
+- **Production dispatch assembly (`composer_managed_assembly.py`).** The
   tick passes no dependencies; every piece the runner needs is built from the
   enrollment's `dispatch_assembly` object (strict schema): `claude_executable`
   (absolute, also in `allowed_executables`), `claude_config_dir` (private directory,
@@ -173,7 +203,7 @@ The enrollment file follows the trusted file rule. Allowed keys only:
     launch), where the brief says it is; that directory is the broker's worker
     workspace and the reviewer's cwd. Once the terminal record is durable and the
     lease released the runner calls the preparation's cleanup and the copy is removed
-    (best effort; a leftover is a sweepable N2). Every holder of proposal text is inside
+    (best effort; a leftover is an operator cleanup item). Every holder of proposal text is inside
     the enrolled evidence root (snapshot copy, stdin artifact, job and broker stores,
     transcripts) except the composer's own batch `private-evidence` tree; The authority is the enrolled remote one;
     the lease store, the admission controller and the release are all that one store;
@@ -216,17 +246,17 @@ The enrollment file follows the trusted file rule. Allowed keys only:
   `ClaudePreparation._verify_ready()`, and `_verify_ready()` uses race-safe `mkdir`
   (`FileExistsError` tolerated before `lstat` private-directory verification), so
   concurrent first-use ticks yield one dispatch and one `busy` (rc 3), never an assembly hold.
-  **Remaining limitations (recorded, none can cause B1-B5):**
-  - *Native identity of account and host is controller-bound, not child-attested (N1).*
+  **Remaining limitations (recorded):**
+  - *Native identity of account and host is controller-bound, not child-attested.*
     The Claude CLI transcript attests model and effort; it carries no account or host.
     The decoder reports the enrolled route's account and host, and the binding rests
     on the activation bracket (fingerprint bound to `account_id`), the pinned
     credential context, and the executable inode checked at the grant.
-  - *Capacity is categorical (N1).* The native observation reports capacity as
+  - *Capacity is categorical.* The native observation reports capacity as
     available or exhausted, not a remaining quantity, so the route's `quota_remaining`
     is 1 or 0 and a multi-lane tie-break by remaining quota is not meaningful. A route
     with any lane that is not an enrolled Claude lane holds `observation_missing`.
-  - *Automatic restart and recovery (rounds D2, D2b, D2c).* The batch -> operation
+  - *Automatic restart and recovery.* The batch -> operation
     binding (`operation_id, job_id, attempt_id, lease_binding_id, store_root,
     dispatch_root, broker_root`) lives in `<dispatch_root>/recovery/binding-<batch>.json`
     INSIDE the enrolled private evidence root (`recovery` is a reserved subtree like
@@ -279,7 +309,7 @@ The enrollment file follows the trusted file rule. Allowed keys only:
     STARTING lease with the authority and removing the intent and
     `<dispatch_root>/recovery/*-<batch>.json`.
   - Each dispatch creates one private `run-<random>` directory under `state_root`
-    (job store, stdin artifact); nothing sweeps them (N2).
+    (job store, stdin artifact); nothing sweeps them (an operator cleanup item).
   - A dispatch costs three quota brackets (route selection, planning, activation) and one transcript per session stays in the config directory.
   The typed-hold runner (`composer_review.ManagedHoldRunner`, exact class only) can
   only refuse: it needs no receipt authority and records no start intent, so it
@@ -310,11 +340,13 @@ The shared review lock only serializes callers. For one review state:
 
 1. **Stage:** `stage_managed_composer.py manifest` then `stage` into an isolated
    staging root (verify with `stage_managed_composer.py verify`).
-2. **Quiesce legacy review for this state FIRST:**
-   `systemctl --user disable --now composer-tick.timer`, wait for any running
-   `composer-tick.service` to finish, and make sure no
+2. **Quiesce legacy review for this state FIRST:** wait for any running
+   `composer-tick.service` to finish and make sure no
    `<state>/legacy-review-timer.active` marker remains. The managed tick refuses
-   while any of these is active.
+   while a direct run, that marker or (default state) the enabled timer link is
+   present (see Legacy / managed coexistence). The old timer itself is stopped for you by the
+   install step (step 4); an operator who wants it quiet earlier runs
+   `systemctl --user disable --now composer-tick.timer`.
 3. **Update the installed legacy wrapper:** the legacy timer runs the INSTALLED
    copy (`~/.local/bin/composer-tick.py` importing
    `~/.local/bin/composer_review.py`), not the repository. Re-run
@@ -324,7 +356,15 @@ The shared review lock only serializes callers. For one review state:
    managed tick verifies this byte-for-byte (`legacy-wrapper-stale`).
 4. **Install the bootstrap** at a trusted absolute path:
    `stage_managed_composer.py install-bootstrap` (default directory
-   `~/.yggterm/swarm/composer/managed/bin`). It prints the exact `ExecStart`.
+   `~/.yggterm/swarm/composer/managed/bin`). Before it writes anything it stops and
+   disables the old miner's systemd user units, one `systemctl --user disable --now
+   <unit>` call each for `composer-tick.timer` and `composer-tick.service`
+   (`stop_legacy_miner_units`). A host without `systemctl` has nothing to stop, and a
+   unit the service manager reports as absent needs no stopping; any other failure
+   of either unit refuses the install and writes nothing, and one unit's absence
+   never hides the other's failure. Cron lines are not edited: a cron-launched
+   installed miner is held by the digest pin (`legacy-miner-stale`). The install then
+   prints the exact `ExecStart`.
 5. **Pin:** write the callsite config (private `0600`, under `$HOME`) with the
    schema above, `generation_dir` and the manifest's `package_digest`.
 6. **Enroll:** write the enrollment JSON with `qualified_producers`,
@@ -423,10 +463,22 @@ or `/`) on every attempt, retries included, so a directory an earlier failed att
 created is never taken as already durable.
 
 A torn tail of the recovery ledger is repaired (recorded in the repairs log, then
-cut) under the ledger's writer lock before any reader, the format cutover included,
-reads kept decisions; a complete corrupt row is preserved and holds by name for
-operator reconciliation. The acceptance verifier likewise repairs a torn dispatch
-journal tail under the operation lock before judging the journal.
+cut) under the ledger's writer lock before the next row is appended; a
+newline-terminated row is never cut. The acceptance verifier likewise repairs a torn
+dispatch journal tail under the operation lock before judging the journal; a complete
+corrupt row is never cut.
+
+**Journal format.** A managed operation journal records its `native_attested` row
+with the current `artifacts_format`. No format migration, legacy acceptance or
+reconcile verb exists: at the start of recovery on every managed tick, an
+`ops/*/journal.jsonl` whose `native_attested` row carries any other format holds the
+tick with the fixed status `hold:managed-journal-format-unsupported`
+(`_unversioned_journals`). Only newline-terminated rows are read, so a torn tail
+never triggers it and is never cut; a read error holds recovery pending. The hold
+repeats on every tick, and the journal is neither converted nor rewritten.
+`python3 -m tools.swarmharness.composer_managed_entry` has no command
+line: any invocation, the retired `reconcile` verb included, exits with the fixed
+status `2` (`RETIRED_INVOCATION_EXIT`) and does nothing.
 
 Crash recovery of a Claude attempt reads the session transcript from the ENROLLED
 `claude_config_dir/projects`, pinned on the controller's receipt authority, never
@@ -437,16 +489,21 @@ from the home default.
 Every miner, lock-aware or legacy, writes the kernel's `outbox.jsonl`. A managed run
 reads it ONCE, under the outbox writer lock, at its start; those bytes are parsed and
 digested in memory and the only durable copy of the proposals is the batch snapshot
-written under the verified private review ancestry (no copy beside the outbox: the
-cycle-23 `managed-outbox.jsonl` mirror is retired, and one left behind is removed
-under the writer lock). Every later basis check re-reads the REAL `outbox.jsonl`:
+written under the verified private review ancestry (no copy beside the outbox: a
+managed-generation mirror, `managed-outbox.jsonl`, is not kept, and one left behind
+is removed under the writer lock). Every later basis check re-reads the REAL `outbox.jsonl`:
 the post-review check (which takes the writer lock and holds it until the dispatch
 ends) and the final fence immediately before the marker is written hold
 `stale-basis` when it differs from the snapshot (absence included). A lock-aware
 miner cannot write between the final check and the acceptance commit (it waits on
 the lock); a legacy, unlocked append before the final fence is DETECTED by that
-recheck; one after the commit belongs to the next batch. The launcher probe, the
-installed-miner pin and the `/proc` scan remain as defence in depth.
+recheck; one after the commit belongs to the next batch. No process or service
+manager is probed for a running miner. What keeps an unlocked miner away is the
+installed-miner pin (`legacy-miner-stale`, above) and the install step, which stops
+and disables the old miner's systemd user timer and service (see Operator Activation
+Steps). An old copy run by hand, or launched by a cron line that is not edited, is an
+operator action outside the threat model; the unlocked append it can make is still
+caught by the final re-read of the real outbox.
 
 **Downstream consumers bind to the accepted basis.** Once a batch is accepted,
 the miners' `outbox.jsonl` no longer describes it: it may grow (a late legacy
@@ -461,17 +518,14 @@ Every write goes through one routine: the temp file has a RANDOM name with a
 recognizable prefix (`.ygg-atomic.<name>.<16 hex>.tmp`), is created
 `O_CREAT|O_EXCL|O_NOFOLLOW` mode `0600` relative to an `O_NOFOLLOW` directory
 descriptor (so a planted link or pre-existing temp is never followed or reused),
-is held under an exclusive `flock` by its writer until after the rename, and is
-unlinked on any failure the process survives. A process death between creation
-and rename leaves the temp; the next atomic write in that directory sweeps every
-temp that matches the prefix, is a regular file owned by this user, is older than
-`STALE_TEMP_AGE_S` (one hour) and is not locked by a live writer, and fsyncs the
-directory before it writes its own (the lock keeps clock skew from reaping an
-in-flight temp). A temp that is crash evidence (the broker's unresolved-marker
-temp) uses the `.ygg-atomic-evidence.` prefix, which the sweep never matches; its
-reader settles and removes it. Temps that earlier deployed versions named
-`.<name>.<16 hex>.tmp` are not swept (bounded: at most one per write that died);
-the broker still recognizes that form as crash evidence.
+is written, fsynced and renamed over its target, the directory is fsynced, and the
+temp is unlinked on any failure the process survives. A process death between
+creation and rename leaves the temp behind. Nothing sweeps it: leftover temp files
+after repeated crashes are an operator cleanup item, harmless to correctness (a
+target is only ever replaced by a complete, synced file). A temp that is crash
+evidence (the broker's unresolved-marker temp) uses the `.ygg-atomic-evidence.`
+prefix; its reader settles and removes it, and the broker still recognizes the older
+`.<name>.<16 hex>.tmp` form as crash evidence.
 In a managed run the batch directory is a verified private directory (uid-owned,
 `0700`; tightened if looser, refused if not uid-owned) holding the brief and the
 snapshot, and ALL reviewer payload (`verdict.md`, `verdict.json`,

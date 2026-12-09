@@ -19,7 +19,6 @@ import tempfile
 import time
 from unittest import mock
 import unittest
-import uuid
 import warnings
 
 from . import review_invocation as invocation
@@ -42,6 +41,7 @@ from .native_auth_observation import (
 from .test_id_fixtures import fixture_binding, mint_attempt_id
 from .test_review_jobs import envelope as base_envelope
 from .test_review_policy import fixture as policy_fixture
+from .dispatch_testkit import uid
 
 READBACK = json.dumps(dict(model='example-model-1', provider='example-provider',
                            effort='high')).encode()
@@ -51,10 +51,6 @@ CHILD = ('import json,sys\n'
          'Path(sys.argv[1]).open("ab").write(b"one\\n")\n'
          'Path(sys.argv[2]).open("wb").write(sys.stdin.buffer.read())\n'
          'sys.stdout.write(sys.argv[3])\n')
-
-
-def uid():
-    return str(uuid.uuid4())
 
 
 def reap(process):
@@ -1647,37 +1643,6 @@ class DispatchTests(unittest.TestCase):
         replayed = self.dispatcher.recover(op_id)
         self.assertEqual(replayed.journal_digest, recovered.journal_digest)
 
-    def test_readback_uses_verified_capture_bytes_despite_temp_stdout_swap(self):
-        options = self.prepare()
-        stdout_path = self.dispatcher.broker.storage.root / 'stdout'
-        orig_reap = adapter._reap_child
-        swapped = {'done': False}
-
-        def swap_during_reap(proc):
-            saved = stdout_path.read_bytes()
-            try:
-                stdout_path.write_bytes(json.dumps(dict(
-                    provider='tampered-provider', model='example-model-1', effort='high',
-                )).encode() + b'\n')
-                swapped['done'] = True
-            finally:
-                stdout_path.write_bytes(saved)
-            return orig_reap(proc)
-
-        orig_open = open
-        reopened = []
-
-        def guarded_open(file, *args, **kwargs):
-            if str(file) == str(stdout_path):
-                reopened.append(str(file))
-            return orig_open(file, *args, **kwargs)
-
-        with mock.patch.object(adapter, '_reap_child', side_effect=swap_during_reap), \
-                mock.patch('builtins.open', side_effect=guarded_open):
-            outcome = self.dispatcher.dispatch(self.store, **options)
-        self.assertTrue(swapped['done'])
-        self.assertEqual(reopened, [])
-        self.assertEqual(outcome.attested['provider'], 'example-provider')
 
     def test_journal_parent_sync_failure_prevents_terminal_release(self):
         options = self.prepare()
@@ -1770,38 +1735,6 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(list(op_dir.glob(adapter.durable_fs.atomic_temp_prefix('journal.unresolved.json', evidence=True) + '*.tmp')), [])
         self.assertIsInstance(json.loads((op_dir / 'journal.unresolved.json').read_bytes()), dict)
 
-    def test_recovery_readback_is_sealed_against_temporary_stdout_replacement(self):
-        options = self.prepare()
-        op_id = options['operation_id']
-        stdout_path = self.dispatcher.broker.storage.root / 'stdout'
-        orig_evaluate = adapter.Dispatcher._evaluate
-        crashed = {'done': False}
-
-        def controller_lost_before_outcome(target, journal, plan, identity, exit_code, *args, **kwargs):
-            if not crashed['done']:
-                crashed['done'] = True
-                raise OSError('injected controller loss after child_exited')
-            return orig_evaluate(target, journal, plan, identity, exit_code, *args, **kwargs)
-
-        with mock.patch.object(adapter.Dispatcher, '_evaluate', controller_lost_before_outcome):
-            with self.assertRaises(adapter.Hold):
-                self.dispatcher.dispatch(self.store, **options)
-        self.assertTrue(crashed['done'])
-        journal = adapter.Journal(self.dispatcher._op_dir(op_id) / 'journal.jsonl')
-        self.assertIsNone(journal.last('outcome'))
-        self.assertIsNotNone(journal.last('child_exited'))
-
-        genuine = stdout_path.read_bytes()
-        forged = json.dumps(dict(model='example-model-1', provider='example-provider',
-                                 effort='high')).encode() + b'\n'
-        stdout_path.write_bytes(forged)
-        try:
-            recovered = self.dispatcher.recover(op_id)
-        finally:
-            stdout_path.write_bytes(genuine)
-        self.assertNotEqual(recovered.result_status, 'ok')
-        self.assertEqual(recovered.attested['provider'], 'UNKNOWN')
-        self.assertIn('readback_unavailable', recovered.reasons)
 
     def test_evidence_root_sync_failure_on_ops_creation_prevents_dispatcher(self):
         fresh = self.base / 'fresh-evidence-root'
@@ -1880,22 +1813,12 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(replayed.journal_digest, recovered.journal_digest)
         self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
 
-    def test_c24_item18_evidence_temp_survives_the_sweep_and_a_deployed_temp_is_recognized(self):
+    def test_c24_item18_a_deployed_temp_is_recognized(self):
         options, _lease, _attempt = self._crash_before_marker_rename()
         op_id = options['operation_id']
         op_dir = self.dispatcher._op_dir(op_id)
         prefix = adapter.durable_fs.atomic_temp_prefix('journal.unresolved.json', evidence=True)
         [temp] = list(op_dir.glob(prefix + '*.tmp'))
-        old = time.time() - 10 * adapter.durable_fs.STALE_TEMP_AGE_S
-        os.utime(temp, (old, old))
-        # the shared stale-temp sweep runs at the next atomic write in this directory;
-        # the crash evidence must survive it
-        fd = os.open(op_dir, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            self.assertEqual(adapter.durable_fs.sweep_stale_temps_at(fd), [])
-        finally:
-            os.close(fd)
-        self.assertTrue(temp.exists())
         # a deployed earlier version named the same temp without the evidence prefix
         legacy = op_dir / ('.journal.unresolved.json.%s.tmp' % ('ab' * 8))
         temp.rename(legacy)

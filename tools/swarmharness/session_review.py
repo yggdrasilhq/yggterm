@@ -43,7 +43,7 @@ Record kinds (append-only chain per review, in ~/.yggterm/swarm/reviews/):
   debt_accepted      finding, owner, tracking ref, revisit, verified authority
   resolution         outcome COMPLETE|REVISE|SUSPENDED|OWNER_STOPPED + result
 
-Review tip intake (PUB-R5-01, WAL redo PUB-R6-01): every genuine chain append also
+Review tip intake: every genuine chain append also
 writes an append-only ledger outside the review store (see _intake_path): one entry
 per chain record, hash-linked within itself, each entry carrying the FULL prepared
 chain row (chain_seq, record_hash, record_kind, row). The intake is written AHEAD of
@@ -60,7 +60,7 @@ review_tip_from_intake(review_id); they never repair. Callers must never compute
 tip from SessionReview(rid).rows: that reads the file being verified, so a file
 truncated back to an accepted prefix would anchor itself and pass.
 
-Legacy adoption (PUB-R7-01 disposition, candidate): a chain written before the tip intake
+Legacy adoption: a chain written before the tip intake
 existed has no intake, so every writer refuses it (chain exists without a tip intake). The
 owner may adopt ONE such chain state through SessionReview.adopt_legacy: a single locked pass
 writes intake entries 0..n-1 that mirror the existing chain, each marked `adopted` and carrying
@@ -411,11 +411,7 @@ def _intake_path(review_id, base=DEFAULT_REVIEWS, tips_root=None):
 
 
 def _sync_dir(directory):
-    fd = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    durable_fs.sync_dir(directory)
 
 
 def _mkdir_durable(directory, mode=0o777):
@@ -486,7 +482,7 @@ def _read_intake_file(review_id, path):
 
 
 def review_tip_from_intake(review_id, base=DEFAULT_REVIEWS, tips_root=None):
-    """The review tip as recorded by the canonical tip intake (PUB-R5-01).
+    """The review tip as recorded by the canonical tip intake.
 
     Equivalent to SessionReview(review_id, base, tips_root=tips_root).tip_from_intake().
     Returns {review_id, intake_seq, chain_seq, record_kind, record_hash, at}.
@@ -823,7 +819,7 @@ class SessionReview:
         return row
 
     def _recover_intake(self):
-        """WAL redo (PUB-R6-01). Caller holds the review lock. Runs at the START of
+        """WAL redo. Caller holds the review lock. Runs at the START of
         every serialized operation, before rows are read for any decision. The
         intake is written ahead of the chain, so exactly one class of divergence is
         recoverable: the intake one entry ahead with the full prepared record. That
@@ -834,8 +830,7 @@ class SessionReview:
         next writer refuses instead of laundering history. Verifiers never call
         this; they hold through tip_from_intake.
 
-        The replayed record must also satisfy _read_rows' own admission rules
-        (PUB-R7-04): its kind equals the entry's record_kind, seq 0 iff the kind
+        The replayed record must also satisfy _read_rows' own admission rules: its kind equals the entry's record_kind, seq 0 iff the kind
         is review_opened, and at seq 0 it opens THIS review id. Recovery never
         writes a row the chain reader would reject afterwards."""
         entries = _read_intake_file(self.review_id, self.intake_path)

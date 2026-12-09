@@ -22,6 +22,7 @@ from . import composer_review as cr
 from . import stage_managed_composer as smc
 from . import test_composer_managed_dispatch as dispatch_tests
 from . import test_composer_managed_runner as runner_tests
+from .dispatch_testkit import make_tree_writable as _make_tree_writable
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -37,19 +38,7 @@ def _load_managed_tick_module():
     return mod
 
 
-def _make_tree_writable(root: Path) -> None:
-    if not root.exists():
-        return
-    for cur, dirs, _files in os.walk(root, topdown=True, followlinks=False):
-        cur_path = Path(cur)
-        os.chmod(cur_path, 0o755)
-        for d in dirs:
-            dp = cur_path / d
-            if not dp.is_symlink():
-                os.chmod(dp, 0o755)
-
-
-# Runs the bootstrap's verifier/finder in an isolated interpreter. The finder
+# Runs the bootstrap's verifier and activation in an isolated interpreter. Activation
 # purges ``tools*`` from sys.modules, so this must never run in the test process.
 _FINDER_SCRIPT = r'''
 import importlib, importlib.util, json, os, sys
@@ -58,20 +47,14 @@ tick = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(tick)
 gen, digest, mode, poison = sys.argv[2:6]
 out = {}
-sources = tick.verify_generation(gen, digest)
-target = os.path.join(gen, "tools/swarmharness/swarmconfig.py")
-if mode == "swap":
-    os.chmod(os.path.dirname(target), 0o755)
-    os.chmod(target, 0o644)
-    with open(target, "w") as handle:
-        handle.write("raise RuntimeError('SWAPPED')\n")
+tick.verify_generation(gen, digest)
 if mode == "poison":
     sys.path.insert(0, poison)
-tick.install_verified_finder(sources)
+tick.activate_generation(gen)
 mod = importlib.import_module("tools.swarmharness.swarmconfig")
 out["has_load"] = hasattr(mod, "load")
 out["origin"] = mod.__spec__.origin
-for name in ("brain_observations", "tools.swarmharness.not_in_closed_set", "tools.other"):
+for name in ("tools.swarmharness.not_in_closed_set", "tools.other"):
     try:
         importlib.import_module(name)
         out[name] = "IMPORTED"
@@ -237,19 +220,6 @@ class _CallsiteBase(unittest.TestCase):
 
 
 class BootstrapVerifyBeforeLoadTests(_CallsiteBase):
-    def test_installed_tick_holds_for_enabled_fake_timer(self):
-        staged = self._stage_generation()
-        cfg = self._write_config(staged)
-        with tempfile.TemporaryDirectory() as tmp:
-            systemctl = Path(tmp) / "systemctl"
-            systemctl.write_text(
-                '#!/bin/sh\nif [ "$2" = "is-enabled" ] && [ "$3" = "composer-tick.timer" ]; then echo enabled; exit 0; fi\necho not-found; exit 4\n',
-                encoding="utf-8")
-            systemctl.chmod(0o755)
-            proc = self._run_tick(cfg, extra_env={"PATH": tmp + os.pathsep + os.environ["PATH"]})
-        self.assertEqual((proc.returncode, proc.stderr.strip()),
-                         (5, "managed-tick-held:legacy-miner-launcher-active"))
-
     def test_wrong_and_missing_external_pin_exit_distinct_rc_and_never_import(self) -> None:
         staged = self._stage_generation()
         tick_mod = _load_managed_tick_module()
@@ -324,10 +294,13 @@ class BootstrapVerifyBeforeLoadTests(_CallsiteBase):
         self.assertTrue(refused(self._run_tick(good)), "group-writable ancestor")
         os.chmod(self.config_dir, 0o700)
 
-        outside = self.base / "outside-config.json"
-        shutil.copyfile(good, outside)
-        outside.chmod(0o600)
-        self.assertTrue(refused(self._run_tick(outside)), "config outside $HOME")
+        shared = self.base / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        shared_cfg = shared / "config.json"
+        shutil.copyfile(good, shared_cfg)
+        shared_cfg.chmod(0o600)
+        self.assertTrue(refused(self._run_tick(shared_cfg)), "config in a directory anyone may write")
 
         dup = self._write_private(
             self.config_dir / "dup.json",
@@ -337,27 +310,13 @@ class BootstrapVerifyBeforeLoadTests(_CallsiteBase):
         unknown = self._write_config(staged, path=self.config_dir / "unknown.json", extra_key="x")
         self.assertTrue(refused(self._run_tick(unknown)), "unknown keys")
 
-    def test_swapping_a_module_after_verification_cannot_change_executed_code(self) -> None:
-        staged = self._stage_generation()
-        proc = subprocess.run(
-            [sys.executable, "-I", "-B", "-c", _FINDER_SCRIPT, str(MANAGED_TICK_PATH),
-             str(staged.generation_dir), staged.package_digest, "swap", ""],
-            env={"HOME": str(self.home), "PATH": os.environ.get("PATH", "")},
-            cwd=str(self.base), capture_output=True, text=True, check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        out = json.loads(proc.stdout)
-        self.assertTrue(out["has_load"], "verified bytes executed, not the swapped file")
-        self.assertIn("SWAPPED", (staged.generation_dir / "tools/swarmharness/swarmconfig.py").read_text())
-
-    def test_finder_refuses_unverified_names_and_flat_fallbacks(self) -> None:
+    def test_activation_serves_only_the_verified_generation(self) -> None:
         staged = self._stage_generation()
         poison = self.base / "poison"
         (poison / "tools/swarmharness").mkdir(parents=True)
         (poison / "tools/__init__.py").write_text("")
         (poison / "tools/swarmharness/not_in_closed_set.py").write_text("")
         (poison / "tools/other.py").write_text("")
-        (poison / "brain_observations.py").write_text("raise RuntimeError('FLAT')\n")
         proc = subprocess.run(
             [sys.executable, "-I", "-B", "-c", _FINDER_SCRIPT, str(MANAGED_TICK_PATH),
              str(staged.generation_dir), staged.package_digest, "poison", str(poison)],
@@ -366,10 +325,37 @@ class BootstrapVerifyBeforeLoadTests(_CallsiteBase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         out = json.loads(proc.stdout)
-        self.assertEqual(out["brain_observations"], "refused")
+        self.assertTrue(out["has_load"])
         self.assertEqual(out["tools.swarmharness.not_in_closed_set"], "refused")
         self.assertEqual(out["tools.other"], "refused")
-        self.assertTrue(out["origin"].startswith("<verified:"))
+        self.assertTrue(out["origin"].startswith(str(staged.generation_dir)))
+
+    def test_generation_others_may_change_is_refused(self) -> None:
+        staged = self._stage_generation()
+        tick_mod = _load_managed_tick_module()
+        generation = Path(staged.generation_dir)
+        self.assertIsInstance(tick_mod.verify_generation(str(generation), staged.package_digest), dict)
+
+        def refused() -> bool:
+            with self.assertRaises(tick_mod.Refusal) as caught:
+                tick_mod.verify_generation(str(generation), staged.package_digest)
+            return caught.exception.diagnostic == tick_mod.DIAG_GENERATION_UNVERIFIED
+
+        module = generation / "tools/swarmharness/swarmconfig.py"
+        mode = module.stat().st_mode
+        module.chmod(0o666)
+        self.assertTrue(refused(), "a module any user may write")
+        module.chmod(mode)
+        pkg = generation / "tools/swarmharness"
+        pkg_mode = pkg.stat().st_mode
+        pkg.chmod(0o777)
+        self.assertTrue(refused(), "a package directory any user may write")
+        pkg.chmod(pkg_mode)
+        parent = generation.parent
+        parent_mode = parent.stat().st_mode
+        parent.chmod(0o775)
+        self.assertTrue(refused(), "a directory above the generation that a group may write")
+        parent.chmod(parent_mode)
 
     def test_ambient_pythonpath_and_cwd_modules_are_ignored(self) -> None:
         staged = self._stage_generation()
@@ -536,12 +522,23 @@ class LegacyCoexistenceTests(_CallsiteBase):
         self.assertTrue(seen["held"])
         self.assertFalse(cr._legacy_lock_held())
 
-    def test_spec_orders_legacy_quiescence_before_enabling_managed_review(self) -> None:
-        spec = (REPO_ROOT / "docs/spec-composer-managed-callsite.md").read_text(encoding="utf-8")
-        quiesce = spec.index("Quiesce legacy")
-        enable = spec.index("Enable managed timer")
-        self.assertLess(quiesce, enable)
-        self.assertIn(cr.LEGACY_TIMER_UNIT, spec)
+
+class RetiredReconcileInvocationTests(unittest.TestCase):
+    def test_the_retired_reconcile_invocation_returns_the_fixed_nonzero_refusal(self) -> None:
+        import io
+        import runpy
+        from contextlib import redirect_stderr
+        self.assertEqual(cme.RETIRED_INVOCATION_EXIT, 2)
+        err = io.StringIO()
+        with redirect_stderr(err):
+            self.assertEqual(cme.main(["reconcile"]), cme.RETIRED_INVOCATION_EXIT)
+        self.assertIn("reconcile verb is retired", err.getvalue())
+        # run as a script: the process status is the refusal, never zero
+        with mock.patch.object(sys, "argv", ["composer_managed_entry", "reconcile"]), \
+                redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                runpy.run_module(cme.__name__, run_name="__main__")
+        self.assertEqual(raised.exception.code, cme.RETIRED_INVOCATION_EXIT)
 
 
 class EnrollmentTests(_CallsiteBase):
@@ -942,7 +939,6 @@ class DurableVerdictCommitTests(_ManagedRunBase):
                     # preserves the valid marker and holds pending
                     self.assertEqual(marker.get("status"), "advisory-ok")
                     self.assertEqual(emitted[-1]["status"], "hold:managed-recovery-pending")
-
 
 
 class Round3ManagedRunTests(_ManagedRunBase):
@@ -1349,21 +1345,6 @@ class BootstrapTrustTests(_CallsiteBase):
         self.assertIn("hold:managed-enrolled-legacy-refused", proc.stdout + proc.stderr)
         self.assertFalse((state / "dispatch.json").exists())
 
-    def test_spec_documents_the_installed_legacy_step_trusted_path_and_limits(self) -> None:
-        spec = (REPO_ROOT / "docs/spec-composer-managed-callsite.md").read_text(encoding="utf-8")
-        quiesce = spec.index("Quiesce legacy")
-        update = spec.index("Update the installed legacy wrapper")
-        install = spec.index("Install the bootstrap")
-        enable = spec.index("Enable managed timer")
-        self.assertLess(quiesce, update)
-        self.assertLess(update, enable)
-        self.assertLess(install, enable)
-        for needle in ("composer_deploy.sh", ".local/bin/composer_review.py", "legacy-wrapper-stale",
-                       "install-bootstrap", "ExecStart=/usr/bin/python3 -I -B", "not-isolated",
-                       "bootstrap-untrusted", "COMPOSER_MANAGED_CONFIG", "config-env-removed",
-                       "managed_dispatch_unavailable", "O_NONBLOCK", "storage-uncommitted"):
-            self.assertIn(needle, spec)
-
 
 class FifoSafeOpenTests(_CallsiteBase):
     """N1: a FIFO planted at a read path must refuse, never hang the tick."""
@@ -1592,18 +1573,6 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         self.assertEqual(runner.calls, 1)           # the tick went on to its own work
         self.assertEqual(self._ledger()[0]["outcome"], "intent_without_binding_cleared")
 
-    def test_old_intent_without_id_and_binding_is_held(self) -> None:
-        self.batch_dir.mkdir(parents=True, mode=0o700)
-        intent = self.batch_dir / cr._MANAGED_INTENT
-        intent.write_text(json.dumps({"schema": 1, "request_sha256": "a" * 64,
-                                      "binding": True}) + "\n")
-        runner = self._fresh()
-        rc, emitted = self._run_managed(runner)
-        self.assertEqual(rc, 2)
-        self.assertEqual(emitted[-1]["status"], "hold:binding_invalid")
-        self.assertEqual(self._ledger()[-1]["outcome"], "binding_invalid")
-        self.assertTrue(intent.exists())
-        self.assertEqual(runner.calls, 0)
 
     def test_prepare_time_hold_clears_intent_and_next_tick_proceeds(self) -> None:
         calls = []
@@ -1815,7 +1784,8 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
             ev_payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
         run_job = self.base / "run-3" / "job"
         run_job.mkdir(parents=True, mode=0o700)
-        j.append("native_attested", session="sess-1", account_id="acct-1",
+        j.append("native_attested", artifacts_format=cr.JOURNAL_ARTIFACTS_FORMAT,
+                 session="sess-1", account_id="acct-1",
                  host_id="example-host", attestation_sha256=att_sha,
                  terminal_digest=term_digest, store_root=str(run_job))
         (op_dir / cr._TERMINAL_EVIDENCE).write_text(
@@ -1908,12 +1878,6 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
                          intent_id=binding["intent_id"], attempt_id=binding["attempt_id"])
         held()
         self._record_unlink("refused")
-        # a matching marker that cannot be proven durable (crash before its sync) is not
-        # accepted either (K2: holds pending without clearing intent)
-        marker()
-        with mock.patch.object(cr, "verify_job_exit_and_captures", return_value=verified_stub), \
-             mock.patch.object(cr, "_marker_durable", return_value=False):
-            held()
         # a matching, durable marker WITHOUT the attempt's artifacts is not an acceptance
         # either: THE evidence barrier verifies them at every accept point
         marker()
@@ -2385,54 +2349,6 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
         self.assertTrue((cr.REVIEWS / f"batch-{batch}" / cr._MANAGED_INTENT).exists())
         self.assertFalse(cr.MARKER.exists())
 
-    def test_g2a_stale_binding_with_different_intent_id_holds_binding_invalid(self) -> None:
-        self.batch_dir.mkdir(parents=True, mode=0o700)
-        digest = hashlib.sha256(b"same-request").hexdigest()
-        (self.batch_dir / cr._MANAGED_INTENT).write_text(
-            json.dumps({"schema": 1, "request_sha256": digest, "intent_id": "current-intent-id", "binding": True}) + "\n")
-        cr.write_managed_binding(self.dispatch_root, self.batch, self._payload(
-            intent_sha256=digest, intent_id="stale-intent-id",
-            store_root=str(self.base / "run-stale" / "job")))
-        runner = self._fresh()
-        rc, emitted = self._run_managed(runner)
-        self.assertEqual(rc, 2)
-        self.assertEqual(emitted[-1]["status"], "hold:managed-reconciliation")
-        self.assertEqual(self._ledger()[-1]["outcome"], "binding_invalid")
-        self.assertEqual(runner.calls, 0)
-        self.assertTrue((self.batch_dir / cr._MANAGED_INTENT).exists())
-
-    def test_g2a_no_journal_lease_tuple_mismatch_refuses_cancellation(self) -> None:
-        self.batch_dir.mkdir(parents=True, mode=0o700)
-        digest = hashlib.sha256(b"tuple-mismatch").hexdigest()
-        (self.batch_dir / cr._MANAGED_INTENT).write_text(
-            json.dumps({"schema": 1, "request_sha256": digest, "intent_id": "i-tuple", "binding": True}) + "\n")
-        from tools.swarmharness.test_id_fixtures import (
-            fixture_job_id, mint_attempt_id, reserve_for_review)
-        op_id = "11111111-1111-4111-8111-111111111112"
-        att_id = mint_attempt_id(self.lease_store)
-        job_id_lease = fixture_job_id("tuple-lease")
-        job_id_binding = fixture_job_id("tuple-binding")
-        reserve_for_review(
-            self.lease_store, att_id, review_job_id=job_id_lease, binding_id="b-lease", host_id="example-host",
-            provider="anthropic", pool_id="p1", slot_id="s1",
-            evidence_digest="a" * 64,
-            policy_revision=1, stop_generation=0, valid_until=9999999999,
-            producer_code="claude_native", producer_instance_id="e" * 64)
-        run_job = self.base / "run-tuple" / "job"
-        run_job.mkdir(parents=True, mode=0o700)
-        cr.write_managed_binding(self.dispatch_root, self.batch, {
-            "schema": 1, "batch": self.batch, "intent_sha256": digest, "intent_id": "i-tuple",
-            "operation_id": op_id, "job_id": job_id_binding, "attempt_id": att_id,
-            "lease_binding_id": "b-lease", "store_root": str(run_job),
-            "dispatch_root": str(self.dispatch_root), "broker_root": "",
-        })
-        runner = self._fresh()
-        rc, emitted = self._run_managed(runner)
-        self.assertEqual(rc, 2)
-        self.assertEqual(emitted[-1]["status"], "hold:managed-reconciliation")
-        self.assertEqual(self._ledger()[-1]["outcome"], "lease_tuple_mismatch")
-        # Reservation was NOT cancelled!
-        self.assertEqual(self.lease_store.get_lease(att_id).state, self.arl.LeaseState.RESERVED)
 
     def test_g2b_older_same_outbox_marker_with_refused_or_unresolved_intent_holds(self) -> None:
         outbox_digest = hashlib.sha256((self.state / "outbox.jsonl").read_bytes()).hexdigest()
@@ -2463,104 +2379,9 @@ class ManagedRecoveryCallsiteTests(unittest.TestCase):
                 self.assertTrue((self.batch_dir / cr._MANAGED_INTENT).exists())
                 self.assertEqual(runner.calls, 0)
 
-    def test_g2b_substituted_terminal_native_fields_after_crash_refused_by_recovery(self) -> None:
-        self.batch_dir.mkdir(parents=True, mode=0o700)
-        digest = hashlib.sha256(b"sub-native").hexdigest()
-        from tools.swarmharness.test_id_fixtures import (
-            fixture_job_id, mint_attempt_id, reserve_for_review)
-        op_id = "11111111-1111-4111-8111-111111111199"
-        att_id = mint_attempt_id(self.lease_store)
-        job_id = fixture_job_id("g2b-substituted")
-        op_dir = self.dispatch_root / "ops" / op_id
-        op_dir.mkdir(parents=True, mode=0o700)
-        stdout_bytes = b"ok\n"
-        (op_dir / "stdout").write_bytes(stdout_bytes)
-        (op_dir / "stderr").write_bytes(b"")
-        seal = {
-            "stdout": {"bytes": len(stdout_bytes), "sha256": hashlib.sha256(stdout_bytes).hexdigest()},
-            "stderr": {"bytes": 0, "sha256": hashlib.sha256(b"").hexdigest()},
-        }
-        j = self.bwa.Journal(op_dir / "journal.jsonl")
-        j.append("opened", requested={"model": "m", "provider": "anthropic", "effort": "high"},
-                 fingerprint="f" * 64)
-        inv_digest = hashlib.sha256(b"inv").hexdigest()
-        start_digest = hashlib.sha256(b"start").hexdigest()
-        j.append("child_started", invocation_digest=inv_digest, broker_evidence=str(op_dir),
-                 child={"operation_id": op_id, "pid": 123, "pgid": 123, "starttime": "1",
-                        "boot_id": self.bwa._boot_id()})
-        j.append("child_exited", child={"operation_id": op_id, "pid": 123},
-                 exit=0, timed_out=False, capture_seal=seal)
-        j.append("outcome", outcome={
-            "requested": {"model": "m"}, "attested": {"model": "m"},
-            "child": {"operation_id": op_id, "pid": 123}, "exit": 0,
-            "result_status": "ok", "reasons": [], "warnings": [],
-            "task_acceptance": "PENDING", "review_ready": True,
-            "evidence_directory": str(op_dir), "broker_cause": None,
-            "native_effect": "RELEASED",
-        })
-        att_real = hashlib.sha256(b"att-real").hexdigest()
-        j.append("native_attested", session="sess-real", account_id="acct-1",
-                 host_id="example-host", attestation_sha256=att_real,
-                 terminal_digest=hashlib.sha256(b"term-real").hexdigest())
-        j.read()
-        exited = j.last("child_exited")
-        outcome_row = j.last("outcome")
-        from tools.swarmharness import review_jobs as jobs
-        ev_payload = {
-            "job_id": job_id, "attempt_id": att_id, "operation_id": op_id,
-            "start_receipt_sha256": start_digest, "invocation_sha256": inv_digest,
-            "child_exit_sha256": hashlib.sha256(jobs._bytes(exited)).hexdigest(),
-            "request_sha256": digest, "snapshot_sha256": digest,
-            "brief_sha256": digest, "route_sha256": digest, "outbox_sha256": digest,
-            "journal_digest": hashlib.sha256(jobs._bytes(outcome_row)).hexdigest(),
-            "stdout_sha256": seal["stdout"]["sha256"],
-            "native_stdout_sha256": seal["stdout"]["sha256"],
-            "exit_code": 0,
-            # Substituted native fields in terminal-evidence.json!
-            "session": "sess-forged", "account_id": "acct-1",
-            "host_id": "example-host", "binding_id": "b1",
-            "attestation_sha256": hashlib.sha256(b"att-forged").hexdigest(),
-        }
-        (op_dir / cr._TERMINAL_EVIDENCE).write_text(
-            json.dumps(ev_payload, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n")
-        res = reserve_for_review(
-            self.lease_store, att_id, review_job_id=job_id, binding_id="b1", host_id="example-host",
-            provider="anthropic", pool_id="p1", slot_id="s1",
-            evidence_digest="a" * 64,
-            policy_revision=1, stop_generation=0, valid_until=9999999999,
-            producer_code="claude_native", producer_instance_id="e" * 64)
-        self.assertTrue(self.lease_store.begin(
-            att_id, policy_revision=1, stop_generation=0, evidence_digest="a" * 64,
-            activation_challenge=res.lease.activation_challenge, activation_valid_until=9999999999).ok)
-        (self.batch_dir / cr._MANAGED_INTENT).write_text(
-            json.dumps({"schema": 1, "request_sha256": digest, "intent_id": "i-sub", "binding": True}) + "\n")
-        run_job = self.base / "run-sub" / "job"
-        run_job.mkdir(parents=True, mode=0o700)
-        cr.write_managed_binding(self.dispatch_root, self.batch, {
-            "schema": 1, "batch": self.batch, "intent_sha256": digest, "intent_id": "i-sub",
-            "operation_id": op_id, "job_id": job_id, "attempt_id": att_id,
-            "lease_job_id": self.lease_store.get_lease(att_id).job_id,
-            "lease_binding_id": "b1", "store_root": str(run_job),
-            "dispatch_root": str(self.dispatch_root), "broker_root": "",
-        })
-        verified_stub = (True, "", "", {
-            "raw_stdout": stdout_bytes, "raw_stderr": b"",
-            "start_receipt_sha256": start_digest, "invocation_sha256": inv_digest,
-            "child_exit_sha256": ev_payload["child_exit_sha256"],
-            "journal_digest": ev_payload["journal_digest"], "child_pid": 123,
-        })
-        runner = self._fresh()
-        with mock.patch.object(cr, "verify_job_exit_and_captures", return_value=verified_stub):
-            rc, emitted = self._run_managed(runner)
-        self.assertEqual(rc, 2)
-        self.assertEqual(emitted[-1]["status"], "hold:managed-reconciliation")
-        self.assertEqual(self.lease_store.get_lease(att_id).state, self.arl.LeaseState.STARTING)
-        self.assertTrue((self.batch_dir / cr._MANAGED_INTENT).exists())
-        self.assertEqual(runner.calls, 0)
-
 
 class Cycle15ManagedTickTests(unittest.TestCase):
-    def test_cycle15_legacy_wrapper_check_uses_strict_lstat(self) -> None:
+    def test_cycle15_legacy_wrapper_check_reads_strictly(self) -> None:
         import errno
         tick = _load_managed_tick_module()
         sources = {"tools.swarmharness.composer_review": (b"expected-bytes", False)}
@@ -2568,15 +2389,15 @@ class Cycle15ManagedTickTests(unittest.TestCase):
             home = Path(td)
             with mock.patch.dict(os.environ, {"HOME": str(home)}):
                 with mock.patch.object(
-                    tick.os, "lstat", side_effect=PermissionError(errno.EACCES, "denied")
+                    tick.os, "open", side_effect=PermissionError(errno.EACCES, "denied")
                 ):
                     self.assertFalse(tick._legacy_wrapper_current(sources))
                 with mock.patch.object(
-                    tick.os, "lstat", side_effect=OSError(errno.EIO, "io error")
+                    tick.os, "open", side_effect=OSError(errno.EIO, "io error")
                 ):
                     self.assertFalse(tick._legacy_wrapper_current(sources))
                 with mock.patch.object(
-                    tick.os, "lstat", side_effect=FileNotFoundError(errno.ENOENT, "absent")
+                    tick.os, "open", side_effect=FileNotFoundError(errno.ENOENT, "absent")
                 ):
                     self.assertTrue(tick._legacy_wrapper_current(sources))
 
@@ -2613,10 +2434,12 @@ class Cycle16MinerPinTests(_CallsiteBase):
             legacy_bin / "composer-tick.py",
         )
         orig_meta_path = list(sys.meta_path)
+        orig_sys_path = list(sys.path)
         orig_tools_modules = {k: v for k, v in sys.modules.items()
                               if k == "tools" or k.startswith("tools.")}
         def _restore_import_state() -> None:
             sys.meta_path[:] = orig_meta_path
+            sys.path[:] = orig_sys_path
             for k in list(sys.modules):
                 if k == "tools" or k.startswith("tools."):
                     del sys.modules[k]
@@ -2641,17 +2464,17 @@ class Cycle16MinerPinTests(_CallsiteBase):
         self.assertEqual(caught.exception.diagnostic, "managed-tick-refused:legacy-miner-stale")
         self.assertEqual(caught.exception.code, tick.EXIT_LEGACY_ACTIVE)
 
-        # Strict lstat: any non-ENOENT error (e.g. EACCES, EIO) refuses; only ENOENT is absent.
+        # Strict reading: any non-ENOENT error (e.g. EACCES, EIO) refuses; only ENOENT is absent.
         with mock.patch.object(
-            tick.os, "lstat", side_effect=PermissionError(errno.EACCES, "denied")
+            tick.os, "open", side_effect=PermissionError(errno.EACCES, "denied")
         ):
             self.assertFalse(tick._legacy_miner_current({}))
         with mock.patch.object(
-            tick.os, "lstat", side_effect=OSError(errno.EIO, "io error")
+            tick.os, "open", side_effect=OSError(errno.EIO, "io error")
         ):
             self.assertFalse(tick._legacy_miner_current({}))
         with mock.patch.object(
-            tick.os, "lstat", side_effect=FileNotFoundError(errno.ENOENT, "absent")
+            tick.os, "open", side_effect=FileNotFoundError(errno.ENOENT, "absent")
         ):
             self.assertTrue(tick._legacy_miner_current({}))
 
@@ -2659,12 +2482,14 @@ class Cycle16MinerPinTests(_CallsiteBase):
 class Cycle17MinerUpgradeAndRunningTests(_CallsiteBase):
     def _restore_imports(self) -> None:
         orig_meta_path = list(sys.meta_path)
+        orig_sys_path = list(sys.path)
         orig_tools_modules = {
             k: v for k, v in sys.modules.items() if k == "tools" or k.startswith("tools.")
         }
 
         def _restore() -> None:
             sys.meta_path[:] = orig_meta_path
+            sys.path[:] = orig_sys_path
             for k in list(sys.modules):
                 if k == "tools" or k.startswith("tools."):
                     del sys.modules[k]
@@ -2672,71 +2497,10 @@ class Cycle17MinerUpgradeAndRunningTests(_CallsiteBase):
 
         self.addCleanup(_restore)
 
-    def test_cycle17_fake_proc_old_miner_holds_new_miner_proceeds_unreadable_holds(self) -> None:
-        import fcntl
-
-        tick = _load_managed_tick_module()
-        staged = self._stage_generation()
-        cfg = {
-            "expected_digest": staged.package_digest,
-            "generation_dir": str(staged.generation_dir),
-            "enrollment_path": str(self.enrollment_path),
-        }
-        legacy_bin = self.home / ".local/bin"
-        legacy_bin.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(
-            REPO_ROOT / "tools/swarmharness/composer-tick.py",
-            legacy_bin / "composer-tick.py",
-        )
-        self._restore_imports()
-
-        fake_proc = self.home / "fake_proc"
-        pid_dir = fake_proc / "4242"
-        (pid_dir / "fd").mkdir(parents=True)
-        (pid_dir / "cmdline").write_bytes(
-            b"/usr/bin/python3\x00/home/user/.local/bin/composer-tick.py\x00"
-        )
-
-        # 1. Old miner running (no generation flock) -> named hold.
-        with mock.patch.object(tick, "_PROC_ROOT", str(fake_proc)):
-            with self.assertRaises(tick.Refusal) as caught:
-                tick.run_managed_tick(cfg)
-            self.assertEqual(caught.exception.diagnostic, "managed-tick-held:legacy-miner-running")
-            self.assertEqual(caught.exception.code, tick.EXIT_LEGACY_ACTIVE)
-
-        # 2. New miner running (holds shared generation flock stamped with protocol 1) -> proceed.
-        state_dir = self.home / ".yggterm/swarm/composer"
-        state_dir.mkdir(parents=True, exist_ok=True)
-        gen_lock = state_dir / "miner-generation.lock"
-        lock_fd = os.open(gen_lock, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-        self.addCleanup(lambda: os.close(lock_fd))
-        fcntl.flock(lock_fd, fcntl.LOCK_SH)
-        os.pwrite(lock_fd, b"1\n", 0)
-        (pid_dir / "fd" / "3").symlink_to(gen_lock)
-
-        with mock.patch.object(tick, "_PROC_ROOT", str(fake_proc)):
-            rc = tick.run_managed_tick(cfg)
-            self.assertEqual(rc, 2)
-
-        # 3. Unreadable /proc/<pid>/cmdline entry -> fail-closed hold.
-        bad_pid = fake_proc / "9999"
-        bad_pid.mkdir()
-        bad_cmd = bad_pid / "cmdline"
-        bad_cmd.write_bytes(b"")
-        bad_cmd.chmod(0o000)
-        self.addCleanup(lambda: bad_cmd.chmod(0o600) if bad_cmd.exists() else None)
-        with mock.patch.object(tick, "_PROC_ROOT", str(fake_proc)):
-            with self.assertRaises(tick.Refusal) as caught:
-                tick.run_managed_tick(cfg)
-            self.assertEqual(caught.exception.diagnostic, "managed-tick-held:legacy-miner-running")
-            self.assertEqual(caught.exception.code, tick.EXIT_LEGACY_ACTIVE)
-
     def test_cycle17_staged_pinned_new_miner_upgrade_accepted(self) -> None:
         from tools.swarmharness import stage_managed_composer as smc
 
         tick = _load_managed_tick_module()
-        self.assertIn("Miner-upgrade sequence", tick.__doc__ or "")
-        self.assertIn("OUTBOX_LOCK_PROTOCOL", tick.__doc__ or "")
 
         staged_v1 = self._stage_generation()
         cfg_v1 = {
@@ -2771,73 +2535,21 @@ class Cycle17MinerUpgradeAndRunningTests(_CallsiteBase):
             "generation_dir": str(staged_v2.generation_dir),
             "enrollment_path": str(self.enrollment_path),
         }
-        with mock.patch.object(tick, "_PROC_ROOT", str(self.home / "empty_proc")):
-            (self.home / "empty_proc").mkdir(exist_ok=True)
-            rc = tick.run_managed_tick(cfg_v2)
-            self.assertEqual(rc, 2)
-
-    def test_cycle17_miner_holds_shared_generation_flock_during_run(self) -> None:
-        import fcntl
-
-        fake_home = self.home / "miner_home"
-        kernel_dir = fake_home / ".yggterm/swarm/composer/kernel"
-        cfg_dir = fake_home / ".yggterm/config/swarm"
-        state_dir = fake_home / ".yggterm/swarm/composer"
-        kernel_dir.mkdir(parents=True)
-        cfg_dir.mkdir(parents=True)
-        (cfg_dir / "composer-sources.json").write_text("{}", encoding="utf-8")
-        (kernel_dir / "composer_discovery.py").write_text(
-            "def expand_enrollments(sources, state_dir=None, bounds=None):\n"
-            "    return {}, {'files_known_total': 0, 'files_enrolled_total': 0,\n"
-            "                'newly_discovered_total': 0, 'coverage': 1.0, 'roots': []}\n",
-            encoding="utf-8",
-        )
-        (kernel_dir / "composer.py").write_text(
-            "import fcntl, os\n"
-            "from pathlib import Path\n"
-            "def tick(*args, state_dir=None, **kwargs):\n"
-            "    lock_path = Path(state_dir) / 'miner-generation.lock'\n"
-            "    assert lock_path.read_text(encoding='utf-8').strip() == '1'\n"
-            "    fd = os.open(lock_path, os.O_RDONLY)\n"
-            "    try:\n"
-            "        try:\n"
-            "            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
-            "        except BlockingIOError:\n"
-            "            return {'notes': []}\n"
-            "        raise AssertionError('miner-generation.lock was not held during run')\n"
-            "    finally:\n"
-            "        os.close(fd)\n",
-            encoding="utf-8",
-        )
-        (kernel_dir / "composer_review.py").write_text(
-            "def main():\n    return 0\n", encoding="utf-8"
-        )
-        proc = subprocess.run(
-            [sys.executable, "-B", str(REPO_ROOT / "tools/swarmharness/composer-tick.py")],
-            env={"HOME": str(fake_home), "PATH": os.environ.get("PATH", "")},
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        fd = os.open(state_dir / "miner-generation.lock", os.O_RDONLY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        finally:
-            os.close(fd)
+        rc = tick.run_managed_tick(cfg_v2)
+        self.assertEqual(rc, 2)
 
 
 class Cycle18MinerFenceTests(_ManagedRunBase):
     def _restore_imports(self) -> None:
         orig_meta_path = list(sys.meta_path)
+        orig_sys_path = list(sys.path)
         orig_tools_modules = {
             k: v for k, v in sys.modules.items() if k == "tools" or k.startswith("tools.")
         }
 
         def _restore() -> None:
             sys.meta_path[:] = orig_meta_path
+            sys.path[:] = orig_sys_path
             for k in list(sys.modules):
                 if k == "tools" or k.startswith("tools."):
                     del sys.modules[k]
@@ -2862,24 +2574,7 @@ class Cycle18MinerFenceTests(_ManagedRunBase):
         self._restore_imports()
         return tick, cfg, legacy_bin / "composer-tick.py"
 
-    def test_cycle18_installed_miner_swapped_between_a_and_c_holds(self) -> None:
-        tick, cfg, miner_path = self._setup_tick_and_cfg()
-
-        def swap_during_scan(*_a, **_kw) -> bool:
-            tmp = miner_path.with_suffix(".tmp")
-            tmp.write_text("#!/usr/bin/env python3\n# swapped old miner\n", encoding="utf-8")
-            os.replace(tmp, miner_path)
-            return False
-
-        with mock.patch.object(tick, "_legacy_miner_running", side_effect=swap_during_scan):
-            with self.assertRaises(tick.Refusal) as caught:
-                tick.run_managed_tick(cfg)
-        self.assertEqual(caught.exception.diagnostic, "managed-tick-held:legacy-miner-changed")
-        self.assertEqual(caught.exception.code, tick.EXIT_LEGACY_ACTIVE)
-
-    def _run_with_commit_hook(self, tick, cfg, *, spawn_old_miner_during_review: bool):
-        fake_proc = self.home / "fake_proc"
-        fake_proc.mkdir(parents=True, exist_ok=True)
+    def _run_with_commit_hook(self, tick, cfg):
         state = self.home / "state"
         state.mkdir(parents=True, exist_ok=True)
         fields = {
@@ -2892,16 +2587,7 @@ class Cycle18MinerFenceTests(_ManagedRunBase):
         (state / "outbox.jsonl").write_bytes(json.dumps(self.proposal).encode("utf-8") + b"\n")
         inner_runner = self._stub_runner()
 
-        def hooked_runner(request):
-            if spawn_old_miner_during_review:
-                pid_dir = fake_proc / "4242"
-                (pid_dir / "fd").mkdir(parents=True, exist_ok=True)
-                (pid_dir / "cmdline").write_bytes(
-                    b"/usr/bin/python3\x00/home/user/.local/bin/composer-tick.py\x00"
-                )
-            return inner_runner(request)
-
-        pinned = dispatch_tests._PinnedFixtureRunner(hooked_runner)
+        pinned = dispatch_tests._PinnedFixtureRunner(inner_runner)
         authority = dispatch_tests._FixtureAuthority(pinned)
         fake_entry = mock.Mock()
         fake_entry.build_managed_dispatch.return_value = mock.Mock(
@@ -2912,8 +2598,7 @@ class Cycle18MinerFenceTests(_ManagedRunBase):
         real_import = tick.importlib.import_module
         emitted = []
         with dispatch_tests.fixture_publication_barrier(), \
-             mock.patch.object(tick, "_PROC_ROOT", str(fake_proc)), \
-             mock.patch.object(tick, "install_verified_finder", return_value=None), \
+             mock.patch.object(tick, "activate_generation", return_value=None), \
              mock.patch.object(tick.importlib, "import_module", side_effect=lambda n: (
                  cr if n.endswith("composer_review") else
                  fake_entry if n.endswith("composer_managed_entry") else real_import(n))), \
@@ -2927,21 +2612,10 @@ class Cycle18MinerFenceTests(_ManagedRunBase):
             rc = tick.run_managed_tick(cfg)
         return rc, emitted, state
 
-    def test_cycle18_old_miner_between_scan_and_commit_holds(self) -> None:
-        tick, cfg, _ = self._setup_tick_and_cfg()
-        rc, emitted, state = self._run_with_commit_hook(
-            tick, cfg, spawn_old_miner_during_review=True
-        )
-        self.assertNotEqual(rc, 0)
-        self.assertEqual(emitted[-1]["status"], "hold:legacy-miner-running")
-        self.assertFalse((state / "dispatch.json").exists())
-
     def test_cycle18_clean_miner_fence_proceeds(self) -> None:
         # Control: clean path with pinned lock-aware miner and no old miner proceeds.
         tick, cfg, _ = self._setup_tick_and_cfg()
-        rc, emitted, state = self._run_with_commit_hook(
-            tick, cfg, spawn_old_miner_during_review=False
-        )
+        rc, emitted, state = self._run_with_commit_hook(tick, cfg)
         self.assertEqual(rc, 0)
         self.assertEqual(emitted[-1]["review"], "advisory-ok")
         self.assertTrue((state / "dispatch.json").exists())

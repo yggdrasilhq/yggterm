@@ -59,10 +59,22 @@ Fleet routing to the lease authority, production observations, native
 account activation, the supervised production launch and lost-reply
 reconciliation still require qualification.
 
-## Gate 9 amendments
+## Schema and lifetimes
 
-Schema version 5 adds `attempt_clock` (boot id and boot-clock deadlines); expiry,
-`guard_start` and every acknowledgement's `remaining_ms` use it and never the wall
-clock (`LeaseStore(boot_clock=, boot_id=)`; the default is the suspend-inclusive
-clock and the kernel boot id). `terminal_ref` holds the authority-derived
-reference; see `spec-fleet-lease-authority.md` (Gate 9).
+The store holds exactly one schema (version 5). It includes `attempt_clock` (boot id
+and boot-clock deadlines); expiry, `guard_start` and every acknowledgement's
+`remaining_ms` use it and never the wall clock (`LeaseStore(boot_clock=, boot_id=)`;
+the default is the suspend-inclusive clock and the kernel boot id).
+
+A database written by any other version, or with any other schema, is refused with
+`LeaseSchemaError` and left untouched: `initialize`, `verify_open` and every store
+operation refuse it, and nothing migrates it. A store of an older version is
+replaced by a new one, not upgraded. `verify_open` opens a read transaction on an
+existing store, creates nothing, and refuses a store with a non-current schema (a
+file with no schema at all is uninitialized and is refused by the operations
+instead). The lease authority calls it before it settles its ledger or replays a
+recorded reply, so a non-current store neither records a new operation nor serves an
+old answer.
+
+`terminal_ref` holds the authority-derived reference; see
+`spec-fleet-lease-authority.md` (Incarnation, lifetimes and derived references).

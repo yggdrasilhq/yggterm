@@ -27,8 +27,8 @@ from .stage_managed_composer import CLOSED_MODULE_SET
 # must be narrow enough that a different raise cannot silently inherit it.
 ALLOWLIST = (
     ('broker_worker_adapter.py', '_unavailable', "Hold('evidence_unavailable', cause=cause)", 'every caller passes one of the fixed literals capture_read, readback_read, capture_stream_read, capture_seal_read or job_store_read'),
-    ('composer_managed_assembly.py', '_cli_runner', 'OSError(refused.reason)', 'reason is one of the fixed ExecutableRefused code literals raised by open_trusted_executable and open_trusted_launch'),
-    ('native_auth_observation.py', 'open_trusted_executable', 'ExecutableRefused(refusal)', 'refusal is one of the fixed executable_ancestor_* code literals returned by _executable_dir_refusal'),
+    ('composer_managed_assembly.py', '_cli_runner', 'OSError(refusal)', 'refusal is one of the fixed ExecutableRefused code literals returned by executable_refusal'),
+    ('native_auth_observation.py', '_check_executable', 'ExecutableRefused(refusal)', 'refusal is one of the fixed executable_ancestor_* code literals returned by _executable_dir_refusal'),
     ('composer_managed_runner.py', '_verify_and_release', 'ManagedRunnerHold(v_hold, reason=v_reason)', 'v_hold and v_reason are restricted to _VERIFY_HOLD_CODES and _VERIFY_REASON_CODES or fixed composer_managed_runner fallbacks'),
     ('broker_worker_adapter.py', '_dispatch', "Hold('launch_reconciliation_required', broker_code=_public_invocation_code(held.code), native_effect=_public_invocation_effect(held.native_effect))", '_public_invocation_code restricts to _INVOCATION_HOLD_CODES or fixed fallback; _public_invocation_effect selects UNKNOWN, NOT_RELEASED or fixed fallback'),
     ('composer_review.py', '__call__', 'ManagedHold(code, reason=reason)', 'code and reason are restricted to _TYPED_RUNNER_HOLDS and _FIXED_HOLD_REASONS or their fixed composer_review fallbacks'),
@@ -49,7 +49,7 @@ ALLOWLIST = (
     ('broker_worker_adapter.py', '_converge', "Hold('recorded_child_pid_reused', pid=identity['pid'])", 'pid is a positive integer and pgid a positive integer or None, checked at entry; leader_present is boolean and NONCHILD_HOLD_REASON is a fixed module constant'),
     ('broker_worker_adapter.py', '_converge', "Hold('recorded_child_group_mismatch', pid=identity['pid'])", 'pid is a positive integer and pgid a positive integer or None, checked at entry; leader_present is boolean and NONCHILD_HOLD_REASON is a fixed module constant'),
     ('broker_worker_adapter.py', '_converge', "Hold('recovery_hold', reason=NONCHILD_HOLD_REASON, leader_present=leader_present, pgid=identity['pgid'])", 'pid is a positive integer and pgid a positive integer or None, checked at entry; leader_present is boolean and NONCHILD_HOLD_REASON is a fixed module constant'),
-    ('composer_review.py', 'read_managed_artifact', 'OSError(reason)', '_ARTIFACT_OSERROR_REASONS fixed code set'),
+    ('composer_review.py', 'read_managed_artifact', 'OSError(reason)', 'reason is one of the verifier fixed codes'),
     ('composer_review.py', 'read_managed_artifact', 'ValueError(reason)', 'marker and artifact branches of _verify_attempt_evidence_detail return only fixed reason literals'),
     ('session_review.py', 'review_lock', 'hold_cls(io_code)', 'busy_code is review_busy or staging_unresolved; io_code is unsafe_review_lock or staging_unresolved, checked at entry'),
     ('session_review.py', 'review_lock', 'hold_cls(busy_code)', 'busy_code is review_busy or staging_unresolved; io_code is unsafe_review_lock or staging_unresolved, checked at entry'),

@@ -60,11 +60,6 @@ class _PinnedFixtureRunner:
         return receipt in self._issued
 
 
-class SimpleNamespaceAuthority:
-    def verify(self, term, **_current):
-        return True
-
-
 class _FixtureAuthority(cr.ManagedReceiptAuthority):
     """Test-only authority for tests whose receipts carry fixture digests. It accepts what
     the fixture runner issued; production has no such authority."""
@@ -480,6 +475,7 @@ class ManagedComposerTests(TestCase):
                 evidence_payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
             bwa.Journal(self.worker.dispatcher._op_dir(outcome.operation_id) / "journal.jsonl").append(
                 "native_attested",
+                artifacts_format=cr.JOURNAL_ARTIFACTS_FORMAT,
                 session=native["session"],
                 account_id=native["account_id"],
                 host_id=native["host_id"],
@@ -705,49 +701,6 @@ class ManagedComposerTests(TestCase):
         self.assertEqual(self.last_hold(), "hold:managed-terminal-unverified")
         self.assertFalse(cr.MARKER.exists())
 
-    def test_runner_that_fabricates_a_receipt_and_verifies_itself_holds(self):
-        # The runner issues a receipt no journal or lease row backs and answers True from
-        # its own verifier. The runner is not an authority: the controller-pinned journal
-        # and lease authorities, independent of the runner object, refuse the receipt.
-        class SelfVerifyingRunner:
-            def __init__(inner):
-                inner.verify_calls = 0
-
-            def __call__(inner, request):
-                return self.valid_result(request)
-
-            def verify_terminal_receipt(inner, receipt):
-                inner.verify_calls += 1
-                return True
-
-        runner = SelfVerifyingRunner()
-        self.assertNotEqual(cr.main(managed_review=runner,
-                                    receipt_authority=self._real_authority()), 0)
-        self.assertEqual(self.last_hold(), "hold:managed-terminal-unverified")
-        self.assertEqual(runner.verify_calls, 0)  # the runner's own verifier is never consulted
-        self.assertFalse(cr.MARKER.exists())
-
-    def test_managed_entry_requires_an_independently_pinned_receipt_authority(self):
-        ran = []
-
-        def runner(request):
-            ran.append(request)
-            return self.valid_result(request)
-
-        # No authority: nothing runs, so no effect can precede the refusal.
-        self.assertNotEqual(cr.main(managed_review=runner), 0)
-        self.assertEqual(self.last_hold(), "hold:managed-receipt-authority-unpinned")
-        self.assertEqual(ran, [])
-        # A runner that offers its own object, or a duck-typed verifier, is not an authority.
-        for fake in (runner, _PinnedFixtureRunner(runner), SimpleNamespaceAuthority()):
-            self.assertNotEqual(cr.main(managed_review=runner, receipt_authority=fake), 0)
-            self.assertEqual(self.last_hold(), "hold:managed-receipt-authority-unpinned")
-        self.assertEqual(ran, [])
-        # An unpinned lease store cannot become an authority.
-        with self.assertRaises(ValueError):
-            cr.ManagedReceiptAuthority(
-                dispatch_root=self.worker.dispatcher.root.parent,
-                lease_store=LeaseStore(self.paths / "unpinned.sqlite"))
 
     def test_managed_review_redacts_board_stdout_and_holds_and_stores_private_evidence(self):
         fake_home = self.worker.base / "home"

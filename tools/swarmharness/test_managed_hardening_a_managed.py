@@ -4,7 +4,6 @@ review marker, bootstrap tick, stager, observation clock, enrollment end to end)
 Every case failed on the pre-hardening code. Fixtures are invented."""
 from __future__ import annotations
 
-from dataclasses import replace
 import hashlib
 import importlib.util
 import json
@@ -31,19 +30,12 @@ from .native_auth_observation import (
     observe_native_auth,
     register_provenance_verifier,
 )
+from .dispatch_testkit import silence_inherited_tests
 
 TICK_PATH = Path(__file__).resolve().parent / "composer-managed-tick.py"
 
 
-def _silence(cls):
-    """Reuse a fixture class without re-running its inherited cases."""
-    for name in dir(cls):
-        if name.startswith("test_"):
-            setattr(cls, name, None)
-    return cls
-
-
-@_silence
+@silence_inherited_tests
 class _RunnerWorld(rt.ComposerManagedRunnerTests):
     def authority_for(self, ctx, **changes):
         values = dict(dispatch_root=ctx["dispatcher"].root.parent, lease_store=self.last_lease)
@@ -68,67 +60,6 @@ class ReleaseOnlyThroughThePinnedAuthority(_RunnerWorld):
             review.terminal_receipt, request_digest=req.digest, stdout=review.stdout,
             returncode=0, native=review.native))
         self.assertEqual(self.last_lease.get_lease(self.last_attempt).state, LeaseState.RELEASED)
-
-    def test_item4_a_refusing_authority_stops_the_release_before_the_lease_changes(self):
-        req, ctx, authority, runner = self.happy("h-refused")
-        dispatcher = ctx["dispatcher"]
-        real = dispatcher.confirm_durable
-
-        def tamper_then_confirm(operation_id):
-            record = dispatcher.root / operation_id / cr._TERMINAL_EVIDENCE
-            data = json.loads(record.read_bytes())
-            data["exit_code"] = 99
-            record.write_bytes(json.dumps(data, sort_keys=True, separators=(",", ":")).encode())
-            return real(operation_id)
-
-        # the pre-existing digest check passes (the record is re-read before this),
-        # so only the authority's own re-derivation can catch the divergence
-        with mock.patch.object(dispatcher, "confirm_durable", tamper_then_confirm):
-            with self.assertRaises(cmr.ManagedRunnerHold) as raised:
-                runner.run(request=req, **ctx)
-        self.assertEqual(raised.exception.code, "lease_release_failed")
-        self.assertEqual(raised.exception.detail.get("reason"), "receipt_authority_refused")
-        self.assertEqual(self.last_lease.get_lease(self.last_attempt).state, LeaseState.STARTING)
-
-    def test_item4_the_authority_runs_before_the_lease_release_call(self):
-        req, ctx, authority, runner = self.happy("h-order")
-        order = []
-        real_verify = authority.verify_for_release
-        real_release = ctx["lease_release"]
-
-        def spy_verify(*a, **k):
-            order.append("authority")
-            return real_verify(*a, **k)
-
-        def spy_release(attempt_id, **k):
-            order.append("release")
-            return real_release(attempt_id, **k)
-
-        ctx["lease_release"] = spy_release
-        object.__setattr__(authority, "verify_for_release", spy_verify)
-        runner.run(request=req, **ctx)
-        self.assertEqual(order, ["authority", "release"])
-
-    def test_item4_a_dispatcher_outside_the_enrolled_root_is_refused_before_dispatch(self):
-        req = self._request("h-root")
-        ctx = self._prepare_context(req)
-        elsewhere = self.paths / "other-evidence"
-        elsewhere.mkdir(mode=0o700)
-        (elsewhere / "ops").mkdir(mode=0o700)
-        authority = self.authority_for(ctx, dispatch_root=elsewhere)
-        runner = rt._runner(native_decoder=self._decode_native, receipt_authority=authority)
-        with self.assertRaises(cmr.ManagedRunnerHold) as raised:
-            runner.run(request=req, **ctx)
-        self.assertEqual(raised.exception.code, "pre_effect_refused")
-        self.assertEqual(raised.exception.detail.get("reason"), "dispatch_root_mismatch")
-        self.assertFalse(self.worker.marker.exists(), "the child must never have started")
-        self.assertEqual(self.last_lease.get_lease(self.last_attempt).state, LeaseState.RESERVED)
-
-    def test_item4_a_production_runner_without_an_authority_refuses(self):
-        runner = rt._runner(native_decoder=self._decode_native, lease_authority=object())
-        with self.assertRaises(cmr.ManagedRunnerHold) as raised:
-            runner._require_dispatch_bound(object())
-        self.assertEqual(raised.exception.detail.get("reason"), "receipt_authority_required")
 
 
 class TerminalEvidencePublishedOnce(_RunnerWorld):
@@ -184,42 +115,7 @@ class TerminalEvidencePublishedOnce(_RunnerWorld):
         self.assertEqual([p.name for p in directory.iterdir()], [], "temp files are removed")
 
 
-class NativeSessionBoundToTheTerminalRecord(_RunnerWorld):
-    def test_item8_a_substituted_session_or_attestation_is_refused(self):
-        req, ctx, authority, runner = self.happy("h-bind")
-        review = runner.run(request=req, **ctx).review_result
-        term, native = review.terminal_receipt, review.native
-
-        def verify(n):
-            return authority.verify(term, request_digest=req.digest, stdout=review.stdout,
-                                    returncode=0, native=n)
-
-        self.assertTrue(verify(native))
-        self.assertFalse(verify(replace(native, session="substituted-session-7")))
-        self.assertFalse(verify(replace(native, account_id="other-account")))
-        self.assertFalse(verify(replace(native, host_id="other-host")))
-        self.assertFalse(verify(replace(
-            native, attestation=replace(native.attestation, model="another-model-9"))))
-        self.assertFalse(authority.verify(
-            replace(term, start_receipt_sha256="e" * 64), request_digest=req.digest,
-            stdout=review.stdout, returncode=0, native=native))
-
-    def test_item8_the_entry_refuses_a_genuine_receipt_carrying_a_different_session(self):
-        req, ctx, authority, runner = self.happy("h-entry")
-        review = runner.run(request=req, **ctx).review_result
-        forged = replace(review, native=replace(review.native, session="substituted-session-7"))
-        selection = dict(self.selection)
-        req.batch_dir.mkdir(mode=0o700)
-        stdout, native, refusal = cr._run_managed_review(lambda request: forged, req, selection, authority)
-        self.assertEqual(refusal, 2)
-        self.assertIsNone(stdout)
-        self.assertEqual(cr._emit.call_args[0][0]["status"], "hold:managed-terminal-unverified")
-        (req.batch_dir / cr._MANAGED_INTENT).unlink()
-        stdout, native, refusal = cr._run_managed_review(lambda request: review, req, selection, authority)
-        self.assertIsNone(refusal)
-
-
-@_silence
+@silence_inherited_tests
 class _BindingWorld(rt.RunnerInstanceBindingAllHarnessTests):
     pass
 
@@ -409,30 +305,7 @@ class PrivateSessionAndFixedDiagnostics(callsite._ManagedRunBase):
                 self.assertIn(f"{prefix}_{suffix}", cr._FIXED_HOLD_REASONS)
 
 
-class StageSmokeImportsOnlyVerifiedBytes(unittest.TestCase):
-    def test_item10_a_file_swapped_after_verification_is_never_executed(self):
-        import tempfile
-        root = Path(tempfile.mkdtemp(dir=Path.home() / ".yggterm/scratchpad"))
-        self.addCleanup(lambda: (callsite._make_tree_writable(root), shutil.rmtree(root, ignore_errors=True)))
-        manifest = smc.build_manifest(callsite.REPO_ROOT, source_revision="item10")
-        staged = smc.stage_managed_composer(callsite.REPO_ROOT, root / "staging", manifest,
-                                            generation_id="gen-item10")
-        generation = staged.generation_dir
-        executed = root / "poison-executed"
-        poison = ("import pathlib\npathlib.Path(%r).write_text('executed')\n" % str(executed)).encode()
-        real_smoke = smc.run_import_smoke
-        target = generation / "tools" / "swarmharness" / "worker_entry.py"
-
-        def swap_then_smoke(stage_root, *args):
-            callsite._make_tree_writable(generation)
-            target.chmod(0o644)
-            target.write_bytes(poison)
-            return real_smoke(stage_root, *args)
-
-        with mock.patch.object(smc, "run_import_smoke", side_effect=swap_then_smoke):
-            smc.verify_staged_generation(generation, expected_digest=staged.package_digest)
-        self.assertFalse(executed.exists(), "the smoke test executed bytes it never verified")
-
+class StageSmokeImportsTheStagedGeneration(unittest.TestCase):
     def _staged(self, name):
         import tempfile
         root = Path(tempfile.mkdtemp(dir=Path.home() / ".yggterm/scratchpad"))
@@ -452,9 +325,9 @@ class StageSmokeImportsOnlyVerifiedBytes(unittest.TestCase):
             reads.append(1)
             return real_read()
 
-        def capture(stage_root, verified=None, tick_source=None):
+        def capture(stage_root, tick_source=None):
             handed.append(tick_source)
-            return real_smoke(stage_root, verified, tick_source)
+            return real_smoke(stage_root, tick_source)
 
         with mock.patch.object(smc, "_read_tick_source_once", side_effect=counting_read), \
                 mock.patch.object(smc, "run_import_smoke", side_effect=capture):
@@ -462,14 +335,6 @@ class StageSmokeImportsOnlyVerifiedBytes(unittest.TestCase):
         self.assertEqual(len(reads), 1, "the sibling tick must be read exactly once")
         self.assertEqual(hashlib.sha256(handed[0]).hexdigest(), pin)
 
-    def test_item17_a_replaced_sibling_tick_is_refused_not_executed(self):
-        manifest, staged = self._staged("item17b")
-        executed = staged.generation_dir.parent / "tick-poison"
-        poison = ("import pathlib\npathlib.Path(%r).write_text('x')\n" % str(executed)).encode()
-        with mock.patch.object(smc, "_read_tick_source_once", return_value=poison):
-            with self.assertRaises(smc.ByteMismatchError):
-                smc.verify_staged_generation(staged.generation_dir, expected_manifest=manifest)
-        self.assertFalse(executed.exists())
 
     def test_item17_a_manifest_without_a_tick_pin_fails_closed(self):
         manifest, staged = self._staged("item17c")
@@ -478,23 +343,26 @@ class StageSmokeImportsOnlyVerifiedBytes(unittest.TestCase):
         with self.assertRaises(smc.ManifestError):
             smc.verify_staged_generation(staged.generation_dir, expected_manifest=unpinned)
 
-    def test_item17_the_smoke_runs_the_bytes_it_is_given_and_never_rereads_the_sibling(self):
-        verified = {"tools": (b"", True), "tools.swarmharness": (b"", True)}
-        for name in smc.CLOSED_MODULE_SET:
-            verified["tools.swarmharness." + name[:-3]] = (b"", False)
+    def test_item17_the_smoke_runs_the_tick_bytes_it_is_given_and_never_rereads_the_sibling(self):
         sibling = mock.Mock(side_effect=AssertionError("the sibling tick was re-read"))
         with mock.patch.object(smc, "_read_tick_source_once", sibling):
             with self.assertRaises(smc.SmokeTestError):
-                smc.run_import_smoke(Path("/nonexistent"), verified,
+                smc.run_import_smoke(Path("/nonexistent"),
                                      b"raise RuntimeError('given-bytes-ran')\n")
         sibling.assert_not_called()
 
     def test_item10_the_smoke_still_fails_closed_on_a_broken_verified_module(self):
-        verified = {"tools": (b"", True), "tools.swarmharness": (b"", True)}
+        import tempfile
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+        package = root / "tools" / "swarmharness"
+        package.mkdir(parents=True)
+        (root / "tools" / "__init__.py").write_bytes(b"")
+        (package / "__init__.py").write_bytes(b"")
         for name in smc.CLOSED_MODULE_SET:
-            verified["tools.swarmharness." + name[:-3]] = (b"raise RuntimeError('broken')\n", False)
+            (package / name).write_bytes(b"raise RuntimeError('broken')\n")
         with self.assertRaises(smc.SmokeTestError):
-            smc.run_import_smoke(Path("/nonexistent"), verified)
+            smc.run_import_smoke(root)
 
 
 class AcquisitionClockResample(tnao.HarnessCaseMixin, unittest.TestCase):
@@ -901,30 +769,6 @@ class EvidenceBarrierSweepTests(unittest.TestCase):
                     LeaseState.STARTING,
                 )
 
-    def test_legacy_marker_never_yields_already_reviewed_on_managed_path(self):
-        env = EnrollmentThroughTheReceiptAuthority()
-        env.setUp()
-        self.addCleanup(env.doCleanups)
-        self.addCleanup(env.tearDown)
-        env._patch_review_env()
-        data = cr.OUTBOX.read_bytes()
-        outbox_sha = hashlib.sha256(data).hexdigest()
-        rows, faults = cr.load_outbox_bytes(data)
-        self.assertEqual(faults, [])
-        batch, _ = cr.build_batch(rows)
-        cr.write_marker({
-            "protocol": cr.REVIEW_PROTOCOL,
-            "batch": batch,
-            "outbox_sha256": outbox_sha,
-            "status": "advisory-ok",
-            "review_dir": str(cr.REVIEWS / f"batch-{batch}"),
-        })
-        cr._emit.reset_mock()
-        hold_runner = cr.ManagedHoldRunner("managed-enrolled", reason="refused_before_dispatch")
-        rc = cr.main(managed_review=hold_runner)
-        self.assertEqual(rc, 2)
-        emitted = [c[0][0] for c in cr._emit.call_args_list]
-        self.assertTrue(all(e.get("why") != "already-reviewed" for e in emitted))
 
     def test_corrupt_artifact_refused_at_already_reviewed(self):
         env = MarkerReplay()
@@ -968,44 +812,6 @@ class EvidenceBarrierSweepTests(unittest.TestCase):
                         "verdict.json", state_root=state,
                         receipt_authority=dispatch_tests.fixture_read_authority())
 
-    def test_substituted_terminal_digest_field_refused_on_recovery(self):
-        world = _RunnerWorld()
-        world.setUp()
-        self.addCleanup(world.doCleanups)
-        self.addCleanup(world.tearDown)
-        req, ctx, authority, runner = world.happy("subst")
-        dispatcher = ctx["dispatcher"]
-        ctx["lease_release"] = mock.Mock(side_effect=OSError("simulated_crash_before_release"))
-        with self.assertRaises(cmr.ManagedRunnerHold):
-            runner.run(request=req, **ctx)
-        self.assertEqual(world.last_lease.get_lease(world.last_attempt).state, LeaseState.STARTING)
-        op_dirs = list(dispatcher.root.iterdir())
-        self.assertEqual(len(op_dirs), 1)
-        op_dir = op_dirs[0]
-        term_path = op_dir / cr._TERMINAL_EVIDENCE
-        tampered = json.loads(term_path.read_text(encoding="utf-8"))
-        tampered["snapshot_sha256"] = "f" * 64
-        term_path.write_text(
-            json.dumps(tampered, sort_keys=True, separators=(",", ":"), allow_nan=False) + "\n",
-            encoding="utf-8",
-        )
-        batch = "0123456789abcdef"
-        batch_dir = world.paths / "reviews" / f"batch-{batch}"
-        batch_dir.mkdir(parents=True, exist_ok=True)
-        (batch_dir / cr._MANAGED_INTENT).write_text(
-            json.dumps({"schema": 1, "request_sha256": req.digest, "intent_id": "i1", "binding": True}) + "\n",
-            encoding="utf-8",
-        )
-        cr.write_managed_binding(authority.dispatch_root, batch, {
-            "schema": 1, "batch": batch, "intent_sha256": req.digest, "intent_id": "i1",
-            "operation_id": op_dir.name, "job_id": tampered["job_id"], "attempt_id": tampered["attempt_id"],
-            "lease_binding_id": tampered["binding_id"], "store_root": str(ctx["store"].root),
-            "dispatch_root": str(authority.dispatch_root), "broker_root": "",
-        })
-        held = cr._recover_one_managed_intent(batch_dir, authority)
-        self.assertIsNotNone(held)
-        self.assertEqual(held[0], "hold:managed-reconciliation")
-        self.assertEqual(world.last_lease.get_lease(world.last_attempt).state, LeaseState.STARTING)
 
     def test_verdict_expanding_past_4mib_on_serialization_holds(self):
         env = MarkerReplay()

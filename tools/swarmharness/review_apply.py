@@ -436,11 +436,7 @@ def _pin_subject_root(subject_root):
 
 
 def _sync_dir(path):
-    dfd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
+    durable_fs.sync_dir(path, nofollow=True)
 
 
 def _read_fd_all(fd):

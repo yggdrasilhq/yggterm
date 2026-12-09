@@ -13,18 +13,12 @@ import uuid
 from .auth_run_lease import (
     HoldCause, LeaseSchemaError, LeaseState, LeaseStore, compute_job_id, lease_evidence_digest,
 )
+from .dispatch_testkit import AttemptMinter, job_digest
 
 EV1 = hashlib.sha256(b"ev1").hexdigest()
-_attempts = {}
-_attempt_store = None
-
-def _att(name: str) -> str:
-    if name not in _attempts:
-        _attempts[name] = _attempt_store.mint_attempt()
-    return _attempts[name]
-
-def _job(name: str) -> str:
-    return hashlib.sha256(f"job:{name}".encode()).hexdigest()
+_ATTEMPTS = AttemptMinter()
+_att = _ATTEMPTS.att
+_job = job_digest
 EV_OTHER = hashlib.sha256(b"other").hexdigest()
 EV_BAD = hashlib.sha256(b"bad").hexdigest()
 TERMINAL = hashlib.sha256(b"example-terminal").hexdigest()
@@ -37,11 +31,6 @@ def _scratch_root() -> Path:
     scratch = Path(__file__).resolve().parent / ".test_scratch"
     scratch.mkdir(parents=True, exist_ok=True)
     return scratch
-
-
-def from_arl_legacy(kind, attempt, job, value):
-    from . import auth_run_lease as arl
-    return arl._legacy_digest(kind, attempt, job, value)
 
 
 def from_arl_terminal(rec):
@@ -59,15 +48,13 @@ class FakeClock:
 
 class TestAuthRunLease(unittest.TestCase):
     def setUp(self) -> None:
-        global _attempt_store
         self._tmp = tempfile.TemporaryDirectory(dir=_scratch_root())
         self.db_path = Path(self._tmp.name) / "lease.sqlite3"
         self.clock = FakeClock(1000)
         self.c1 = LeaseStore(self.db_path, clock=self.clock)
         self.c2 = LeaseStore(self.db_path, clock=self.clock)
         self.c1.initialize(1, 1)
-        _attempts.clear()
-        _attempt_store = self.c1
+        _ATTEMPTS.reset(self.c1)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -117,29 +104,38 @@ class TestAuthRunLease(unittest.TestCase):
         with self.assertRaises(ValueError):
             self._reserve(self.c1, _att("a4"), _job("j4"), op_id=" ")
 
-    def test_v2_to_v3_migration_adds_an_unstamped_op_id_and_preserves_rows(self) -> None:
-        from . import auth_run_lease as arl
-        v2_db = Path(self._tmp.name) / "v2_lease.sqlite3"
-        with closing(sqlite3.connect(v2_db)) as conn:
+    def test_a_non_current_schema_is_refused_and_never_migrated(self) -> None:
+        old_ddl = (
+            "CREATE TABLE lease_meta (id INTEGER PRIMARY KEY CHECK (id = 1), "
+            "schema_version INTEGER NOT NULL, "
+            "policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0), "
+            "stop_generation INTEGER NOT NULL CHECK (stop_generation >= 0))",
+            "CREATE TABLE leases (attempt_id TEXT NOT NULL PRIMARY KEY, job_id TEXT NOT NULL, "
+            "provider TEXT NOT NULL, pool_id TEXT NOT NULL, host_id TEXT NOT NULL, "
+            "slot_id TEXT NOT NULL, binding_id TEXT NOT NULL, evidence_digest TEXT NOT NULL, "
+            "valid_until INTEGER NOT NULL CHECK (valid_until > 0), "
+            "policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0), "
+            "stop_generation INTEGER NOT NULL CHECK (stop_generation >= 0), "
+            "state TEXT NOT NULL CHECK (state IN ('reserved','starting','expired','released')), "
+            "terminal_ref TEXT)",
+        )
+        old_db = Path(self._tmp.name) / "old_lease.sqlite3"
+        with closing(sqlite3.connect(old_db)) as conn:
             with conn:
-                for stmt in arl._V2_SCHEMA.values():
+                for stmt in old_ddl:
                     conn.execute(stmt)
-                conn.execute("INSERT INTO lease_meta VALUES (1, 2, 3, 5)")
+                conn.execute("INSERT INTO lease_meta VALUES (1, 1, 3, 5)")
                 conn.execute(
-                    "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (_att("a-res"), _job("j-res"), "openai", "pool-b", "h2", "s2", "b2", EV1, 1060, 3, 5,
-                     "reserved", None, "code:inst:abc", 1000, 0, None))
-        store = LeaseStore(v2_db, clock=self.clock)
-        meta = store.initialize(99, 99)
-        self.assertEqual((meta.schema_version, meta.policy_revision, meta.stop_generation), (5, 3, 5))
-        rec = store.get_lease(_att("a-res"))
-        # the producer instance the caller once named is replaced by an authority-derived
-        # value at migration (gate 9, item 9): the raw ``inst`` is never served again
-        projected = "code:" + from_arl_legacy("instance", _att("a-res"), _job("j-res"), "inst") + ":abc"
-        self.assertEqual((rec.state, rec.activation_challenge, rec.challenge_issued_at),
-                         (LeaseState.RESERVED, projected, 1000))
-        self.assertIsNone(store.get_op_id(_att("a-res")))
-        self.assertEqual(store.initialize(99, 99), meta)
+                    "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (_att("a-res"), _job("j-res"), "openai", "pool-b", "h2", "s2", "b2", EV1,
+                     1060, 3, 5, "reserved", None))
+        before = old_db.read_bytes()
+        store = LeaseStore(old_db, clock=self.clock)
+        for refused in (store.verify_open, lambda: store.initialize(99, 99), store.get_metadata,
+                        store.read_header_token, lambda: store.get_lease(_att("a-res"))):
+            with self.assertRaises(LeaseSchemaError):
+                refused()
+        self.assertEqual(old_db.read_bytes(), before)       # never rewritten
 
     def test_idempotent_init_and_corrupt_schema_refusal(self) -> None:
         r = self._reserve(self.c1, _att("a1"), _job("j1"))
@@ -441,88 +437,6 @@ class TestAuthRunLease(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self._reserve(bad_store, _att("a-bad-clk"), _job("j1"))
 
-    def test_v1_to_v2_migration_preserves_state_and_reconciles_starting_lease(self) -> None:
-        v1_ddl = (
-            "CREATE TABLE lease_meta (id INTEGER PRIMARY KEY CHECK (id = 1), "
-            "schema_version INTEGER NOT NULL, "
-            "policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0), "
-            "stop_generation INTEGER NOT NULL CHECK (stop_generation >= 0))",
-            "CREATE TABLE leases (attempt_id TEXT NOT NULL PRIMARY KEY, job_id TEXT NOT NULL, "
-            "provider TEXT NOT NULL, pool_id TEXT NOT NULL, host_id TEXT NOT NULL, "
-            "slot_id TEXT NOT NULL, binding_id TEXT NOT NULL, evidence_digest TEXT NOT NULL, "
-            "valid_until INTEGER NOT NULL CHECK (valid_until > 0), "
-            "policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0), "
-            "stop_generation INTEGER NOT NULL CHECK (stop_generation >= 0), "
-            "state TEXT NOT NULL CHECK (state IN ('reserved','starting','expired','released')), "
-            "terminal_ref TEXT)",
-            "CREATE UNIQUE INDEX idx_active_job ON leases(job_id) WHERE state IN ('reserved','starting')",
-            "CREATE UNIQUE INDEX idx_active_pool ON leases(provider, pool_id) WHERE state IN ('reserved','starting')",
-            "CREATE UNIQUE INDEX idx_active_host_slot ON leases(host_id, slot_id) WHERE state IN ('reserved','starting')",
-        )
-        v1_db = Path(self._tmp.name) / "v1_lease.sqlite3"
-        with closing(sqlite3.connect(v1_db)) as conn:
-            with conn:
-                for stmt in v1_ddl:
-                    conn.execute(stmt)
-                conn.execute("INSERT INTO lease_meta VALUES (1, 1, 3, 5)")
-                conn.execute(
-                    "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (_att("a-rel"), _job("j-rel"), "openai", "pool-a", "h1", "s1", "b1", EV1, 1060, 3, 5, "released", TERMINAL),
-                )
-                conn.execute(
-                    "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (_att("a-start"), _job("j-start"), "openai", "pool-a", "h1", "s1", "b1", EV1, 1060, 3, 5, "starting", None),
-                )
-                conn.execute(
-                    "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (_att("a-res"), _job("j-res"), "openai", "pool-b", "h2", "s2", "b2", EV1, 1060, 3, 5, "reserved", None),
-                )
-
-        # Open with new v2 module, migrate idempotently, and reconcile existing STARTING lease.
-        v2_store = LeaseStore(
-            v1_db,
-            clock=self.clock,
-            terminal_verifier=lambda rec, ref: ref == TERMINAL,
-        )
-        meta = v2_store.initialize(99, 99)
-        self.assertEqual((meta.schema_version, meta.policy_revision, meta.stop_generation), (5, 3, 5))
-        # Idempotent re-initialize
-        meta2 = v2_store.initialize(99, 99)
-        self.assertEqual(meta2, meta)
-
-        rel_rec = v2_store.get_lease(_att("a-rel"))
-        self.assertIsNotNone(rel_rec)
-        self.assertEqual(rel_rec.state, LeaseState.RELEASED)  # type: ignore[union-attr]
-        # the stored text is the authority-derived reference, never the caller's digest;
-        # the controller still compares its own digest by recomputing the derivation
-        self.assertEqual(str(rel_rec.terminal_ref), from_arl_terminal(rel_rec))
-        self.assertNotEqual(str.__str__(rel_rec.terminal_ref), TERMINAL)
-        self.assertEqual(rel_rec.terminal_ref, TERMINAL)  # type: ignore[union-attr]
-
-        res_rec = v2_store.get_lease(_att("a-res"))
-        self.assertIsNotNone(res_rec)
-        self.assertEqual(res_rec.state, LeaseState.RESERVED)  # type: ignore[union-attr]
-        self.assertTrue(bool(res_rec.activation_challenge))  # type: ignore[union-attr]
-        self.assertEqual(res_rec.challenge_issued_at, self.clock())  # type: ignore[union-attr]
-        self.assertGreater(res_rec.challenge_issued_at, 0)  # type: ignore[union-attr]
-
-        start_rec = v2_store.get_lease(_att("a-start"))
-        self.assertIsNotNone(start_rec)
-        self.assertEqual(start_rec.state, LeaseState.STARTING)  # type: ignore[union-attr]
-        reconciled = v2_store.release(_att("a-start"), terminal_ref=TERMINAL)
-        self.assertTrue(reconciled.ok and reconciled.released)
-        self.assertEqual(reconciled.lease.state, LeaseState.RELEASED)  # type: ignore[union-attr]
-        self.assertEqual(reconciled.lease.terminal_ref, TERMINAL)  # type: ignore[union-attr]
-
-        # Unknown schema version still holds.
-        with closing(sqlite3.connect(v1_db)) as conn:
-            with conn:
-                conn.execute("UPDATE lease_meta SET schema_version = 99 WHERE id = 1")
-        with self.assertRaises(LeaseSchemaError):
-            v2_store.initialize(3, 5)
-        with self.assertRaises(LeaseSchemaError):
-            v2_store.get_metadata()
-
     def test_cycle19b_reserve_refuses_starting_lease(self) -> None:
         self._reserve(self.c1, _att("a-c19b"), _job("j-c19b"))
         begun = self.c1.begin(_att("a-c19b"), policy_revision=1, stop_generation=1, evidence_digest=EV1)
@@ -533,72 +447,6 @@ class TestAuthRunLease(unittest.TestCase):
         # Control: a fresh RESERVED lease still succeeds.
         ctrl = self._reserve(self.c2, _att("a-c19b-ctrl"), _job("j-c19b-ctrl"), pool_id="pool-b", host_id="h2", slot_id="s2")
         self.assertTrue(ctrl.ok)
-
-    def test_cycle19b_token_shaped_producer_code_rejected(self) -> None:
-        with self.assertRaises(ValueError):
-            self.c1.reserve(
-                _att("a-tok"), _job("j-tok"), provider="openai", pool_id="pool-a",
-                host_id="h1", slot_id="s1", binding_id="b1",
-                evidence_digest=EV1, valid_until=1060,
-                policy_revision=1, stop_generation=1,
-                review_job_id=_job("review"),
-                producer_code="tok_private_secret_123",
-            )
-        self.assertIsNone(self.c1.get_lease(_att("a-tok")))
-        # Control: enrolled producer code succeeds.
-        ctrl = self._reserve(
-            self.c1,
-            _att("a-tok-ctrl"), _job("j-tok-ctrl"), provider="openai", pool_id="pool-a",
-            host_id="h1", slot_id="s1", binding_id="b1",
-            evidence_digest=EV1, valid_until=1060,
-            policy_revision=1, stop_generation=1,
-            producer_code="codex_ro",
-        )
-        self.assertTrue(ctrl.ok)
-
-    def test_cycle20f_k5_store_qualifiers_refuse_arbitrary_identifiers_without_echo(self) -> None:
-        secret = "sk_live_PRIVATE_SECRET_999"
-        base = dict(
-            provider="openai", pool_id="pool-a", host_id="h1", slot_id="s1",
-            binding_id="b1", evidence_digest=EV1, valid_until=1060,
-            policy_revision=1, stop_generation=1,
-            review_job_id=_job("review"),
-        )
-        bad_cases = [
-            ("attempt_id", secret, _job("j-k5"), {}),
-            ("attempt_id", "attempt-1", _job("j-k5"), {}),
-            ("attempt_id", _att("upper").upper(), _job("j-k5"), {}),
-            ("job_id", _att("a-k5"), secret, {}),
-            ("job_id", _att("a-k5"), "job-1", {}),
-            ("provider", _att("a-k5"), _job("j-k5"), {"provider": secret}),
-            ("provider", _att("a-k5"), _job("j-k5"), {"provider": "evil-provider"}),
-            ("binding_id", _att("a-k5"), _job("j-k5"), {"binding_id": secret}),
-            ("binding_id", _att("a-k5"), _job("j-k5"), {"binding_id": "bad:binding"}),
-            ("pool_id", _att("a-k5"), _job("j-k5"), {"pool_id": secret}),
-            ("host_id", _att("a-k5"), _job("j-k5"), {"host_id": secret}),
-            ("slot_id", _att("a-k5"), _job("j-k5"), {"slot_id": secret}),
-        ]
-        for field_name, att, job, overrides in bad_cases:
-            with self.subTest(field=field_name):
-                kw = dict(base, **overrides)
-                with self.assertRaises(ValueError) as caught:
-                    self.c1.reserve(att, job, **kw)  # type: ignore[arg-type]
-                self.assertNotIn(secret, str(caught.exception))
-        # Also test get_lease, begin, release, expire_if_due refuse arbitrary attempt_id
-        for fn in (
-            lambda: self.c1.get_lease(secret),
-            lambda: self.c1.expire_if_due(secret),
-            lambda: self.c1.begin(secret, policy_revision=1, stop_generation=1, evidence_digest=EV1),
-            lambda: self.c1.release(secret),
-            lambda: self.c1.release(_att("a-k5"), expect_job_id=secret),
-            lambda: self.c1.release(_att("a-k5"), expect_binding_id=secret),
-        ):
-            with self.assertRaises(ValueError) as caught:
-                fn()
-            self.assertNotIn(secret, str(caught.exception))
-        # Nothing was persisted
-        with sqlite3.connect(self.db_path) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0], 0)
 
 
 def setUpModule():

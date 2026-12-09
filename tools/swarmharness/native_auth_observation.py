@@ -240,11 +240,7 @@ def _validate_private_dir(directory: Path) -> None:
 
 def _fsync_dir(directory: Path) -> None:
     """fsync a directory so the entries created in it survive power loss."""
-    fd = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    durable_fs.sync_dir(directory, nofollow=True)
 
 
 def _ensure_private_dir(directory: Path) -> None:
@@ -400,21 +396,12 @@ class TrustedAcquisitionLog:
                                         return b"".join(chunks)
                                     chunks.append(chunk)
 
-                            repair_tail = durable_fs.classify_unterminated_jsonl_tail(repair_fd)
-                            if repair_tail is not None:
-                                if repair_tail[0] == "torn":
-                                    durable_fs.truncate_torn_jsonl_tail(repair_fd, repair_tail)
-                                else:
-                                    durable_fs.append_durable(repair_fd, b"\n")
+                            durable_fs.repair_jsonl_tail(repair_fd)
                             line = (json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n").encode()
                             if durable_fs.write_fragment(repair_fd, line) != len(line):
                                 raise OSError("short write to acquisition repair log")
                             os.fsync(repair_fd)
-                            dir_fd = os.open(str(self._path.parent), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                            try:
-                                os.fsync(dir_fd)
-                            finally:
-                                os.close(dir_fd)
+                            durable_fs.sync_dir(self._path.parent, nofollow=True)
                             verified = read_repairs()
                             if not verified.endswith(b"\n"):
                                 raise ValueError("acquisition repair record incomplete")
@@ -592,8 +579,10 @@ class ExecutableRefused(Exception):
         self.reason = reason
 
 
-_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 _TRUSTED_EXECUTABLE_MODE_MASK = 0o022  # group- and other-write
+_SHEBANG_MAX_DEPTH = 4        # script -> interpreter hops followed before refusing
+_SHEBANG_LINE_MAX = 256       # bytes read looking for the end of the shebang line
+_SHEBANG_SEARCH_PATH = ("/usr/bin", "/bin")  # the only PATH an env-style hop resolves on
 
 
 def _trusted_owner(uid: int) -> bool:
@@ -614,110 +603,62 @@ def _executable_dir_refusal(st: os.stat_result) -> str | None:
     return None
 
 
-def open_trusted_executable(path: object) -> tuple[int, dict[str, Any]]:
-    """Open the executable ``path`` reaches and return ``(fd, {path, dev, inode})``.
+def _check_executable(path: object) -> tuple[str, dict[str, Any]]:
+    """``(realpath, {path, dev, inode})`` of the executable ``path`` reaches. Refused
+    with one fixed reason code when the file is not a regular executable owned by
+    this user or root, when group or other may write it, or when any directory from
+    the root down to it may be changed by anyone else.
 
-    This is the ONLY way the fleet turns an executable path into an identity: a
-    caller that wants the identity gets the verified descriptor with it, and runs
-    that descriptor (``/proc/self/fd/<fd>``), so the bytes checked are the bytes
-    run. Refused with one fixed reason code when the file is not a regular
-    executable owned by this user or root, when group or other may write it, or
-    when any directory from the root down to it may be changed by anyone else.
-    The caller closes ``fd``."""
+    Scope: this is a check by path at call time. Another user cannot change a file
+    or directory that passes it; the same OS user replacing the file in place
+    afterwards is the documented same-user trust boundary and is not defended."""
     if not isinstance(path, str) or not path or not os.path.isabs(path):
         raise ExecutableRefused("executable_not_absolute")
     try:
         real = os.path.realpath(path, strict=True)
-    except (OSError, ValueError):
-        raise ExecutableRefused("executable_unresolved") from None
-    parts = [part for part in real.split("/") if part]
-    if not parts:
-        raise ExecutableRefused("executable_not_regular")
-    try:
-        directory = os.open("/", os.O_RDONLY | os.O_DIRECTORY | _O_CLOEXEC)
-    except OSError:
-        raise ExecutableRefused("executable_ancestor_untrusted") from None
-    leaf = None
-    try:
-        refusal = _executable_dir_refusal(os.fstat(directory))
-        if refusal is not None:
-            raise ExecutableRefused(refusal)
-        for part in parts[:-1]:
-            try:
-                nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | _O_CLOEXEC,
-                              dir_fd=directory)
-            except OSError:
-                raise ExecutableRefused("executable_unresolved") from None
-            os.close(directory)
-            directory = nxt
-            refusal = _executable_dir_refusal(os.fstat(directory))
+        for ancestor in reversed(Path(real).parents):
+            refusal = _executable_dir_refusal(os.lstat(ancestor))
             if refusal is not None:
                 raise ExecutableRefused(refusal)
-        try:
-            leaf = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | _O_CLOEXEC,
-                           dir_fd=directory)
-        except OSError:
-            raise ExecutableRefused("executable_unresolved") from None
-        st = os.fstat(leaf)
-        if not stat.S_ISREG(st.st_mode):
-            raise ExecutableRefused("executable_not_regular")
-        if not _trusted_owner(st.st_uid):
-            raise ExecutableRefused("executable_owner_untrusted")
-        if st.st_mode & _TRUSTED_EXECUTABLE_MODE_MASK:
-            raise ExecutableRefused("executable_writable")
-        if not os.access(f"/proc/self/fd/{leaf}", os.X_OK):
-            raise ExecutableRefused("executable_not_executable")
-        os.set_inheritable(leaf, False)
-        result, leaf = (leaf, {"path": real, "dev": st.st_dev, "inode": st.st_ino}), None
-        return result
-    finally:
-        os.close(directory)
-        if leaf is not None:
-            os.close(leaf)
+        st = os.lstat(real)
+    except (OSError, ValueError):
+        raise ExecutableRefused("executable_unresolved") from None
+    if not stat.S_ISREG(st.st_mode):
+        raise ExecutableRefused("executable_not_regular")
+    if not _trusted_owner(st.st_uid):
+        raise ExecutableRefused("executable_owner_untrusted")
+    if st.st_mode & _TRUSTED_EXECUTABLE_MODE_MASK:
+        raise ExecutableRefused("executable_writable")
+    if not os.access(real, os.X_OK):
+        raise ExecutableRefused("executable_not_executable")
+    return real, {"path": real, "dev": st.st_dev, "inode": st.st_ino}
 
 
-# The shebang interpreter chain. The kernel resolves a script's interpreter BY PATH
-# at exec time, so binding the script inode alone leaves the interpreter free to be
-# swapped. The launch API below therefore resolves the whole chain up front, runs
-# every hop through the same trust check, and executes the last NON-script program
-# through its verified descriptor with the verified script descriptors as arguments
-# (the kernel never reads a shebang at launch).
-_SHEBANG_MAX_DEPTH = 4        # script -> interpreter hops followed before refusing
-_SHEBANG_LINE_MAX = 256       # bytes read looking for the end of the shebang line
-_SHEBANG_SEARCH_PATH = ("/usr/bin", "/bin")  # the only PATH an env-style hop resolves on
-
-
-def _read_shebang(fd: int) -> tuple[str, str] | None:
-    """``(interpreter, optional_arg)`` when the open file starts with ``#!``; None for
-    a native program. Refused with a fixed code when the line cannot be bound."""
+def _interpreter_of(real: str) -> str | None:
+    """The next hop of a script: its absolute interpreter, or for an ``env``-style
+    shebang the program it names, resolved on the fixed search path. None for a
+    native program. Options, a relative interpreter or an unparseable line are
+    refused with a fixed code."""
     try:
-        head = os.pread(fd, _SHEBANG_LINE_MAX + 1, 0)
+        with open(real, "rb") as handle:
+            head = handle.read(_SHEBANG_LINE_MAX + 1)
     except OSError:
         raise ExecutableRefused("executable_unresolved") from None
     if not head.startswith(b"#!"):
         return None
     line, newline, _rest = head[2:].partition(b"\n")
-    if not newline and len(head) > _SHEBANG_LINE_MAX:
-        raise ExecutableRefused("shebang_unbindable")
     try:
         text = line.decode("utf-8").strip(" \t\r")
     except UnicodeDecodeError:
         raise ExecutableRefused("shebang_unbindable") from None
-    if not text or "\0" in text:
-        raise ExecutableRefused("shebang_unbindable")
     interpreter, _sep, argument = text.partition(" ")
     interpreter = interpreter.split("\t", 1)[0]
     argument = argument.strip(" \t")
-    if not os.path.isabs(interpreter):
+    if ((not newline and len(head) > _SHEBANG_LINE_MAX) or not text or "\0" in text
+            or not os.path.isabs(interpreter)):
         raise ExecutableRefused("shebang_unbindable")
-    return interpreter, argument
-
-
-def _resolve_env_hop(argument: str) -> str:
-    """An ``env``-style shebang names its program on a PATH search. Resolve it here, on
-    the fixed trusted search path, to an absolute path that is then verified like any
-    other hop; the unresolved lookup is never left to the launch. Options and a
-    multi-word argument are refused."""
+    if os.path.basename(interpreter) != "env" and os.path.basename(os.path.realpath(interpreter)) != "env":
+        return interpreter
     if (not argument or argument.startswith("-") or " " in argument or "\t" in argument
             or "=" in argument):
         raise ExecutableRefused("shebang_env_unresolved")
@@ -728,129 +669,44 @@ def _resolve_env_hop(argument: str) -> str:
     for directory in _SHEBANG_SEARCH_PATH:
         candidate = os.path.join(directory, argument)
         try:
-            present = _strict_lexists(candidate)
+            if _strict_lexists(candidate):
+                return candidate
         except OSError:
             # a lookup error is not "absent": the chain cannot be bound
-            raise ExecutableRefused("shebang_env_unresolved") from None
-        if present:
-            return candidate
+            break
     raise ExecutableRefused("shebang_env_unresolved")
 
 
-class TrustedLaunch:
-    """A verified executable chain held open as descriptors.
-
-    ``exec_fd`` is the verified native program (never a script); ``script_fds`` are the
-    verified scripts, outermost (``command[0]``) first. ``argv(command)`` is the argument
-    vector that runs the chain with those descriptors; ``pass_fds`` are the descriptors
-    the child must inherit; ``chain`` is the identity of every hop, script first. The
-    caller closes the launch (``close()``) once the child is started."""
-
-    def __init__(self, hops: list[tuple[int, dict[str, Any], str]]) -> None:
-        # hops: (fd, identity, shebang argument) outermost script first, program last
-        self._hops = hops
-        self.exec_fd = hops[-1][0]
-        self.exec_path = hops[-1][1]["path"]
-        self.script_fds = tuple(hop[0] for hop in hops[:-1])
-        self.chain = tuple(dict(hop[1]) for hop in hops)
-
-    @property
-    def pass_fds(self) -> tuple[int, ...]:
-        return (self.exec_fd, *self.script_fds)
-
-    def argv(self, command: Any) -> list[str]:
-        """``[program, <hop argument, /proc/self/fd/<script>> innermost first, *rest]``."""
-        argv = [self.exec_path]
-        for fd, _identity, argument in reversed(self._hops[:-1]):
-            if argument:
-                argv.append(argument)
-            argv.append(f"/proc/self/fd/{fd}")
-        argv.extend(command[1:])
-        return argv
-
-    def close(self) -> None:
-        hops, self._hops = self._hops, []
-        for fd, _identity, _argument in hops:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-    def __enter__(self) -> "TrustedLaunch":
-        return self
-
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
-
-
-def open_trusted_launch(path: object) -> TrustedLaunch:
-    """Verify ``path`` AND its whole shebang interpreter chain; return the open chain.
-
-    Every hop passes ``open_trusted_executable``. An ``env``-style hop is resolved on
-    the fixed search path and the program it names is the hop that is verified (env
-    itself is not run). More than ``_SHEBANG_MAX_DEPTH`` hops, a relative or
-    unparseable shebang, or an unresolvable env lookup is refused with one fixed code.
-    The launch never lets the kernel resolve an interpreter by path."""
-    hops: list[tuple[int, dict[str, Any], str]] = []
-    try:
-        current: object = path
-        while True:
-            fd, identity = open_trusted_executable(current)
-            try:
-                shebang = _read_shebang(fd)
-            except BaseException:
-                os.close(fd)
-                raise
-            if shebang is None:
-                hops.append((fd, identity, ""))
-                break
-            interpreter, argument = shebang
-            if len(hops) >= _SHEBANG_MAX_DEPTH:
-                os.close(fd)
-                raise ExecutableRefused("shebang_depth")
-            if (os.path.basename(interpreter) == "env"
-                    or os.path.basename(os.path.realpath(interpreter)) == "env"):
-                # env is not run: the program it would look up is the next hop, and
-                # its name (the shebang argument) is consumed by that resolution
-                hops.append((fd, identity, ""))
-                current = _resolve_env_hop(argument)
-            else:
-                hops.append((fd, identity, argument))
-                current = interpreter
-        launch = TrustedLaunch(hops)
-        hops = []
-        return launch
-    finally:
-        for fd, _identity, _argument in hops:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+def _check_chain(path: object) -> dict[str, Any]:
+    """Identity of ``path`` after checking it and every interpreter behind it."""
+    current, identity = path, None
+    for hop in range(_SHEBANG_MAX_DEPTH + 1):
+        real, hop_identity = _check_executable(current)
+        identity = hop_identity if identity is None else identity
+        current = _interpreter_of(real)
+        if current is None:
+            return identity
+    raise ExecutableRefused("shebang_depth")
 
 
 def executable_refusal(path: object) -> str | None:
     """The fixed refusal code for ``path`` (its whole interpreter chain included), or
     None when every hop is a trusted executable."""
     try:
-        launch = open_trusted_launch(path)
+        _check_chain(path)
     except ExecutableRefused as refused:
         return refused.reason
-    launch.close()
     return None
 
 
 def resolve_executable_identity(path: object) -> dict[str, Any] | None:
     """``{path, dev, inode}`` of the TRUSTED executable regular file an absolute
-    ``path`` reaches after realpath resolution (see ``open_trusted_executable``);
-    None for anything else, including a script whose interpreter chain cannot be
-    bound (see ``open_trusted_launch``)."""
+    ``path`` reaches after realpath resolution (see ``_check_executable``); None for
+    anything else, including a script whose interpreter chain fails the same check."""
     try:
-        launch = open_trusted_launch(path)
+        return _check_chain(path)
     except ExecutableRefused:
         return None
-    identity = dict(launch.chain[0])
-    launch.close()
-    return identity
 
 
 class TrustedProducer:
@@ -931,9 +787,6 @@ def _sealed_observation_matches(log_rec: Mapping[str, Any], prov: Mapping[str, A
         and hmac.compare_digest(sealed_fp, claimed_fp)
     )
 
-
-def _is_nonneg_int(v: object) -> bool:
-    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
 def _is_finite_num(v: object) -> bool:

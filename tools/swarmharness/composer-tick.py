@@ -55,17 +55,7 @@ def main():
     import os
 
     durable_fs.mkdir_entry_durable(STATE, parents=True, exist_ok=True)
-    gen_lock_fd = durable_fs.open_fd_lock(
-        STATE / "miner-generation.lock",
-        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW,
-        0o600,
-    )
-    try:
-        fcntl.flock(gen_lock_fd, fcntl.LOCK_SH)
-        os.pwrite(gen_lock_fd, f"{OUTBOX_LOCK_PROTOCOL}\n".encode("ascii"), 0)
-        return _run_miner_tick(fcntl, os)
-    finally:
-        os.close(gen_lock_fd)
+    return _run_miner_tick(fcntl, os)
 
 
 def _run_miner_tick(fcntl, os):

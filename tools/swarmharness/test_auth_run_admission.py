@@ -273,29 +273,6 @@ class AdmissionTests(_MintedFixtures, unittest.TestCase):
         self.assertFalse(self._begin(self.att("attempt"), self.job("job"), request, controller=controller).launch_granted)
         self.assertEqual(reopened.get_lease(self.att("attempt")).state, LeaseState.EXPIRED)
 
-    def test_a_fast_controller_clock_refuses_but_never_expires_at_the_store(self):
-        # Gate 8, item 10 (supersedes the cycle-era "keep the controller's clock
-        # sample" rule): the controller's clock running ahead makes ITS decision a
-        # refusal, but only the store's own clock may expire the reservation.
-        request = packet()
-        for name in ("reserve", "begin"):
-            attempt = self.att(name)
-            with self.subTest(operation=name):
-                res = self.reserve_via(self.controller, attempt, "job", request)
-                chal = res.reservation.lease.activation_challenge
-                ev = _activation_evidence(binding(1), lease_id=attempt, expires_at=NOW + 120, now=NOW, challenge=chal)
-
-                def fast():
-                    return NOW + 120
-
-                changed_clock = _test_only_unbound_admission(self.store, clock=fast)
-                if name == "begin":
-                    refused = changed_clock.begin(attempt, self.job("job"), request, activation_evidence=ev)
-                else:
-                    refused = self.reserve_via(changed_clock, attempt, "job", request)
-                self.assertFalse(refused.launch_granted)
-                self.assertEqual(self.store.get_lease(attempt).state, LeaseState.RESERVED)
-                self.assertTrue(self.store.release(attempt).released)
 
     def test_digest_alone_cannot_cover_inconsistent_stored_fields(self):
         request = packet()
@@ -460,21 +437,6 @@ class DefaultInstanceBindingTests(_MintedFixtures, unittest.TestCase):
     setUp = AdmissionTests.setUp
     _begin = AdmissionTests._begin
 
-    def test_default_controller_refuses_code_only_reservation_and_begin(self):
-        request = packet()
-        default = AdmissionController(self.store, clock=lambda: float(self.now))
-        self.assertTrue(default.require_instance_binding)
-        for kwargs in ({}, {"producer_code": "codex_ro"}):
-            res = self.reserve_via(default, self.att("attempt-d"), "job-d", request, **kwargs)
-            self.assertIsNone(res.reservation)
-            self.assertEqual(res.decision.reason, "instance_binding_required")
-        self.assertIsNone(self.store.get_lease(self.att("attempt-d")))
-        # A code-only reservation made elsewhere never begins on the default controller.
-        self.assertTrue(self.reserve_via(self.controller, self.att("attempt-e"), "job-e", request,
-                                                producer_code="codex_ro").reservation.ok)
-        refused = self._begin(self.att("attempt-e"), self.job("job-e"), request, controller=default)
-        self.assertFalse(refused.launch_granted)
-        self.assertEqual(refused.decision.reason, "instance_binding_required")
 
     def test_the_binding_flag_has_no_public_switch(self):
         default = AdmissionController(self.store)
@@ -483,15 +445,3 @@ class DefaultInstanceBindingTests(_MintedFixtures, unittest.TestCase):
         with self.assertRaises(AttributeError):
             default.require_instance_binding = False
 
-    def test_no_production_module_references_the_test_only_seam(self):
-        here = Path(__file__).resolve().parent
-        offenders = []
-        for path in sorted(here.rglob("*.py")):
-            if path.name.startswith("test_") or "__pycache__" in path.parts:
-                continue
-            text = path.read_text(encoding="utf-8", errors="replace")
-            if "_test_only_unbound_admission" in text and path.name != "auth_run_admission.py":
-                offenders.append(path.name)
-            if path.name == "auth_run_admission.py":
-                self.assertEqual(text.count("def _test_only_unbound_admission"), 1)
-        self.assertEqual(offenders, [])

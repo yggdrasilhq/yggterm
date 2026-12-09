@@ -43,12 +43,10 @@ except ImportError:  # kernel portability: pyyaml is the only non-stdlib dep
     yaml = None
 
 DEFAULT_YAML = Path("~/.yggterm/swarm-config.yaml")
-LEGACY_YAML = Path("~/.yggterm/swarmconfig.yaml")
 DEFAULT_STATE = Path("~/.yggterm/swarm")
 MAX_BYTES = 256 * 1024
 MAX_STORAGE_BYTES = 8 * MAX_BYTES
 MAX_CONFIG_JOURNAL_BYTES = 16 * 1024 * 1024
-KNOWN_MAJOR = 3
 SUPPORTED_MAJORS = (2, 3)
 GENESIS_HASH = "0" * 64
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -187,15 +185,6 @@ def _agent_unauthorized(old, new, *, issuer_role_ref=None):
                 bad.append("supply.pressure.demand (normalization failed)")
     return sorted(set(bad))
 
-FAULT_CODES = (
-    "yaml_syntax", "duplicate_key", "size_bound", "unsupported_major",
-    "unknown_field", "type_mismatch", "invalid_enum", "ref_missing",
-    "invariant_violation", "not_a_mapping", "checkpoint_corrupt",
-    "no_usable_config", "parser_missing",
-    "PRESSURE_SCHEMA", "PRESSURE_REF", "PRESSURE_PROFILE",
-    "PRESSURE_BOUNDS", "PRESSURE_SOURCE_CONFLICT", "PRESSURE_ROUTE_CONFLICT",
-    "PRESSURE_DELEGATION", "PRESSURE_BELOW_INFLIGHT",
-)
 
 PLANE_POLICIES = ("enabled", "draining", "disabled")
 BINDING_STATUS = ("declared", "admitted")
@@ -266,10 +255,6 @@ def atomic_write_json(path: Path, obj, *, stop_at: Path | None = None):
 
 def _fsync_file(path: Path):
     durable_fs.sync_file(path)
-
-
-def _fsync_dir(path: Path):
-    durable_fs.sync_dir(path)
 
 
 def _flatten(prefix, obj, out):
@@ -2141,11 +2126,11 @@ def _accept_locked(cfg_or_bytes, *, proposed_by, authority_class="owner",
         except OSError as exc:
             if exc.errno != errno.ENOENT:
                 raise
-        _fsync_dir(rdir)
-        _fsync_dir(P["releases"])
+        durable_fs.sync_dir(rdir)
+        durable_fs.sync_dir(P["releases"])
         _fsync_file(P["active"])
-        _fsync_dir(P["active"].parent)
-        _fsync_dir(P["active"].parent.parent)
+        durable_fs.sync_dir(P["active"].parent)
+        durable_fs.sync_dir(P["active"].parent.parent)
         return finish("already_active")
 
     parent = (cfg.get("identity") or {}).get("parent_hash") or GENESIS_HASH

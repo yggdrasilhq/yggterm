@@ -288,14 +288,6 @@ def _strict_tree_files(root):
     return found
 
 
-def _fsync_dir(directory):
-    fd = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
 def save_ledger(path, ledger):
     """Durable atomic persist: the route ledger counts a dispatch BEFORE its paid
     call, so the count must survive power loss: write and fsync a sibling temp file,
@@ -307,7 +299,7 @@ def save_ledger(path, ledger):
         stop_at=p.parent.parent,
         make_parents=True,
         mode=0o600,
-        sync_dir_fn=_fsync_dir,
+        sync_dir_fn=_durable_fs.sync_dir,
     )
 
 

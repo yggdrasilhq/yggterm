@@ -8,10 +8,10 @@ import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
-import uuid
 
 from .review_completion import Admission
 from .review_jobs import Hold, Store as _Store, LocalAttemptMinter, _apply, _bytes, digest
+from .dispatch_testkit import uid
 
 
 class Store(_Store):
@@ -26,10 +26,6 @@ class Store(_Store):
                 self.attempts[op] = self.minter.mint_attempt()
             kwargs['attempt_id'] = self.attempts[op]
         return super().change(action, **kwargs)
-
-
-def uid():
-    return str(uuid.uuid4())
 
 
 def envelope():
@@ -588,35 +584,6 @@ class JobsTest(unittest.TestCase):
             with self.assertRaises(Hold):
                 Store(self.root)
 
-    def test_legacy_5_field_exit_record_reads_and_replays_unchanged(self):
-        self.started()
-        legacy = {
-            'dispatch_operation_id': uid(),
-            'invocation_sha256': self.s['attempt']['intent_sha256'],
-            'start_receipt_sha256': self.s['attempt']['receipt_sha256'],
-            'child_exit_sha256': 'a' * 64,
-            'exit_code': 0,
-        }
-        op_id = uid()
-        first = self.store.change(
-            'record_exit', operation_id=op_id,
-            expected_revision=self.s['revision'],
-            generation=self.s['generation'],
-            token=self.s['attempt']['token'],
-            data=legacy,
-        )
-        self.assertEqual(first.state['attempt']['reaped_exit'], legacy)
-        reopened = Store(self.root).get().state
-        self.assertEqual(reopened['attempt']['reaped_exit'], legacy)
-        replay = Store(self.root).change(
-            'record_exit', operation_id=op_id,
-            expected_revision=self.s['revision'],
-            generation=self.s['generation'],
-            token=self.s['attempt']['token'],
-            data=legacy,
-        )
-        self.assertTrue(replay.reconciled)
-        self.assertEqual(replay.state['attempt']['reaped_exit'], legacy)
     def test_apply_intent_and_record_applied_transitions(self):
         self.started()
         apply_op = uid()

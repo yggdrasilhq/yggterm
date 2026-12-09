@@ -10,7 +10,6 @@ import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
-import uuid
 
 from . import review_jobs as jobs
 from . import review_snapshot as capture
@@ -18,10 +17,8 @@ from . import session_review
 from .review_completion import Admission, binding_digest
 from .review_stage import Bridge, Hold, PROTOCOL
 from .session_review import SessionReview, _canonical, _GENESIS, _live_digest, _now, _sha
+from .dispatch_testkit import uid
 
-
-def uid():
-    return str(uuid.uuid4())
 
 
 def run_bridge(root, snapshots, workspace, job, args, point, barrier, out,

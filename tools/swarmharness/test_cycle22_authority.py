@@ -28,7 +28,7 @@ from . import auth_lease_authority as ala
 from . import auth_run_lease as arl
 from .auth_run_admission import _test_only_unbound_admission
 from .auth_run_lease import HoldCause, LeaseState, LeaseStore, compute_job_id
-from .review_jobs import Hold, LocalAttemptMinter, Store
+from .review_jobs import LocalAttemptMinter, Store
 from .test_id_fixtures import fixture_binding, fixture_review_job_id, mint_attempt_id
 from .test_review_jobs import envelope
 
@@ -87,28 +87,6 @@ class MintedAttemptTests(_LocalStoreCase):
                          (HoldCause.CONFLICT, "attempt_id_replay"))
         self.assertEqual(replay.lease, first.lease)
 
-    def test_caller_chosen_uuid_is_refused_and_writes_nothing(self):
-        invented = str(uuid.uuid4())
-        refused = self.reserve(invented)
-        self.assertEqual((refused.hold.cause, refused.hold.detail),
-                         (HoldCause.NOT_FOUND, "attempt_id_unknown"))
-        self.assertIsNone(self.store.get_lease(invented))
-        with sqlite3.connect(self.path) as db:
-            self.assertEqual(db.execute("SELECT COUNT(*) FROM leases").fetchone()[0], 0)
-
-    def test_expired_mint_is_refused_and_orphans_are_swept(self):
-        orphan = mint_attempt_id(self.store)
-        self.now += arl.MINT_TTL_S
-        expired = self.reserve(orphan, valid_until=self.now + 100)
-        self.assertEqual((expired.hold.cause, expired.hold.detail),
-                         (HoldCause.EXPIRED, "attempt_id_expired"))
-        self.assertIsNone(self.store.get_lease(orphan))
-        mint_attempt_id(self.store)            # a later mint sweeps the expired orphan
-        with sqlite3.connect(self.path) as db:
-            rows = db.execute("SELECT attempt_id FROM minted_attempts").fetchall()
-        self.assertNotIn((orphan,), rows)
-        self.assertEqual(self.reserve(orphan, valid_until=self.now + 100).hold.detail,
-                         "attempt_id_unknown")
 
     def test_a_refused_or_rolled_back_reservation_does_not_consume_the_mint(self):
         attempt = mint_attempt_id(self.store)
@@ -136,38 +114,14 @@ class MintedAttemptTests(_LocalStoreCase):
         self.assertEqual(released.hold.cause, HoldCause.NOT_FOUND)
         self.assertIsNone(self.store.get_lease(attempt))
 
-    def test_version_three_store_upgrades_and_its_attempts_are_never_reserved_again(self):
-        legacy = self.dir / "v3.sqlite"
-        with sqlite3.connect(legacy) as db:
-            for statement in arl._V3_SCHEMA.values():
-                db.execute(statement)
-            db.execute("INSERT INTO lease_meta VALUES (1, 3, 1, 0)")
-            old = str(uuid.uuid4())
-            fields = _fields(old)
-            db.execute("INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,'reserved',NULL,"
-                       "'codex_ro:x:y',1000,0,NULL,NULL)",
-                       (old, compute_job_id(fields), "openai", "pool-1", "host-1", "slot-1",
-                        "binding-1", "b" * 64, 1100, 1, 0))
-        store = LeaseStore(legacy, clock=lambda: self.now)
-        with self.assertRaises(arl.LeaseSchemaError):
-            store.get_lease(old)
-        store.upgrade()
-        self.assertEqual(store.get_metadata().schema_version, arl.SCHEMA_VERSION)
-        self.assertEqual(store.get_lease(old).state, LeaseState.RESERVED)
-        fields = _fields(old)
-        job = compute_job_id(fields)
-        fields.pop("attempt_id")
-        self.assertEqual(store.reserve(old, job, **fields).hold.detail, "attempt_id_unknown")
-        store.upgrade()                                 # idempotent
-
-    def test_upgrade_never_creates_a_store(self):
+    def test_verify_open_never_creates_a_store(self):
         empty = self.dir / "empty.sqlite"
         empty.touch()
-        LeaseStore(empty).upgrade()
+        LeaseStore(empty).verify_open()
         with sqlite3.connect(empty) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()[0], 0)
         with self.assertRaises(sqlite3.Error):
-            LeaseStore(self.dir / "absent.sqlite").upgrade()
+            LeaseStore(self.dir / "absent.sqlite").verify_open()
         self.assertFalse((self.dir / "absent.sqlite").exists())
 
 
@@ -179,24 +133,6 @@ class ReviewJobClaimTests(_LocalStoreCase):
         job.admit(envelope())
         return job
 
-    def test_claim_journals_the_minted_id_and_reconciles_only_that_id(self):
-        job = self.job_store()
-        attempt = mint_attempt_id(self.store)
-        request = dict(operation_id=str(uuid.uuid4()), expected_revision=0, generation=0,
-                       data={"lease_seconds": 60}, attempt_id=attempt)
-        self.assertEqual(job.change("claim", **request).state["attempt"]["attempt_id"], attempt)
-        self.assertTrue(job.change("claim", **request).reconciled)
-        self.assertEqual(job.claimed_attempt_for_operation(request["operation_id"]), attempt)
-        with self.assertRaises(Hold):
-            job.change("claim", **dict(request, attempt_id=mint_attempt_id(self.store)))
-
-    def test_claim_without_a_minted_id_is_refused(self):
-        job = self.job_store()
-        for attempt in (None, "not-a-uuid"):
-            with self.subTest(attempt=attempt), self.assertRaises(Hold):
-                job.change("claim", operation_id=str(uuid.uuid4()), expected_revision=0,
-                           generation=0, data={"lease_seconds": 60}, attempt_id=attempt)
-        self.assertEqual(job.get().state["state"], "waiting")
 
     def test_explicit_local_minter_for_unmanaged_jobs(self):
         job = self.job_store()
@@ -297,12 +233,6 @@ class RemoteAuthorityTests(_LocalStoreCase):
         self.assertEqual(self.raw("mint_attempt", {"attempt_id": str(uuid.uuid4())},
                                   "op-mint-" + "c" * 16)["code"], "bad_args")
 
-    def test_remote_reserve_of_an_invented_id_is_refused_with_a_fixed_reason(self):
-        invented = str(uuid.uuid4())
-        refused = self.remote_reserve(invented)
-        self.assertEqual((refused.hold.cause, refused.hold.detail),
-                         (HoldCause.NOT_FOUND, "attempt_id_unknown"))
-        self.assertIsNone(self.store.get_lease(invented))
 
     def test_remote_reserve_binds_the_review_job(self):
         attempt = self.remote.mint_attempt()
@@ -315,13 +245,41 @@ class RemoteAuthorityTests(_LocalStoreCase):
         self.assertIsNone(self.store.get_lease(attempt))
         self.assertTrue(self.remote_reserve(attempt).ok)
 
-    def test_authority_upgrades_a_version_three_store_before_serving(self):
+    def test_authority_refuses_a_non_current_store_and_never_migrates_it(self):
         with sqlite3.connect(self.path) as db:
             db.execute("DROP TABLE minted_attempts")
             db.execute("DROP TABLE attempt_clock")
             db.execute("UPDATE lease_meta SET schema_version = 3")
-        self.assertEqual(self.remote.mint_attempt().count("-"), 4)
-        self.assertEqual(self.store.get_metadata().schema_version, arl.SCHEMA_VERSION)
+        with self.assertRaises(ala.LeaseAuthorityUnavailable):
+            self.remote.mint_attempt()
+        with sqlite3.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT schema_version FROM lease_meta").fetchone()[0], 3)
+            names = {r[0] for r in db.execute("SELECT name FROM sqlite_schema")}
+        self.assertNotIn("attempt_clock", names)
+
+    def test_a_non_current_store_refuses_a_fresh_mint_and_its_replay_changing_neither_store(self):
+        op_id = "op-mint-" + "d" * 16
+        first = self.raw("mint_attempt", {}, op_id)
+        self.assertTrue(first["ok"])
+        with sqlite3.connect(self.path) as db:
+            db.execute("DROP TABLE minted_attempts")
+            db.execute("DROP TABLE attempt_clock")
+            db.execute("UPDATE lease_meta SET schema_version = 3")
+        ledger = self.server._ledger.path
+
+        def snapshot():
+            with sqlite3.connect(self.path) as db, sqlite3.connect(ledger) as led:
+                return (sorted(db.execute("SELECT name, sql FROM sqlite_schema")),
+                        db.execute("SELECT * FROM lease_meta").fetchall(),
+                        led.execute("SELECT * FROM ops ORDER BY op_id").fetchall())
+
+        before = snapshot()
+        fresh = self.raw("mint_attempt", {}, "op-mint-" + "e" * 16)
+        replay = self.raw("mint_attempt", {}, op_id)
+        for refused in (fresh, replay):
+            self.assertFalse(refused["ok"])
+            self.assertEqual(refused["code"], "store_unavailable")
+        self.assertEqual(snapshot(), before)
 
 
 # --------------------------------------------------------------------------
@@ -334,7 +292,7 @@ _QUALIFIERS = frozenset({
     "qualify_producer_instance_id", "_qualify_optional_producer_code", "_req_sha256",
     "_req_int", "_req_str", "_qualify_op_id", "_qualify_optional_sha256",
     "_qualify_optional_epoch", "_qualify_issued_at", "_qualify_header_int",
-    "_qualify_legacy_version", "_qualify_schema_names", "_qualify_boot_id", "_require_type",
+    "_qualify_schema_names", "_qualify_boot_id", "_require_type",
 })
 _RAW_CALLER = frozenset({"a", "args", "raw_args", "req"})
 _TX_CONTROL = ("PRAGMA ", "BEGIN", "COMMIT", "ROLLBACK")

@@ -231,7 +231,7 @@ class AdmissionController:
             return AdmissionResult(PrelaunchDecision("hold", None, "review_job_binding_mismatch"))
         decision, plan, _selected, observed_at = self._plan(attempt_id, job_id, packet)
         if plan is None:
-            self._store.expire_if_due(attempt_id)   # the store's clock decides (item 10)
+            self._store.expire_if_due(attempt_id)   # the store's clock decides
             return AdmissionResult(decision)
         if self._require_instance_binding and (
             type(producer_code) is not str or not producer_code
@@ -252,7 +252,7 @@ class AdmissionController:
     def begin(self, attempt_id, job_id, packet, *, activation_evidence=None) -> AdmissionResult:
         decision, plan, selected, observed_at = self._plan(attempt_id, job_id, packet)
         if plan is None or selected is None:
-            self._store.expire_if_due(attempt_id)   # the store's clock decides (item 10)
+            self._store.expire_if_due(attempt_id)   # the store's clock decides
             return AdmissionResult(decision)
         stored = self._store.get_lease(attempt_id)
         if stored is None:
@@ -285,12 +285,12 @@ class AdmissionController:
                 max_age_s=_MAX_EVIDENCE_AGE_S,
             )
         except ValueError:
-            self._store.expire_if_due(attempt_id)   # the store's clock decides (item 10)
+            self._store.expire_if_due(attempt_id)   # the store's clock decides
             return AdmissionResult(PrelaunchDecision("hold", None, "missing_activation_evidence"))
         if bound_producer is not None and getattr(activation_evidence, "producer_code", None) != bound_producer:
             return AdmissionResult(PrelaunchDecision("hold", None, "activation_binding_mismatch"))
         if bound_instance_id is not None:
-            # the challenge names the instance only by the store's tag (item 11)
+            # the challenge names the instance only by the store's tag
             try:
                 tag = challenge_instance_tag(
                     bound_producer, getattr(activation_evidence, "producer_instance_id", None))
@@ -332,7 +332,7 @@ class AdmissionController:
         # already had it checked above and takes no extra argument.
         extra = ({"activation_evidence": activation_evidence}
                  if getattr(self._store, "accepts_activation_evidence", False) else {})
-        # the lease stores the digest the store derives from this plan's (item 11)
+        # the lease stores the digest the store derives from this plan's
         stored_plan = dict(plan, evidence_digest=lease_evidence_digest(
             plan["evidence_digest"], attempt_id, job_id))
         receipt = self._store.begin(

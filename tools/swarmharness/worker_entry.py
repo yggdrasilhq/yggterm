@@ -97,11 +97,7 @@ def _hash(data):
 
 
 def _sync_dir(directory):
-    fd = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    durable_fs.sync_dir(directory, nofollow=True)
 
 
 def _write(path, data):

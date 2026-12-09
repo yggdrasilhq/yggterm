@@ -24,7 +24,7 @@ import uuid
 from typing import Any, Callable, Iterator
 
 # --------------------------------------------------------------------------
-# The ONE suspend-inclusive clock (gate 8, item 8). A grant lifetime is a span of
+# The ONE suspend-inclusive clock. A grant lifetime is a span of
 # real time: CLOCK_MONOTONIC stops while the host is suspended, so a controller
 # that resumes after the authority deadline would still see time left. Linux
 # CLOCK_BOOTTIME keeps counting through suspend; on Darwin CLOCK_MONOTONIC does
@@ -45,7 +45,7 @@ SUSPEND_CLOCK_SOURCE = '''def suspend_inclusive_seconds():
 exec(compile(SUSPEND_CLOCK_SOURCE, "<suspend-inclusive-clock>", "exec"))
 
 # --------------------------------------------------------------------------
-# The lease LIFETIME contract (gate 9, item 6). Wall-clock time is never used to
+# The lease LIFETIME contract. Wall-clock time is never used to
 # decide that a lease or a minted attempt has expired. A deadline is stored on this
 # host's suspend-inclusive (boot-time) clock together with the id of the boot it
 # was measured in, and is live only while the SAME boot id is current and the clock
@@ -68,7 +68,7 @@ def read_boot_id() -> str:
 
 
 SCHEMA_VERSION = 5
-# The longest reservation an authority accepts, from its own clock (item 11: a
+# The longest reservation an authority accepts, from its own clock (a
 # caller-chosen deadline is bounded by the authority, never stored unbounded).
 MAX_RESERVATION_S = 3600
 _SQLITE_MAX_INT = (1 << 63) - 1
@@ -77,43 +77,15 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _SLUG_RE = re.compile(r"[a-z][a-z0-9-]{0,63}")
 SUPPORTED_PRODUCER_CODES = frozenset({"codex_ro", "ag_native", "claude_native"})
 SUPPORTED_PROVIDERS = frozenset({"openai", "anthropic", "google", "zai", "opencode", "moonshot"})
-_V1_SCHEMA = {
+# The one supported schema (version 5). A database written by any other version is
+# refused (``LeaseSchemaError``); no migration is provided.
+_SCHEMA = {
     "lease_meta": (
         "CREATE TABLE lease_meta (id INTEGER PRIMARY KEY CHECK (id = 1), "
         "schema_version INTEGER NOT NULL, "
         "policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0), "
         "stop_generation INTEGER NOT NULL CHECK (stop_generation >= 0))"
     ),
-    "leases": (
-        "CREATE TABLE leases (attempt_id TEXT NOT NULL PRIMARY KEY, job_id TEXT NOT NULL, "
-        "provider TEXT NOT NULL, pool_id TEXT NOT NULL, host_id TEXT NOT NULL, "
-        "slot_id TEXT NOT NULL, binding_id TEXT NOT NULL, evidence_digest TEXT NOT NULL, "
-        "valid_until INTEGER NOT NULL CHECK (valid_until > 0), "
-        "policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0), "
-        "stop_generation INTEGER NOT NULL CHECK (stop_generation >= 0), "
-        "state TEXT NOT NULL CHECK (state IN ('reserved','starting','expired','released')), "
-        "terminal_ref TEXT)"
-    ),
-}
-_V2_SCHEMA = {
-    "lease_meta": _V1_SCHEMA["lease_meta"],
-    "leases": (
-        "CREATE TABLE leases (attempt_id TEXT NOT NULL PRIMARY KEY, job_id TEXT NOT NULL, "
-        "provider TEXT NOT NULL, pool_id TEXT NOT NULL, host_id TEXT NOT NULL, "
-        "slot_id TEXT NOT NULL, binding_id TEXT NOT NULL, evidence_digest TEXT NOT NULL, "
-        "valid_until INTEGER NOT NULL CHECK (valid_until > 0), "
-        "policy_revision INTEGER NOT NULL CHECK (policy_revision >= 0), "
-        "stop_generation INTEGER NOT NULL CHECK (stop_generation >= 0), "
-        "state TEXT NOT NULL CHECK (state IN ('reserved','starting','expired','released')), "
-        "terminal_ref TEXT, "
-        "activation_challenge TEXT NOT NULL, "
-        "challenge_issued_at INTEGER NOT NULL CHECK (challenge_issued_at >= 0), "
-        "challenge_consumed INTEGER NOT NULL CHECK (challenge_consumed IN (0, 1)), "
-        "activation_valid_until INTEGER CHECK (activation_valid_until IS NULL OR activation_valid_until > 0))"
-    ),
-}
-_SCHEMA = {
-    "lease_meta": _V1_SCHEMA["lease_meta"],
     "leases": (
         "CREATE TABLE leases (attempt_id TEXT NOT NULL PRIMARY KEY, job_id TEXT NOT NULL, "
         "provider TEXT NOT NULL, pool_id TEXT NOT NULL, host_id TEXT NOT NULL, "
@@ -135,29 +107,23 @@ for name, cols in (
     ("idx_active_pool", "provider, pool_id"),
     ("idx_active_host_slot", "host_id, slot_id"),
 ):
-    idx_sql = f"CREATE UNIQUE INDEX {name} ON leases({cols}) WHERE state IN ('reserved','starting')"
-    _V1_SCHEMA[name] = idx_sql
-    _V2_SCHEMA[name] = idx_sql
-    _SCHEMA[name] = idx_sql
+    _SCHEMA[name] = f"CREATE UNIQUE INDEX {name} ON leases({cols}) WHERE state IN ('reserved','starting')"
 
-# Version 4: attempt ids are minted by the authority. ``reserved`` turns 1 in the
-# transaction that reserves the attempt, and is never cleared.
-_V3_SCHEMA = dict(_SCHEMA)
+# Attempt ids are minted by the authority. ``reserved`` turns 1 in the transaction
+# that reserves the attempt, and is never cleared.
 _SCHEMA["minted_attempts"] = (
     "CREATE TABLE minted_attempts (attempt_id TEXT NOT NULL PRIMARY KEY, "
     "expires_at INTEGER NOT NULL, reserved INTEGER NOT NULL CHECK (reserved IN (0, 1)))"
 )
-_V4_SCHEMA = dict(_SCHEMA)
-# Version 5: every deadline lives on the boot-time clock, beside the boot id it was
-# measured in (item 6). A row exists for a minted attempt (its mint deadline), is
-# replaced by the lease deadline at reserve, and gains the activation deadline at
-# begin. A lease or mint WITHOUT a row, or with another boot's id, is not live.
+# Every deadline lives on the boot-time clock, beside the boot id it was measured in.
+# A row exists for a minted attempt (its mint deadline), is replaced by the lease
+# deadline at reserve, and gains the activation deadline at begin. A lease or mint
+# WITHOUT a row, or with another boot's id, is not live.
 _SCHEMA["attempt_clock"] = (
     "CREATE TABLE attempt_clock (attempt_id TEXT NOT NULL PRIMARY KEY, "
     "boot_id TEXT NOT NULL, deadline_ms INTEGER NOT NULL CHECK (deadline_ms >= 0), "
     "activation_deadline_ms INTEGER CHECK (activation_deadline_ms IS NULL OR activation_deadline_ms >= 0))"
 )
-
 
 
 class LeaseSchemaError(RuntimeError):
@@ -232,7 +198,7 @@ class ReserveReceipt:
     lease: LeaseRecord | None = None
     hold: Hold | None = None
     # A success's remaining lifetime in ms, computed by the authority from a clock
-    # sample taken AFTER its final lease and fence reads (gate 8, item 4). A holder
+    # sample taken AFTER its final lease and fence reads. A holder
     # measures it from before it sent the request.
     remaining_ms: int | None = None
 
@@ -241,7 +207,7 @@ class ReserveReceipt:
 class AuthorityObservation:
     """A time the store's OWN boot-time clock produced (``LeaseStore.observe``). Only such an
     observation, issued by the same store, may stand in for the store's clock in an
-    expiry (gate 8, item 10): a caller's clock never expires a reservation."""
+    expiry: a caller's clock never expires a reservation."""
     at: float
     issuer: object = field(repr=False, compare=False)
     # the boot the sample was taken in: a sample is never compared across boots
@@ -386,26 +352,6 @@ def compute_job_id(fields: dict[str, Any]) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-LEASE_FIELD_QUALIFIERS = {
-    "attempt_id": qualify_attempt_id,
-    "job_id": qualify_job_id,
-    "provider": qualify_provider,
-    "pool_id": qualify_pool_id,
-    "host_id": qualify_host_id,
-    "slot_id": qualify_slot_id,
-    "binding_id": qualify_binding_id,
-    "evidence_digest": _req_sha256,
-    "terminal_ref": _req_sha256,
-    "valid_until": _req_int,
-    "policy_revision": _req_int,
-    "stop_generation": _req_int,
-    "activation_valid_until": _req_int,
-    "producer_code": qualify_producer_code,
-    "expect_job_id": qualify_job_id,
-    "expect_binding_id": qualify_binding_id,
-    "review_job_id": qualify_job_id,
-}
-
 
 def validate_reservation_success(
     rec: LeaseRecord | None,
@@ -416,7 +362,7 @@ def validate_reservation_success(
     expired_detail: str = "deadline_reached",
 ) -> Hold | None:
     """Validate that a lease is a RESERVED reservation under the current fence. Its
-    deadline is judged by the store's boot-time clock (item 6), never here."""
+    deadline is judged by the store's boot-time clock, never here."""
     if rec is None:
         return Hold(HoldCause.EXPIRED, expired_detail)
     if expected is not None and any(getattr(rec, k) != v for k, v in expected.items()):
@@ -510,12 +456,6 @@ def _qualify_header_int(val: object, name: str) -> int:
     return _req_int(val, name, max_val=_MAX_HEADER_INT)
 
 
-def _qualify_legacy_version(val: object) -> int:
-    if type(val) is not int or val not in (1, 2):
-        raise ValueError("invalid legacy schema version")
-    return val
-
-
 def _qualify_schema_names(val: object) -> tuple[str, ...]:
     if type(val) is not tuple or not val or any(name not in _SCHEMA for name in val):
         raise ValueError("unknown schema object")
@@ -531,7 +471,7 @@ def _require_job_binding(request: "_ReserveRequest") -> None:
 
 
 def lease_evidence_digest(evidence_digest: str, attempt_id: str, job_id: str) -> str:
-    """The evidence digest a lease STORES and echoes (gate 8, item 11): computed by the
+    """The evidence digest a lease STORES and echoes: computed by the
     store from the caller's admission digest, domain-separated and bound to the
     attempt and the job, so the persisted bytes are never the caller's own."""
     _req_sha256(evidence_digest, "evidence_digest")
@@ -543,7 +483,7 @@ def lease_evidence_digest(evidence_digest: str, attempt_id: str, job_id: str) ->
 
 
 def challenge_instance_tag(producer_code: str, producer_instance_id: str) -> str:
-    """The producer-instance part of an activation challenge (gate 8, item 11): a
+    """The producer-instance part of an activation challenge: a
     digest the store computes from the enrolled producer code and the instance
     digest, never the caller's bytes. A begin binds the sealed evidence's instance
     by recomputing this tag; nothing else names the instance."""
@@ -556,7 +496,7 @@ def challenge_instance_tag(producer_code: str, producer_instance_id: str) -> str
 
 def lease_terminal_reference(terminal_digest: str, attempt_id: str, job_id: str,
                              binding_id: str) -> str:
-    """The terminal reference a released lease STORES and echoes (gate 9, item 9):
+    """The terminal reference a released lease STORES and echoes:
     computed by the store from the controller's terminal digest, domain-separated and
     bound to the attempt, job and binding it was released under, so the persisted
     bytes are never the caller's own text. The controller recomputes it to compare."""
@@ -608,31 +548,6 @@ class TerminalReference(str):
 
     def __reduce__(self):
         return (TerminalReference, (str.__str__(self), *self._bound))
-
-
-def _legacy_digest(kind: str, attempt_id: str, job_id: str, value: str) -> str:
-    """The projection a pre-version-5 row's raw digest is replaced by at migration."""
-    raw = json.dumps(["ygg-lease-legacy-" + kind + "-v1", attempt_id, job_id, value],
-                     separators=(",", ":")).encode("ascii")
-    return hashlib.sha256(raw).hexdigest()
-
-
-def _project_legacy_row(row: "sqlite3.Row") -> tuple[str, str, str | None]:
-    """(evidence_digest, activation_challenge, terminal_ref) of a row written by an
-    older schema, with every field the CALLER once supplied replaced by an
-    authority-derived value: the evidence digest, the producer instance named inside
-    the challenge, and the terminal reference. Nothing raw survives the migration."""
-    attempt, job = row["attempt_id"], row["job_id"]
-    evidence = _legacy_digest("evidence", attempt, job, row["evidence_digest"])
-    challenge = row["activation_challenge"]
-    parts = challenge.split(":")
-    if len(parts) == 3:
-        parts[1] = _legacy_digest("instance", attempt, job, parts[1])
-        challenge = ":".join(parts)
-    terminal = row["terminal_ref"]
-    if terminal is not None:
-        terminal = lease_terminal_reference(terminal, attempt, job, row["binding_id"])
-    return evidence, challenge, terminal
 
 
 def _new_challenge(request: "_ReserveRequest") -> str:
@@ -792,43 +707,6 @@ class _ReleaseLease:
 
 
 @dataclass(frozen=True)
-class _CopiedLease:
-    """A row copied by a schema migration: its values are the store's own."""
-    row: sqlite3.Row
-    from_version: int
-    now: int
-    tail: tuple = field(init=False)
-
-    def __post_init__(self) -> None:
-        _require_type(self.row, sqlite3.Row)
-        _qualify_legacy_version(self.from_version)
-        _req_int(self.now, "now")
-        if self.from_version == 1:
-            tail = (secrets.token_hex(16), self.now, 1 if self.row["state"] == "starting" else 0, None)
-        else:
-            tail = (self.row["activation_challenge"], self.row["challenge_issued_at"],
-                    self.row["challenge_consumed"], self.row["activation_valid_until"])
-        object.__setattr__(self, "tail", tail)
-
-
-@dataclass(frozen=True)
-class _ProjectedLease:
-    """A pre-version-5 row rewritten at migration: every field the caller once
-    supplied is replaced by an authority-derived value (item 9)."""
-    row: sqlite3.Row
-    evidence_digest: str = field(init=False)
-    activation_challenge: str = field(init=False)
-    terminal_ref: str | None = field(init=False)
-
-    def __post_init__(self) -> None:
-        _require_type(self.row, sqlite3.Row)
-        evidence, challenge, terminal = _project_legacy_row(self.row)
-        object.__setattr__(self, "evidence_digest", evidence)
-        object.__setattr__(self, "activation_challenge", challenge)
-        object.__setattr__(self, "terminal_ref", terminal)
-
-
-@dataclass(frozen=True)
 class _ClockSet:
     """The boot-clock deadline of a minted or reserved attempt, with its boot id."""
     key: _AttemptKey
@@ -878,21 +756,11 @@ class _MetaFence:
 
 
 @dataclass(frozen=True)
-class _MetaCurrentVersion:
-    """Stamp the current schema version after a completed migration."""
-
-
-@dataclass(frozen=True)
 class _SchemaCreate:
     names: tuple
 
     def __post_init__(self) -> None:
         _qualify_schema_names(self.names)
-
-
-@dataclass(frozen=True)
-class _SchemaDropLeases:
-    """Drop the leases table during a migration (its rows were read first)."""
 
 
 @dataclass(frozen=True)
@@ -923,25 +791,11 @@ class _ActiveRows:
     """Every live (reserved or starting) lease row."""
 
 
-@dataclass(frozen=True)
-class _AllRows:
-    """Every lease row (a migration projects them all)."""
-
-
-@dataclass(frozen=True)
-class _LegacyLeaseRows:
-    from_version: int
-
-    def __post_init__(self) -> None:
-        _qualify_legacy_version(self.from_version)
-
-
 # -- sinks: the only writers -----------------------------------------------
 
 def _sink_leases(conn: sqlite3.Connection, change: object) -> sqlite3.Cursor:
     """The ONE writer of the ``leases`` table."""
-    _require_type(change, _NewLease, _ExpireLease, _SweepExpired, _StartLease,
-                  _ReleaseLease, _CopiedLease, _ProjectedLease)
+    _require_type(change, _NewLease, _ExpireLease, _SweepExpired, _StartLease, _ReleaseLease)
     if type(change) is _NewLease:
         return conn.execute(
             "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,'reserved',NULL,?,?,0,NULL,?)",
@@ -969,25 +823,10 @@ def _sink_leases(conn: sqlite3.Connection, change: object) -> sqlite3.Cursor:
             "activation_valid_until = ?, op_id = ? "
             "WHERE attempt_id = ? AND state = 'reserved' AND challenge_consumed = 0",
             (change.activation_valid_until, change.op_id, change.key.attempt_id))
-    if type(change) is _ReleaseLease:
-        return conn.execute(
-            "UPDATE leases SET state = 'released', terminal_ref = ?, op_id = ? "
-            "WHERE attempt_id = ?",
-            (change.terminal_ref, change.op_id, change.key.attempt_id))
-    if type(change) is _ProjectedLease:
-        return conn.execute(
-            "UPDATE leases SET evidence_digest = ?, activation_challenge = ?, terminal_ref = ? "
-            "WHERE attempt_id = ?",
-            (change.evidence_digest, change.activation_challenge, change.terminal_ref,
-             change.row["attempt_id"]))
-    # A migrated row carries no operation stamp: no ledger operation wrote it.
     return conn.execute(
-        "INSERT INTO leases VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)",
-        (change.row["attempt_id"], change.row["job_id"], change.row["provider"],
-         change.row["pool_id"], change.row["host_id"], change.row["slot_id"],
-         change.row["binding_id"], change.row["evidence_digest"], change.row["valid_until"],
-         change.row["policy_revision"], change.row["stop_generation"], change.row["state"],
-         change.row["terminal_ref"], *change.tail))
+        "UPDATE leases SET state = 'released', terminal_ref = ?, op_id = ? "
+        "WHERE attempt_id = ?",
+        (change.terminal_ref, change.op_id, change.key.attempt_id))
 
 
 def _sink_minted(conn: sqlite3.Connection, change: object) -> sqlite3.Cursor:
@@ -1021,24 +860,18 @@ def _sink_clock(conn: sqlite3.Connection, change: object) -> sqlite3.Cursor:
 
 def _sink_meta(conn: sqlite3.Connection, change: object) -> sqlite3.Cursor:
     """The ONE writer of the ``lease_meta`` table."""
-    _require_type(change, _MetaInit, _MetaFence, _MetaCurrentVersion)
+    _require_type(change, _MetaInit, _MetaFence)
     if type(change) is _MetaInit:
         return conn.execute("INSERT INTO lease_meta VALUES (1, ?, ?, ?)",
                             (SCHEMA_VERSION, change.policy_revision, change.stop_generation))
-    if type(change) is _MetaFence:
-        return conn.execute(
-            "UPDATE lease_meta SET policy_revision = ?, stop_generation = ? WHERE id = 1",
-            (change.policy_revision, change.stop_generation))
-    return conn.execute("UPDATE lease_meta SET schema_version = ? WHERE id = 1",
-                        (SCHEMA_VERSION,))
+    return conn.execute(
+        "UPDATE lease_meta SET policy_revision = ?, stop_generation = ? WHERE id = 1",
+        (change.policy_revision, change.stop_generation))
 
 
 def _sink_schema(conn: sqlite3.Connection, change: object) -> None:
     """The ONE writer of the schema (exact DDL from ``_SCHEMA`` only)."""
-    _require_type(change, _SchemaCreate, _SchemaDropLeases)
-    if type(change) is _SchemaDropLeases:
-        conn.execute("DROP TABLE leases")
-        return
+    _require_type(change, _SchemaCreate)
     for name in change.names:
         conn.execute(_SCHEMA[name])
 
@@ -1055,7 +888,7 @@ def _sink_header(conn: sqlite3.Connection, change: object) -> None:
 def _read_leases(conn: sqlite3.Connection, query: object):
     """The ONE reader of the ``leases`` table."""
     _require_type(query, _AttemptKey, _ReserveRequest, _OpStampQuery, _StampedRows,
-                  _ActiveRows, _AllRows, _LegacyLeaseRows)
+                  _ActiveRows)
     if type(query) is _AttemptKey:
         return conn.execute("SELECT * FROM leases WHERE attempt_id = ?",
                             (query.attempt_id,)).fetchone()
@@ -1072,23 +905,8 @@ def _read_leases(conn: sqlite3.Connection, query: object):
     if type(query) is _StampedRows:
         return conn.execute("SELECT attempt_id, op_id FROM leases "
                             "WHERE op_id IS NOT NULL").fetchall()
-    if type(query) is _ActiveRows:
-        return conn.execute("SELECT * FROM leases WHERE state IN ('reserved','starting') "
-                            "ORDER BY attempt_id").fetchall()
-    if type(query) is _AllRows:
-        return conn.execute("SELECT * FROM leases ORDER BY attempt_id").fetchall()
-    if query.from_version == 1:
-        return conn.execute(
-            "SELECT attempt_id, job_id, provider, pool_id, host_id, slot_id, binding_id, "
-            "evidence_digest, valid_until, policy_revision, stop_generation, state, terminal_ref, "
-            "NULL AS activation_challenge, NULL AS challenge_issued_at, "
-            "NULL AS challenge_consumed, NULL AS activation_valid_until "
-            "FROM leases").fetchall()
-    return conn.execute(
-        "SELECT attempt_id, job_id, provider, pool_id, host_id, slot_id, binding_id, "
-        "evidence_digest, valid_until, policy_revision, stop_generation, state, terminal_ref, "
-        "activation_challenge, challenge_issued_at, challenge_consumed, "
-        "activation_valid_until FROM leases").fetchall()
+    return conn.execute("SELECT * FROM leases WHERE state IN ('reserved','starting') "
+                        "ORDER BY attempt_id").fetchall()
 
 
 def _read_minted(conn: sqlite3.Connection, query: object):
@@ -1197,7 +1015,7 @@ class LeaseStore:
                 lambda: "injected-clock")
         self._boot_clock = boot_clock
         self._boot_id = boot_id
-        # the issuer identity of this store's own clock observations (item 10)
+        # the issuer identity of this store's own clock observations
         self._observer = object()
 
     @property
@@ -1207,7 +1025,7 @@ class LeaseStore:
     @property
     def lifetime_clock_is_boot(self) -> bool:
         """True when every deadline of this store is judged on the host's
-        suspend-inclusive clock under its kernel boot id (item 6)."""
+        suspend-inclusive clock under its kernel boot id."""
         return self._boot_clock is suspend_inclusive_seconds and self._boot_id is read_boot_id
 
     def _boot_sample(self) -> tuple[str, int]:
@@ -1321,7 +1139,7 @@ class LeaseStore:
             conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
             if self._tx_gate is not None:
                 # the one place a caller verifies the database incarnation: INSIDE
-                # the transaction whose reads or writes become the reply (item 5)
+                # the transaction whose reads or writes become the reply
                 self._tx_gate(conn)
             yield conn
             conn.execute("COMMIT")
@@ -1334,7 +1152,7 @@ class LeaseStore:
 
     def _read_meta(self, conn: sqlite3.Connection) -> FenceState:
         if _read_schema(conn) != _SCHEMA:
-            raise LeaseSchemaError("uninitialized or unexpected schema")
+            raise LeaseSchemaError("uninitialized or unexpected schema")   # no migration
         rows = _read_meta_rows(conn)
         if len(rows) != 1 or not _valid_meta(rows[0], SCHEMA_VERSION):
             raise LeaseSchemaError("corrupt lease_meta table")
@@ -1360,47 +1178,6 @@ class LeaseStore:
         row = _read_leases(conn, key)
         return self._row_to_lease(row) if row else None
 
-    def _migrate_to_current(self, conn: sqlite3.Connection, from_version: int) -> None:
-        rows = _read_meta_rows(conn)
-        if len(rows) != 1 or not _valid_meta(rows[0], from_version):
-            raise LeaseSchemaError("corrupt lease_meta table")
-        if from_version in (1, 2):
-            existing_rows = _read_leases(conn, _LegacyLeaseRows(from_version))
-            _sink_schema(conn, _SchemaDropLeases())
-            _sink_schema(conn, _SchemaCreate(("leases",)))
-            now = self._now()
-            for lr in existing_rows:
-                _sink_leases(conn, _CopiedLease(lr, from_version, now))
-            _sink_schema(conn, _SchemaCreate(("idx_active_job", "idx_active_pool",
-                                              "idx_active_host_slot")))
-        # Version 4 adds the authority's minted attempts. A lease row that already
-        # exists has no minted attempt, so no older attempt id can ever be reserved
-        # again through it.
-        if from_version <= 3:
-            _sink_schema(conn, _SchemaCreate(("minted_attempts",)))
-        # Version 5 (gate 9): deadlines move to the boot clock, and no field a caller
-        # once supplied survives. A row written before this version has no boot
-        # deadline, so a reservation of it is never live (it expires at the next
-        # sweep) and a starting one never passes the start guard; every row is
-        # PROJECTED in this same transaction, so a read of a version-5 database can
-        # never return a raw legacy evidence digest, producer instance or terminal
-        # reference (item 9).
-        _sink_schema(conn, _SchemaCreate(("attempt_clock",)))
-        for legacy in _read_leases(conn, _AllRows()):
-            _sink_leases(conn, _ProjectedLease(legacy))
-        _sink_meta(conn, _MetaCurrentVersion())
-
-    def _migrate_if_needed(self, conn: sqlite3.Connection) -> None:
-        actual = _read_schema(conn)
-        if actual == _V1_SCHEMA:
-            self._migrate_to_current(conn, 1)
-        elif actual == _V2_SCHEMA:
-            self._migrate_to_current(conn, 2)
-        elif actual == _V3_SCHEMA:
-            self._migrate_to_current(conn, 3)
-        elif actual == _V4_SCHEMA:
-            self._migrate_to_current(conn, 4)
-
     def initialize(self, policy_revision: int, stop_generation: int) -> FenceState:
         meta = _MetaInit(policy_revision, stop_generation)
         with self._tx(immediate=True, create=True) as conn:
@@ -1408,18 +1185,19 @@ class LeaseStore:
                 _sink_schema(conn, _SchemaCreate(tuple(_SCHEMA)))
                 _sink_meta(conn, meta)
                 return FenceState(SCHEMA_VERSION, meta.policy_revision, meta.stop_generation)
-            self._migrate_if_needed(conn)
-            return self._read_meta(conn)
+            return self._read_meta(conn)         # any other schema: LeaseSchemaError
 
-    def upgrade(self) -> None:
-        """Migrate an EXISTING store written by an older version to the current schema.
-        Never creates a database or a schema: an uninitialized or unknown store is left
-        exactly as it is (every operation then refuses it)."""
+    def verify_open(self) -> None:
+        """Open a read transaction on an EXISTING store and change nothing: the database
+        incarnation gate runs inside it. Never creates a database or a schema. A schema
+        that is not the current one is refused with ``LeaseSchemaError`` and left exactly
+        as it is, so a caller that verifies first (the authority, before it settles its
+        ledger or replays a recorded reply) never acts on a non-current store. A store
+        with no schema at all is uninitialized, not non-current: it is left alone here
+        and refused by every operation."""
         with self._tx(immediate=False) as conn:
-            current = _read_schema(conn) == _SCHEMA
-        if not current:
-            with self._tx(immediate=True) as conn:
-                self._migrate_if_needed(conn)
+            if _read_schema(conn) != _SCHEMA and not _schema_is_empty(conn):
+                raise LeaseSchemaError("uninitialized or unexpected schema")
 
     # -- authority minting -----------------------------------------------------
 
@@ -1445,11 +1223,9 @@ class LeaseStore:
     # -- database header token (the authority's ledger binding) ------------------
 
     def read_header_token(self) -> str:
-        """The incarnation token in the database header. Readable on the current
-        schema AND on every older known schema, because the authority verifies the
-        incarnation BEFORE it migrates anything (gate 8, item 7)."""
+        """The incarnation token in the database header (current schema only)."""
         with self._tx(immediate=False) as conn:
-            if _read_schema(conn) not in (_SCHEMA, _V4_SCHEMA, _V3_SCHEMA, _V2_SCHEMA, _V1_SCHEMA):
+            if _read_schema(conn) != _SCHEMA:
                 raise LeaseSchemaError("uninitialized or unexpected schema")
             return read_header_token_in(conn)
 
@@ -1475,7 +1251,7 @@ class LeaseStore:
             self._read_meta(conn)
             return [self._row_to_lease(r) for r in _read_leases(conn, _ActiveRows())]
 
-    # -- the store's own clock (gate 8, items 4 and 10) --------------------------
+    # -- the store's own clock --------------------------
 
     def observe(self) -> AuthorityObservation:
         """One sample of THIS store's boot-time clock, usable as expiry evidence by
@@ -1513,13 +1289,6 @@ class LeaseStore:
             return ReserveReceipt(False, created, False, rec, hold)
         return ReserveReceipt(True, created, False, rec, remaining_ms=remaining_ms)
 
-    def attempt_for_op(self, op_id: str) -> str | None:
-        """The attempt whose lease row the operation ``op_id`` last stamped, or None."""
-        query = _OpStampQuery(op_id)
-        with self._tx(immediate=False) as conn:
-            self._read_meta(conn)
-            row = _read_leases(conn, query)
-            return None if row is None else row["attempt_id"]
 
     def attempt_for_op_key(self, key: str, keyfn) -> str | None:
         """The attempt whose row carries an op stamp with ``keyfn(stamp) == key``
@@ -1619,7 +1388,7 @@ class LeaseStore:
                       op_id: str | None = None) -> LeaseRecord | None:
         """Expire a reservation whose deadline THIS store's clock has reached.
 
-        No caller time is accepted (gate 8, item 10): a controller whose wall clock
+        No caller time is accepted: a controller whose wall clock
         runs fast must never expire a reservation the authority still holds valid.
         An earlier observation is kept (so a clock stepping backwards cannot revive a
         deadline the store already saw pass) only when this same store issued it."""
@@ -1781,7 +1550,7 @@ class LeaseStore:
                 return ReleaseReceipt(False, False, rec, Hold(HoldCause.INVALID_STATE, "reservation_not_started"))
 
             # what is persisted and echoed is the authority-derived reference, bound to
-            # the tuple this row carries, never the caller's own text (item 9)
+            # the tuple this row carries, never the caller's own text
             _sink_leases(conn, _ReleaseLease(
                 key, None if terminal_ref is None else lease_terminal_reference(
                     terminal_ref, rec.attempt_id, rec.job_id, rec.binding_id), op_id))

@@ -373,8 +373,8 @@ def _write_marker_atomic(path, payload):
     partial file under the name recovery reads.
 
     Its temp is CRASH EVIDENCE (recovery reads a leftover temp as an interrupted
-    exit receipt), so it carries the evidence prefix that the shared stale-temp
-    sweep never matches; recovery discards it once the outcome is settled."""
+    exit receipt), so it carries the evidence prefix;
+    recovery discards it once the outcome is settled."""
     durable_fs.publish_atomic(
         path,
         jobs._bytes(payload) + b'\n',
@@ -425,7 +425,7 @@ def _recover_store_state(store):
 
 
 def repair_unterminated_journal_tail(path, raw=None, *, return_earlier_corrupt=False):
-    """One tail-repair rule for both ordinary recovery and cutover:
+    """The one journal tail-repair rule for every reader:
     truncate ONLY an unterminated final fragment whose preceding rows form a
     valid hash chain. A complete corrupt row (newline-terminated) is held for
     reconciliation and NEVER truncated.

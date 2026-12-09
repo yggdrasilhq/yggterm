@@ -1,16 +1,16 @@
-"""Shared directory-chain durability helpers for swarmharness."""
+"""Shared directory-chain durability helpers for swarmharness.
+
+Leftover atomic-write temp files after repeated crashes are an operator cleanup
+item, harmless to correctness."""
 
 from __future__ import annotations
 
 from contextlib import contextmanager
 import errno
-import fcntl
 import json
 import os
-import re
 import secrets
 import stat
-import time
 from pathlib import Path
 
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
@@ -98,7 +98,7 @@ def make_dirs_durable(
     """Create ``path`` and fsync every newly-reachable parent up to ``stop_at``.
 
     Safe on retry when some or all directories already exist: every parent from
-    ``stop_at`` down to ``path.parent`` is still fsynced, AND (cycle 23 item 6) the
+    ``stop_at`` down to ``path.parent`` is still fsynced, AND the
     floor's own entry is synced through an ESTABLISHED ancestor on every call
     (``sync_through_established``): a floor that an earlier, failed first-use attempt
     created is visible but maybe not durable, so its mere existence never makes it
@@ -160,21 +160,13 @@ def sync_through_established(floor: Path | str, *, sync_dir_fn=None) -> None:
         cur = cur.parent
 
 
-# Cycle 24 item 18 -- ATOMIC-WRITE TEMP FILES ARE RECOGNIZABLE AND SWEPT.
-# Every temp an atomic write here creates is named ``.ygg-atomic.<name>.<16 hex>.tmp``
-# and is held under an exclusive ``flock`` by its writer from creation until after
-# its rename. A process death between creation and rename leaves the temp behind;
-# the NEXT atomic write in that directory sweeps every temp that matches the
-# prefix, is a regular file owned by this user, is older than ``STALE_TEMP_AGE_S``
-# and is not locked by a live writer (the lock is what keeps clock skew from
-# reaping an in-flight temp), then fsyncs the directory before writing its own.
-# A temp that is CRASH EVIDENCE (a reader infers an interrupted write from it) uses
-# ``.ygg-atomic-evidence.``, which the sweep never matches: its reader removes it
-# once settled.
+# ATOMIC-WRITE TEMP FILES ARE RECOGNIZABLE.
+# Every temp an atomic write here creates is named ``.ygg-atomic.<name>.<16 hex>.tmp``.
+# A process death between creation and rename leaves the temp behind; nothing sweeps
+# it. A temp that is CRASH EVIDENCE (a reader infers an interrupted write from it) uses
+# ``.ygg-atomic-evidence.``, which its reader removes once settled.
 ATOMIC_TEMP_PREFIX = ".ygg-atomic."
 EVIDENCE_TEMP_PREFIX = ".ygg-atomic-evidence."
-STALE_TEMP_AGE_S = 3600.0
-_SWEEPABLE_TEMP_RE = re.compile(r"\A\.ygg-atomic\..+\.[0-9a-f]{16}\.tmp\Z", re.DOTALL)
 
 
 def atomic_temp_prefix(name: str, *, evidence: bool = False) -> str:
@@ -184,73 +176,6 @@ def atomic_temp_prefix(name: str, *, evidence: bool = False) -> str:
 
 def _atomic_temp_name(name: str, *, evidence: bool = False) -> str:
     return f"{atomic_temp_prefix(name, evidence=evidence)}{secrets.token_hex(8)}.tmp"
-
-
-def _hold_temp(fd: int) -> None:
-    """The writer's claim on its temp until the rename: a sweeper that cannot take
-    this lock leaves the temp alone, whatever its age says."""
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-def is_sweepable_temp_name(name: str) -> bool:
-    return _SWEEPABLE_TEMP_RE.match(name) is not None
-
-
-def sweep_stale_temps_at(dir_fd: int, *, max_age: float | None = None,
-                         now: float | None = None, durable: bool = True) -> list[str]:
-    """Remove the stale atomic-write temps a dead writer left in ``dir_fd``.
-
-    A temp is removed only when ALL hold: its name matches the sweepable prefix
-    pattern, it is a regular file (never followed) owned by this user, its mtime is
-    at least ``max_age`` seconds in the past (a future mtime is never stale), and a
-    non-blocking exclusive ``flock`` on it succeeds (no live writer holds it). Each
-    entry is best effort (an entry that vanished, changed or cannot be opened is
-    skipped); when anything was removed the directory is fsynced and an fsync error
-    raises, so a sweep that reports removal is durable. Returns the removed names."""
-    limit = STALE_TEMP_AGE_S if max_age is None else float(max_age)
-    clock = time.time() if now is None else float(now)
-    euid = os.geteuid()
-    removed: list[str] = []
-    try:
-        names = os.listdir(dir_fd)
-    except OSError:
-        return removed
-    for name in names:
-        if not is_sweepable_temp_name(name):
-            continue
-        try:
-            st = os.lstat(name, dir_fd=dir_fd)
-        except OSError:
-            continue
-        if (not stat.S_ISREG(st.st_mode) or st.st_uid != euid
-                or clock - st.st_mtime < limit):
-            continue
-        try:
-            fd = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK | _O_CLOEXEC,
-                         dir_fd=dir_fd)
-        except OSError:
-            continue
-        try:
-            held = os.fstat(fd)
-            if (held.st_ino, held.st_dev) != (st.st_ino, st.st_dev):
-                continue
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                continue                       # a live writer holds it
-            try:
-                again = os.lstat(name, dir_fd=dir_fd)
-                if (again.st_ino, again.st_dev) != (st.st_ino, st.st_dev):
-                    continue
-                os.unlink(name, dir_fd=dir_fd)
-            except OSError:
-                continue
-            removed.append(name)
-        finally:
-            os.close(fd)
-    if removed and durable:
-        os.fsync(dir_fd)
-    return removed
 
 
 def _open_parent_dir(
@@ -287,9 +212,8 @@ def publish_atomic(
 ) -> Path:
     """Write a sibling temp file, fsync it, replace ``path``, and sync the chain.
 
-    The directory's stale temps are swept first (``sweep_stale_temps_at``); the new
-    temp is ``.ygg-atomic.<name>.<16 hex>.tmp`` (``temp_is_evidence``: the
-    never-swept evidence prefix), held under ``flock`` until the replace."""
+    The temp is ``.ygg-atomic.<name>.<16 hex>.tmp`` (``temp_is_evidence``: the
+    evidence prefix)."""
     sync_fn = sync_dir if sync_dir_fn is None else sync_dir_fn
     target = Path(path)
     raw = data.encode("utf-8") if isinstance(data, str) else bytes(data)
@@ -297,7 +221,6 @@ def publish_atomic(
         make_dirs_durable(target.parent, stop_at=stop_at, sync_dir_fn=sync_fn)
     dir_fd = _open_parent_dir(target.parent, private_dir=private_dir)
     try:
-        sweep_stale_temps_at(dir_fd)
         tmp_name = _atomic_temp_name(target.name, evidence=temp_is_evidence)
         fd = os.open(
             tmp_name,
@@ -307,7 +230,6 @@ def publish_atomic(
         )
         try:
             try:
-                _hold_temp(fd)
                 view = memoryview(raw)
                 while view:
                     written = os.write(fd, view)
@@ -407,11 +329,8 @@ def publish_atomic_at(dir_fd: int, name: str, data: bytes | str, *, mode: int = 
     After the rename, a failing directory fsync raises ``PublishSyncFailed`` (an
     ``OSError``); every other exception that escapes after the rename is propagated
     unchanged. ``on_rename`` fires once the rename is issued; from then on the entry
-    is published and no failure, sync errors included, licenses undoing it. Stale
-    temps are swept first and the new temp is held under ``flock`` until the rename,
-    as in ``publish_atomic``."""
+    is published and no failure, sync errors included, licenses undoing it."""
     raw = data.encode('utf-8') if isinstance(data, str) else bytes(data)
-    sweep_stale_temps_at(dir_fd)
     tmp = _atomic_temp_name(name)
     created = False
     renamed = False
@@ -420,7 +339,6 @@ def publish_atomic_at(dir_fd: int, name: str, data: bytes | str, *, mode: int = 
                      mode, dir_fd=dir_fd)
         created = True
         try:
-            _hold_temp(fd)
             view = memoryview(raw)
             while view:
                 n = os.write(fd, view)
@@ -452,10 +370,6 @@ def link_noreplace_at(dir_fd: int, src: str, dst: str) -> None:
     os.link(src, dst, src_dir_fd=dir_fd, dst_dir_fd=dir_fd, follow_symlinks=False)
     os.fsync(dir_fd)
 
-
-def unlink_durable_at(dir_fd: int, name: str) -> None:
-    os.unlink(name, dir_fd=dir_fd)
-    os.fsync(dir_fd)
 
 
 def append_durable(fd: int, data: bytes, *, dir_fd: int | None = None) -> None:
@@ -520,14 +434,12 @@ def write_exclusive_durable_at(dir_fd: int, name: str, data: bytes, *, mode: int
 
 
 def replace_best_effort_at(dir_fd: int, name: str, data: bytes) -> None:
-    """Last-resort retraction when durable publication is unavailable. It does not
-    sweep (it must not add failure points), but its temp carries the sweepable
-    prefix, so the next atomic write in the directory reaps it after a crash."""
+    """Last-resort retraction when durable publication is unavailable (it must not
+    add failure points)."""
     tmp = _atomic_temp_name(name)
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC,
                  0o600, dir_fd=dir_fd)
     try:
-        _hold_temp(fd)
         os.write(fd, data)
         os.rename(tmp, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
     finally:
@@ -581,10 +493,6 @@ def unlink_durable(path: Path | str) -> None:
     os.unlink(path)
     sync_dir_chain(path)
 
-
-def rmdir_durable_at(dir_fd: int, name: str) -> None:
-    os.rmdir(name, dir_fd=dir_fd)
-    os.fsync(dir_fd)
 
 
 def remove_staging_at(dir_fd: int, name: str) -> None:
@@ -671,6 +579,23 @@ def truncate_torn_jsonl_tail(fd: int, expected: tuple[str, int, bytes], *, max_s
     os.fsync(fd)
 
 
+def repair_jsonl_tail(fd: int, *, max_scan: int = 1 << 20) -> tuple[str, int, bytes] | None:
+    """Make an append-only JSONL log safe to append to, under the caller's writer lock.
+
+    A newline-terminated log is untouched. A final fragment that parses as a complete
+    row only lost its newline: the newline is appended. A torn fragment is cut (and
+    synced). A newline-terminated corrupt row is never touched. Returns the
+    classification that was repaired, or ``None`` when nothing needed repair."""
+    state = classify_unterminated_jsonl_tail(fd, max_scan=max_scan)
+    if state is None:
+        return None
+    if state[0] == "complete":
+        append_durable(fd, b"\n")
+    else:
+        truncate_torn_jsonl_tail(fd, state, max_scan=max_scan)
+    return state
+
+
 def make_dirs_cache(path: Path | str, *, mode: int = 0o777, exist_ok: bool = True) -> Path:
     """Create a non-durable / cache / test-fixture directory without fsyncing parents."""
     target = Path(path)
@@ -693,15 +618,6 @@ def write_cache(
         target.parent.mkdir(parents=True, exist_ok=True)
     raw = data.encode(encoding) if isinstance(data, str) else bytes(data)
     if atomic:
-        try:
-            dir_fd = os.open(os.fspath(target.parent), os.O_RDONLY | _O_DIRECTORY | _O_CLOEXEC)
-        except OSError:
-            dir_fd = None
-        if dir_fd is not None:
-            try:
-                sweep_stale_temps_at(dir_fd, durable=False)    # a cache: no fsync owed
-            finally:
-                os.close(dir_fd)
         tmp = target.parent / _atomic_temp_name(target.name)
         tmp.write_bytes(raw)
         if mode is not None:
@@ -748,34 +664,6 @@ def open_nondurable(
         return open(path, mode)
     return open(path, mode, encoding=encoding)
 
-
-def open_durable(
-    path: Path | str,
-    flags: int,
-    mode: int = 0o600,
-    *,
-    dir_fd: int | None = None,
-    sync_parent: bool = False,
-) -> int:
-    """Open a file descriptor via durable_fs, optionally syncing its parent directory."""
-    if dir_fd is not None:
-        fd = os.open(path, flags, mode, dir_fd=dir_fd)
-        if sync_parent:
-            try:
-                os.fsync(dir_fd)
-            except BaseException:
-                os.close(fd)
-                raise
-        return fd
-    target = Path(path)
-    fd = os.open(os.fspath(target), flags, mode)
-    if sync_parent:
-        try:
-            sync_dir(target.parent)
-        except BaseException:
-            os.close(fd)
-            raise
-    return fd
 
 
 def link_durable(src: Path | str, dst: Path | str) -> None:

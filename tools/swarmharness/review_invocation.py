@@ -167,7 +167,6 @@ _GRANT_DEADLINE_DIGITS = 12
 _GRANT_LIFETIME_DIGITS = 12
 _GRANT_MONO_DIGITS = 16
 _CLOCK_SKEW_MARGIN_MS = 500
-_CLOCK_SKEW_MARGIN_S = _CLOCK_SKEW_MARGIN_MS / 1000.0
 # The barrier closes EVERY inherited descriptor above 2 before exec (the bound
 # working-directory descriptor included); the one allowlisted descriptor is the
 # executable's own, close-on-exec unless the file is an interpreter (#!) script,
@@ -215,8 +214,8 @@ os.execve('/proc/self/fd/%d'%exec_fd,sys.argv[5:],environment)
 
 def _read_monotonic() -> float:
     """Read the controller's grant clock: the SAME suspend-inclusive clock the
-    barrier child reads (``auth_run_lease.suspend_inclusive_seconds``; gate 8,
-    item 8). CLOCK_MONOTONIC would stop during suspend and let a resumed
+    barrier child reads (``auth_run_lease.suspend_inclusive_seconds``).
+    CLOCK_MONOTONIC would stop during suspend and let a resumed
     controller consume a grant whose authority deadline passed while it slept.
     Holds with a fixed reason when no such clock exists."""
     try:
@@ -297,7 +296,7 @@ class Broker:
                     getattr(admission, 'clock_is_wall', False)
                     and getattr(admission, 'lifetime_clock_is_boot', False)):
                 # the admission's evidence clock is the wall clock, but a grant's
-                # LIFETIME must be judged on the authority's boot-time clock (item 6)
+                # LIFETIME must be judged on the authority's boot-time clock
                 raise Hold('incompatible_authority_clock')
             if (not callable(authorize) or type(command) not in (list, tuple)
                     or not command or any(type(x) is not str or '\0' in x for x in command)

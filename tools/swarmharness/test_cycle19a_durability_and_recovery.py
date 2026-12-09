@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import errno
 import hashlib
 import json
 import os
@@ -21,8 +20,8 @@ from tools.swarmharness import broker_worker_adapter as bwa
 from tools.swarmharness import composer_review as cr
 from tools.swarmharness import review_invocation as broker_module
 from tools.swarmharness import review_jobs as jobs
-from tools.swarmharness import swarmconfig as sc
 from tools.swarmharness import test_broker_worker_adapter as tbw
+from .dispatch_testkit import call_name as _call_name
 
 HERE = Path(cr.__file__).resolve().parent
 
@@ -58,13 +57,6 @@ K1_EXEMPT_SITES: dict[tuple[str, str, str, int], str] = {
     ("review_jobs.py", "_recover_interrupted_transaction", "open", 0): "cross-part a: SQLite hot-journal recovery",
     ("review_jobs.py", "_recover_interrupted_transaction", "unlink", 0): "cross-part a: SQLite hot-journal recovery",
 }
-
-
-def _call_name(call: ast.Call) -> str:
-    func = call.func
-    if isinstance(func, ast.Attribute):
-        return func.attr
-    return getattr(func, "id", "")
 
 
 def _is_raw_durable_write_call(call: ast.Call) -> bool:
@@ -148,10 +140,6 @@ def _record_dir_fsyncs():
     return synced, spy
 
 
-def _minimal_valid_cfg() -> dict:
-    return tbw.policy_fixture()
-
-
 class Cycle19AK1Tests(unittest.TestCase):
     def test_cycle19a_k1_pinned_publication_and_no_replace(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -226,86 +214,6 @@ class Cycle19AK1Tests(unittest.TestCase):
                 # Control: marker is readable and reports enrolled.
                 self.assertTrue(cr.managed_enrolled())
 
-    def test_cycle19a_k1_swarmconfig_first_seal_and_receipt_sync_state_dir_chain(self):
-        with tempfile.TemporaryDirectory(prefix="c19a-sc-") as tmp:
-            state_dir = Path(tmp) / "state"
-            state_dir.mkdir(mode=0o755)
-            cfg = _minimal_valid_cfg()
-            cid = cfg["identity"]["change_id"]
-            synced, spy = _record_dir_fsyncs()
-            with mock.patch.object(os, "fsync", side_effect=spy):
-                receipt = sc.accept(cfg, proposed_by="owner", state_dir=state_dir, change_id=cid)
-            self.assertEqual(receipt["decision"], "accepted")
-
-            cfg_dir = state_dir / "config"
-            releases_dir = cfg_dir / "releases"
-            receipts_dir = cfg_dir / "receipts"
-            self.assertIn(str(state_dir), synced)
-            self.assertIn(str(cfg_dir), synced)
-            self.assertIn(str(releases_dir), synced)
-            self.assertIn(str(receipts_dir), synced)
-            # config/ must be synced AFTER receipts/ is created (not only before).
-            last_receipts = max(i for i, p in enumerate(synced) if p == str(receipts_dir))
-            last_cfg = max(i for i, p in enumerate(synced) if p == str(cfg_dir))
-            last_state = max(i for i, p in enumerate(synced) if p == str(state_dir))
-            self.assertGreater(last_cfg, last_receipts)
-            self.assertGreater(last_state, last_receipts)
-
-            # Control: load returns active.
-            loaded = sc.load(state_dir)
-            self.assertEqual(loaded["mode"], "active")
-
-    def test_cycle19a_k1_swarmconfig_load_confirms_durability_under_lock_before_active(self):
-        with tempfile.TemporaryDirectory(prefix="c19a-load-") as tmp:
-            state_dir = Path(tmp) / "state"
-            state_dir.mkdir(mode=0o755)
-            cfg = _minimal_valid_cfg()
-            cid = cfg["identity"]["change_id"]
-            receipt = sc.accept(cfg, proposed_by="owner", state_dir=state_dir, change_id=cid)
-            self.assertEqual(receipt["decision"], "accepted")
-
-            # If confirming durability fails under load(), it must NOT report active.
-            real_fsync = os.fsync
-
-            def fail_dir_fsync(fd: int):
-                try:
-                    target = os.readlink(f"/proc/self/fd/{fd}")
-                    if target == str(state_dir):
-                        raise OSError(errno.EIO, "simulated dir sync failure")
-                except OSError as exc:
-                    if exc.errno == errno.EIO:
-                        raise
-                return real_fsync(fd)
-
-            with mock.patch.object(os, "fsync", side_effect=fail_dir_fsync):
-                loaded_bad = sc.load(state_dir)
-            self.assertNotEqual(loaded_bad["mode"], "active")
-            self.assertEqual(loaded_bad["mode"], "containment_only")
-            self.assertTrue(any(f["code"] == "checkpoint_unreadable" for f in loaded_bad["faults"]))
-
-            # Control: when fsync succeeds, load() syncs pointer + release chain and returns active.
-            synced, spy = _record_dir_fsyncs()
-            with mock.patch.object(os, "fsync", side_effect=spy):
-                loaded_ok = sc.load(state_dir)
-            self.assertEqual(loaded_ok["mode"], "active")
-            self.assertIn(str(state_dir), synced)
-            self.assertIn(str(state_dir / "config"), synced)
-
-    def test_cycle19a_k1_load_expands_state_directory_before_sync(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"HOME": tmp}):
-            state = Path(tmp) / "state"
-            state.mkdir()
-            cfg = _minimal_valid_cfg()
-            self.assertEqual(sc.accept(cfg, proposed_by="owner", state_dir=state,
-                                       change_id=cfg["identity"]["change_id"])["decision"], "accepted")
-            synced, spy = _record_dir_fsyncs()
-            with mock.patch.object(os, "fsync", side_effect=spy):
-                self.assertEqual(sc.load("~/state")["mode"], "active")
-            self.assertIn(str(state), synced)
-            other = Path(tmp) / "other"
-            other.mkdir()
-            self.assertEqual(sc.accept(cfg, proposed_by="owner", state_dir="~/other",
-                                       change_id=cfg["identity"]["change_id"])["decision"], "accepted")
 
     def test_cycle19a_k1_completeness_static_scan(self):
         modules = _discover_k1_modules()
@@ -329,7 +237,6 @@ class Cycle19AK1Tests(unittest.TestCase):
         self.assertEqual([("new_module.py", "save", "write_text", 0)], unexpected)
 
 
-
 class Cycle19AK6Tests(unittest.TestCase):
     def _make_journal_line(self, seq: int, prev: str, row: dict) -> bytes:
         record_hash = hashlib.sha256(jobs._bytes(row)).hexdigest()
@@ -349,7 +256,7 @@ class Cycle19AK6Tests(unittest.TestCase):
             line0 = self._make_journal_line(0, "0" * 64, row0)
 
             # Case 1: Complete corrupt row (newline-terminated) must NEVER be truncated
-            # by either ordinary recovery or cutover.
+            # by any journal reader.
             corrupt_complete = line0 + b'{"seq":1,"prev":"bad","record_hash":"bad","row":{}}\n'
             j_ord = root / "ord.jsonl"
             j_ord.write_bytes(corrupt_complete)
@@ -361,17 +268,13 @@ class Cycle19AK6Tests(unittest.TestCase):
                 journal.read()
             self.assertEqual(held.exception.code, "journal_unreadable")
 
-            # Cutover helper on the same complete corrupt row: also never truncates.
+            # The composer reader's repair on the same complete corrupt row: also never truncates.
             j_cut_dir = root / "op1"
             j_cut_dir.mkdir()
             j_cut = j_cut_dir / "journal.jsonl"
             j_cut.write_bytes(corrupt_complete)
 
-            class _Reader:
-                def _rel(self, p):
-                    return str(p)
-
-            cr._repair_torn_journal_tail(_Reader(), j_cut)
+            cr._repair_dispatch_journal_tail(j_cut)
             self.assertEqual(j_cut.read_bytes(), corrupt_complete)
             self.assertIsNone(cr._journal_parse(j_cut.read_bytes()))
 
@@ -382,7 +285,7 @@ class Cycle19AK6Tests(unittest.TestCase):
             self.assertEqual(j_ord.read_bytes(), line0)
 
             j_cut.write_bytes(torn)
-            cr._repair_torn_journal_tail(_Reader(), j_cut)
+            cr._repair_dispatch_journal_tail(j_cut)
             self.assertEqual(j_cut.read_bytes(), line0)
 
     def test_cycle19a_k6_sqlite_hot_journal_recovered_under_fence_before_identity_check(self):

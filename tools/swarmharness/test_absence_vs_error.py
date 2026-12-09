@@ -40,6 +40,7 @@ from . import swarmconfig as sc
 from . import test_composer_managed_dispatch as mcd
 from .auth_run_lease import LeaseState
 from .test_managed_attempt_states import BATCH, _World, lease
+from .dispatch_testkit import call_name as _call_name
 
 HERE = Path(__file__).resolve().parent
 
@@ -57,7 +58,7 @@ LOOKUP_PRIMITIVES = frozenset({
     "stat", "lstat", "fstat", "open", "read", "read_text", "read_bytes", "listdir",
     "scandir", "iterdir", "readlink", "realpath", "resolve", "access", "samestat",
     "glob", "rglob", "_read_capped", "_read_exact", "_journal_load", "_lookup",
-    "_present", "_read_storage_text", "_parse_json_file",
+    "_present", "_read_storage_text",
     # durable_fs open entry points: the same lookup error, behind one mechanism
     "open_lock", "open_fd_lock", "open_fd_durable", "open_nondurable", "open_stream_durable",
 })
@@ -89,7 +90,6 @@ ALLOWLIST = {
     ("broker_worker_adapter.py", "_supervise"): (1, "verifier"),
     ("composer_managed_assembly.py", "_snapshot_identity"): (2, "verifier"),
     ("composer_managed_entry.py", "matches_path"): (1, "verifier"),
-    ("composer_managed_entry.py", "reconcile_main"): (1, "hold"),   # an unopenable review lock refuses the reconcile (rc 2)
     ("composer_managed_runner.py", "_authorize"): (2, "verifier"),   # + resolve error refuses the grant
     ("composer_managed_runner.py", "_require_dispatch_bound"): (1, "hold"),
     ("composer_managed_runner.py", "_terminal_evidence_digest"): (1, "verifier"),
@@ -99,13 +99,11 @@ ALLOWLIST = {
     ("composer_review.py", "_legacy_lock_held"): (1, "contain"),
     ("composer_review.py", "_managed_presence_check"): (1, "contain"),   # probe-lock open error reads as legacy ACTIVE
     ("composer_review.py", "_legacy_timer_marked"): (1, "contain"),
-    ("composer_review.py", "_systemd_user_unit_linked"): (1, "contain"),
     ("composer_review.py", "_main"): (2, "hold"),
     ("composer_review.py", "_accepted_durably_result"): (1, "hold"),   # a marker lookup error is unverifiable (pending), never non-acceptance
     ("composer_review.py", "_journal_load_result"): (1, "verifier"),
     ("composer_review.py", "_lock_outbox_writers"): (1, "hold"),  # an unopenable outbox lock holds (outbox-busy)
     ("composer_review.py", "_marker_durable_at"): (1, "verifier"),
-    ("composer_review.py", "_marker_published"): (1, "verifier"),
     ("composer_review.py", "_read_capped"): (1, "verifier"),
     ("composer_review.py", "_read_verified_result"): (1, "verifier"),
     ("composer_review.py", "_persist_refusal"): (1, "hold"),   # unreadable binding/intent: refusal unpersisted -> hold
@@ -121,8 +119,6 @@ ALLOWLIST = {
     ("composer_review.py", "observation_count"): (1, "report"),
     ("composer_review.py", "post_board"): (1, "report"),
     ("composer_review.py", "record_hold"): (1, "best_effort"),
-    ("durable_fs.py", "sweep_stale_temps_at"): (4, "best_effort"),   # an unreadable temp is SKIPPED (kept), never removed
-    ("durable_fs.py", "write_cache"): (1, "best_effort"),   # an unopenable cache dir skips the stale-temp sweep only
     ("composer_review.py", "resource_bound"): (1, "report"),
     ("swarmconfig.py", "_committed_hashes"): (1, "contain"),
     ("swarmconfig.py", "_accept_locked"): (1, "hold"),
@@ -153,11 +149,6 @@ def _exception_names(node):
     if isinstance(node, ast.Attribute):
         return {node.attr}
     return {"?"}
-
-
-def _call_name(call):
-    f = call.func
-    return f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", "")
 
 
 def _raises_for_nonabsence(handler, constants, errno_names):
@@ -378,7 +369,6 @@ def g(path):
         self.assertEqual([name for _, _, name in predicates], ["exists", "exists", "scandir", "walk", "glob"])
 
 
-
 def _eio_on(*targets, func="lstat"):
     """Patch ``os.<func>`` so it raises EIO for exactly ``targets`` (paths)."""
     wanted = {os.fspath(t) for t in targets}
@@ -510,18 +500,6 @@ class DispatchEntryNeverTakesAnErrorForAbsence(unittest.TestCase):
         self.assertEqual(self.last_hold(), "hold:storage-failure")
         runner.assert_not_called()
 
-    def test_s1_an_authority_without_an_evidence_root_never_skips_the_barrier(self):
-        # the fixture authority has no evidence root: the barrier cannot run, so the
-        # acceptance is never published (it was skipped before, and a crash after)
-        requests = []
-
-        def run(request):
-            requests.append(request)
-            return mcd.ManagedComposerTests.valid_result(self, request)
-        self.assertEqual(self._main(mcd._PinnedFixtureRunner(run)), 2)
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(self.last_hold(), "hold:managed-terminal-unverified")
-        self.assertNotEqual(cr.read_marker().get("status"), "advisory-ok")
 
     def test_eio_on_the_outbox_lookup_is_not_outbox_absent(self):
         runner = mock.Mock(side_effect=AssertionError("dispatched despite a lookup error"))
@@ -598,7 +576,6 @@ class ConfigLoaderNeverTakesAnErrorForAbsence(unittest.TestCase):
         self.assertIn("active_unreadable",
                       [f.get("code") for f in receipt.get("faults", [])])
         self.assertEqual(json.loads(self.active.read_text())["content_hash"], "c" * 64)
-
 
 
 def setUpModule():

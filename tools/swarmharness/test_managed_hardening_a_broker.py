@@ -4,7 +4,6 @@ Each case failed on the pre-hardening code. Fixtures are invented; scratch is
 disk-backed under the user scratchpad."""
 import hashlib
 import json
-import multiprocessing
 import os
 from pathlib import Path
 import sys
@@ -16,6 +15,7 @@ from . import broker_worker_adapter as adapter
 from . import review_snapshot as storage
 from . import worker_entry as entry
 from . import test_broker_worker_adapter as tbw
+from .dispatch_testkit import CrashAfterExitRowMixin, silence_inherited_tests
 
 uid = tbw.uid
 
@@ -23,10 +23,7 @@ uid = tbw.uid
 class _Hardening(tbw.DispatchTests):
     """Reuses the dispatch fixture without re-running its inherited cases."""
 
-
-for _name in dir(tbw.DispatchTests):
-    if _name.startswith('test_'):
-        setattr(_Hardening, _name, None)
+silence_inherited_tests(_Hardening)
 
 
 class SyncOnEveryRun(_Hardening):
@@ -146,25 +143,7 @@ class GateEnvironment(_Hardening):
         self.assertEqual(set(built), {'PATH', 'LANG', 'LC_ALL', 'HOME'})
 
 
-class RecoveredOkNeedsReceipt(_Hardening):
-    def crash_after_exit_row(self):
-        context = multiprocessing.get_context('fork')
-
-        def child(options, store, dispatcher):
-            original = adapter.Journal.append
-
-            def patched(target, event, **data):
-                if event == 'outcome':
-                    os._exit(23)
-                return original(target, event, **data)
-            adapter.Journal.append = patched
-            dispatcher.dispatch(store, **options)
-
-        worker = context.Process(target=child,
-                                 args=(self.options, self.store, self.dispatcher))
-        worker.start()
-        worker.join(15)
-        self.assertEqual(worker.exitcode, 23)
+class RecoveredOkNeedsReceipt(CrashAfterExitRowMixin, _Hardening):
 
     def test_item6_recovery_without_a_store_cannot_journal_ok(self):
         self.crash_after_exit_row()

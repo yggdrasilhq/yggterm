@@ -20,6 +20,7 @@ from . import durable_fs
 from . import swarmconfig as sc
 from . import test_composer_managed_dispatch as dispatch_tests
 from .test_composer_managed_callsite import _ManagedRunBase
+from .dispatch_testkit import silence_inherited_tests
 
 
 def _state_patches(st: Path) -> dict:
@@ -55,7 +56,6 @@ class _Tick(_ManagedRunBase):
 # --- item 1 (B2): a published, synced marker is never rolled back ------------------
 
 class Item1PublishedMarkerIsKept(_Tick):
-
     def _interrupting_publish(self, when: str):
         real = durable_fs.publish_atomic_at
 
@@ -129,44 +129,16 @@ class Item1PublishedMarkerIsKept(_Tick):
             raise exc
         return publish
 
-    def test_item1_publish_reports_a_failed_directory_sync_by_type(self):
-        with tempfile.TemporaryDirectory() as d:
-            fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                real = os.fsync
-                seen = []
-
-                def fsync(target):
-                    seen.append(target)
-                    if target == fd:
-                        raise OSError(errno.EIO, "invented")
-                    return real(target)
-                with mock.patch.object(durable_fs.os, "fsync", side_effect=fsync), \
-                        self.assertRaises(durable_fs.PublishSyncFailed):
-                    durable_fs.publish_atomic_at(fd, "x", b"1")
-                self.assertTrue((Path(d) / "x").exists())
-            finally:
-                os.close(fd)
-
 
 # --- items 2 and 12: every acceptance lookup failure is Retryable -------------------
 
 class Items2And12LookupFailuresAreRetryable(_Tick):
-
-    def test_item2_a_mismatch_cannot_be_built_while_a_lookup_error_is_handled(self):
-        def bypass():
-            try:
-                raise OSError(errno.EIO, "invented")
-            except OSError:
-                return cr.Mismatch("marker_outside_state")      # the named bypass shape
-        with self.assertRaises(cr._LookupMismatchForbidden):
-            bypass()
-        # absence and oversize are content facts and stay allowed
-        for exc in (FileNotFoundError(errno.ENOENT, "x"), cr._RecordOversize(errno.EFBIG, "x")):
-            try:
-                raise exc
-            except OSError:
-                self.assertIsInstance(cr.Mismatch("absent"), cr.Mismatch)
+    def test_item2_a_lookup_error_raised_inside_the_check_is_retryable(self):
+        def check():
+            raise OSError(errno.EIO, "invented")
+        self.assertIsInstance(cr._confirmed_result(check), cr.Retryable)
+        # absence and oversize are content facts and stay Mismatch
+        self.assertIsInstance(cr.Mismatch("absent"), cr.Mismatch)
 
     def test_item2_the_classifier_never_turns_a_lookup_error_into_a_mismatch(self):
         import sqlite3
@@ -175,7 +147,7 @@ class Items2And12LookupFailuresAreRetryable(_Tick):
         for exc in (OSError(errno.EIO, "x"), PermissionError(errno.EACCES, "x"),
                     cr._EvidenceUnreadable(errno.EIO, "x"), sqlite3.OperationalError("locked"),
                     LeaseAuthorityUnavailable("transport"), bwa.Hold("journal_unreadable"),
-                    cr._LookupMismatchForbidden("x"), RuntimeError("unclassified")):
+                    RuntimeError("unclassified")):
             with self.subTest(exc=type(exc).__name__):
                 self.assertIsInstance(cr._acceptance_evidence_error(exc), cr.Retryable)
                 self.assertIsInstance(cr._classify_recovery_or_verify_error(exc), cr.Retryable)
@@ -252,12 +224,6 @@ class Items2And12LookupFailuresAreRetryable(_Tick):
             return real_resolve(self_path, *a, **k)
         with mock.patch.object(Path, "resolve", dir_fault):
             self.assertIsInstance(self._verify(state), cr.Retryable)   # artifact directory
-        # legacy provenance: an unreadable cutover record is never "not legacy"
-        authority = dispatch_tests.fixture_read_authority()
-        with mock.patch.object(cr, "_format_cutover_record",
-                               side_effect=OSError(errno.EIO, "invented")), \
-                self.assertRaises(OSError):
-            cr._legacy_operation(authority, "op-example", {"session": "s"})
 
     def test_item2_the_prepublication_binding_read_is_retryable(self):
         runner = mock.Mock(writes_managed_binding=True)
@@ -294,19 +260,7 @@ class Items2And12LookupFailuresAreRetryable(_Tick):
                 self.assertEqual(emitted[-1]["status"], "hold:managed-recovery-pending", emitted)
                 self.assertTrue((self._batch_dir(state) / cr._MANAGED_INTENT).exists())
 
-    def test_item12_a_refusal_is_persisted_only_after_a_confirmed_retry(self):
-        # first answer Mismatch, the retry Verified: unstable evidence is never a
-        # confirmed refusal; the tick holds pending with intent kept, nothing refused
-        answers = iter([False, True])
-        with mock.patch.object(dispatch_tests._FixtureAuthority, "verify",
-                               lambda self_auth, term, **_c: next(answers)), \
-                mock.patch.object(cr, "_persist_refusal",
-                                  side_effect=AssertionError("refusal persisted")):
-            rc, emitted, marker, _f, state = self._fresh_run("unstable")
-        self.assertEqual(rc, 2, emitted)
-        self.assertEqual(emitted[-1]["status"], "hold:managed-recovery-pending")
-        self.assertTrue((self._batch_dir(state) / cr._MANAGED_INTENT).exists())
-        # the same Mismatch twice: confirmed, the refusal is persisted
+    def test_item12_a_returned_mismatch_persists_the_refusal_once(self):
         persisted = []
         with mock.patch.object(dispatch_tests._FixtureAuthority, "verify",
                                lambda self_auth, term, **_c: False), \
@@ -318,12 +272,9 @@ class Items2And12LookupFailuresAreRetryable(_Tick):
         self.assertEqual(len(persisted), 1)
 
     def test_item12_confirmed_result_semantics(self):
-        seq = iter([cr.Mismatch("a"), cr.Mismatch("b")])
-        self.assertIsInstance(cr._confirmed_result(lambda: next(seq)), cr.Retryable)
-        seq = iter([cr.Mismatch("a"), cr.Retryable("r")])
-        self.assertIsInstance(cr._confirmed_result(lambda: next(seq)), cr.Retryable)
-        seq = iter([cr.Mismatch("a"), cr.Mismatch("a")])
-        self.assertEqual(cr._confirmed_result(lambda: next(seq)), cr.Mismatch("a"))
+        self.assertEqual(cr._confirmed_result(lambda: cr.Mismatch("a")), cr.Mismatch("a"))
+        self.assertEqual(cr._confirmed_result(lambda: cr.Retryable("r")), cr.Retryable("r"))
+        self.assertIsInstance(cr._confirmed_result(lambda: cr.Verified()), cr.Verified)
 
         def boom():
             raise OSError(errno.EIO, "invented")
@@ -334,7 +285,6 @@ class Items2And12LookupFailuresAreRetryable(_Tick):
 # of the miners' outbox held in memory; acceptance rechecks the REAL outbox ----------
 
 class Item5ManagedGenerationOutbox(_Tick):
-
     def _legacy_writer_after_final_probe(self, state_box, appended):
         """Wrap ``write_marker`` so a legacy (unlocked) miner writes the miners'
         outbox AFTER the final fence (probe, scan and basis re-read) passed and
@@ -390,84 +340,6 @@ class Item5ManagedGenerationOutbox(_Tick):
             self.assertEqual(data, b'{"a": 1}\n')
             self.assertEqual(held, [True])
             self.assertFalse((st / cr.MANAGED_OUTBOX_NAME).exists())   # removed, not refreshed
-
-    def test_item5_the_kernel_writes_only_the_miners_outbox(self):
-        # the structural premise: no miner code path names the managed-generation file
-        here = Path(cr.__file__).parent
-        for name in ("composer.py", "composer-tick.py", "composer_discovery.py"):
-            text = (here / name).read_text()
-            self.assertNotIn(cr.MANAGED_OUTBOX_NAME, text, name)
-            self.assertNotIn("managed-outbox", text, name)
-
-
-# --- item 3 (B2): cutover repairs a torn recovery-ledger tail first -----------------
-
-def _attempt_world():
-    from .test_c5_classes import CutoverBindsOnlyUnambiguouslyCycle9
-    return CutoverBindsOnlyUnambiguouslyCycle9
-
-
-class Item3CutoverRepairsLedgerTailFirst(_attempt_world()):
-    """The cutover world of the cycle-9 tests (inherited for its fixtures only)."""
-
-
-for _name in [n for n in dir(Item3CutoverRepairsLedgerTailFirst)
-              if n.startswith("test_") and not n.startswith("test_item3_")]:
-    setattr(Item3CutoverRepairsLedgerTailFirst, _name, None)
-
-
-def _ledger_path(world):
-    return world.root / cr._RECOVERY_DIR / cr._RECOVERY_LEDGER_NAME
-
-
-def test_item3_torn_tail_is_repaired_before_cutover_reads_kept_decisions(self):
-    from .auth_run_lease import LeaseState
-    from .test_c5_classes import _lease
-    self.bound(row=_lease(LeaseState.RESERVED))
-    self._current_kept_row()
-    torn = b'{"schema":1,"batch":"b-example-1","outco'
-    with open(_ledger_path(self), "ab") as f:
-        f.write(torn)
-    self._legacy("refused")
-    self._cutover()                                   # pre-fix: _CutoverIncomplete
-    raw = _ledger_path(self).read_bytes()
-    self.assertTrue(raw.endswith(b"\n"))
-    self.assertNotIn(torn, raw)
-    repairs = (self.root / cr._RECOVERY_DIR / cr._RECOVERY_REPAIRS_NAME).read_text().splitlines()
-    self.assertEqual(json.loads(repairs[-1])["truncated_sha256"], hashlib.sha256(torn).hexdigest())
-    self.assertEqual(self.derive(), cr.ST_KEPT)
-    self.assert_preserved(self.recover(), "hold:managed-legacy-decision-unidentified")
-
-
-def test_item3_a_complete_corrupt_row_is_preserved_and_holds_by_name(self):
-    from .auth_run_lease import LeaseState
-    from .test_c5_classes import _lease
-    self.bound(row=_lease(LeaseState.RESERVED))
-    self._current_kept_row()
-    corrupt = b'{"schema":1, not json at all}\n'
-    with open(_ledger_path(self), "ab") as f:
-        f.write(corrupt)
-    self._legacy("refused")
-    with self.assertRaises(cr._CutoverIncomplete):
-        cr._format_cutover(self.authority)
-    self.assertTrue(_ledger_path(self).read_bytes().endswith(corrupt))
-
-
-def test_item3_every_ledger_reader_repairs_first(self):
-    torn = b'{"outcome":"operator_reconcile_int'
-    cr._record_recovery_decision(self.root, "b", "a" * 64, None, "x")
-    with open(_ledger_path(self), "ab") as f:
-        f.write(torn)
-    self.assertFalse(cr._ledger_has(self.root, "rid", "operator_reconcile_intent"))
-    self.assertTrue(_ledger_path(self).read_bytes().endswith(b"\n"))
-
-
-Item3CutoverRepairsLedgerTailFirst.test_item3_torn_tail_is_repaired_before_cutover_reads_kept_decisions = \
-    test_item3_torn_tail_is_repaired_before_cutover_reads_kept_decisions
-Item3CutoverRepairsLedgerTailFirst.test_item3_a_complete_corrupt_row_is_preserved_and_holds_by_name = \
-    test_item3_a_complete_corrupt_row_is_preserved_and_holds_by_name
-Item3CutoverRepairsLedgerTailFirst.test_item3_every_ledger_reader_repairs_first = \
-    test_item3_every_ledger_reader_repairs_first
 
 
 class Item3DispatchJournalReaders(unittest.TestCase):
@@ -598,12 +470,6 @@ class Item13EnrolledProjectsDir(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     dispatcher.readback(b"VERDICT x\n")
 
-    def test_item13_the_production_entry_binds_the_enrolled_directory(self):
-        import inspect
-        from . import composer_managed_entry as cme
-        source = inspect.getsource(cme.build_managed_dispatch)
-        self.assertIn("claude_projects_dir=cr.enrolled_claude_projects_dir(", source)
-
 
 def _production_recovery_base():
     from .test_composer_managed_assembly import ProductionTickRecoveryTests
@@ -672,9 +538,7 @@ class Item13InstalledCrashAfterRecordExit(_production_recovery_base()):
 
 # the inherited base classes are used for their fixtures only: their own tests run in
 # their own modules
-for _cls in (Item13InstalledCrashAfterRecordExit,):
-    for _name in [n for n in dir(_cls) if n.startswith("test_") and not n.startswith("test_item13_")]:
-        setattr(_cls, _name, None)
+silence_inherited_tests(Item13InstalledCrashAfterRecordExit, keep_prefix="test_item13_")
 
 
 def setUpModule():

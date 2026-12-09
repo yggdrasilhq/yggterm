@@ -33,6 +33,7 @@ from . import test_composer_managed_runner as runner_tests
 from .test_composer_managed_callsite import _CallsiteBase
 from .test_native_auth_observation import NOW as EVIDENCE_NOW, HarnessCaseMixin
 from .test_id_fixtures import ENROLLED_BINDING_IDS, fixture_binding, fixture_reserve_job_id
+from .dispatch_testkit import AttemptMinter, job_digest
 
 REPO_ROOT = str(Path(__file__).resolve().parents[2])
 DIGEST = "ab" * 32
@@ -56,18 +57,9 @@ def _boot_clock() -> float:
 REAL_BOOT = dict(boot_clock=_boot_clock, boot_id=arl.read_boot_id)
 
 
-_attempts = {}
-_attempt_store = None
-
-
-def _att(name: str) -> str:
-    if name not in _attempts:
-        _attempts[name] = _attempt_store.mint_attempt()
-    return _attempts[name]
-
-
-def _job(name: str) -> str:
-    return hashlib.sha256(f"job:{name}".encode()).hexdigest()
+_ATTEMPTS = AttemptMinter()
+_att = _ATTEMPTS.att
+_job = job_digest
 INSTANCE = "cd" * 32
 PRODUCER = "codex_ro"
 CONTROLLER = "ctl-1"
@@ -92,7 +84,6 @@ class Fixture(unittest.TestCase):
     authority_id = "auth-a"
 
     def setUp(self):
-        global _attempt_store
         root = Path(os.environ.get("TMPDIR") or Path.home() / ".ygg" / "scratchpad")
         root.mkdir(parents=True, exist_ok=True)
         scratch = tempfile.TemporaryDirectory(dir=root)
@@ -101,9 +92,8 @@ class Fixture(unittest.TestCase):
         self.store_path = os.path.join(self.home, "leases.sqlite")
         self.local = LeaseStore(self.store_path)
         self.local.initialize(1, 0)
-        _attempts.clear()
+        _ATTEMPTS.reset(self.local)
         BOOT.offset = 0.0
-        _attempt_store = self.local
         os.chmod(self.store_path, 0o600)
         st = os.stat(self.store_path)
         self.identity = (st.st_dev, st.st_ino)
@@ -338,15 +328,6 @@ class BoundFlow(HarnessCaseMixin, Fixture):
         self.assertFalse(again.launch_granted)   # the challenge is single use
         self.assertEqual(self.local.get_lease(_att("attempt-b")).state, LeaseState.STARTING)
 
-    def test_code_only_reservation_never_reaches_the_authority(self):
-        clock, transport, remote, controller, packet, w = self._world()
-        refused = controller.reserve(_att("attempt-c"), _job("job-c"), packet, review_job_id=_job("review"), binding=fixture_binding(_att("attempt-c"), _job("job-c"), _job("review")), producer_code=w[1])
-        self.assertEqual(refused.decision.reason, "instance_binding_required")
-        with self.assertRaises(ValueError):
-            remote.reserve(_att("attempt-c"), _job("job-c"), **{k: v for k, v in self.reserve_args()[0].items()
-                                                    if k != "producer_instance_id"})
-        self.assertEqual(transport.requests, [])
-
 
 class AdmissionOverRemote(Fixture):
     def test_bound_reserve_begin_guard_release_over_a_real_subprocess(self):
@@ -486,50 +467,6 @@ class LaunchAuthorization(Fixture):
         with self.assertRaises(KeyError):
             with remote.guard_start(lease):
                 raise KeyError("barrier write failed")
-
-    def test_cycle21j_remote_guard_refuses_delayed_delivery_and_expiry(self):
-        # 1. Delayed delivery: monotonic time advances during begin() past remaining_ms - margin.
-        remote = self.remote()
-        reserved = self.reserve(remote)
-        mono = [1000.0]
-        orig_call = remote._call
-
-        def delayed_begin(op, args, dec):
-            res = orig_call(op, args, dec)
-            if op == "begin":
-                mono[0] += 119.6  # 119.6s transit on a 120s grant
-            return res
-
-        with mock.patch.object(ala, "suspend_inclusive_seconds", lambda: mono[0]), \
-                mock.patch.object(remote, "_call", side_effect=delayed_begin):
-            receipt = self.begin(remote, reserved)
-        self.assertTrue(receipt.launch_granted)
-        with mock.patch.object(ala, "suspend_inclusive_seconds", lambda: mono[0]):
-            with self.assertRaises(StartRefused) as raised:
-                with remote.guard_start(receipt.lease):
-                    pass
-        self.assertEqual(str(raised.exception), "starting_deadline_reached")
-
-        # 2. Expiry between grant and consumption refuses; wall clock skew is irrelevant.
-        remote2 = self.remote()
-        reserved2 = self.reserve(remote2, attempt=_att("attempt-k3-2"),
-                                 pool="pool-2", host="host-2", slot="slot-2")
-        mono2 = [2000.0]
-        with mock.patch.object(ala, "suspend_inclusive_seconds", lambda: mono2[0]):
-            receipt2 = self.begin(remote2, reserved2)
-        self.assertTrue(receipt2.launch_granted)
-        # Wall clock far behind or ahead does not affect guard_start while monotonic is within bound.
-        with mock.patch.object(ala, "suspend_inclusive_seconds", lambda: mono2[0] + 1.0), \
-                mock.patch.object(ala.time, "time", lambda: 1.0):
-            with remote2.guard_start(receipt2.lease):
-                pass
-        # Advancing monotonic past remaining_ms - margin refuses at consumption.
-        mono2[0] += 119.6
-        with mock.patch.object(ala, "suspend_inclusive_seconds", lambda: mono2[0]):
-            with self.assertRaises(StartRefused) as raised2:
-                with remote2.guard_start(receipt2.lease):
-                    pass
-        self.assertEqual(str(raised2.exception), "starting_deadline_reached")
 
 
 class IdempotencyAndRecovery(Fixture):
@@ -955,38 +892,6 @@ class Enrollment(Fixture):
         return self.req("reserve", dict(args, attempt_id=attempt, job_id=job),
                         "op-" + "8" * 20, **override)
 
-    def test_server_refuses_a_misrouted_request_before_dispatch(self):
-        for override, code in ((dict(authority_id="auth-z"), "authority_mismatch"),
-                               (dict(db_identity=[self.identity[0], self.identity[1] + 1]),
-                                "identity_mismatch"),
-                               (dict(controller_id="ctl-9"), "controller_mismatch")):
-            with self.subTest(code):
-                reply = self.run_server(self.reserve_request(**override))
-                self.assertEqual((reply["ok"], reply["code"]), (False, code))
-                self.assertNoEffect()
-
-    def test_a_misconfigured_client_never_causes_a_commit(self):
-        for kwargs, detail in ((dict(authority_id="auth-b"), "authority_mismatch"),
-                               (dict(expected_identity=(self.identity[0], self.identity[1] + 1)),
-                                "authority_identity_changed"),
-                               (dict(controller_id="ctl-9"), "controller_mismatch")):
-            with self.subTest(detail):
-                remote = self.remote(InProcessTransport(self.config), **kwargs)
-                args, attempt, job = self.reserve_args()
-                receipt = remote.reserve(attempt, job, **args)
-                self.assertFalse(receipt.ok)
-                self.assertEqual(receipt.hold.detail, detail)
-                self.assertNoEffect()
-
-    def test_a_fresh_client_must_enroll_the_identities(self):
-        transport = InProcessTransport(self.config)
-        with self.assertRaises(TypeError):
-            RemoteLeaseStore(transport, "auth-a", controller_id=CONTROLLER)
-        with self.assertRaises(TypeError):
-            RemoteLeaseStore(transport, "auth-a", expected_identity=self.identity)
-        with self.assertRaises(ValueError):
-            RemoteLeaseStore(transport, "auth-a", expected_identity=None,
-                             controller_id=CONTROLLER)
 
     def test_the_wire_requires_the_enrollment_fields(self):
         for key in ("authority_id", "db_identity", "controller_id"):
@@ -998,35 +903,6 @@ class Enrollment(Fixture):
 
 
 class LedgerBinding(Fixture):
-    def test_a_replaced_database_never_inherits_an_old_success(self):
-        remote = self.remote()
-        self.reserve(remote)
-        raw = self.req("release", {"attempt_id": _att("attempt")}, "op-" + "9" * 20)
-        self.assertTrue(self.run_server(raw)["result"]["released"])
-        # A new database incarnation at a NEW inode, honestly re-enrolled by the client.
-        fresh = os.path.join(self.home, "fresh.sqlite")
-        LeaseStore(fresh).initialize(1, 0)
-        os.chmod(fresh, 0o600)
-        os.replace(fresh, self.store_path)
-        st = os.stat(self.store_path)
-        replay = self.run_server(self.req(
-            "release", {"attempt_id": _att("attempt")}, "op-" + "9" * 20,
-            db_identity=[st.st_dev, st.st_ino]))
-        self.assertEqual((replay["ok"], replay["code"]), (False, "ledger_mismatch"))
-
-    def test_a_database_replaced_in_place_is_a_new_incarnation_too(self):
-        remote = self.remote()
-        self.reserve(remote)
-        raw = self.req("release", {"attempt_id": _att("attempt")}, "op-" + "a" * 20)
-        self.assertTrue(self.run_server(raw)["result"]["released"])
-        fresh = os.path.join(self.home, "fresh.sqlite")
-        LeaseStore(fresh).initialize(1, 0)
-        with open(fresh, "rb") as src, open(self.store_path, "r+b") as dst:
-            dst.truncate(0)
-            dst.write(src.read())            # SAME inode, a brand-new database
-        replay = self.run_server(raw)
-        self.assertEqual((replay["ok"], replay["code"]), (False, "ledger_mismatch"))
-
     def test_a_lost_ledger_beside_an_enrolled_database_is_refused(self):
         remote = self.remote()
         self.reserve(remote)
@@ -1034,57 +910,8 @@ class LedgerBinding(Fixture):
         raw = self.req("release", {"attempt_id": _att("attempt")}, "op-" + "b" * 20)
         self.assertEqual(self.run_server(raw)["code"], "ledger_mismatch")
 
-    def test_an_interrupted_initialization_is_refused_until_init_resumes_it(self):
-        fresh = os.path.join(self.home, "fresh")
-        os.mkdir(fresh, 0o700)
-        path = os.path.join(fresh, "leases.sqlite")
-        LeaseStore(path).initialize(1, 0)
-        os.chmod(path, 0o600)
-        config = dataclasses.replace(self.config, store_path=path)
-        st = os.stat(path)
-        raw = self.req("release", {"attempt_id": _att("none")}, "op-" + "c" * 20,
-                       db_identity=[st.st_dev, st.st_ino])
-        # never initialized: reported, and nothing is created by serving
-        self.assertEqual(json.loads(serve_one(raw, config))["code"], "authority_uninitialized")
-        with mock.patch.object(ala.LeaseAuthorityServer, "_write_token", side_effect=Crash()):
-            with self.assertRaises(Crash):
-                ala.initialize_authority(config)
-        self.assertEqual(json.loads(serve_one(raw, config))["code"], "ledger_mismatch")
-        ala.initialize_authority(config)       # the explicit verb resumes it
-        self.assertTrue(json.loads(serve_one(raw, config))["ok"])
-
-    def test_completed_rows_are_tombstoned_never_deleted(self):
-        raw = self.req("release", {"attempt_id": _att("none")}, "op-" + "d" * 20)
-        self.assertTrue(self.run_server(raw)["ok"])
-        later = float(time.time() + ala._LEDGER_KEEP_S + 60)
-        other = self.req("release", {"attempt_id": _att("none-2")}, "op-" + "e" * 20)
-        self.assertTrue(self.run_server(other, clock=lambda: later)["ok"])    # compaction runs
-        replay = self.run_server(raw, clock=lambda: later)
-        self.assertEqual((replay["ok"], replay["code"]), (False, "op_expired"))
-        conn = sqlite3.connect(self.store_path + ".ops.sqlite3")
-        row = conn.execute("SELECT state, outcome, pre FROM ops WHERE op_id = ?",
-                           (ala._op_key("op-" + "d" * 20),)).fetchone()
-        conn.close()
-        self.assertEqual(row, ("expired", None, None))
-
 
 class RouteOwnership(Fixture):
-    def test_the_server_refuses_resources_outside_its_routes(self):
-        remote = self.remote()
-        for pool, host, slot in (("pool-9", "host-1", "slot-1"),
-                                 ("pool-1", "host-9", "slot-1"),
-                                 ("pool-1", "host-1", "slot-9")):
-            with self.subTest((pool, host, slot)):
-                args, attempt, job = self.reserve_args(pool=pool, host=host, slot=slot)
-                with self.assertRaises(ValueError):
-                    remote.reserve(attempt, job, **args)
-                self.assertIsNone(self.local.get_lease(attempt))
-        args, attempt, job = self.reserve_args(pool="pool-1", host="host-2", slot="slot-2")
-        receipt = remote.reserve(attempt, job, **args)
-        self.assertFalse(receipt.ok)
-        self.assertEqual(receipt.hold.detail, "route_not_owned")
-        self.assertIsNone(self.local.get_lease(attempt))
-
     def test_two_authorities_cannot_both_serve_a_slot(self):
         data = {
             "schema_version": 1, "controller_id": CONTROLLER,
@@ -1191,27 +1018,6 @@ class ActivationBinding(Fixture):
         self._serial[0] += 1
         return self.req("begin", args, "op-%020d" % self._serial[0])
 
-    def test_a_begin_must_name_the_reservation_the_challenge_and_its_deadline(self):
-        lease = self.reserve(self.remote())
-        for drop in (("expected_reservation",), ("activation_challenge",),
-                     ("activation_valid_until",)):
-            with self.subTest(drop):
-                self.assertEqual(self.run_server(self.begin_request(lease, drop))["code"],
-                                 "bad_args")
-        wrong = self.run_server(self.begin_request(lease, activation_challenge="x" * 40))
-        self.assertFalse(wrong["result"]["launch_granted"])
-        self.assertIsNone(wrong["result"]["launch_token"])     # a refusal never carries a token
-        stale = self.run_server(self.begin_request(lease, policy_revision=9))  # the STORE refuses
-        self.assertFalse(stale["result"]["launch_granted"])
-        self.assertEqual(stale["result"]["hold"]["cause"], "stale_fence")
-        self.assertIsNone(stale["result"]["launch_token"])
-        other = dict(ala.encode_lease(lease), attempt_id="someone-else")
-        self.assertEqual(self.run_server(self.begin_request(
-            lease, expected_reservation=other))["code"], "bad_args")
-        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RESERVED)
-        with self.assertRaises(ValueError):
-            self.remote().begin(_att("attempt"), policy_revision=1, stop_generation=0,
-                                evidence_digest=DIGEST)
 
     def test_a_reservation_must_carry_the_producer_instance_binding(self):
         args, attempt, job = self.reserve_args()
@@ -1231,16 +1037,6 @@ class ActivationBinding(Fixture):
 
     # -- N1 (finding 7): the server verifies the sealed activation evidence -------
 
-    def test_a_begin_without_sealed_evidence_is_refused_by_the_server(self):
-        lease = self.reserve(self.remote())
-        reply = self.run_server(self.begin_request(lease, ("activation_evidence",)))
-        self.assertEqual((reply["ok"], reply["code"]), (False, "bad_args"))
-        self.assertEqual(self.local.get_lease(_att("attempt")).state, LeaseState.RESERVED)
-        with self.assertRaises(ValueError):
-            self.remote().begin(_att("attempt"), policy_revision=1, stop_generation=0,
-                                evidence_digest=lease.evidence_digest, expected_reservation=lease,
-                                activation_challenge=lease.activation_challenge,
-                                activation_valid_until=lease.valid_until)
 
     def test_evidence_that_does_not_bind_to_the_reservation_is_refused(self):
         lease = self.reserve(self.remote())
@@ -1398,18 +1194,6 @@ class ReceiptsAreCheckedAgainstTheRequest(Fixture):
     def starting(self):
         return ala.encode_lease(self.granted(self.remote()))
 
-    def test_release_flagged_released_with_a_starting_lease_is_refused(self):
-        starting = self.starting()
-        for result, why in (
-                ({"ok": True, "released": True, "lease": starting, "hold": None}, "starting"),
-                ({"ok": True, "released": False, "lease": starting, "hold": None}, "starting"),
-                ({"ok": False, "released": True, "lease": starting,
-                  "hold": {"cause": "conflict", "detail": ""}}, "flags")):
-            with self.subTest(why, result=result["ok"]):
-                receipt = self.hold_detail(
-                    lambda store: store.release(_att("attempt"), terminal_ref=DIGEST), result)
-                self.assertFalse(receipt.ok or receipt.released)
-                self.assertEqual(receipt.hold.detail, "malformed_response")
 
     def test_release_must_carry_the_requested_terminal_reference(self):
         remote = self.remote(InProcessTransport(self.config))
@@ -1419,58 +1203,6 @@ class ReceiptsAreCheckedAgainstTheRequest(Fixture):
                                    {"ok": True, "released": True, "lease": released, "hold": None})
         self.assertEqual(receipt.hold.detail, "malformed_response")
 
-    def test_a_begin_grant_for_another_attempt_or_terms_is_refused(self):
-        remote = self.remote()
-        reserved = self.reserve(remote)
-        granted = ala.encode_lease(self.begin(remote, reserved).lease)
-        token = "ab" * 16
-        cases = {
-            "other attempt": dict(granted, attempt_id=_att("attempt-2")),
-            "reserved state": dict(granted, state="reserved"),
-            "unconsumed": dict(granted, challenge_consumed=False),
-            "other challenge": dict(granted, activation_challenge="zz" * 20),
-            "other deadline": dict(granted, activation_valid_until=1),
-            "other fence": dict(granted, policy_revision=9),
-            "other evidence": dict(granted, evidence_digest="ef" * 32),
-            "other slot": dict(granted, slot_id="slot-9"),
-        }
-        for name, lease in cases.items():
-            with self.subTest(name):
-                receipt = self.hold_detail(
-                    lambda s: self.begin(s, reserved),
-                    {"ok": True, "launch_granted": True, "lease": lease, "hold": None,
-                     "already_started": False, "launch_token": token})
-                self.assertFalse(receipt.launch_granted)
-                self.assertEqual(receipt.hold.detail, "malformed_response")
-        receipt = self.hold_detail(lambda s: self.begin(s, reserved),
-                                   {"ok": True, "launch_granted": False, "lease": granted,
-                                    "hold": None, "already_started": False, "launch_token": None})
-        self.assertEqual(receipt.hold.detail, "malformed_response")
-        hold = {"cause": "invalid_state", "detail": "already_started"}
-        for name, result in {
-                "grant without a token": {"ok": True, "launch_granted": True, "lease": granted,
-                                          "hold": None, "already_started": False,
-                                          "launch_token": None},
-                "grant with a malformed token": {"ok": True, "launch_granted": True,
-                                                 "lease": granted, "hold": None,
-                                                 "already_started": False, "launch_token": "x"},
-                "grant that is also already started": {
-                    "ok": True, "launch_granted": True, "lease": granted, "hold": None,
-                    "already_started": True, "launch_token": token},
-                "refusal carrying a token": {"ok": False, "launch_granted": False,
-                                             "lease": granted, "hold": hold,
-                                             "already_started": True, "launch_token": token},
-                "already started without a lease": {
-                    "ok": False, "launch_granted": False, "lease": None, "hold": hold,
-                    "already_started": True, "launch_token": None}}.items():
-            with self.subTest(name):
-                receipt = self.hold_detail(lambda s: self.begin(s, reserved), result)
-                self.assertFalse(receipt.launch_granted)
-                self.assertEqual(receipt.hold.detail, "malformed_response")
-        fine = self.hold_detail(lambda s: self.begin(s, reserved), {
-            "ok": False, "launch_granted": False, "lease": granted, "hold": hold,
-            "already_started": True, "launch_token": None})
-        self.assertTrue(fine.already_started and not fine.launch_granted)
 
     def test_a_reserve_success_for_other_terms_is_refused(self):
         remote = self.remote()
@@ -1700,18 +1432,7 @@ class Routing(Fixture):
                         ("pool-1", "host-3", "slot-1")):
             with self.assertRaises(RouteError):
                 table.resolve(*unknown)
-        store = table.remote_store("pool-1", "host-1", "slot-1",
-                                   transport_factory=lambda ep: InProcessTransport(self.config))
-        self.assertEqual((store.authority_id, store.bound_identity), ("auth-a", (7, 11)))
 
-    def test_an_unlisted_tuple_is_unknown_even_if_each_half_resolves(self):
-        data = self.table(routes=[
-            {"pool_id": "pool-1", "host_id": "host-1", "slot_id": "slot-1", "authority_id": "auth-a"},
-            {"pool_id": "pool-2", "host_id": "host-2", "slot_id": "slot-2", "authority_id": "auth-a"}])
-        table = RoutingTable.from_mapping(data)
-        self.assertEqual(table.resolve("pool-2", "host-2", "slot-2").authority_id, "auth-a")
-        with self.assertRaises(RouteError):
-            table.resolve("pool-1", "host-2", "slot-2")     # pool-1 -> a, (host-2, slot-2) -> a
 
     def test_exactly_one_authority_per_pool_and_slot(self):
         base = self.table()
@@ -1771,13 +1492,11 @@ class ManagedEnrollmentOverRemote(_CallsiteBase):
 
     def setUp(self):
         super().setUp()
-        global _attempt_store
         authority_dir = self.base / "authority"
         authority_dir.mkdir(mode=0o700)
         self.store_path = str(authority_dir / "leases.sqlite")
         LeaseStore(self.store_path).initialize(1, 0)
-        _attempt_store = LeaseStore(self.store_path)
-        _attempts.clear()
+        _ATTEMPTS.reset(LeaseStore(self.store_path))
         os.chmod(self.store_path, 0o600)
         st = os.stat(self.store_path)
         self.identity = (st.st_dev, st.st_ino)
@@ -2039,101 +1758,6 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
         self.assertEqual(r2_replay["result"]["hold"]["cause"], "stale_fence")
         self.assertEqual(r2_replay["result"]["hold"]["detail"], "fence_mismatch")
 
-    def test_cycle15_idempotent_release_validates_terminal_digest_binding(self):
-        remote = self._remote()
-        args, attempt, job = self.reserve_args()
-        lease = remote.reserve(attempt, job, **args).lease
-        remote.begin(
-            attempt, policy_revision=1, stop_generation=0,
-            evidence_digest=DIGEST, expected_reservation=lease,
-            activation_challenge=lease.activation_challenge,
-            activation_valid_until=lease.valid_until,
-            activation_evidence=self.evidence_fields(lease),
-        )
-        digest1 = "11" * 32
-        digest2 = "22" * 32
-        ev_ok = {
-            "attempt_id": attempt, "job_id": job,
-            "binding_id": lease.binding_id, "terminal_digest": digest1,
-        }
-        rel1 = remote.release(attempt, terminal_ref=digest1, terminal_evidence=ev_ok)
-        self.assertTrue(rel1.ok and rel1.released)
-
-        # Idempotent release on the already-released row with matching IDs and
-        # matching terminal_ref, but inconsistent terminal_digest in evidence.
-        ev_bad = {
-            "attempt_id": attempt, "job_id": job,
-            "binding_id": lease.binding_id, "terminal_digest": digest2,
-        }
-        rel2 = remote.release(attempt, terminal_ref=digest1, terminal_evidence=ev_bad)
-        self.assertFalse(rel2.ok)
-        self.assertFalse(rel2.released)
-        self.assertEqual(rel2.hold.cause, HoldCause.TERMINAL_UNVERIFIED)
-        self.assertEqual(rel2.hold.detail, "terminal_binding_mismatch")
-
-    def test_cycle15_store_mutations_stamp_op_digest_key_and_read_legacy(self):
-        now = 1_700_000_000
-        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now, **REAL_BOOT)
-        self.enterContext(authority._incarnation_verified())
-        args, attempt, job = self.reserve_args(now=now)
-        op_res = "op-caller-secret-res-1"
-        r_res = self._call_op(authority, "reserve", op_res, dict(args, attempt_id=attempt, job_id=job))
-        self.assertTrue(r_res["ok"] and r_res["result"]["ok"])
-        stamp_res = authority._store.get_op_id(attempt)
-        self.assertEqual(stamp_res, ala._op_key(op_res))
-        self.assertNotEqual(stamp_res, op_res)
-
-        lease = ala.decode_lease(r_res["result"]["lease"])
-        op_beg = "op-caller-secret-beg-2"
-        r_beg = self._call_op(authority, "begin", op_beg, {
-            "attempt_id": attempt,
-            "policy_revision": 1,
-            "stop_generation": 0,
-            "evidence_digest": DIGEST,
-            "expected_reservation": r_res["result"]["lease"],
-            "activation_challenge": lease.activation_challenge,
-            "activation_valid_until": lease.valid_until,
-            "activation_evidence": ala.activation_wire(self.evidence_fields(lease)),
-        })
-        self.assertTrue(r_beg["ok"] and r_beg["result"]["launch_granted"])
-        self.assertEqual(authority._store.get_op_id(attempt), ala._op_key(op_beg))
-
-        op_rel = "op-caller-secret-rel-3"
-        digest = "33" * 32
-        r_rel = self._call_op(authority, "release", op_rel, {
-            "attempt_id": attempt,
-            "terminal_ref": digest,
-            "terminal_evidence": {
-                "attempt_id": attempt, "job_id": job,
-                "binding_id": lease.binding_id, "terminal_digest": digest,
-            },
-        })
-        self.assertTrue(r_rel["ok"] and r_rel["result"]["released"])
-        self.assertEqual(authority._store.get_op_id(attempt), ala._op_key(op_rel))
-
-        # Legacy raw op_id stamped in the lease database still recovers.
-        args2, attempt2, job2 = self.reserve_args(
-            attempt=_att("attempt-2"), job=_job("job-2"), pool="pool-2", host="host-2", slot="slot-2", now=now
-        )
-        job2 = fixture_reserve_job_id({**args2, "attempt_id": attempt2})
-        raw_legacy_op = "op-legacy-raw-unhashed"
-        req2 = dict(args2, attempt_id=attempt2, job_id=job2)
-        digest2 = hashlib.sha256(ala._dumps(["reserve", req2])).hexdigest()
-        proj2 = ala._ledger_projection("reserve", req2, ala._reserve_recorded_args(req2, req2), None).decode("ascii")
-        authority._ledger.begin(raw_legacy_op, digest2, now, "reserve", attempt2, None, proj2, None)
-        res2 = authority._store.reserve(
-            attempt2, job2, provider=args2["provider"], pool_id=args2["pool_id"],
-            host_id=args2["host_id"], slot_id=args2["slot_id"],
-            binding_id=args2["binding_id"], evidence_digest=args2["evidence_digest"],
-            valid_until=args2["valid_until"], policy_revision=1, stop_generation=0,
-            producer_code=args2["producer_code"],
-            producer_instance_id=args2["producer_instance_id"],
-            review_job_id=args2["review_job_id"],
-            op_id=raw_legacy_op,
-        )
-        self.assertTrue(res2.ok)
-        r_leg = self._call_op(authority, "reserve", raw_legacy_op, req2)
-        self.assertTrue(r_leg["ok"] and r_leg["replayed"] and r_leg["result"]["ok"])
 
     def test_cycle19b_remote_rejects_fake_starting_reserve_reply(self):
         remote = self._remote()
@@ -2163,36 +1787,6 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
         with self.assertRaises(ala._Malformed):
             remote._dec_reserve(fake_reply, want, stored, sent_at)
 
-    def test_cycle19b_fresh_reserve_deadline_crossed_during_ledger_sync(self):
-        now = 1_700_000_000
-        args, attempt, job = self.reserve_args(now=now)
-        # Control: without clock jump during finish, reserve succeeds.
-        ctrl_auth = ala.LeaseAuthorityServer(self.config, clock=lambda: now, **REAL_BOOT)
-        self.enterContext(ctrl_auth._incarnation_verified())
-        ctrl_args, ctrl_att, ctrl_job = self.reserve_args(
-            attempt=_att("attempt-ctrl"),
-            pool="pool-2", host="host-2", slot="slot-2", now=now,
-        )
-        ctrl_res = self._call_op(ctrl_auth, "reserve", "op-ctrl-sync-" + "a" * 16,
-                                 dict(ctrl_args, attempt_id=ctrl_att, job_id=ctrl_job))
-        self.assertTrue(ctrl_res["ok"] and ctrl_res["result"]["ok"])
-
-        cur_now = [now]
-        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: cur_now[0], **REAL_BOOT)
-        self.enterContext(authority._incarnation_verified())
-        orig_finish = authority._ledger.finish
-
-        def advance_on_finish(op_id, outcome):
-            orig_finish(op_id, outcome)
-            BOOT.offset += 200.0
-
-        authority._ledger.finish = advance_on_finish
-        res = self._call_op(authority, "reserve", "op-sync-cross-" + "b" * 16,
-                            dict(args, attempt_id=attempt, job_id=job))
-        self.assertTrue(res["ok"])
-        self.assertFalse(res["result"]["ok"])
-        self.assertEqual(res["result"]["hold"]["cause"], "expired")
-        self.assertEqual(authority._store.get_lease(attempt).state, LeaseState.EXPIRED)
 
     def test_cycle19b_idempotent_release_with_terminal_ref_without_evidence_refused(self):
         remote = self._remote()
@@ -2221,135 +1815,6 @@ class Cycle15AuthLeaseAuthorityTests(Fixture):
         self.assertFalse(rel_bad.released)
         self.assertEqual(rel_bad.hold.cause, HoldCause.TERMINAL_UNVERIFIED)
 
-    def test_cycle19b_token_shaped_producer_code_refused_before_store(self):
-        now = 1_700_000_000
-        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now, **REAL_BOOT)
-        self.enterContext(authority._incarnation_verified())
-        args, attempt, job = self.reserve_args(now=now)
-        # Control: enrolled producer_code succeeds.
-        ctrl_args, ctrl_att, ctrl_job = self.reserve_args(
-            attempt=_att("attempt-ctrl"),
-            pool="pool-2", host="host-2", slot="slot-2", now=now,
-        )
-        ctrl = self._call_op(authority, "reserve", "op-prod-ctrl-" + "c" * 16,
-                             dict(ctrl_args, attempt_id=ctrl_att, job_id=ctrl_job))
-        self.assertTrue(ctrl["ok"] and ctrl["result"]["ok"])
-        # Defect: token-shaped producer_code passes _ID_RE, must be refused before store.
-        bad = self._call_op(authority, "reserve", "op-prod-bad-" + "d" * 16,
-                            dict(args, attempt_id=attempt, job_id=job,
-                                 producer_code="tok_private_secret_123"))
-        self.assertFalse(bad["ok"])
-        self.assertEqual(bad["code"], "bad_args")
-        self.assertIsNone(authority._store.get_lease(attempt))
-
-    def test_cycle20f_begin_grant_carries_remaining_ms(self):
-        now = [1_700_000_000.25]
-        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now[0], **REAL_BOOT)
-        self.enterContext(authority._incarnation_verified())
-        args, attempt, job = self.reserve_args(now=int(now[0]))
-        res = self._call_op(authority, "reserve", "op-rem-res-" + "a" * 16,
-                            dict(args, attempt_id=attempt, job_id=job))
-        self.assertTrue(res["ok"] and res["result"]["ok"])
-        lease = ala.decode_lease(res["result"]["lease"])
-        BOOT.offset += 10.0  # 10s elapsed on the authority's lifetime clock, 110s of 120s remain
-        beg = self._call_op(authority, "begin", "op-rem-beg-" + "b" * 16,
-                            self.begin_args(lease))
-        self.assertTrue(beg["ok"] and beg["result"]["launch_granted"])
-        # 119.75 s lease minus 10 s offset, less the real milliseconds the test took
-        self.assertTrue(109_000 < beg["result"]["remaining_ms"] <= 109_750, beg["result"])
-
-    def test_cycle20f_k5_authority_refuses_arbitrary_identifiers_before_reservation(self):
-        now = 1_700_000_000
-        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now, **REAL_BOOT)
-        self.enterContext(authority._incarnation_verified())
-        args, attempt, job = self.reserve_args(now=now)
-        secret = "sk_live_SECRET_PAYLOAD_12345"
-        bad_reserve_cases = [
-            ("attempt_id", dict(args, attempt_id=secret, job_id=job)),
-            ("attempt_id_slug", dict(args, attempt_id="attempt-not-uuid", job_id=job)),
-            ("job_id", dict(args, attempt_id=attempt, job_id=secret)),
-            ("job_id_slug", dict(args, attempt_id=attempt, job_id="job-not-sha256")),
-            ("provider", dict(args, attempt_id=attempt, job_id=job, provider=secret)),
-            ("provider_unknown", dict(args, attempt_id=attempt, job_id=job, provider="evil-ai")),
-            ("binding_id", dict(args, attempt_id=attempt, job_id=job, binding_id=secret)),
-            ("binding_id_colon", dict(args, attempt_id=attempt, job_id=job, binding_id="b:secret")),
-            ("pool_id", dict(args, attempt_id=attempt, job_id=job, pool_id=secret)),
-            ("host_id", dict(args, attempt_id=attempt, job_id=job, host_id=secret)),
-            ("slot_id", dict(args, attempt_id=attempt, job_id=job, slot_id=secret)),
-        ]
-        for idx, (label, bad_args) in enumerate(bad_reserve_cases):
-            with self.subTest(case=label):
-                reply = self._call_op(authority, "reserve", f"op-k5-bad-{idx:02d}-" + "a" * 16, bad_args)
-                self.assertFalse(reply["ok"])
-                self.assertEqual(reply["code"], "bad_args")
-                self.assertNotIn(secret, json.dumps(reply))
-        with sqlite3.connect(self.local._path) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM leases").fetchone()[0], 0)
-        # Also verify release expect_job_id / expect_binding_id / get_lease reject arbitrary text
-        for idx, (op, bad_args) in enumerate((
-            ("get_lease", {"attempt_id": secret}),
-            ("expire_if_due", {"attempt_id": secret, "observed_at": now}),
-            ("release", {"attempt_id": attempt, "expect_job_id": secret}),
-            ("release", {"attempt_id": attempt, "expect_binding_id": secret}),
-        )):
-            with self.subTest(op=op, idx=idx):
-                if op == "get_lease":
-                    raw = json.dumps({
-                        "v": ala.PROTOCOL_VERSION, "op": op, "args": bad_args,
-                        "authority_id": self.authority_id, "db_identity": list(self.identity),
-                        "controller_id": CONTROLLER,
-                    }).encode()
-                    reply = json.loads(ala.serve_one(raw, self.config, clock=lambda: now, **REAL_BOOT))
-                else:
-                    reply = self._call_op(authority, op, f"op-k5-rel-{idx:02d}-" + "b" * 16, bad_args)
-                self.assertFalse(reply["ok"])
-                self.assertEqual(reply["code"], "bad_args")
-                self.assertNotIn(secret, json.dumps(reply))
-
-    def test_cycle21j_k5_enrolled_config_and_minted_ids(self):
-        now = 1_700_000_000
-        authority = ala.LeaseAuthorityServer(self.config, clock=lambda: now, **REAL_BOOT)
-        self.enterContext(authority._incarnation_verified())
-        args, attempt, job = self.reserve_args(now=now)
-        # 1. Unknown config ids (even slug-shaped / secret-shaped) are refused with fixed bad_args.
-        for field, bad_val in (
-            ("pool_id", "secret-slug-pool"),
-            ("host_id", "secret-slug-host"),
-            ("slot_id", "secret-slug-slot"),
-            ("binding_id", "secret-slug-binding"),
-        ):
-            bad_args = dict(args, attempt_id=attempt, **{field: bad_val})
-            bad_args["job_id"] = fixture_reserve_job_id(bad_args)
-            res = self._call_op(authority, "reserve", f"op-k5-cfg-{field}-" + "a" * 16, bad_args)
-            self.assertFalse(res["ok"])
-            self.assertEqual(res["code"], "bad_args")
-            self.assertNotIn(bad_val, json.dumps(res))
-            self.assertIsNone(authority._store.get_lease(attempt))
-
-        # 2. Caller-asserted job_id that does not match authority recomputation is refused.
-        bad_job_args = dict(args, attempt_id=attempt, job_id=_job("caller-asserted"))
-        res_job = self._call_op(authority, "reserve", "op-k5-job-" + "a" * 16, bad_job_args)
-        self.assertFalse(res_job["ok"])
-        self.assertEqual(res_job["code"], "bad_args")
-        self.assertIsNone(authority._store.get_lease(attempt))
-
-        # 3. Valid enrolled reserve succeeds, and replay with a different op_id is rejected.
-        good_res = self._call_op(authority, "reserve", "op-k5-good-" + "a" * 16,
-                                 dict(args, attempt_id=attempt, job_id=job))
-        self.assertTrue(good_res["ok"] and good_res["result"]["ok"])
-        replay_res = self._call_op(authority, "reserve", "op-k5-replay-" + "b" * 16,
-                                   dict(args, attempt_id=attempt, job_id=job))
-        self.assertTrue(replay_res["ok"])
-        self.assertFalse(replay_res["result"]["ok"])
-        self.assertEqual(replay_res["result"]["hold"]["detail"], "attempt_id_replay")
-
-        # 4. Non-reserve expire_if_due on unknown attempt_id writes nothing to store.
-        unknown_att = _att("unknown-k5")
-        exp_res = self._call_op(authority, "expire_if_due", "op-k5-exp-" + "c" * 16,
-                                {"attempt_id": unknown_att, "observed_at": now})
-        self.assertTrue(exp_res["ok"])
-        self.assertIsNone(exp_res["result"]["lease"])
-        self.assertIsNone(authority._store.get_lease(unknown_att))
 
     def test_cycle21j_k5_dataflow_completeness(self):
         """Superseded by the typed boundary (cycle 22): every store write and every

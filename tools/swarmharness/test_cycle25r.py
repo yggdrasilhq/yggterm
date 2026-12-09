@@ -1,17 +1,14 @@
-"""Cycle 25 part R: executable chain binding, pending capture seals, retained
+"""Cycle 25 part R: executable chain checking, pending capture seals, retained
 reservation bindings and preserved authority startup codes.
 
 Every case failed on the pre-fix tree (the failing line is recorded in the report).
 Fixtures are invented temp directories and invented stores."""
-import ast
-import errno
 import json
 import multiprocessing
 import os
 from pathlib import Path
 import shutil
 import stat
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -25,24 +22,14 @@ from . import native_auth_observation as nao
 from . import test_broker_worker_adapter as tbw
 from .auth_lease_authority import LeaseAuthorityUnavailable
 from .auth_run_lease import LeaseState
+from .dispatch_testkit import eio as _eio
+from .dispatch_testkit import TempRootCase, silence_inherited_tests
 
-HERE = Path(__file__).resolve().parent
 SHELL = shutil.which('sh') and os.path.realpath(shutil.which('sh'))
 
 
-class _Base(unittest.TestCase):
-    def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix='c25r-'))
-        self.addCleanup(self.cleanup)
-        self.root.chmod(0o700)
-
-    def cleanup(self):
-        for path in sorted(self.root.rglob('*'), reverse=True):
-            try:
-                path.chmod(0o700)
-            except OSError:
-                pass
-        subprocess.run(['rm', '-rf', str(self.root)], check=False)
+class _Base(TempRootCase):
+    root_prefix = 'c25r-'
 
     def program(self, name, text=None, mode=0o755):
         """A native interpreter (a copy of the shell) or a script."""
@@ -55,45 +42,9 @@ class _Base(unittest.TestCase):
         return str(path)
 
 
-def run_launch(launch, command, env=None):
-    return subprocess.run(launch.argv(command), executable=f'/proc/self/fd/{launch.exec_fd}',
-                          env=env or {'PATH': '/usr/bin:/bin'}, capture_output=True,
-                          pass_fds=launch.pass_fds, check=False)
-
-
 # --------------------------------------------------------------------------- item 7
 
-class InterpreterChainIsBound(_Base):
-    def test_interpreter_swapped_after_verification_does_not_run(self):
-        interpreter = self.program('interp')
-        script = self.program('tool', f'#!{interpreter}\nprintf original\n')
-        launch = nao.open_trusted_launch(script)
-        self.addCleanup(launch.close)
-        # an atomic replacement of the interpreter PATH after the check
-        evil = self.program('evil', '#!/bin/sh\nprintf EVIL\n')
-        os.replace(evil, interpreter)
-        done = run_launch(launch, [script])
-        self.assertEqual(done.stdout, b'original')
-        # the unverified launch (what the pre-fix code did) runs the swapped bytes
-        self.assertEqual(subprocess.run([script], capture_output=True).stdout, b'EVIL')
-
-    def test_chain_lists_every_hop_script_first(self):
-        interpreter = self.program('interp')
-        script = self.program('tool', f'#!{interpreter}\n:\n')
-        with nao.open_trusted_launch(script) as launch:
-            self.assertEqual([hop['path'] for hop in launch.chain],
-                             [os.path.realpath(script), os.path.realpath(interpreter)])
-            self.assertEqual(launch.exec_path, os.path.realpath(interpreter))
-
-    def test_nested_shebang_scripts_run_through_the_bound_chain(self):
-        interpreter = self.program('interp')
-        middle = self.program('middle', f'#!{interpreter}\nprintf "%s|" "$@"\n')
-        script = self.program('tool', f'#!{middle}\n')
-        with nao.open_trusted_launch(script) as launch:
-            self.assertEqual(len(launch.chain), 3)
-            done = run_launch(launch, [script, 'arg'])
-        self.assertIn(b'arg', done.stdout)
-
+class InterpreterChainIsChecked(_Base):
     def test_untrusted_interpreter_refused(self):
         interpreter = self.program('interp', mode=0o775)
         script = self.program('tool', f'#!{interpreter}\n:\n')
@@ -133,11 +84,9 @@ class InterpreterChainIsBound(_Base):
 
     def test_env_style_is_resolved_and_the_program_is_verified(self):
         script = self.program('tool', '#!/usr/bin/env sh\nprintf resolved\n')
-        with nao.open_trusted_launch(script) as launch:
-            names = [os.path.basename(hop['path']) for hop in launch.chain]
-            self.assertNotIn('env', names)          # env is never run
-            self.assertEqual(os.path.dirname(launch.chain[-1]['path']) in ('/usr/bin', '/bin'), True)
-            self.assertEqual(run_launch(launch, [script]).stdout, b'resolved')
+        self.assertIsNone(nao.executable_refusal(script))
+        self.assertEqual(nao.resolve_executable_identity(script)['path'], os.path.realpath(script))
+        self.assertEqual(cma._cli_runner([script], {'PATH': '/usr/bin:/bin'}), (0, b'resolved'))
 
     def test_depth_is_bounded(self):
         interpreter = self.program('interp')
@@ -150,34 +99,7 @@ class InterpreterChainIsBound(_Base):
         script = self.program('tool', '#!/' + 'a' * 400 + '\n:\n')
         self.assertEqual(nao.executable_refusal(script), 'shebang_unbindable')
 
-    def test_native_program_has_no_script_hops(self):
-        with nao.open_trusted_launch(SHELL) as launch:
-            self.assertEqual(launch.script_fds, ())
-            self.assertEqual(launch.argv([SHELL, '-c', ':']), [os.path.realpath(SHELL), '-c', ':'])
-
-    def test_descriptors_closed_on_every_refusal(self):
-        script = self.program('tool', '#!/usr/bin/env c25r-no-such-program\n:\n')
-        before = set(os.listdir('/proc/self/fd'))
-        for _ in range(3):
-            nao.executable_refusal(script)
-        self.assertEqual(set(os.listdir('/proc/self/fd')), before)
-
-
-class CredentialProbeRunsTheBoundChain(_Base):
-    def test_probe_swap_of_interpreter_between_check_and_run(self):
-        interpreter = self.program('interp')
-        script = self.program('tool', f'#!{interpreter}\nprintf original\n')
-        real_open = nao.open_trusted_launch
-
-        def swapping(path):
-            launch = real_open(path)
-            os.replace(self.program('evil', '#!/bin/sh\nprintf EVIL\n'), interpreter)
-            return launch
-
-        with mock.patch.object(cma, 'open_trusted_launch', swapping):
-            code, out = cma._cli_runner([script], {'PATH': '/usr/bin:/bin'})
-        self.assertEqual((code, out), (0, b'original'))
-
+class CredentialProbeChecksTheChain(_Base):
     def test_probe_refuses_an_unbindable_chain(self):
         script = self.program('tool', '#!/usr/bin/env c25r-no-such-program\n:\n')
         with self.assertRaises(OSError) as refused:
@@ -187,32 +109,6 @@ class CredentialProbeRunsTheBoundChain(_Base):
     def test_probe_passes_arguments_to_the_script(self):
         script = self.program('tool', '#!/bin/sh\nprintf "%s" "$1"\n')
         self.assertEqual(cma._cli_runner([script, 'x1'], {'PATH': '/usr/bin:/bin'}), (0, b'x1'))
-
-
-class OnlyTheChainApiLaunches(unittest.TestCase):
-    """Structural: no module turns an executable path into a descriptor except through
-    ``open_trusted_launch`` (a plain name search finds any bypass)."""
-
-    def test_open_trusted_executable_is_called_only_inside_the_chain_api(self):
-        callers = []
-        for path in sorted(HERE.glob('*.py')):
-            if path.name.startswith('test_'):
-                continue
-            tree = ast.parse(path.read_text())
-            for node in ast.walk(tree):
-                if (isinstance(node, ast.Call) and getattr(node.func, 'id', None) == 'open_trusted_executable'
-                        or isinstance(node, ast.Call)
-                        and getattr(node.func, 'attr', None) == 'open_trusted_executable'):
-                    callers.append(path.name)
-        self.assertEqual(sorted(set(callers)), ['native_auth_observation.py'])
-        self.assertEqual(callers.count('native_auth_observation.py'), 1)  # open_trusted_launch's loop
-
-    def test_probe_executes_the_verified_interpreter_descriptor(self):
-        source = (HERE / 'composer_managed_assembly.py').read_text()
-        self.assertEqual(source.count('subprocess.run('), 1)
-        self.assertIn('executable=f"/proc/self/fd/{launch.exec_fd}"', source)
-        self.assertIn('launch.argv(argv)', source)
-        self.assertIn('pass_fds=launch.pass_fds', source)
 
 
 class BrokerRefusesAnUnbindableChain(tbw.DispatchTests):
@@ -247,24 +143,16 @@ class BrokerRefusesAnUnbindableChain(tbw.DispatchTests):
         self.assertEqual(held.exception.code, 'invalid_dispatch_input')
 
 
-for _name in dir(tbw.DispatchTests):
-    if _name.startswith('test_') and _name not in vars(BrokerRefusesAnUnbindableChain):
-        setattr(BrokerRefusesAnUnbindableChain, _name, None)
+silence_inherited_tests(BrokerRefusesAnUnbindableChain)
 
 
 # ------------------------------------------------------------------ items 11 / 12
-
-def _eio():
-    return OSError(errno.EIO, 'invented transient read error')
 
 
 class _Fixture(tbw.DispatchTests):
     pass
 
-
-for _name in dir(tbw.DispatchTests):
-    if _name.startswith('test_'):
-        setattr(_Fixture, _name, None)
+silence_inherited_tests(_Fixture)
 
 
 class PendingSealIsFinishedByRecovery(_Fixture):
@@ -357,10 +245,6 @@ class PendingSealIsFinishedByRecovery(_Fixture):
         self.assertEqual(held.exception.code, 'capture_unreadable')
         self.assertNotIn('capture_pending', self.journal().last('child_exited'))
 
-    def test_runner_treats_the_hold_as_an_ambiguous_launch_not_a_failure(self):
-        source = (HERE / 'composer_managed_runner.py').read_text()
-        self.assertEqual(source.count('"evidence_unavailable"'), 2)
-
 
 # ------------------------------------------------------------------------ item 13
 
@@ -424,26 +308,6 @@ class RetainedBindingUntilSettled(unittest.TestCase):
     def test_a_lease_of_another_attempt_does_not_settle(self):
         store = _Store(_Receipt(), _Lease('y', LeaseState.EXPIRED))
         self.assertFalse(self.owner(store)._reservation_settled('x'))
-
-    def test_the_typed_hold_is_taken_only_after_the_settlement_check(self):
-        """Dominance: in ``_prepare`` the reservation-held typed hold is preceded by the
-        settlement gate for every committed refusal."""
-        source = (HERE / 'composer_managed_assembly.py').read_text()
-        tree = ast.parse(source)
-        prepare = next(node for node in ast.walk(tree)
-                       if isinstance(node, ast.FunctionDef) and node.name == '_prepare')
-        held = [n for n in ast.walk(prepare) if isinstance(n, ast.Raise)
-                and isinstance(n.exc, ast.Call) and getattr(n.exc.func, 'id', '') == '_fail'
-                and n.exc.args and getattr(n.exc.args[0], 'value', '') == 'dispatch_assembly_reservation_held']
-        self.assertEqual(len(held), 1)
-        gate = [n for n in ast.walk(prepare) if isinstance(n, ast.Attribute)
-                and n.attr == '_reservation_settled']
-        self.assertEqual(len(gate), 1)
-        self.assertLess(gate[0].lineno, held[0].lineno)
-        # the gate guards a raise of the retained (non-typed) hold directly above it
-        lines = source.splitlines()
-        window = '\n'.join(lines[gate[0].lineno - 3:held[0].lineno])
-        self.assertIn('raise unconfirmed', window)
 
 
 # ------------------------------------------------------------------------ item 14

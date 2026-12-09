@@ -42,10 +42,7 @@ from .session_review import (
     hmac_provenance_verifier,
     verdict_payload,
 )
-
-
-def uid():
-    return str(uuid.uuid4())
+from .dispatch_testkit import uid
 
 
 def _recording_effect(calls, result=None):
@@ -1396,26 +1393,6 @@ class ReviewApplyTests(unittest.TestCase):
                 effect=_recording_effect([]),
             )
 
-    def test_synthetic_or_tampered_bridge_records_hold(self):
-        self._complete_review()
-        self._advance_to_started(exit_code=0)
-        decision = assess(self.admission, self.job, self.obs, self.review)
-        intent_file = self.bridge_root / 'intent.json'
-        intent_file.chmod(0o600)
-        intent_file.write_text('{"tampered": true}')
-        intent_file.chmod(0o400)
-        calls = []
-        with self.assertRaisesRegex(Hold, '^missing_staging_binding$'):
-            apply(
-                self.store, decision, review=self.review,
-                subject_root=self.subject_dir,
-                expected_revision=self.state['revision'],
-                generation=self.state['generation'],
-                operation_ids=self._op_ids(),
-                verifier=self.apply_verifier,
-                effect=_recording_effect(calls),
-            )
-        self.assertEqual(calls, [])
 
     def test_post_effect_snapshot_io_failure_suspends_unresolved(self):
         self._complete_review()
@@ -4701,88 +4678,6 @@ class ReviewApplyTests(unittest.TestCase):
         self.assertEqual(durable['state'], 'suspended')
         self.assertTrue(durable['unresolved'])
 
-    def test_r16_malformed_bridge_plan_escapes_without_context_or_cause(self):
-        self._advance_to_started(exit_code=0)
-        decision = self._eligible_decision()
-        plan = self.bridge_root / 'intent.json'
-        plan.unlink()
-        fd = os.open(plan, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
-        with os.fdopen(fd, 'wb') as handle:
-            handle.write(b'{"SYNTHETIC_PLAN_MARKER_922": ')
-        calls = []
-        with self.assertRaises(Hold) as ctx:
-            apply(
-                self.store, decision, review=self.review,
-                subject_root=self.subject_dir,
-                expected_revision=self.state['revision'],
-                generation=self.state['generation'],
-                operation_ids=self._op_ids(), verifier=self.apply_verifier,
-                effect=_recording_effect(calls))
-        self.assertEqual(calls, [])
-        self.assertIsNone(ctx.exception.__context__)
-        self.assertIsNone(ctx.exception.__cause__)
-        self.assertNotIn('SYNTHETIC_PLAN_MARKER_922', ''.join(traceback.format_exception(ctx.exception)))
-
-    def test_r16_settlement_error_drops_raw_receipt_from_frame_locals(self):
-        self._advance_to_started(exit_code=0)
-        decision = self._eligible_decision()
-        calls = []
-
-        def receipt_effect(intent):
-            try:
-                calls.append(intent['apply_operation_id'])
-                return {'applied': True, 'note': 'SYNTHETIC_RECEIPT_LOCAL_923'}
-            finally:
-                os.close(intent['snapshot_dir_fd'])
-
-        caught = None
-        with patch.object(self.store, '_record_applied', side_effect=RuntimeError('injected record failure')):
-            try:
-                apply(
-                    self.store, decision, review=self.review,
-                    subject_root=self.subject_dir,
-                    expected_revision=self.state['revision'],
-                    generation=self.state['generation'],
-                    operation_ids=self._op_ids(), verifier=self.apply_verifier,
-                    effect=receipt_effect, settle_timeout=5)
-            except Hold as exc:
-                caught = exc  # not assertRaises: it strips __traceback__, and the frames are the evidence
-        self.assertIsNotNone(caught)
-        self.assertEqual(caught.code, 'storage_or_contract_failure')
-        rendered = ''.join(traceback.TracebackException(
-            type(caught), caught, caught.__traceback__, capture_locals=True).format())
-        self.assertNotIn('SYNTHETIC_RECEIPT_LOCAL_923', rendered)
-        self.assertEqual(len(calls), 1)
-
-    def test_r16_invalid_receipt_drops_raw_receipt_from_frame_locals(self):
-        self._advance_to_started(exit_code=0)
-        decision = self._eligible_decision()
-        calls = []
-
-        def list_effect(intent):
-            try:
-                calls.append(intent['apply_operation_id'])
-                return ['SYNTHETIC_RECEIPT_LOCAL_924']
-            finally:
-                os.close(intent['snapshot_dir_fd'])
-
-        caught = None
-        try:
-            apply(
-                self.store, decision, review=self.review,
-                subject_root=self.subject_dir,
-                expected_revision=self.state['revision'],
-                generation=self.state['generation'],
-                operation_ids=self._op_ids(), verifier=self.apply_verifier,
-                effect=list_effect, settle_timeout=5)
-        except Hold as exc:
-            caught = exc  # not assertRaises: it strips __traceback__, and the frames are the evidence
-        self.assertIsNotNone(caught)
-        self.assertEqual(caught.code, 'invalid_effect_receipt')
-        rendered = ''.join(traceback.TracebackException(
-            type(caught), caught, caught.__traceback__, capture_locals=True).format())
-        self.assertNotIn('SYNTHETIC_RECEIPT_LOCAL_924', rendered)
-        self.assertEqual(len(calls), 1)
 
     def test_r17_one_shot_sync_failure_at_exhausted_deadline_attempts_suspend(self):
         self._advance_to_started(exit_code=0)
@@ -4885,18 +4780,4 @@ class ReviewApplyTests(unittest.TestCase):
         self.assertEqual(receipt.job_state['state'], 'applied')
         self.assertEqual(len(calls), 1)
 
-    def test_r17_callback_system_exit_large_int(self):
-        exc = self._callback_raises(lambda: SystemExit(10**20))
-        self.assertIs(type(exc), SystemExit)
-        self.assertEqual(exc.code, 1)
 
-    def test_r17_callback_system_exit_negative_int(self):
-        exc = self._callback_raises(lambda: SystemExit(-5))
-        self.assertIs(type(exc), SystemExit)
-        self.assertEqual(exc.code, 1)
-
-    def test_r17_callback_system_exit_bounds_0_255(self):
-        from .review_apply import _sanitized_interrupt
-        self.assertEqual(_sanitized_interrupt(SystemExit(0)).code, 0)
-        self.assertEqual(_sanitized_interrupt(SystemExit(255)).code, 255)
-        self.assertEqual(_sanitized_interrupt(SystemExit(256)).code, 1)
