@@ -6,6 +6,11 @@ not grant policy, quota, budget, privacy or owner-stop permission. The caller
 must already own those obligations and a durable invocation record. This
 primitive cannot prevent an admitted process writing outside its task later.
 """
+
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -20,6 +25,41 @@ import subprocess
 import sys
 import time
 import uuid
+
+
+# Absence versus error (closed-set rule; see composer_review "Absence versus error"):
+# a lookup proves absence ONLY for ENOENT/ENOTDIR on the exact path. Any other
+# OSError propagates and is never read as "not there".
+def _strict_stat(path, *, follow=True):
+    import errno as _errno
+    import os as _os
+    try:
+        return _os.stat(path) if follow else _os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (_errno.ENOENT, _errno.ENOTDIR):
+            return None
+        raise
+
+
+def _strict_is_dir(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISDIR(info.st_mode)
+
+
+def _strict_is_file(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISREG(info.st_mode)
+
+
+def _strict_lexists(path):
+    return _strict_stat(path, follow=False) is not None
+
+
+def _strict_exists(path):
+    return _strict_stat(path, follow=True) is not None
+
 
 
 class Held(Exception):
@@ -56,12 +96,17 @@ def _hash(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _sync_dir(directory):
+    durable_fs.sync_dir(directory, nofollow=True)
+
+
 def _write(path, data):
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    descriptor = durable_fs.open_fd_durable(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(descriptor, 'wb') as output:
         output.write(data)
         output.flush()
         os.fsync(output.fileno())
+    _sync_dir(Path(path).parent)     # the new entry is durable before it is relied on
 
 
 def _finish(process):
@@ -195,6 +240,15 @@ def _json_object(pairs):
     return value
 
 
+def _gate_environment():
+    """Fixed allowlisted environment for the memory gate process (with -I)."""
+    home = os.environ.get('HOME')
+    environment = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', 'LC_ALL': 'C.UTF-8'}
+    if home and os.path.isabs(home):
+        environment['HOME'] = home
+    return environment
+
+
 def _gate(gate, stage, environment, timeout, cap):
     if (type(gate) is not Gate or not re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', gate.harness)
             or not re.fullmatch(r'_global|-[A-Za-z0-9_.-]+', gate.namespace)
@@ -216,7 +270,11 @@ def _gate(gate, stage, environment, timeout, cap):
         # Descriptor pinning preserves the exact script across atomic rename.
         command = [sys.executable, '-I', '/proc/self/fd/' + str(descriptor), 'sync',
                    '--harness', gate.harness, '--ns=' + gate.namespace, '--json']
-        rc, output, errors = _collect(command, descriptor, environment, timeout, cap)
+        # The gate never inherits the native command's environment: loader
+        # variables there could run code before any check. A fixed minimal
+        # environment is built here; `environment` is deliberately unused.
+        rc, output, errors = _collect(command, descriptor, _gate_environment(),
+                                      timeout, cap)
         _write(stage / 'gate.stdout', output)
         _write(stage / 'gate.stderr', errors)
         if rc != 0:
@@ -252,7 +310,7 @@ def guarded_spawn(gate, command, *, cwd, evidence_root, environment=None,
     No automatic retry; every call creates a separate explicit attempt.
     """
     if (sys.platform != 'linux' or not all(hasattr(os, name) for name in ('O_NOFOLLOW', 'waitid', 'WNOWAIT'))
-            or not Path('/proc/self/fd').is_dir()):
+            or not _strict_is_dir('/proc/self/fd')):
         raise Held('unsupported_gate_platform')
     if (type(command) not in (list, tuple) or not command
             or any(type(part) is not str or not part or '\0' in part for part in command)
@@ -276,7 +334,8 @@ def guarded_spawn(gate, command, *, cwd, evidence_root, environment=None,
         if root == workspace or workspace in root.parents:
             raise Held('gate_evidence_inside_worker_workspace')
         stage = root / str(uuid.uuid4())
-        stage.mkdir(mode=0o700)
+        durable_fs.mkdir_entry_durable(stage, mode=0o700)
+        _sync_dir(root)
         if type(gate) is not Gate:
             raise Held('invalid_gate_specification')
         _write(stage / 'REQUEST.json', json.dumps({
@@ -286,7 +345,7 @@ def guarded_spawn(gate, command, *, cwd, evidence_root, environment=None,
             'source_or_task_acceptance': 'PENDING'}, sort_keys=True).encode())
         receipt = _gate(gate, stage, child_environment, gate_timeout, gate_output_cap)
         _write(stage / 'MEMORY-READY.json', json.dumps(asdict(receipt), sort_keys=True).encode())
-        with (stage / 'worker.stdout').open('xb') as output, (stage / 'worker.stderr').open('xb') as errors:
+        with durable_fs.open_stream_durable(stage / 'worker.stdout', 'xb') as output, durable_fs.open_stream_durable(stage / 'worker.stderr', 'xb') as errors:
             os.chmod(output.name, 0o600)
             os.chmod(errors.name, 0o600)
             process = subprocess.Popen(list(command), cwd=workspace, env=child_environment,

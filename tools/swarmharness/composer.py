@@ -195,8 +195,17 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from swarmconfig import atomic_write_json
-from session_review import SessionReview
+try:
+    from .swarmconfig import atomic_write_json
+    from .session_review import SessionReview
+except ImportError:
+    from swarmconfig import atomic_write_json
+    from session_review import SessionReview
+
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
 
 DEFAULT_STATE = Path("~/.yggterm/swarm/composer")
 DETECTOR_VERSION = "det-v3"
@@ -858,25 +867,20 @@ def load_observations(state_dir=None):
 
 
 def _fsync_dir(path):
-    dfd = os.open(str(path), os.O_RDONLY)
-    try:
-        os.fsync(dfd)
-    finally:
-        os.close(dfd)
+    durable_fs.sync_dir(path)
 
 
 def _atomic_write_jsonl(path, rows):
     """Full atomic rewrite preserving row order (migration path)."""
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
-    with tmp.open("w") as f:
-        for row in rows:
-            f.write(_canonical(row) + "\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    _fsync_dir(path.parent)
+    payload = "".join(_canonical(row) + "\n" for row in rows)
+    durable_fs.publish_atomic(
+        path,
+        payload,
+        stop_at=path.parent.parent,
+        make_parents=True,
+        mode=0o644,
+    )
 
 
 def _atomic_append_jsonl(path, rows):
@@ -887,33 +891,30 @@ def _atomic_append_jsonl(path, rows):
     appended after them. A fresh-file append-temp that would lose rows
     is never used (acceptance 4)."""
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
     existing = b""
     if path.exists():
         existing = path.read_bytes()
         if existing and not existing.endswith(b"\n"):
             existing += b"\n"  # separator only; original bytes stay a prefix
-    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
-    with tmp.open("wb") as f:
-        f.write(existing)
-        for row in rows:
-            f.write((_canonical(row) + "\n").encode())
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    _fsync_dir(path.parent)
+    payload = existing + b"".join((_canonical(row) + "\n").encode() for row in rows)
+    durable_fs.publish_atomic(
+        path,
+        payload,
+        stop_at=path.parent.parent,
+        make_parents=True,
+        mode=0o644,
+    )
 
 
 def _atomic_write_json(path, obj):
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp{os.getpid()}")
-    with tmp.open("w") as f:
-        f.write(_canonical(obj))
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    _fsync_dir(path.parent)
+    durable_fs.publish_atomic(
+        path,
+        _canonical(obj),
+        stop_at=path.parent.parent,
+        make_parents=True,
+        mode=0o644,
+    )
 
 
 @contextmanager
@@ -922,8 +923,8 @@ def _state_lock(state):
     Concurrent ticks serialize; a crashed holder releases by process
     death. Cursor and evidence can therefore never interleave two
     writers (acceptance 4)."""
-    state.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(state / "lock"), os.O_RDWR | os.O_CREAT, 0o644)
+    durable_fs.make_dirs_durable(state, stop_at=state.parent, mode=0o755)
+    fd = durable_fs.open_lock(state / "lock", flags=os.O_RDWR | os.O_CREAT, file_mode=0o644)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -979,8 +980,9 @@ def _archive_store_snapshot(state, raw):
     and NEVER overwritten; a compromised entry holds the store instead.
     Returns the snapshot digest."""
     digest = _sha(raw)
-    adir = Path(state).expanduser() / _ARCHIVE_DIR
-    adir.mkdir(parents=True, exist_ok=True)
+    state_root = Path(state).expanduser()
+    adir = state_root / _ARCHIVE_DIR
+    durable_fs.make_dirs_durable(adir, stop_at=state_root, mode=0o755)
     target = adir / f"{digest}.jsonl"
     if target.exists():
         if _sha(target.read_bytes()) != digest:
@@ -988,13 +990,7 @@ def _archive_store_snapshot(state, raw):
                 f"archive entry {digest[:16]} exists with different "
                 "content — refusing to overwrite an owned archive")
         return digest
-    tmp = target.with_name(target.name + f".tmp{os.getpid()}")
-    with tmp.open("wb") as f:
-        f.write(raw)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, target)
-    _fsync_dir(adir)
+    durable_fs.publish_atomic(target, raw, stop_at=state_root, mode=0o644)
     return digest
 
 
@@ -1006,8 +1002,9 @@ def _preserve_held_bytes(state, raw):
     non-colliding recovery name BEFORE the tick holds. Returns the
     recovery file name."""
     digest = _sha(raw)
-    adir = Path(state).expanduser() / _ARCHIVE_DIR
-    adir.mkdir(parents=True, exist_ok=True)
+    state_root = Path(state).expanduser()
+    adir = state_root / _ARCHIVE_DIR
+    durable_fs.make_dirs_durable(adir, stop_at=state_root, mode=0o755)
     for n in range(1, 9):
         target = adir / (f"{digest}.recovery.jsonl" if n == 1
                          else f"{digest}.recovery-{n}.jsonl")
@@ -1015,13 +1012,7 @@ def _preserve_held_bytes(state, raw):
             if _sha(target.read_bytes()) == digest:
                 return target.name  # already durably preserved, byte-exact
             continue  # colliding junk: never overwrite, try the next rung
-        tmp = target.with_name(target.name + f".tmp{os.getpid()}")
-        with tmp.open("wb") as f:
-            f.write(raw)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, target)
-        _fsync_dir(adir)
+        durable_fs.publish_atomic(target, raw, stop_at=state_root, mode=0o644)
         return target.name
     raise RuntimeError(
         f"no free recovery slot for digest {digest[:16]} — refusing to "
@@ -1075,20 +1066,16 @@ def _quarantine_manifest(adir, digest, damaged):
                     and side.read_bytes() == damaged:
                 return side
             continue
-        fd, temporary = tempfile.mkstemp(prefix=".quarantine-", dir=adir)
         try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(damaged)
-                stream.flush()
-                os.fsync(stream.fileno())
-            try:
-                os.link(temporary, side)
-            except FileExistsError:
-                continue
-            _fsync_dir(adir)
+            durable_fs.write_exclusive_durable(
+                side,
+                damaged,
+                stop_at=adir.parent,
+                mode=0o644,
+            )
             return side
-        finally:
-            os.unlink(temporary)
+        except FileExistsError:
+            continue
     raise RuntimeError("all damaged-ledger recovery slots occupied; "
                        "existing evidence retained, migration held")
 
@@ -1106,8 +1093,9 @@ def _migration_manifest(state, digest, byte_count, prior_meta_raw, counts):
     bytes are quarantined beside it and a valid ledger is rebuilt —
     never silent acceptance, never provenance destruction. Returns the
     notes list."""
-    adir = Path(state).expanduser() / _ARCHIVE_DIR
-    adir.mkdir(parents=True, exist_ok=True)
+    state_root = Path(state).expanduser()
+    adir = state_root / _ARCHIVE_DIR
+    durable_fs.make_dirs_durable(adir, stop_at=state_root, mode=0o755)
     mpath = adir / f"{digest}.manifest.json"
     body = {"archive": f"{_ARCHIVE_DIR}/{digest}.jsonl", "sha256": digest,
             "bytes": byte_count, "prior_meta_raw": prior_meta_raw,
@@ -1290,7 +1278,7 @@ def commit_batch(state_dir, entry, observations, cursor, stats):
     schema and KEY UNIQUENESS: identical replay is a no-op; a conflicting
     same-key record is an integrity error (sol t25 #2/#11)."""
     state = Path(state_dir).expanduser()
-    state.mkdir(parents=True, exist_ok=True)
+    durable_fs.make_dirs_durable(state, stop_at=state.parent, mode=0o755)
     # keyed rows only: a malformed stored row (no usable key) is typed
     # debt handled by the loaders — it can never key the uniqueness map
     existing = {}

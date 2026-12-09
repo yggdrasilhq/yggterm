@@ -25,7 +25,6 @@ import uuid
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-SRC = HERE / "composer_review.py"
 TICK = HERE / "composer-tick.py"
 PASS, FAIL = [], []
 # the harness itself prints check lines with non-ASCII separators; it must
@@ -67,6 +66,23 @@ from pathlib import Path
 sys.stdout.reconfigure(encoding="utf-8")
 
 mode = os.environ.get("COMPOSER_FAKE_MODE", "valid")
+argv = sys.argv[1:]
+with open(os.path.join(os.environ["HOME"], "argv.json"), "w") as f:
+    json.dump(argv, f)
+if "--session-id" in argv:
+    # claude-shaped dispatch: write the session transcript the way the native
+    # CLI does (api-request records), then answer. COMPOSER_FAKE_NATIVE_* may
+    # lie about what ran, to exercise attestation.
+    sid = argv[argv.index("--session-id") + 1]
+    model = os.environ.get("COMPOSER_FAKE_NATIVE_MODEL",
+                           argv[argv.index("--model") + 1])
+    effort = os.environ.get("COMPOSER_FAKE_NATIVE_EFFORT",
+                            argv[argv.index("--effort") + 1])
+    if os.environ.get("COMPOSER_FAKE_NO_TRANSCRIPT") != "1":
+        d = Path(os.environ["HOME"]) / ".claude" / "projects" / "fake-project"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{sid}.jsonl").write_text(json.dumps({"type": "api-request", "params": {
+            "model": model, "output_config": {"effort": effort}}}) + "\n")
 if os.environ.get("COMPOSER_FAKE_COUNT"):
     with open(os.environ["COMPOSER_FAKE_COUNT"], "a") as f:
         f.write("1\n")
@@ -194,6 +210,50 @@ else:
 '''
 
 
+# Test-only runner. It imports the real composer_review and replaces only
+# the two seams a production run gets from the machine: the host claim and the
+# quota feed (production has none). The route itself still comes from the
+# activated config in the sandbox HOME, through the real brain_observations
+# producer, which reads the sandbox transcripts.
+RUNNER = r'''
+import json, os, sys, time
+sys.path.insert(0, "__HERE__")
+import composer_review as cr
+import brain_observations as bo
+
+def _quota(profile_ref):
+    raw = os.environ.get("COMPOSER_FAKE_QUOTA", "100")
+    raw = json.loads(os.environ.get("COMPOSER_FAKE_QUOTA_BY_PROFILE", "{}")).get(profile_ref, raw)
+    if raw == "none":
+        return None
+    now = int(time.time())
+    return {"quota_remaining": int(raw), "quota_reset_epoch_s": now + 3600,
+            "rate_limited": os.environ.get("COMPOSER_FAKE_RATE") == "1",
+            "observed_at_epoch_s": now - int(os.environ.get("COMPOSER_FAKE_OBS_AGE", "0"))}
+
+def _observations(cfg, now_epoch, host):
+    obs = bo.collect(cfg, role="reviewer", now_epoch=now_epoch,
+                     host_id=os.environ.get("COMPOSER_FAKE_HOST", host),
+                     projects_dir=cr.claude_projects_dir(), quota_source=_quota)
+    # fake auth feed: the producer never reports codex auth as valid
+    auth = json.loads(os.environ.get("COMPOSER_FAKE_AUTH_BY_PROFILE", "{}"))
+    for o in obs:
+        if o["profile_ref"] in auth:
+            o["auth_state"] = auth[o["profile_ref"]]
+    return obs
+
+cr.host_id = lambda: "host-a"
+cr.observation_source = _observations
+sys.exit(cr.main())
+'''
+
+
+def write_runner(root):
+    p = root / "runner.py"
+    p.write_text(RUNNER.replace("__HERE__", str(HERE)), encoding="utf-8")
+    return p
+
+
 class Sandbox:
     def __init__(self):
         self.root = Path(tempfile.mkdtemp(
@@ -203,6 +263,24 @@ class Sandbox:
         self.state = self.root / "state"
         self.state.mkdir()
         self.count = self.root / "transport-count"
+        self.runner = write_runner(self.root)
+        self.activate()
+
+    def activate(self):
+        """Admit the invented brain-route fixture through accept(), and seed
+        one earlier native claude transcript so the opus brain has auth
+        evidence before the first dispatch (the producer reads it)."""
+        if __package__:
+            from . import brain_route_fixture as fx
+            from . import swarmconfig as sc
+        else:
+            import brain_route_fixture as fx
+            import swarmconfig as sc
+        state = self.home / ".yggterm" / "swarm"
+        receipt = sc.accept(fx.fixture_config(), proposed_by="owner",
+                            state_dir=state)
+        assert receipt["decision"] == "accepted", receipt
+        fx.seed_native_evidence(self.home / ".claude" / "projects")
 
     def install_fake(self):
         binp = self.root / "bin"
@@ -223,7 +301,7 @@ class Sandbox:
 
     def run_review(self, **over):
         e = self.env(**over)
-        return subprocess.run([sys.executable, str(SRC)],
+        return subprocess.run([sys.executable, "-I", str(self.runner)],
                               capture_output=True, encoding="utf-8", errors="replace", env=e,
                               cwd=str(self.root), timeout=60)
 
@@ -435,10 +513,10 @@ def main():
         env1 = sb.env(COMPOSER_REVIEW_BIN=fake, COMPOSER_FAKE_MODE="valid-delay",
                       COMPOSER_FAKE_SLEEP="1.2",
                       COMPOSER_FAKE_COUNT=str(sb.count))
-        p1 = subprocess.Popen([sys.executable, str(SRC)], stdout=subprocess.PIPE,
+        p1 = subprocess.Popen([sys.executable, "-I", str(sb.runner)], stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, encoding="utf-8", errors="replace", env=env1)
         time.sleep(0.15)
-        p2 = subprocess.Popen([sys.executable, str(SRC)], stdout=subprocess.PIPE,
+        p2 = subprocess.Popen([sys.executable, "-I", str(sb.runner)], stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, encoding="utf-8", errors="replace", env=env1)
         o1, _ = p1.communicate(timeout=30)
         o2, _ = p2.communicate(timeout=30)
@@ -1013,6 +1091,65 @@ def main():
         finally:
             sb.cleanup()
 
+    # ---- R41 expired RAW deny latch holds the route too (repair R3-5) ----
+    # Parity with review_policy._controls: the parsed denials view drops
+    # EXPIRED latches, but an expired owner stop must not reopen coordination.
+    sb = Sandbox()
+    try:
+        fake = sb.install_fake()
+        sb.outbox_write([a])
+        state = sb.home / ".yggterm" / "swarm"
+        p = state / "control" / "deny.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps({
+            "latches": {"expired-scope": {
+                "reason": "owner stop (latched, now expired)",
+                "set_by": "owner", "set_at": "2026-01-01T00:00:00Z",
+                "expires_at": "2026-01-02T00:00:00Z"}},
+            "updated_at": "2026-01-01T00:00:00Z"}), encoding="utf-8")
+        # the parsed view really does drop the expired latch: only the raw
+        # read can hold on it
+        import swarmconfig as sc
+        parsed = sc.deny_list(state_dir=state)
+        r = sb.run_review(COMPOSER_REVIEW_BIN=fake, COMPOSER_REVIEW_MODEL="",
+                          COMPOSER_REVIEW_EFFORT="", COMPOSER_FAKE_MODE="valid")
+        check("R41 expired raw deny latch -> hold:owner_deny_or_unknown, "
+              "no marker, transport never invoked (raw-latch parity)",
+              parsed == {} and r.returncode == 2
+              and "hold:owner_deny_or_unknown" in r.stdout
+              and sb.marker() is None
+              and not sb.count.exists()
+              and any(h.get("status") == "hold:owner_deny_or_unknown"
+                      for h in sb.holds())
+              and "Traceback" not in r.stderr,
+              f"parsed={sorted(parsed)} rc={r.returncode} "
+              f"{r.stdout.strip()[:160]}")
+    finally:
+        sb.cleanup()
+
+    # ---- R41b unreadable raw deny store fails closed (repair R3-5) ----
+    sb = Sandbox()
+    try:
+        fake = sb.install_fake()
+        sb.outbox_write([a])
+        # NB: sc.load() reads the same store first and already yields the
+        # __denies_corrupt__ sentinel; the raw read must hold the same way.
+        p = sb.home / ".yggterm" / "swarm" / "control" / "deny.json"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("{corrupt", encoding="utf-8")
+        r = sb.run_review(COMPOSER_REVIEW_BIN=fake, COMPOSER_REVIEW_MODEL="",
+                          COMPOSER_REVIEW_EFFORT="", COMPOSER_FAKE_MODE="valid")
+        check("R41b corrupt raw deny store -> hold:owner_deny_or_unknown, "
+              "no marker, transport never invoked",
+              r.returncode == 2
+              and "hold:owner_deny_or_unknown" in r.stdout
+              and sb.marker() is None
+              and not sb.count.exists()
+              and "Traceback" not in r.stderr,
+              f"rc={r.returncode} {r.stdout.strip()[:160]}")
+    finally:
+        sb.cleanup()
+
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed")
     if FAIL:
         print("FAILED:", *FAIL, sep="\n  ")
@@ -1026,6 +1163,16 @@ def hashlib_batch(pid):
     import hashlib
     return hashlib.sha256(("\n" + pid).encode()).hexdigest()[:16]
 
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
 
 if __name__ == "__main__":
     sys.exit(main())

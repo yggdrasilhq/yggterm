@@ -17,6 +17,11 @@ being reviewed. This verb is the ONLY sanctioned road from stray to tooling:
 
 Deterministic; no model; no network. The fixture is the contract.
 """
+
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
 import hashlib
 import json
 import shutil
@@ -55,8 +60,8 @@ def stage(stray_path, cue, *, evidence_refs=None, base=DEFAULT_BASE,
         return {"ok": False, "faults": [f"stray script not a file: {src}"]}
     gid = str(uuid.uuid4())
     d = _stage_dir(base, gid)
-    d.mkdir(parents=True, exist_ok=True)
-    shutil.copy(src, d / "script.py")
+    durable_fs.mkdir_entry_durable(d, parents=True, exist_ok=True)
+    durable_fs.copy_file_durable(src, d / "script.py")
     manifest = {
         "id": gid,
         "origin_path": str(src),
@@ -70,7 +75,7 @@ def stage(stray_path, cue, *, evidence_refs=None, base=DEFAULT_BASE,
         "retained": bool(retained),   # True once the origin is safe to delete
         "state": "staged",            # staged | trialed | promoted | rejected
     }
-    (d / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    durable_fs.publish_atomic(d / "manifest.json", json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     return {"ok": True, "id": gid, "dir": str(d)}
 
 
@@ -93,8 +98,8 @@ def trial(gid, fixture_path, *, base=DEFAULT_BASE, timeout=60):
         return {"ok": False, "faults": [f"fixture not a file: {fx}"]}
     fx_sha = _sha256_file(fx)
     sandbox = Path(tempfile.mkdtemp(prefix=f"grad-{gid[:8]}-"))
-    shutil.copy(d / "script.py", sandbox / "script.py")
-    shutil.copy(fx, sandbox / "fixture.py")
+    durable_fs.copy_file_durable(d / "script.py", sandbox / "script.py")
+    durable_fs.copy_file_durable(fx, sandbox / "fixture.py")
     # immutable snapshot: hash and execute THE SAME copied bytes — a staged
     # swap during the run cannot desynchronize evidence from execution
     # (sol t11#13 TOCTOU)
@@ -127,7 +132,7 @@ def trial(gid, fixture_path, *, base=DEFAULT_BASE, timeout=60):
     except Exception as e:  # noqa: BLE001 — a crashing fixture is a failed trial
         result = {"pass": False, "detail": f"fixture crashed: {e!r}"}
     finally:
-        shutil.rmtree(sandbox, ignore_errors=True)
+        durable_fs.remove_tree_ephemeral(sandbox, ignore_errors=True)
     # evidence identity: the hash of the EXACT snapshot that executed
     trial_script_sha = snapshot_sha
     row = {"at": _now(), "fixture": str(fx), "fixture_sha256": fx_sha,
@@ -136,9 +141,9 @@ def trial(gid, fixture_path, *, base=DEFAULT_BASE, timeout=60):
            "detail": str(result.get("detail", ""))[:300]}
     # the fixture is RETAINED with the trial — no fixture, no promotion (t9#13)
     fkeep = d / "fixtures"
-    fkeep.mkdir(parents=True, exist_ok=True)
-    shutil.copy(fx, fkeep / f"{fx_sha[:12]}-{fx.name}")
-    with open(d / "trials.jsonl", "a") as f:
+    durable_fs.mkdir_entry_durable(fkeep, parents=True, exist_ok=True)
+    durable_fs.copy_file_durable(fx, fkeep / f"{fx_sha[:12]}-{fx.name}")
+    with durable_fs.open_stream_durable(d / "trials.jsonl", "a") as f:
         f.write(json.dumps(row, sort_keys=True) + "\n")
         f.flush()
         import os
@@ -146,7 +151,7 @@ def trial(gid, fixture_path, *, base=DEFAULT_BASE, timeout=60):
     trials = [json.loads(x) for x in (d / "trials.jsonl").read_text().splitlines() if x.strip()]
     man["state"] = "trialed"  # only promote() grants 'promoted' (t9#13)
     man["trials"] = len(trials)
-    man_p.write_text(json.dumps(man, indent=2, sort_keys=True) + "\n")
+    durable_fs.publish_atomic(man_p, json.dumps(man, indent=2, sort_keys=True) + "\n")
     return {"ok": True, "trial": row, "passing": any(t["pass"] for t in trials)}
 
 
@@ -198,7 +203,7 @@ def promote(gid, *, procedure_id, title, scope, actor, base=DEFAULT_BASE,
     if out.get("ok"):
         man["state"] = "promoted"
         man["procedure_id"] = procedure_id
-        man_p.write_text(json.dumps(man, indent=2, sort_keys=True) + "\n")
+        durable_fs.publish_atomic(man_p, json.dumps(man, indent=2, sort_keys=True) + "\n")
         out["staging_dir"] = str(d)
     return out
 

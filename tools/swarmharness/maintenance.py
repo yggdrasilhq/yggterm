@@ -19,6 +19,11 @@ Usage:
   python3 maintenance.py reconcile [--state DIR]
   python3 maintenance.py status [--state DIR]
 """
+
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
 import argparse
 import json
 import os
@@ -123,7 +128,7 @@ def reconcile(state=sc.DEFAULT_STATE):
                  timeout=25)
         if r["ok"] and r["stdout"].strip():
             dest = inbox / host
-            dest.mkdir(parents=True, exist_ok=True)
+            durable_fs.mkdir_entry_durable(dest, parents=True, exist_ok=True)
             t = subprocess.run(["tar", "-xf", "-", "-C", str(dest)],
                                input=r["stdout"], capture_output=True)
             entry["ingested"] = t.returncode == 0
@@ -154,7 +159,7 @@ def reconcile(state=sc.DEFAULT_STATE):
         rel_dir = sc._paths(Path(state).expanduser())["releases"] / head["content_hash"]
         import io as _io, tarfile as _tarfile
         _buf = _io.BytesIO()
-        with _tarfile.open(fileobj=_buf, mode="w") as _tf:
+        with durable_fs.open_archive_ephemeral(fileobj=_buf, mode="w") as _tf:
             for _name in ("release.yaml", "release.json", "journal_tail.jsonl"):
                 if _name == "journal_tail.jsonl":
                     # ship the acceptance chain so replicas verify ANCESTRY,
@@ -175,8 +180,8 @@ def reconcile(state=sc.DEFAULT_STATE):
                 _tf.addfile(_ti, _io.BytesIO(_data))
         payload = _buf.getvalue()
         pub_local = Path(state).expanduser() / "sync" / "config" / "published"
-        pub_local.mkdir(parents=True, exist_ok=True)
-        (pub_local / "bundle.tar").write_bytes(payload)
+        durable_fs.mkdir_entry_durable(pub_local, parents=True, exist_ok=True)
+        durable_fs.publish_atomic(pub_local / "bundle.tar", payload)
         for host in out["hosts"]:
             if not out["hosts"][host].get("reachable"):
                 out["hosts"][host]["install"] = "pending"
@@ -242,9 +247,9 @@ def replica_sync(state=sc.DEFAULT_STATE, dev_host="dev"):
             body = json.loads(files["release.json"])
             h = sc.content_hash(body)
             rd = Path(state).expanduser() / "config" / "releases" / h
-            rd.mkdir(parents=True, exist_ok=True)
-            (rd / "release.yaml").write_bytes(files["release.yaml"])
-            (rd / "release.json").write_bytes(files["release.json"])
+            durable_fs.mkdir_entry_durable(rd, parents=True, exist_ok=True)
+            durable_fs.publish_atomic(rd / "release.yaml", files["release.yaml"])
+            durable_fs.publish_atomic(rd / "release.json", files["release.json"])
             jr = [json.loads(x) for x in files["journal_tail.jsonl"].decode().splitlines()
                   if x.strip()] if "journal_tail.jsonl" in files else None
             inst = sl.install_accepted(state, h, origin_bytes=files["release.yaml"],
@@ -263,8 +268,8 @@ def _incidents_path(state):
 
 def _incident_append(state, rec):
     p = _incidents_path(state)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    with open(p, "a") as f:
+    durable_fs.mkdir_entry_durable(p.parent, parents=True, exist_ok=True)
+    with durable_fs.open_stream_durable(p, "a") as f:
         f.write(json.dumps(rec, sort_keys=True) + "\n")
         f.flush()
         os.fsync(f.fileno())

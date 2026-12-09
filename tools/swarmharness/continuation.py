@@ -26,6 +26,11 @@ review_id, review_head, outcome, open_items, completion_claim, notes,
 created_at, packet_hash} — packet_hash = sha256 over the canonical body
 WITHOUT packet_hash; validation fails closed on any drift.
 """
+
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
 import fcntl
 import hashlib
 import json
@@ -205,11 +210,11 @@ def _reconcile_claims(pending, orphaned, report):
         if alive:
             report["notes"].append(f"live claim left alone: {claim.name}")
             continue
-        orphaned.mkdir(parents=True, exist_ok=True)
+        durable_fs.mkdir_entry_durable(orphaned, parents=True, exist_ok=True)
         dest = orphaned / claim.name
         if dest.exists():
             dest = orphaned / (claim.name + f".{len(list(orphaned.iterdir()))}")
-        claim.rename(dest)
+        durable_fs.rename_path_durable(claim, dest)
         report["notes"].append(f"orphaned claim reconciled: {claim.name}"
                                " (never blind-retried)")
 
@@ -223,7 +228,7 @@ def write_packet(packet, spool=None):
     if not check["ok"]:
         raise ValueError("; ".join(check["faults"]))
     _, pending, _, _, _ = _spool_dirs(spool)
-    pending.mkdir(parents=True, exist_ok=True)
+    durable_fs.mkdir_entry_durable(pending, parents=True, exist_ok=True)
     dest = (pending / _packet_name(packet)).resolve()
     if dest.parent != pending.resolve():
         raise ValueError("packet path escapes the spool")
@@ -261,7 +266,7 @@ def drain(spool=None, *, enqueue_fn, allowed_routes=None,
     processed/ is a duplicate and is dropped."""
     _, pending, processed, rejected, orphaned = _spool_dirs(spool)
     for d in (pending, processed, rejected, orphaned):
-        d.mkdir(parents=True, exist_ok=True)
+        durable_fs.mkdir_entry_durable(d, parents=True, exist_ok=True)
     report = {"enqueued": 0, "suppressed": 0, "rejected": 0, "failed": 0,
               "duplicates": 0, "notes": []}
     _reconcile_claims(pending, orphaned, report)
@@ -276,20 +281,20 @@ def drain(spool=None, *, enqueue_fn, allowed_routes=None,
                 raise ValueError(rd["faults"][0])
             name = _packet_name(packet)
             if (processed / name).exists():
-                path.unlink()
+                durable_fs.unlink_path_durable(path)
                 report["duplicates"] += 1
                 report["notes"].append(f"duplicate dropped: {name}")
                 continue
             claim = path.with_name(path.name + f".claim.{os.getpid()}")
             try:
-                path.rename(claim)  # atomic claim — a competing drain loses
+                durable_fs.rename_path_durable(path, claim)  # atomic claim — a competing drain loses
             except OSError:
                 report["notes"].append(f"claimed elsewhere: {name}")
                 continue
             route = packet.get("route_preference") or default_route
             plane = (route_of(route) if route_of else route)
             if allowed_routes is not None and plane not in allowed_routes:
-                claim.rename(path)
+                durable_fs.rename_path_durable(claim, path)
                 report["suppressed"] += 1
                 report["notes"].append(f"gate-suppressed {name} ({route})")
                 continue
@@ -298,12 +303,12 @@ def drain(spool=None, *, enqueue_fn, allowed_routes=None,
             # (stop_owner/resolve take the same flock — sol t23#2)
             lock_path = (Path(packet["review_base"]).expanduser()
                          / f"{packet['review_id']}.jsonl.lock")
-            lock_path.parent.mkdir(parents=True, exist_ok=True)
-            with open(lock_path, "a+") as lock:
+            durable_fs.mkdir_entry_durable(lock_path.parent, parents=True, exist_ok=True)
+            with durable_fs.open_lock(lock_path, "a+") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 try:
                     if _review_terminal_locked(packet, lock):
-                        claim.rename(path)
+                        durable_fs.rename_path_durable(claim, path)
                         report["rejected"] += 1
                         report["notes"].append(
                             f"terminal after claim: {name}")
@@ -316,16 +321,16 @@ def drain(spool=None, *, enqueue_fn, allowed_routes=None,
                 finally:
                     fcntl.flock(lock, fcntl.LOCK_UN)
             if ok:
-                claim.rename(processed / name)
+                durable_fs.rename_path_durable(claim, processed / name)
                 report["enqueued"] += 1
                 report["notes"].append(f"enqueued {name}: {note}"[:160])
             else:
-                claim.rename(path)
+                durable_fs.rename_path_durable(claim, path)
                 report["failed"] += 1
                 report["notes"].append(f"enqueue refused {name}: {note}"[:160])
         except Exception as exc:
             try:
-                path.rename(rejected / path.name)
+                durable_fs.rename_path_durable(path, rejected / path.name)
             except OSError:
                 pass
             report["rejected"] += 1

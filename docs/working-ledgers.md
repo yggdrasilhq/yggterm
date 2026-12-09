@@ -19,7 +19,7 @@ retained without replacing the winner. A note cannot certify itself by putting
 verification as UNKNOWN. Human output is the default; `--json` selects the
 machine result. Discovery and reads do not create a store or call a model.
 
-The research basis is the swarm-harness2 working-ledger increment, including
+The research basis is the harness-alpha working-ledger increment, including
 the separation of a deterministic replay state from scoped observations at
 query time. Hypotheses about reconstruction cost, missed obligations and false
 completion remain unmeasured. Independent source review, fault conformance,

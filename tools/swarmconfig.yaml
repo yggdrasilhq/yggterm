@@ -13,7 +13,7 @@
 #    run with ZERO model calls. If the intelligence section is dead, the
 #    core contains (holds, expiries, reroutes) and DEFERS novel decisions.
 #  - Any harness-organization change starts FROM this repo seed (never as a
-#    bolt-on addon elsewhere) — owner directive 2026-10-25.
+#    bolt-on addon elsewhere) — standing rule 2026-10-25.
 #  - The orchestrator keeps a .last-good copy of the parsed config; a broken
 #    owner edit falls back to it with a loud fault line, never a crash.
 #
@@ -33,7 +33,7 @@ kernel:
   wake_interval_min: 20             # the spawner cadence; snapshot validity derives from it
 
 intelligence:
-  # The editorial layer (swarm-harness2 P1): standing ROLE, episodic compute.
+  # The editorial layer (harness-alpha P1): standing ROLE, episodic compute.
   # Three rhythms: deterministic ticks (no model), decision-point consults,
   # periodic editorial reviews. The core never WAITS on these.
   primary: {model: "gpt-6.1-sol", reasoning: "high", harness: "codex", plan: "openai-paid"}
@@ -47,13 +47,13 @@ intelligence:
 orchestrators:
   level0:
     name: dream-orchestrator
-    host: dev
+    host: host-a
     harness: yggterm-timer           # systemd user timers (deterministic python)
     model: none                      # deterministic core: zero model calls
     unit: yggterm-dream-spawner.timer
     config: "~/.yggterm/config/dream/floors.json"
   sub_orchestrators: []
-    # spawned on MEASURED coordination burden only (sol turn-3 contract):
+    # spawned on MEASURED coordination burden only (consultant turn-3 contract):
     # proposed -> admitted -> active -> draining -> handed_back -> retired
     # one child, one level deep, 24h renewable lease, budgeted from kernel.
 
@@ -61,8 +61,8 @@ dreamers:
   # standing dream lines (the queue routes carry the model assignments)
   ux_parity:
     family: ux_parity
-    route: autoclaw                  # pinned per owner plan; containment holds this family when the plane faults
-    workspace: "~/gh/zcode-tui--ux-sol-2"
+    route: autoclaw                  # pinned per the plan table; containment holds this family when the plane faults
+    workspace: "workspaces/ux-consult"   # neutral placeholder; the owner binds a real workspace per host
     prompt_file: "~/.yggterm/config/dream/ux-parity-prompt.md"
     max_attempts: 3
   supply:
@@ -72,7 +72,7 @@ planes:
   # load-balancing truth: which plans carry which routes, and their state.
   # The owner edits THIS in catastrophe (e.g. drain a dead plan, point a
   # route at another account) then: systemctl --user restart zcode-tui-queue
-  zai-coding-plan: {state: active, note: "GLM-5.3-Flash@max workhorse; peak window Mon-Fri 11:30-15:30 IST"}
+  zai-coding-plan: {state: active, note: "GLM-5.3-Flash@max workhorse; peak window Mon-Fri 06:00-10:00 UTC"}
   autoclaw: {state: walled, note: "BUG-005 chat 401 — contained by reroute; capture pending"}
   opencode-free: {state: quota-exhausted, note: "free tier limit reached 2026-10-23"}
   codex: {state: active, note: "hourly-limited; consults + spillover"}
@@ -82,13 +82,13 @@ core_keeper:
   # the GLM maintenance lane that keeps the swarm core alive (bugs, timers,
   # load balance). It is a ROLE filled by whatever workhorse seat holds the
   # yggterm campaign — not a permanently running process.
-  campaign_ns: "-home-pi-gh-yggterm"
+  campaign_ns: "-home-user-gh-yggterm"
   model: {modelId: "GLM-5.3-Flash", providerId: "zai-api", reasoning: "max"}
   escalation: "owner"              # dire situations: the owner hand-edits this file
 
 intent:
   # P4: authority-classed intent, canonical record in private lore
-  canonical: "~/git/journal-papers/swarm-harness2/00-intent.md"
+  canonical: "research/harness-alpha/00-intent.md"
   hub_door: "owner-model-portfolio-intent"
-  research: "~/git/journal-papers/swarm-harness2"
+  research: "research/harness-alpha"
   kasten: pending                   # reasoning-history link (open)

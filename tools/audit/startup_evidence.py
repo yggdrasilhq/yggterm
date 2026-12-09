@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""startup-evidence audit runner — swarm-harness2 turn-6 unit 1.
+"""startup-evidence audit runner — consultant-review turn-6 unit 1.
 
 Launches a yggterm GUI binary hermetically (scratch HOME/XDG_DATA_HOME under
 Xvfb + dbus-run-session, the mergekey-rig launch shape), collects the F11
@@ -13,7 +13,7 @@ Laws this runner encodes:
   - [11.231]: a rig that launches a non-installed binary without
     redirecting XDG_DATA_HOME measures the installed build — exe-proof comes
     from the run's own trace, never from the path you passed.
-  - sol turn 6 / Q3: missing evidence never produces PASS; an instrument
+  - consultant turn 6 / Q3: missing evidence never produces PASS; an instrument
     fault caps the verdict at UNKNOWN; identity mismatch certifies nothing.
   - Verdict scope: hermetic environments certify the ARTIFACT. The owner's
     real-home production profile is deeptest territory (owner-present), not

@@ -1,9 +1,12 @@
 """Real local marker/stop/crash controls; no model, credential or queue calls."""
+from contextlib import contextmanager
 from pathlib import Path
 import fcntl
+import hashlib
 import json
 import multiprocessing
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -11,16 +14,22 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
-import uuid
 
 from . import review_jobs as jobs
 from . import review_invocation as invocation
+from .auth_run_admission import AdmissionController, _test_only_unbound_admission
+from .auth_run_lease import LeaseState, LeaseStore, read_boot_id
+from .native_auth_observation import (
+    TrustedAcquisitionLog,
+    TrustedProducer,
+    observe_native_auth,
+    register_provenance_verifier,
+    seal_report,
+)
+from .test_id_fixtures import fixture_binding, mint_attempt_id
 from .test_review_jobs import envelope
 from .review_stage import PROTOCOL
-
-
-def uid():
-    return str(uuid.uuid4())
+from .dispatch_testkit import uid
 
 
 def crash_launch(root, workspace, job, options, phase):
@@ -61,8 +70,15 @@ class InvocationTests(unittest.TestCase):
         admitted = envelope()
         admitted['protocol'] = PROTOCOL
         self.store.admit(admitted)
+        # the attempt is minted by the lease authority the managed tests reserve at
+        self.lease_path = self.base/'run-leases.sqlite'
+        LeaseStore(self.lease_path).initialize(1, 0)
         state = self.store.change('claim', operation_id=uid(), expected_revision=0,
-            generation=0, data=dict(lease_seconds=30)).state
+            generation=0,
+            attempt_id=mint_attempt_id(LeaseStore(
+                self.lease_path, boot_clock=lambda: time.clock_gettime(time.CLOCK_BOOTTIME),
+                boot_id=read_boot_id)),
+            data=dict(lease_seconds=30)).state
         self.store.change('stage', operation_id=uid(), expected_revision=1,
             token=state['attempt']['token'], generation=0, data=dict(local_subject_digest='7'*64))
         self.options = dict(expected_revision=2, token=state['attempt']['token'], generation=0,
@@ -75,17 +91,523 @@ class InvocationTests(unittest.TestCase):
         self.broker = invocation.Broker(self.root, worker_workspace=self.workspace, qualified_local=True)
 
     def tearDown(self):
+        invocation.reap_unclaimed_children()
         self.tmp.cleanup()
 
     def launch(self, **changes):
         values=dict(self.options,authorize=lambda plan,state: True)
+        if 'admission' in changes and getattr(self, 'lease_job', None) is not None:
+            values['lease_job_id'] = self.lease_job
         values.update(changes)
         return self.broker.launch(self.store, **values)
+
+    def reserve_claimed(self, controller, packet):
+        """Reserve the claimed attempt under its canonical lease job id, checked
+        against the binding a managed dispatch writes first."""
+        state = self.store.get().state
+        attempt, review = state["attempt"]["attempt_id"], state["job_id"]
+        job = controller.canonical_job_id(attempt, packet, review_job_id=review,
+                                          producer_code=None, producer_instance_id=None)
+        self.lease_job = job
+        return controller.reserve(attempt, job, packet, review_job_id=review,
+                                  binding=fixture_binding(attempt, job, review))
+
+    def test_held_child_token_hides_brief_and_claims_same_process(self):
+        canary = 'PRIVATE_REVIEW_BRIEF_CANARY_9472'
+        spawned = []
+        spawn = subprocess.Popen
+
+        def track(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            spawned.append(child)
+            return child
+
+        def checkpoint(phase):
+            if phase == 'after_release':
+                raise RuntimeError('fixture')
+
+        self.broker._checkpoint = checkpoint
+        with patch.object(invocation.subprocess, 'Popen', track):
+            with self.assertRaises(invocation.Hold) as caught:
+                self.launch(command=[sys.executable, '-c', 'import time; time.sleep(30)', canary])
+        held = caught.exception
+        for value in (str(held), repr(held), repr(held.args), repr(vars(held))):
+            self.assertNotIn(canary, value)
+        self.assertEqual(len(held.child_token), 32)
+        child = invocation.claim_pending_child(held.child_token)
+        self.assertIs(child, spawned[0])
+        try:
+            with self.assertRaises(invocation.Hold) as missing:
+                invocation.claim_pending_child(held.child_token)
+            self.assertEqual(str(missing.exception), 'pending_child_missing')
+        finally:
+            child.kill()
+            child.wait(timeout=3)
+
+    def test_unclaimed_child_is_killed_and_reaped(self):
+        spawned = []
+        spawn = subprocess.Popen
+
+        def track(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            spawned.append(child)
+            return child
+
+        def checkpoint(phase):
+            if phase == 'after_release':
+                raise RuntimeError('fixture')
+
+        self.broker._checkpoint = checkpoint
+        with patch.object(invocation.subprocess, 'Popen', track):
+            with self.assertRaises(invocation.Hold) as caught:
+                self.launch(command=[sys.executable, '-c', 'import time; time.sleep(30)'])
+        invocation.reap_unclaimed_children()
+        self.assertIsNotNone(spawned[0].returncode)
+        with self.assertRaises(invocation.Hold):
+            invocation.claim_pending_child(caught.exception.child_token)
+
+    def test_interrupt_after_release_registers_child_for_cleanup(self):
+        spawned = []
+        spawn = subprocess.Popen
+
+        def track(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            spawned.append(child)
+            return child
+
+        def checkpoint(phase):
+            if phase == 'after_release':
+                raise KeyboardInterrupt
+
+        self.broker._checkpoint = checkpoint
+        with patch.object(invocation.subprocess, 'Popen', track):
+            with self.assertRaises(KeyboardInterrupt):
+                self.launch(command=[sys.executable, '-c', 'import time; time.sleep(30)'])
+        invocation.reap_unclaimed_children()
+        self.assertIsNotNone(spawned[0].returncode)
+
+    def test_callback_hold_code_cannot_leak_brief(self):
+        canary = 'PRIVATE_REVIEW_BRIEF_CANARY_9472'
+
+        def authorize(_plan, _state):
+            raise invocation.Hold(canary)
+
+        with self.assertRaises(invocation.Hold) as caught:
+            self.launch(authorize=authorize)
+        self.assertEqual(caught.exception.code, 'invocation_unresolved')
+        self.assertNotIn(canary, repr(vars(caught.exception)))
+
+    def test_dispatch_cleanup_does_not_reap_another_threads_pending_child(self):
+        registered = threading.Event()
+        finish = threading.Event()
+        children = []
+
+        def other_dispatch():
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+            token = invocation._register_pending_child(child)
+            children.append((child, token))
+            registered.set()
+            finish.wait(5)
+
+        thread = threading.Thread(target=other_dispatch)
+        thread.start()
+        try:
+            self.assertTrue(registered.wait(5))
+            invocation.reap_unclaimed_children(current_thread_only=True)
+            child, token = children[0]
+            self.assertIsNone(child.poll())
+            self.assertIs(invocation.claim_pending_child(token), child)
+            child.kill()
+            child.wait(timeout=3)
+        finally:
+            finish.set()
+            thread.join(5)
 
     def stop(self):
         state=self.store.get().state
         return self.store.change('stop', operation_id=uid(), expected_revision=state['revision'],
                                  generation=state['generation']).state
+
+    def managed_admission(self, *, ttl_s=30, lease_ttl_s=30, clock=None):
+        # Wall-clock epoch: the start barrier enforces the activation deadline with time.time().
+        self.now = int(time.time())
+        self._now0 = self.now
+        active_clock = time.time if clock is None else clock
+        state = self.store.get().state
+        # The lease LIFETIME runs on the host's boot clock (gate 9, item 6). Tests that
+        # move ``self.now`` forward to let a lease run out move this clock by the same
+        # span; the real boot clock is read unpatched.
+        boot_now = time.clock_gettime(time.CLOCK_BOOTTIME)
+        lease = LeaseStore(self.lease_path, clock=active_clock,
+                           boot_clock=lambda: boot_now + (self.now - self._now0),
+                           boot_id=read_boot_id)
+        lease.initialize(1, 0)
+        controller = _test_only_unbound_admission(lease, clock=active_clock)
+        # the barrier's own gate requires the real boot-clock contract; this fixture
+        # stands in for it so the SIMULATED lifetime can be moved (the gate itself is
+        # exercised by test_the_barrier_refuses_a_wall_lifetime_authority)
+        patcher = patch.object(type(controller), 'lifetime_clock_is_boot',
+                               new_callable=lambda: property(lambda _s: True))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        binding = dict(binding_id="example", provider="openai", account_id="example-account",
+                       host_id="example-host", pool_id="example-pool", harness="codex")
+        packet = dict(
+            current="example", candidates=[binding], pool_witnesses=[],
+            slots={"example": "example-slot"}, policy_revision=1, stop_generation=0,
+            observations=[dict(binding, auth="valid", capacity="available",
+                               observed_at=self.now, valid_until=self.now + lease_ttl_s, reset_at=None)],
+        )
+        attempt = state["attempt"]["attempt_id"]
+        result = self.reserve_claimed(controller, packet)
+        self.assertTrue(result.reservation.ok)
+        self.now = result.reservation.lease.challenge_issued_at
+        chal = result.reservation.lease.activation_challenge
+        fp = hashlib.sha256(f"sub:{binding['account_id']}".encode()).hexdigest()[:16]
+        acq_log = TrustedAcquisitionLog(clock=lambda: self.now)
+
+        def _produce(b, *, activation=None, acquisition_log=None):
+            payload = {
+                "ok": True, "auth": "valid",
+                "windows": {
+                    "five_hour": {"used_fraction": 0.1, "reset_at": self.now + 18000},
+                    "weekly": {"used_percent": 10.0, "reset_at": self.now + 604800},
+                },
+            }
+            prov = {
+                "producer_code": "codex_ro", "source": "codex_readonly_status",
+                "observed_at": self.now, "scope": "account", "status_only": False,
+                "billing_tier": "subscription", "group": "codex-default",
+                "account_id": b["account_id"], "host_id": b["host_id"], "pool_id": b["pool_id"],
+                "account_fingerprint": fp,
+            }
+            if activation is not None and acquisition_log is not None:
+                prov["acquisition_id"] = acquisition_log.append(nonce=activation["challenge"], payload=payload,
+                    observed_at=prov["observed_at"], binding_id=b["binding_id"],
+                    account_fingerprint=prov["account_fingerprint"])["acquisition_id"]
+            return {"identity": dict(b), "provenance": prov, "payload": payload}
+
+        self._managed_activation = observe_native_auth(
+            binding,
+            producer_code="codex_ro",
+            trusted_producers={"codex_ro": TrustedProducer(_produce, acq_log)},
+            provenance_verifier=register_provenance_verifier(lambda env, c, b, *, activation=None, acquisition_log=None: (
+                lambda acq_id, rec: {
+                    "verified": True,
+                    "report_seal": seal_report(env["identity"], env["provenance"], env["payload"]),
+                    "account_fingerprint": fp, "host_id": b["host_id"], "trust_class": c.trust_class,
+                    "lease_id": activation["lease_id"],
+                    "lease_expires_at": activation["expires_at"],
+                    "acquisition_id": acq_id,
+                    **({"nonce": rec["nonce"], "acquired_at": rec["acquired_at"], "payload_sha256": rec["payload_sha256"]} if rec else {}),
+                }
+            )(
+                env["provenance"].get("acquisition_id"),
+                acquisition_log.lookup(env["provenance"].get("acquisition_id")) if acquisition_log is not None else None,
+            )),
+            now=self.now, ttl_s=ttl_s,
+            lease={"lease_id": attempt, "binding_id": binding["binding_id"],
+                   "account_id": binding["account_id"], "host_id": binding["host_id"],
+                   "active": True, "expires_at": result.reservation.lease.valid_until},
+            purpose="activation", activation_challenge=chal,
+            requested_group="codex-default", requested_plan="subscription",
+        )
+        return lease, controller, packet, attempt
+
+    def test_managed_release_keeps_child_blocked_until_fences_exit(self):
+        lease, controller, packet, attempt = self.managed_admission()
+        original = lease.guard_start
+        calls = 0
+
+        @contextmanager
+        def guard(accepted):
+            nonlocal calls
+            calls += 1
+            with original(accepted):
+                yield
+                if calls == 1:
+                    self.assertFalse(self.marker.exists())
+        with patch.object(lease, "guard_start", guard):
+            result = self.launch(
+                admission=controller, admission_packet=packet,
+                activation_evidence=self._managed_activation,
+            )
+        self.assertEqual(calls, 2)
+        self.assertEqual(result.process.wait(timeout=3), 0)
+        self.assertEqual(self.marker.read_bytes(), b"one\n")
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+        with self.assertRaises(invocation.Hold):
+            self.launch(
+                admission=controller, admission_packet=packet,
+                activation_evidence=self._managed_activation,
+            )
+        self.assertEqual(self.marker.read_bytes(), b"one\n")
+
+    def test_grant_accepted_after_activation_deadline_never_execs(self):
+        # The barrier enforces the activation deadline when it accepts the grant
+        # (EOF), not only before G: a delay between G and EOF that crosses the
+        # deadline leaves the child unexecuted and the lease STARTING.
+        lease, controller, packet, attempt = self.managed_admission(ttl_s=2, lease_ttl_s=30)
+
+        def delay_past_deadline(phase):
+            if phase == "after_grant_write":
+                time.sleep(3)
+
+        self.broker._checkpoint = delay_past_deadline
+        receipt = self.launch(
+            admission=controller, admission_packet=packet,
+            activation_evidence=self._managed_activation,
+        )
+        self.assertEqual(receipt.process.wait(timeout=5), 125)
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+
+    def test_managed_activation_expiry_during_guard_teardown_blocks_release(self):
+        self.now = int(time.time())
+        with patch.object(time, "time", lambda: self.now):
+            lease, controller, packet, attempt = self.managed_admission(ttl_s=10, lease_ttl_s=120)
+            original = lease.guard_start
+            calls = 0
+
+            @contextmanager
+            def guard(accepted):
+                nonlocal calls
+                calls += 1
+                with original(accepted):
+                    yield
+                    if calls == 1:
+                        self.now += 15
+
+            with patch.object(lease, "guard_start", guard):
+                with self.assertRaises(invocation.Hold) as caught:
+                    self.launch(
+                        admission=controller, admission_packet=packet,
+                        activation_evidence=self._managed_activation,
+                    )
+        self.assertEqual(caught.exception.code, "managed_release_held")
+        self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
+        self.assertEqual(invocation.claim_pending_child(caught.exception.child_token).returncode, 125)
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+
+    def test_managed_stop_during_guard_teardown_blocks_release(self):
+        lease, controller, packet, attempt = self.managed_admission()
+        original = self.store.guard_authorized_start
+        calls = 0
+        stop_committed = False
+
+        @contextmanager
+        def guard(state):
+            nonlocal calls, stop_committed
+            calls += 1
+            with original(state):
+                yield
+            if calls == 1:
+                stopped_state = self.stop()
+                self.assertTrue(stopped_state["stopped"])
+                stop_committed = True
+
+        with patch.object(self.store, "guard_authorized_start", guard):
+            with self.assertRaises(invocation.Hold) as caught:
+                self.launch(
+                    admission=controller, admission_packet=packet,
+                    activation_evidence=self._managed_activation,
+                )
+        self.assertTrue(stop_committed)
+        self.assertEqual(caught.exception.code, "managed_release_held")
+        self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
+        self.assertEqual(invocation.claim_pending_child(caught.exception.child_token).returncode, 125)
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+
+    def test_managed_interrupt_after_p_never_execs(self):
+        lease, controller, packet, attempt = self.managed_admission()
+        def abort_after_p(phase):
+            if phase == "after_managed_prepare":
+                raise RuntimeError("interrupted after P")
+        self.broker._checkpoint = abort_after_p
+        with self.assertRaises(invocation.Hold) as caught:
+            self.launch(
+                admission=controller, admission_packet=packet,
+                activation_evidence=self._managed_activation,
+            )
+        self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
+        self.assertEqual(invocation.claim_pending_child(caught.exception.child_token).returncode, 125)
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+
+    def test_managed_stop_after_start_permission_blocks_release(self):
+        lease, controller, packet, attempt = self.managed_admission()
+        self.broker._checkpoint = lambda phase: self.stop() if phase == "before_managed_release" else None
+        with self.assertRaises(invocation.Hold) as caught:
+            self.launch(
+                admission=controller, admission_packet=packet,
+                activation_evidence=self._managed_activation,
+            )
+        self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+
+    def test_managed_expiry_after_start_permission_blocks_release(self):
+        self.now = int(time.time())
+        with patch.object(time, "time", lambda: self.now):
+            lease, controller, packet, attempt = self.managed_admission()
+            def expire(phase):
+                if phase == "before_managed_release":
+                    self.now += 30
+            self.broker._checkpoint = expire
+            with self.assertRaises(invocation.Hold) as caught:
+                self.launch(
+                    admission=controller, admission_packet=packet,
+                    activation_evidence=self._managed_activation,
+                )
+        self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+
+    def test_managed_activation_expiry_after_begin_blocks_release(self):
+        self.now = int(time.time())
+        with patch.object(time, "time", lambda: self.now):
+            lease, controller, packet, attempt = self.managed_admission(ttl_s=10, lease_ttl_s=120)
+            def expire_activation(phase):
+                if phase == "before_managed_release":
+                    self.now += 15
+            self.broker._checkpoint = expire_activation
+            with self.assertRaises(invocation.Hold) as caught:
+                self.launch(
+                    admission=controller, admission_packet=packet,
+                    activation_evidence=self._managed_activation,
+                )
+        self.assertEqual(caught.exception.code, "managed_release_held")
+        self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
+        self.assertEqual(invocation.claim_pending_child(caught.exception.child_token).returncode, 125)
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+
+    def test_managed_lease_fence_advance_blocks_release(self):
+        lease, controller, packet, attempt = self.managed_admission()
+        def advance(phase):
+            if phase == "before_managed_release":
+                receipt = lease.advance_fence(expected_policy_revision=1, expected_stop_generation=0,
+                                              policy_revision=2, stop_generation=0)
+                self.assertTrue(receipt.ok)
+        self.broker._checkpoint = advance
+        with self.assertRaises(invocation.Hold) as caught:
+            self.launch(
+                admission=controller, admission_packet=packet,
+                activation_evidence=self._managed_activation,
+            )
+        self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+
+    def test_managed_begin_lost_reply_preserves_attempt_without_release(self):
+        lease, controller, packet, attempt = self.managed_admission()
+        original = controller.begin
+        def lost_reply(*args, **kwargs):
+            self.assertTrue(original(*args, **kwargs).launch_granted)
+            raise OSError("fixture lost reply")
+        with patch.object(controller, "begin", lost_reply):
+            with self.assertRaises(invocation.Hold) as caught:
+                self.launch(
+                    admission=controller, admission_packet=packet,
+                    activation_evidence=self._managed_activation,
+                )
+        self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+        self.assertFalse(self.marker.exists())
+        with self.assertRaises(invocation.Hold):
+            self.launch(
+                admission=controller, admission_packet=packet,
+                activation_evidence=self._managed_activation,
+            )
+
+    def test_interrupted_fence_teardown_does_not_release_managed_child(self):
+        _, controller, packet, _ = self.managed_admission()
+        real_close = os.close
+        closing_managed_fence = False
+        interrupted = []
+        spawned = []
+        spawn = subprocess.Popen
+
+        def track_child(*args, **kwargs):
+            child = spawn(*args, **kwargs)
+            spawned.append(child)
+            return child
+
+        def checkpoint(phase):
+            nonlocal closing_managed_fence
+            if phase == "before_managed_release":
+                closing_managed_fence = True
+
+        def interrupt_close(fd):
+            if closing_managed_fence and not interrupted:
+                try:
+                    is_fence = Path(os.readlink(f"/proc/self/fd/{fd}")) == self.store.root / "fence"
+                except OSError:
+                    is_fence = False
+                if is_fence:
+                    interrupted.append(fd)
+                    raise KeyboardInterrupt
+            return real_close(fd)
+
+        self.broker._checkpoint = checkpoint
+        try:
+            with patch.object(jobs.os, "close", interrupt_close), patch.object(
+                invocation.subprocess, "Popen", track_child,
+            ):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.launch(
+                        admission=controller, admission_packet=packet,
+                        activation_evidence=self._managed_activation,
+                    )
+            self.assertEqual(len(spawned), 1)
+            self.assertEqual(spawned[0].wait(timeout=3), 125)
+            self.assertEqual(len(interrupted), 1)
+            with self.assertRaises(jobs.Hold) as held:
+                self.store.get()
+            self.assertEqual(str(held.exception), "store_busy")
+            self.assertFalse(self.marker.exists())
+        finally:
+            for fd in interrupted:
+                real_close(fd)
+
+    def test_managed_uncertain_grant_write_can_execute_at_most_once(self):
+        lease, controller, packet, attempt = self.managed_admission()
+        write = os.write
+
+        def lose_reply(fd, data):
+            written = write(fd, data)
+            if data[:1] == b"G":  # the grant carries the activation deadline after G
+                raise OSError("fixture response lost after grant")
+            return written
+
+        with patch.object(invocation.os, "write", lose_reply):
+            with self.assertRaises(invocation.Hold) as caught:
+                self.launch(
+                    admission=controller, admission_packet=packet,
+                    activation_evidence=self._managed_activation,
+                )
+        self.assertEqual(caught.exception.native_effect, "UNKNOWN")
+        self.assertEqual(invocation.claim_pending_child(caught.exception.child_token).wait(timeout=3), 0)
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+        with self.assertRaises(invocation.Hold):
+            self.launch(
+                admission=controller, admission_packet=packet,
+                activation_evidence=self._managed_activation,
+            )
+        self.assertEqual(self.marker.read_bytes(), b"one\n")
+
+    def test_managed_changed_slot_and_partial_options_hold(self):
+        lease, controller, packet, attempt = self.managed_admission()
+        with self.assertRaises(invocation.Hold):
+            self.launch(admission=controller)
+        packet["slots"]["example"] = "another-slot"
+        with self.assertRaises(invocation.Hold) as caught:
+            self.launch(admission=controller, admission_packet=packet)
+        self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.RESERVED)
 
     def test_authorization_and_no_execution_under_either_fence(self):
         phases=[]
@@ -123,7 +645,7 @@ class InvocationTests(unittest.TestCase):
         with self.assertRaises(invocation.Hold) as held:
             self.launch(authorize=verifier)
         self.assertEqual(held.exception.native_effect,'NOT_RELEASED')
-        self.assertEqual(held.exception.process.returncode,125)
+        self.assertEqual(invocation.claim_pending_child(held.exception.child_token).returncode,125)
         self.assertFalse(self.marker.exists())
         self.assertEqual(calls,['staged','invocation-intent'])
 
@@ -133,7 +655,7 @@ class InvocationTests(unittest.TestCase):
         self.broker._checkpoint=checkpoint
         with self.assertRaises(invocation.Hold) as held: self.launch()
         self.assertEqual(held.exception.native_effect,'NOT_RELEASED')
-        self.assertEqual(held.exception.process.returncode,125)
+        self.assertEqual(invocation.claim_pending_child(held.exception.child_token).returncode,125)
         self.assertFalse(self.marker.exists())
         self.assertTrue(self.store.get().state['stopped'])
 
@@ -143,7 +665,7 @@ class InvocationTests(unittest.TestCase):
         self.broker._checkpoint=checkpoint
         with self.assertRaises(invocation.Hold) as held: self.launch()
         self.assertEqual(held.exception.native_effect,'UNKNOWN')
-        held.exception.process.wait(timeout=3)
+        invocation.claim_pending_child(held.exception.child_token).wait(timeout=3)
         self.assertEqual(self.marker.read_bytes(),b'one\n')
         with self.assertRaises(invocation.Hold): self.launch()
         self.assertEqual(self.marker.read_bytes(),b'one\n')
@@ -154,16 +676,24 @@ class InvocationTests(unittest.TestCase):
         self.assertEqual(self.marker.read_bytes(),b'one\n')
 
     def test_two_processes_cannot_duplicate_a_marker(self):
-        ctx=multiprocessing.get_context('fork')
+        ctx=multiprocessing.get_context('spawn')
         barrier,output=ctx.Barrier(2),ctx.Queue()
         workers=[ctx.Process(target=competing_launch,args=(self.root,self.workspace,
             self.store.root,self.options,barrier,output)) for _ in range(2)]
-        for worker in workers:worker.start()
-        for worker in workers:
-            worker.join(6)
-            self.assertEqual(worker.exitcode,0)
-        self.assertEqual(sorted(output.get(timeout=2) for _ in workers),['held','launched'])
-        self.assertEqual(self.marker.read_bytes(),b'one\n')
+        try:
+            for worker in workers:worker.start()
+            for worker in workers:
+                worker.join(10)
+                self.assertEqual(worker.exitcode,0)
+            self.assertEqual(sorted(output.get(timeout=2) for _ in workers),['held','launched'])
+            self.assertEqual(self.marker.read_bytes(),b'one\n')
+        finally:
+            for worker in workers:
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join(2)
+            output.close()
+            output.join_thread()
 
     def test_same_job_and_operations_in_two_roots_require_reconciliation(self):
         second_root=self.base/'second-invocation';second_root.mkdir(mode=0o700)
@@ -191,7 +721,7 @@ class InvocationTests(unittest.TestCase):
                 result=broker.launch(self.store,**self.options,authorize=verifier(name))
                 outcomes[name]=('receipt',result.process.wait(timeout=3))
             except invocation.Hold as held:
-                outcomes[name]=('held',held.code,held.process is None)
+                outcomes[name]=('held',held.code,held.child_token is None)
             finally:
                 if name=='second':second_done.set()
         workers=[threading.Thread(target=run,args=('first',self.broker)),
@@ -213,7 +743,7 @@ class InvocationTests(unittest.TestCase):
         with patch.object(self.store,'change',side_effect=reconcile):
             with self.assertRaises(invocation.Hold) as held:self.launch()
         self.assertEqual(held.exception.code,'submission_authorization_requires_reconciliation')
-        self.assertEqual(held.exception.process.returncode,125)
+        self.assertEqual(invocation.claim_pending_child(held.exception.child_token).returncode,125)
         self.assertFalse(self.marker.exists())
 
     def test_loader_environment_has_no_effect_before_authorization(self):
@@ -285,7 +815,7 @@ class InvocationTests(unittest.TestCase):
         with patch.object(invocation.storage,'_write',side_effect=fail):
             with self.assertRaises(invocation.Hold) as held:self.launch()
         self.assertEqual(held.exception.native_effect,'NOT_RELEASED')
-        self.assertEqual(held.exception.process.returncode,125)
+        self.assertEqual(invocation.claim_pending_child(held.exception.child_token).returncode,125)
         self.assertTrue(held.exception.no_retry_authorized)
         self.assertFalse(self.marker.exists())
 
@@ -298,12 +828,12 @@ class InvocationTests(unittest.TestCase):
             with self.assertRaises(invocation.Hold) as held:self.launch()
         self.assertEqual(held.exception.native_effect,'UNKNOWN')
         self.assertTrue(held.exception.no_retry_authorized)
-        held.exception.process.wait(timeout=3)
+        invocation.claim_pending_child(held.exception.child_token).wait(timeout=3)
         with self.assertRaises(invocation.Hold):self.launch()
         self.assertEqual(self.marker.read_bytes(),b'one\n')
 
     def test_crash_boundaries_retain_history_and_never_duplicate(self):
-        context=multiprocessing.get_context('fork')
+        context=multiprocessing.get_context('spawn')
         # Each case owns a separate real job/root and its own marker child.
         for phase in ['before_intent','after_intent','after_authorize','after_release','after_start']:
             case=InvocationTests('test_exact_retry_never_duplicates');case.setUp()
@@ -321,6 +851,247 @@ class InvocationTests(unittest.TestCase):
                     self.assertEqual(case.marker.read_bytes(),b'one\n',phase)
                 with case.assertRaises(invocation.Hold):case.launch()
             finally:case.tearDown()
+
+    def test_committed_stop_during_lost_write_ack_recovery_retains_starting(self):
+        # The grant write fails after possible delivery. The stop may only commit
+        # once both fences have unwound, and the grant pipe must already be at EOF
+        # by then: the executable release is decided while the fences are held.
+        lease, controller, packet, attempt = self.managed_admission()
+        real_write = os.write
+        real_job_guard = self.store.guard_authorized_start
+        grant_fds = []
+        stop_committed = False
+        eof_before_stop = False
+
+        def lost_ack_write(fd, data):
+            written = real_write(fd, data)
+            if bytes(data[:1]) == b"G":
+                grant_fds.append(fd)
+                raise OSError("lost write ack")
+            return written
+
+        @contextmanager
+        def stop_on_grant_fence_exit(expected_state):
+            nonlocal stop_committed, eof_before_stop
+            try:
+                with real_job_guard(expected_state):
+                    yield
+            finally:
+                if grant_fds and not stop_committed:
+                    try:
+                        os.fstat(grant_fds[0])
+                    except OSError:
+                        eof_before_stop = True
+                    stopped = self.stop()
+                    self.assertTrue(stopped["stopped"])
+                    stop_committed = True
+
+        with patch("os.write", side_effect=lost_ack_write), \
+                patch.object(self.store, "guard_authorized_start", stop_on_grant_fence_exit):
+            with self.assertRaises(invocation.Hold) as caught:
+                self.launch(
+                    admission=controller, admission_packet=packet,
+                    activation_evidence=self._managed_activation,
+                )
+        self.assertTrue(stop_committed)
+        self.assertTrue(eof_before_stop)
+        self.assertEqual(caught.exception.native_effect, "UNKNOWN")
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+        invocation.claim_pending_child(caught.exception.child_token).wait(timeout=3)
+
+    def test_non_wall_authority_clock_holds_before_spawn(self):
+        injected_now = int(time.time()) + 100
+        lease = LeaseStore(self.lease_path, clock=lambda: injected_now,
+                           boot_clock=lambda: time.clock_gettime(time.CLOCK_BOOTTIME),
+                           boot_id=read_boot_id)
+        lease.initialize(1, 0)
+        controller = _test_only_unbound_admission(lease, clock=lambda: injected_now)
+        binding = dict(binding_id="example", provider="openai", account_id="example-account",
+                       host_id="example-host", pool_id="example-pool", harness="codex")
+        packet = dict(
+            current="example", candidates=[binding], pool_witnesses=[],
+            slots={"example": "example-slot"}, policy_revision=1, stop_generation=0,
+            observations=[dict(binding, auth="valid", capacity="available",
+                               observed_at=injected_now, valid_until=injected_now + 30, reset_at=None)],
+        )
+        res = self.reserve_claimed(controller, packet)
+        self.assertTrue(res.reservation.ok)
+        with self.assertRaises(invocation.Hold) as caught:
+            self.launch(
+                admission=controller, admission_packet=packet,
+                activation_evidence=None,
+            )
+        self.assertEqual(caught.exception.code, "incompatible_authority_clock")
+        self.assertEqual(caught.exception.native_effect, "NOT_RELEASED")
+        self.assertIsNone(caught.exception.child_token)
+        self.assertFalse(self.marker.exists())
+
+
+    def test_real_sigint_deferred_around_managed_grant_until_settlement(self):
+        lease, controller, packet, attempt = self.managed_admission()
+        phases = []
+        sigint_sent = {'sent': False}
+        orig_handler = signal.getsignal(signal.SIGINT)
+        delivered = []
+
+        def record_sigint(signum, frame):
+            delivered.append(phases[-1] if phases else 'none')
+            raise KeyboardInterrupt
+
+        def checkpoint(phase):
+            phases.append(phase)
+            if phase == 'after_grant_write' and not sigint_sent['sent']:
+                sigint_sent['sent'] = True
+                os.kill(os.getpid(), signal.SIGINT)
+                # Still inside masked section: SIGINT must not have been delivered yet.
+                self.assertEqual(delivered, [])
+
+        self.broker._checkpoint = checkpoint
+        signal.signal(signal.SIGINT, record_sigint)
+        try:
+            with self.assertRaises(KeyboardInterrupt):
+                self.launch(
+                    admission=controller, admission_packet=packet,
+                    activation_evidence=self._managed_activation,
+                )
+        finally:
+            signal.signal(signal.SIGINT, orig_handler)
+        self.assertTrue(sigint_sent['sent'])
+        self.assertEqual(delivered, ['after_start'])
+        attempt_state = self.store.get().state['attempt']
+        self.assertIn('receipt_sha256', attempt_state)
+        self.assertEqual(lease.get_lease(attempt).state, LeaseState.STARTING)
+        broker_meta = json.loads((self.base / 'invocation' / 'broker.json').read_text())
+        _, _ = os.waitpid(broker_meta['broker_pid'], 0)
+
+    def test_process_identity_is_recorded_before_the_grant(self):
+        # item 1: boot, process group and start time are durable BEFORE the grant
+        # byte, so a crash between grant and child_started can be settled.
+        lease, controller, packet, attempt = self.managed_admission()
+        seen = {}
+
+        def checkpoint(phase):
+            if phase == 'before_managed_release':
+                meta = json.loads((self.base / 'invocation' / 'broker.json').read_text())
+                fields = (Path('/proc') / str(meta['broker_pid']) / 'stat').read_text(
+                    ).rsplit(')', 1)[1].split()
+                seen.update(meta=meta, group=int(fields[2]), token=fields[19],
+                            boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip())
+        self.broker._checkpoint = checkpoint
+        receipt = self.launch(admission=controller, admission_packet=packet,
+                              activation_evidence=self._managed_activation)
+        self.assertEqual(receipt.process.wait(timeout=5), 0)
+        meta = seen['meta']
+        self.assertEqual(meta['boot_id'], seen['boot'])
+        self.assertEqual(meta['process_group'], seen['group'])
+        self.assertEqual(meta['process_group'], meta['broker_pid'])
+        self.assertEqual(meta['process_start_token'], seen['token'])
+
+    def test_working_directory_swapped_after_authorization_is_never_entered(self):
+        # cycle 5b item 10: the directory the child ENTERS is the one bound (by
+        # descriptor) before authorization, never whatever the path names at spawn
+        original = os.stat(self.workspace)
+        swapped = {}
+
+        def authorize(plan, state):
+            if not swapped:
+                os.rename(self.workspace, str(self.workspace) + '.authorized')
+                os.mkdir(self.workspace, 0o700)          # a different directory, same path
+                swapped['replacement'] = os.stat(self.workspace)
+            return True
+
+        def checkpoint(phase):
+            if phase == 'before_authorize':              # the child exists, pre-grant
+                meta = json.loads((self.base / 'invocation' / 'broker.json').read_text())
+                swapped['entered'] = os.stat(f"/proc/{meta['broker_pid']}/cwd")
+
+        self.broker._checkpoint = checkpoint
+        receipt = self.launch(authorize=authorize)
+        receipt.process.wait(timeout=5)
+        entered = swapped['entered']
+        self.assertEqual((entered.st_dev, entered.st_ino), (original.st_dev, original.st_ino))
+        self.assertNotEqual(entered.st_ino, swapped['replacement'].st_ino)
+        intent = json.loads((self.root / 'intent.json').read_text())
+        self.assertEqual(intent['cwd'][1:], [original.st_dev, original.st_ino])
+
+    def _reviewer_fds(self, **changes):
+        report = self.base / 'fds.json'
+        code = ("import os,sys,json\nout={}\n"
+                "for n in os.listdir('/proc/self/fd'):\n"
+                " try:out[n]=os.readlink('/proc/self/fd/'+n)\n"
+                " except OSError:pass\n"
+                "open(sys.argv[1],'w').write(json.dumps(out))\n")
+        receipt = self.launch(command=[sys.executable, '-I', '-c', code, str(report)], **changes)
+        self.assertEqual(receipt.process.wait(timeout=10), 0)
+        return {int(k): v for k, v in json.loads(report.read_text()).items()}
+
+    def test_no_inherited_descriptor_survives_into_the_reviewer(self):
+        # cycle 5c item 16: the bound cwd descriptor (and any fd > 2) is closed by the
+        # barrier before exec; only the reviewer's own descriptors remain
+        fds = self._reviewer_fds()
+        inherited = {n: t for n, t in fds.items()
+                     if n > 2 and not t.startswith('/proc/')}
+        self.assertEqual(inherited, {}, fds)
+        self.assertNotIn(os.path.realpath(self.workspace), fds.values())
+
+    def test_an_execute_only_working_directory_launches(self):
+        # cycle 5c item 17: a directory the child can enter but not read
+        os.chmod(self.workspace, 0o100)
+        fds = None
+        try:
+            fds = self._reviewer_fds()
+        finally:
+            os.chmod(self.workspace, 0o700)
+        self.assertIn(0, fds)
+
+
+    def test_missing_or_non_executable_command_holds_before_spawn(self):
+        missing = self.base / 'no-such-prog'
+        with self.assertRaises(invocation.Hold) as caught:
+            self.launch(command=[str(missing)])
+        self.assertEqual(caught.exception.code, 'invalid_executable')
+        self.assertIsNone(caught.exception.child_token)
+
+        non_exec = self.base / 'not-exec.sh'
+        non_exec.write_text('#!/bin/sh\nexit 0\n')
+        non_exec.chmod(0o600)
+        with self.assertRaises(invocation.Hold) as caught2:
+            self.launch(command=[str(non_exec)])
+        self.assertEqual(caught2.exception.code, 'invalid_executable')
+        self.assertIsNone(caught2.exception.child_token)
+
+
+    def test_cycle19b_missing_receipt_monotonic_holds_with_fixed_reason(self):
+        lease, controller, packet, _attempt = self.managed_admission(ttl_s=30, lease_ttl_s=30)
+        # Control: normal monotonic clock succeeds.
+        ctrl_receipt = self.launch(
+            admission=controller, admission_packet=packet,
+            activation_evidence=self._managed_activation,
+        )
+        self.assertEqual(ctrl_receipt.process.wait(timeout=3), 0)
+        self.assertEqual(self.marker.read_bytes(), b'one\n')
+
+        # Missing/unverifiable receipt monotonic time holds with fixed named reason.
+        self.tearDown()
+        self.setUp()
+        lease2, controller2, packet2, _attempt2 = self.managed_admission(ttl_s=30, lease_ttl_s=30)
+        with patch.object(invocation._lease_clock, 'suspend_inclusive_seconds', return_value=None):
+            with self.assertRaises(invocation.Hold) as caught:
+                self.launch(
+                    admission=controller2, admission_packet=packet2,
+                    activation_evidence=self._managed_activation,
+                )
+        self.assertEqual(caught.exception.code, 'grant_receipt_time_unverifiable')
+
+
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
 
 
 if __name__=='__main__':unittest.main()

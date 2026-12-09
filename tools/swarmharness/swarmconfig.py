@@ -19,8 +19,11 @@ Public API (contract for every later phase):
     status(...)
 """
 import sys
+import fcntl
+from contextlib import contextmanager
 import hashlib
 import json
+import errno
 import os
 import re
 import shutil
@@ -30,17 +33,20 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
+
+try:
     import yaml
 except ImportError:  # kernel portability: pyyaml is the only non-stdlib dep
     yaml = None
 
 DEFAULT_YAML = Path("~/.yggterm/swarm-config.yaml")
-LEGACY_YAML = Path("~/.yggterm/swarmconfig.yaml")
 DEFAULT_STATE = Path("~/.yggterm/swarm")
 MAX_BYTES = 256 * 1024
 MAX_STORAGE_BYTES = 8 * MAX_BYTES
 MAX_CONFIG_JOURNAL_BYTES = 16 * 1024 * 1024
-KNOWN_MAJOR = 3
 SUPPORTED_MAJORS = (2, 3)
 GENESIS_HASH = "0" * 64
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -71,6 +77,41 @@ OWNER_ONLY_PREFIXES = (
     "supply.pressure.control",      # delegation boundary itself: owner (D5)
     "roles.*.routing",              # chains/lanes: owner doctrine (D4)
 )
+
+
+# Absence versus error (closed-set rule; see composer_review "Absence versus error"):
+# a lookup proves absence ONLY for ENOENT/ENOTDIR on the exact path. Any other
+# OSError propagates and is never read as "not there".
+def _strict_stat(path, *, follow=True):
+    import errno as _errno
+    import os as _os
+    try:
+        return _os.stat(path) if follow else _os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (_errno.ENOENT, _errno.ENOTDIR):
+            return None
+        raise
+
+
+def _strict_is_dir(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISDIR(info.st_mode)
+
+
+def _strict_is_file(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISREG(info.st_mode)
+
+
+def _strict_lexists(path):
+    return _strict_stat(path, follow=False) is not None
+
+
+def _strict_exists(path):
+    return _strict_stat(path, follow=True) is not None
+
 
 
 def _policy_view(cfg):
@@ -144,15 +185,6 @@ def _agent_unauthorized(old, new, *, issuer_role_ref=None):
                 bad.append("supply.pressure.demand (normalization failed)")
     return sorted(set(bad))
 
-FAULT_CODES = (
-    "yaml_syntax", "duplicate_key", "size_bound", "unsupported_major",
-    "unknown_field", "type_mismatch", "invalid_enum", "ref_missing",
-    "invariant_violation", "not_a_mapping", "checkpoint_corrupt",
-    "no_usable_config", "parser_missing",
-    "PRESSURE_SCHEMA", "PRESSURE_REF", "PRESSURE_PROFILE",
-    "PRESSURE_BOUNDS", "PRESSURE_SOURCE_CONFLICT", "PRESSURE_ROUTE_CONFLICT",
-    "PRESSURE_DELEGATION", "PRESSURE_BELOW_INFLIGHT",
-)
 
 PLANE_POLICIES = ("enabled", "draining", "disabled")
 BINDING_STATUS = ("declared", "admitted")
@@ -207,24 +239,22 @@ def _read_storage_text(path, limit=MAX_STORAGE_BYTES):
         os.close(descriptor)
 
 
-def atomic_write(path: Path, data: bytes):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
-    with open(tmp, "wb") as f:
-        f.write(data)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-    fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+def atomic_write(path: Path, data: bytes, *, stop_at: Path | None = None):
+    durable_fs.publish_atomic(
+        path,
+        data,
+        stop_at=stop_at,
+        mode=0o644,
+        make_parents=True,
+    )
 
 
-def atomic_write_json(path: Path, obj):
-    atomic_write(path, canonical_json(obj) + b"\n")
+def atomic_write_json(path: Path, obj, *, stop_at: Path | None = None):
+    atomic_write(path, canonical_json(obj) + b"\n", stop_at=stop_at)
+
+
+def _fsync_file(path: Path):
+    durable_fs.sync_file(path)
 
 
 def _flatten(prefix, obj, out):
@@ -257,7 +287,7 @@ if yaml is not None:  # module must import (and recover) without pyyaml
         for kn, _vn in node.value:
             k = loader.construct_object(kn, deep=deep)
             if k in seen:
-                raise yaml.YAMLError(f"duplicate key: {k}")
+                raise yaml.YAMLError("duplicate key")
             seen[k] = True
         return yaml.SafeLoader.construct_mapping(loader, node, deep)
 
@@ -780,12 +810,20 @@ _CONTROL_KEYS = {"persistent_agent_edits", "agent_role_refs",
                  "agent_profile_refs", "agent_level_names",
                  "lease_max_ttl_seconds", "lease_max_active_per_issuer"}
 _PRESSURE_KEYS = {"ceilings", "levels", "demand", "control"}
-_REASONING_LEVELS = ("low", "medium", "high", "max")
+_REASONING_LEVELS = ("low", "medium", "high", "xhigh", "max")
 # deterministic adapter-specific reasoning support (F35.10r): a reasoning
 # override is certified only against a known adapter that declares the
-# level; an unknown adapter refuses certification
+# level; an unknown adapter refuses certification.
+# xhigh (codex): admitted because the installed codex CLI's bundled model
+#   catalog lists "xhigh" in supported_reasoning_levels for the configured
+#   brain models: gpt-6.1-sol in generation 0.169.0 (brain-routing R2
+#   proof) and gpt-6.2-sol in generation 0.170.0, the 2026-11-18 selection,
+#   whose catalog also lists high — the owner-selected dispatch default.
+# consult-claude-v1: the installed claude CLI 2.1.326 --effort accepts
+#   low, medium, high, xhigh, max (claude --help; no model send).
 _ADAPTER_REASONING_SUPPORT = {
-    "consult-codex-v1": ("low", "medium", "high", "max"),
+    "consult-codex-v1": ("low", "medium", "high", "xhigh", "max"),
+    "consult-claude-v1": ("low", "medium", "high", "xhigh", "max"),
     "consult-agy-v1": ("low", "medium", "high"),
     "opencode-cli-v1": ("low", "medium", "high"),
     "queue-serve-v2": ("low", "medium", "high", "max"),
@@ -1699,28 +1737,92 @@ def _paths(state_dir):
     }
 
 
-def active_head(state_dir=DEFAULT_STATE):
-    """-> {'content_hash','epoch','revision','change_id','activated_at'} or None."""
+def _active_head_strict(state_dir=DEFAULT_STATE):
+    """active_head, except that a LOOKUP ERROR (any OSError other than
+    ENOENT/ENOTDIR on the pointer) raises instead of reading as "no head".
+    Absent or malformed content is still None. Decisions that would act on
+    "there is no head" (accept's parent/authority check, load's fallback)
+    must use this form: an unreadable pointer is not a genesis state."""
     try:
-        data = json.loads(_read_storage_text(_paths(state_dir)["active"]))
-    except Exception:
+        text = _read_storage_text(_paths(state_dir)["active"])
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None
+        raise
+    except ValueError:
+        return None
+    try:
+        data = json.loads(text)
+    except ValueError:
         return None
     if not isinstance(data, dict) or not HEX64.fullmatch(str(data.get("content_hash") or "")):
         return None
     return data
 
 
+def active_head(state_dir=DEFAULT_STATE):
+    """-> {'content_hash','epoch','revision','change_id','activated_at'} or None.
+    Display/report form: an unreadable pointer reads as None here. Anything
+    that DECIDES on the head uses _active_head_strict."""
+    try:
+        return _active_head_strict(state_dir)
+    except OSError:
+        return None
+
+
+def _lookup_error(exc):
+    """True when exc is a LOOKUP ERROR: an OSError other than ENOENT/ENOTDIR.
+    Such an error never means "absent"."""
+    return isinstance(exc, OSError) and exc.errno not in (errno.ENOENT, errno.ENOTDIR)
+
+
 def _read_release(P, h):
+    """The sealed release ``h`` as a dict, or None when it is CONFIRMED absent
+    (ENOENT/ENOTDIR) or its content is unparseable or does not hash to ``h``.
+    Any other lookup error RAISES: an unreadable release is never "no release",
+    so no fallback release is ever chosen in its place."""
     rj = P["releases"] / h / "release.json"
     try:
-        obj = json.loads(_read_storage_text(rj))
-    except Exception:
+        text = _read_storage_text(rj)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return None
+        raise
+    except ValueError:
+        return None                     # unsafe/oversized/undecodable content
+    try:
+        obj = json.loads(text)
+    except ValueError:
         return None
     if not isinstance(obj, dict):
         return None
     if content_hash(obj) != h:
         return None
     return obj
+
+
+_read_release_strict = _read_release
+
+
+def _active_head_state(state_dir=DEFAULT_STATE):
+    """``("absent", None)`` ONLY when the activation pointer is confirmed absent,
+    ``("corrupt", None)`` when it exists but its content is malformed, else
+    ``("ok", head)``. A lookup error raises. A corrupt pointer is never genesis."""
+    try:
+        text = _read_storage_text(_paths(state_dir)["active"])
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return "absent", None
+        raise
+    except ValueError:
+        return "corrupt", None
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return "corrupt", None
+    if not isinstance(data, dict) or not HEX64.fullmatch(str(data.get("content_hash") or "")):
+        return "corrupt", None
+    return "ok", data
 
 
 def _committed_hashes(state_dir):
@@ -1745,58 +1847,135 @@ def load(state_dir=DEFAULT_STATE, live_yaml=DEFAULT_YAML):
     result = {"mode": "containment_only", "config": None, "revision": None,
               "source": "none", "faults": faults, "denials": {}, "loaded_at": _now()}
 
-    head = active_head(state_dir)
-    if head is None:
+    head = None
+    head_unreadable = False
+    try:
+        config_present = _strict_is_dir(P["active"].parent)
+    except OSError:
+        config_present = False
+        head_unreadable = True
+        faults.append({"code": "checkpoint_unreadable",
+                       "detail": "active.json lookup failed (not absent)"})
+    if config_present:
+        try:
+            with _acceptance_lock(state_dir):
+                try:
+                    head = _active_head_strict(state_dir)
+                except OSError:
+                    # a lookup error is not "no checkpoint": falling back to last_good
+                    # would act on an older revision while the real head is unknown —
+                    # hold in containment instead (deny latches still intersect below)
+                    head = None
+                    head_unreadable = True
+                    faults.append({"code": "checkpoint_unreadable",
+                                   "detail": "active.json lookup failed (not absent)"})
+                if head_unreadable:
+                    pass
+                elif head is None:
+                    faults.append({"code": "checkpoint_corrupt",
+                                   "detail": "active.json missing or corrupt"})
+                else:
+                    try:
+                        cfg = _read_release_strict(P, head["content_hash"])
+                    except OSError:
+                        cfg = None
+                        head_unreadable = True
+                        faults.append({"code": "checkpoint_unreadable",
+                                       "detail": "active release lookup failed (not absent)"})
+                    if head_unreadable:
+                        pass
+                    elif cfg is None:
+                        # fallback: checkpoint.json (independent copy, PyYAML-free)
+                        try:
+                            cfg = json.loads(_read_storage_text(P["checkpoint"]))
+                            if content_hash(cfg) != head["content_hash"]:
+                                cfg = None
+                        except Exception as exc:
+                            cfg = None
+                            if _lookup_error(exc):
+                                head_unreadable = True
+                                faults.append({"code": "checkpoint_unreadable",
+                                               "detail": "checkpoint lookup failed (not absent)"})
+                        if cfg is not None:
+                            result["source"] = "checkpoint"
+                        else:
+                            faults.append({"code": "checkpoint_corrupt",
+                                           "detail": f"release {head['content_hash'][:12]} unreadable and checkpoint mismatch"})
+                    else:
+                        result["source"] = "release"
+                    if cfg is not None:
+                        vf = validate(cfg)
+                        if vf:
+                            faults.extend(vf)
+                            cfg = None
+                        else:
+                            # Confirm exact pointer and release/checkpoint are durable
+                            # under the activation lock before exposing as active.
+                            try:
+                                durable_fs.sync_file(P["active"])
+                                durable_fs.sync_dir_chain(P["active"], stop_at=Path(state_dir).expanduser())
+                                if result["source"] == "release":
+                                    rel_file = P["releases"] / head["content_hash"] / "release.json"
+                                    durable_fs.sync_file(rel_file)
+                                    durable_fs.sync_dir_chain(rel_file, stop_at=Path(state_dir).expanduser())
+                                else:
+                                    durable_fs.sync_file(P["checkpoint"])
+                                    durable_fs.sync_dir_chain(P["checkpoint"], stop_at=Path(state_dir).expanduser())
+                            except OSError:
+                                head_unreadable = True
+                                result["source"] = "none"
+                                faults.append({"code": "checkpoint_unreadable",
+                                               "detail": "active release durability confirmation failed"})
+                            else:
+                                result["mode"] = "active"
+                                result["config"] = cfg
+                                result["revision"] = {"epoch": head.get("epoch"),
+                                                      "revision": head.get("revision"),
+                                                      "content_hash": head["content_hash"],
+                                                      "change_id": head.get("change_id")}
+        except OSError:
+            head_unreadable = True
+            faults.append({"code": "checkpoint_unreadable",
+                           "detail": "acceptance lock lookup failed"})
+    elif not head_unreadable:
         faults.append({"code": "checkpoint_corrupt",
                        "detail": "active.json missing or corrupt"})
-    else:
-        cfg = _read_release(P, head["content_hash"])
-        if cfg is None:
-            # fallback: checkpoint.json (independent copy, PyYAML-free)
-            try:
-                cfg = json.loads(_read_storage_text(P["checkpoint"]))
-                if content_hash(cfg) != head["content_hash"]:
-                    cfg = None
-            except Exception:
-                cfg = None
-            if cfg is not None:
-                result["source"] = "checkpoint"
-            else:
-                faults.append({"code": "checkpoint_corrupt",
-                               "detail": f"release {head['content_hash'][:12]} unreadable and checkpoint mismatch"})
-        else:
-            result["source"] = "release"
-        if cfg is not None:
-            vf = validate(cfg)
-            if vf:
-                faults.extend(vf)
-                cfg = None
-            else:
-                result["mode"] = "active"
-                result["config"] = cfg
-                result["revision"] = {"epoch": head.get("epoch"),
-                                      "revision": head.get("revision"),
-                                      "content_hash": head["content_hash"],
-                                      "change_id": head.get("change_id")}
 
-    if result["mode"] != "active":
+    if result["mode"] != "active" and not head_unreadable:
         # last_good: newest COMMITTED release — a journal record must vouch
         # for the hash; sealed-but-uncommitted seals are not recoverable state
         committed = _committed_hashes(state_dir)
         best = None
-        if P["releases"].is_dir():
-            for d in sorted(P["releases"].iterdir()):
-                if not d.is_dir() or not HEX64.fullmatch(d.name):
-                    continue
-                if committed is not None and d.name not in committed:
-                    continue
-                cfg = _read_release(P, d.name)
-                if cfg is None or validate(cfg):
-                    continue
-                key = ((cfg.get("identity") or {}).get("authority_epoch") or 0,
-                       (cfg.get("identity") or {}).get("revision") or 0)
-                if best is None or key > best[0]:
-                    best = (key, cfg, d.name)
+        try:
+            releases_present = _strict_is_dir(P["releases"])
+        except OSError:
+            # a lookup error is never "no releases": it is a recorded fault, and
+            # with no verified release the load stays containment-only
+            faults.append({"code": "releases_unreadable",
+                           "detail": "release store lookup failed"})
+            releases_present = False
+            committed = set()
+        if releases_present:
+            try:
+                for name in sorted(os.listdir(P["releases"])):
+                    d = P["releases"] / name
+                    if not HEX64.fullmatch(name) or not _strict_is_dir(d):
+                        continue
+                    if committed is not None and name not in committed:
+                        continue
+                    cfg = _read_release(P, name)
+                    if cfg is None or validate(cfg):
+                        continue
+                    key = ((cfg.get("identity") or {}).get("authority_epoch") or 0,
+                           (cfg.get("identity") or {}).get("revision") or 0)
+                    if best is None or key > best[0]:
+                        best = (key, cfg, name)
+            except OSError:
+                # one unreadable release may be the newest: never choose an older
+                # fallback in its place. Containment-only, recorded.
+                best = None
+                faults.append({"code": "releases_unreadable",
+                               "detail": "a release lookup failed (not absent)"})
         if best is not None:
             _, cfg, h = best
             result["mode"] = "last_good"
@@ -1817,7 +1996,33 @@ def load(state_dir=DEFAULT_STATE, live_yaml=DEFAULT_YAML):
     return result
 
 
+@contextmanager
+def _acceptance_lock(state_dir):
+    """Serialize all cooperating active-pointer transactions in this state."""
+    directory = Path(state_dir).expanduser() / "config"
+    durable_fs.make_dirs_durable(directory, stop_at=Path(state_dir).expanduser(), mode=0o755)
+    with durable_fs.open_lock(directory / "accept.lock", "a+") as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
 def accept(cfg_or_bytes, *, proposed_by, authority_class="owner",
+           parent_expected=None, state_dir=DEFAULT_STATE,
+           change_id=None, reason="", commit_point="all",
+           issuer_role_ref=None, principal_verifier=None,
+           verified_principal=None):
+    with _acceptance_lock(state_dir):
+        return _accept_locked(cfg_or_bytes, proposed_by=proposed_by,
+            authority_class=authority_class, parent_expected=parent_expected,
+            state_dir=state_dir, change_id=change_id, reason=reason,
+            commit_point=commit_point, issuer_role_ref=issuer_role_ref,
+            principal_verifier=principal_verifier, verified_principal=verified_principal)
+
+
+def _accept_locked(cfg_or_bytes, *, proposed_by, authority_class="owner",
            parent_expected=None, state_dir=DEFAULT_STATE,
            change_id=None, reason="", commit_point="all",
            issuer_role_ref=None, principal_verifier=None,
@@ -1828,6 +2033,7 @@ def accept(cfg_or_bytes, *, proposed_by, authority_class="owner",
     injected verifier (F35.4r): a claimed issuer_role_ref string is input
     to the pure helper, never authorization; the role is derived from the
     verifier's result. No verification interface means refusal."""
+    state_dir = Path(state_dir).expanduser()
     P = _paths(state_dir)
     if isinstance(cfg_or_bytes, (bytes, bytearray)):
         raw = bytes(cfg_or_bytes)
@@ -1845,13 +2051,13 @@ def accept(cfg_or_bytes, *, proposed_by, authority_class="owner",
         receipt["decision"] = decision
         if extra:
             receipt.update(extra)
-        atomic_write_json(P["receipts"] / f"{cid}.json", receipt)
+        atomic_write_json(P["receipts"] / f"{cid}.json", receipt, stop_at=state_dir)
         return receipt
 
     if raw is not None:
         cdir = P["candidates"] / cid
-        cdir.mkdir(parents=True, exist_ok=True)
-        atomic_write(cdir / "candidate.yaml", raw)
+        durable_fs.make_dirs_durable(cdir, stop_at=state_dir, mode=0o755)
+        atomic_write(cdir / "candidate.yaml", raw, stop_at=state_dir)
 
     if raw is not None:
         cfg, pf = parse_yaml_bytes(raw)
@@ -1871,53 +2077,121 @@ def accept(cfg_or_bytes, *, proposed_by, authority_class="owner",
 
     h = content_hash(cfg)
     receipt["content_hash"] = h
-    head = active_head(state_dir)
+    try:
+        head = _active_head_strict(state_dir)
+        # None is absent OR corrupt; under the acceptance lock the pointer is
+        # stable, so the two are told apart by one more strict read
+        head_state = "ok" if head is not None else _active_head_state(state_dir)[0]
+    except OSError:
+        # an unreadable head is not genesis: treating it as absent would skip
+        # the parent and authority checks below
+        receipt["faults"].append({"code": "active_unreadable",
+                                  "detail": "chain head lookup failed"})
+        return finish("rejected_stale", {"detail": "chain head unreadable; retry"})
+    if head_state == "corrupt":
+        # a pointer that EXISTS but cannot be parsed is not genesis either: only a
+        # confirmed-absent pointer is. Reconciliation repairs it, accept never does.
+        receipt["faults"].append({"code": "active_corrupt",
+                                  "detail": "chain head present but malformed"})
+        return finish("rejected_stale", {"detail": "chain head corrupt; reconcile"})
     head_hash = head["content_hash"] if head else None
 
     if head_hash == h:
+        # "already active" is a SUCCESS claim: it is made only for an active release
+        # that exists and verifies (parses, hashes to the head) and, for an agent,
+        # only with a verified principal. Otherwise it is the corrupt-pointer hold.
+        try:
+            active_release = _read_release_strict(P, h)
+        except OSError:
+            receipt["faults"].append({"code": "active_unreadable",
+                                      "detail": "active release lookup failed"})
+            return finish("rejected_stale", {"detail": "chain head unreadable; retry"})
+        if active_release is None:
+            receipt["faults"].append({"code": "active_corrupt",
+                                      "detail": "active release missing or corrupt"})
+            return finish("rejected_stale", {"detail": "chain head corrupt; reconcile"})
+        if authority_class != "owner" and (
+                principal_verifier is None or verified_principal is None
+                or not principal_verifier(verified_principal)
+                or (issuer_role_ref is not None
+                    and issuer_role_ref != principal_verifier(verified_principal))):
+            receipt["faults"].append({
+                "code": "invariant_violation",
+                "detail": "agent-class accept requires a verified principal"})
+            return finish("rejected_unauthorized")
+        rdir = P["releases"] / h
+        _fsync_file(rdir / "release.json")
+        try:
+            _fsync_file(rdir / "release.yaml")
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                raise
+        durable_fs.sync_dir(rdir)
+        durable_fs.sync_dir(P["releases"])
+        _fsync_file(P["active"])
+        durable_fs.sync_dir(P["active"].parent)
+        durable_fs.sync_dir(P["active"].parent.parent)
         return finish("already_active")
 
     parent = (cfg.get("identity") or {}).get("parent_hash") or GENESIS_HASH
     expected = parent_expected if parent_expected is not None else (head_hash or GENESIS_HASH)
-    if parent != expected:
+    if parent != expected or expected != (head_hash or GENESIS_HASH):
         return finish("rejected_stale", {"detail": f"parent {parent[:12]} != chain head {expected[:12]}"})
 
     # authority: owner-only semantic paths; agent-class proposals carry a
     # verified principal whose resolved role IS the authorization role
-    if authority_class != "owner" and head is not None:
-        old = _read_release(P, head_hash)
-        if old is not None:
-            if principal_verifier is None or verified_principal is None:
-                receipt["faults"].append({
-                    "code": "invariant_violation",
-                    "detail": "agent-class accept requires a verified "
-                              "principal through an injected verifier; a "
-                              "claimed role is not authorization"})
+    if authority_class != "owner":
+        # An agent-class change is judged as a DELTA against its verified
+        # predecessor. No predecessor (genesis), a missing or corrupt predecessor
+        # release, or an unreadable one: nothing to judge against, so refuse.
+        # Only the owner may found or re-found the chain.
+        old = None
+        if head is not None:
+            try:
+                old = _read_release_strict(P, head_hash)
+            except OSError:
+                receipt["faults"].append({"code": "active_unreadable",
+                                          "detail": "active release lookup failed"})
                 return finish("rejected_unauthorized")
-            resolved = principal_verifier(verified_principal)
-            if not resolved or (issuer_role_ref is not None and
-                                issuer_role_ref != resolved):
-                receipt["faults"].append({
-                    "code": "invariant_violation",
-                    "detail": f"principal {verified_principal!r} does not "
-                              f"verify as {issuer_role_ref!r}"})
-                return finish("rejected_unauthorized")
-            bad = _agent_unauthorized(old, cfg, issuer_role_ref=resolved)
-            if bad:
-                receipt["faults"].append({
-                    "code": "invariant_violation",
-                    "detail": f"unauthorized semantic paths for {authority_class}: {bad[:8]}"})
-                return finish("rejected_unauthorized")
+        if old is None:
+            receipt["faults"].append({
+                "code": "invariant_violation",
+                "detail": "agent-class accept requires a verified predecessor release"})
+            return finish("rejected_unauthorized")
+        if principal_verifier is None or verified_principal is None:
+            receipt["faults"].append({
+                "code": "invariant_violation",
+                "detail": "agent-class accept requires a verified "
+                          "principal through an injected verifier; a "
+                          "claimed role is not authorization"})
+            return finish("rejected_unauthorized")
+        resolved = principal_verifier(verified_principal)
+        if not resolved or (issuer_role_ref is not None and
+                            issuer_role_ref != resolved):
+            receipt["faults"].append({
+                "code": "invariant_violation",
+                "detail": f"principal {verified_principal!r} does not "
+                          f"verify as {issuer_role_ref!r}"})
+            return finish("rejected_unauthorized")
+        bad = _agent_unauthorized(old, cfg, issuer_role_ref=resolved)
+        if bad:
+            receipt["faults"].append({
+                "code": "invariant_violation",
+                "detail": f"unauthorized semantic paths for {authority_class}: {bad[:8]}"})
+            return finish("rejected_unauthorized")
 
     # seal the immutable release, then CAS the activation pointer.
     # commit_point: "seal-only" (ledger writes the journal first and re-enters
     # with "activate-only" — the journal append is the commit point, sol t7 #3);
     # "all" (default) = seal + activate for direct local activation.
     rdir = P["releases"] / h
-    rdir.mkdir(parents=True, exist_ok=True)
+    durable_fs.make_dirs_durable(rdir, stop_at=state_dir, mode=0o755)
     if raw is not None:
-        atomic_write(rdir / "release.yaml", raw)
-    atomic_write_json(rdir / "release.json", cfg)
+        atomic_write(rdir / "release.yaml", raw, stop_at=state_dir)
+    atomic_write_json(rdir / "release.json", cfg, stop_at=state_dir)
+    # Every directory entry from state_dir down to rdir is synced before
+    # acknowledging or activating, including on retry over an existing dir.
+    durable_fs.sync_dir_chain(rdir / "release.json", stop_at=state_dir)
     if commit_point == "seal-only":
         return finish("accepted", {"sealed": True, "revision": {
             "epoch": (cfg.get("identity") or {}).get("authority_epoch"),
@@ -1931,21 +2205,32 @@ def accept(cfg_or_bytes, *, proposed_by, authority_class="owner",
                "change_id": cid,
                "activated_at": _now()}
     tmp = P["active"].with_name("active.json.cas-" + uuid.uuid4().hex[:8])
-    atomic_write_json(tmp, pointer)
+    atomic_write_json(tmp, pointer, stop_at=state_dir)
     cur = None
     try:
         cur = json.loads(_read_storage_text(P["active"]))
-    except Exception:
+    except OSError as exc:
+        if exc.errno not in (errno.ENOENT, errno.ENOTDIR):
+            # the CAS cannot be decided on an unreadable pointer
+            try:
+                durable_fs.unlink_path_durable(tmp)
+            except FileNotFoundError:
+                pass
+            return finish("rejected_stale", {"detail": "chain head unreadable during accept; retry"})
         cur = None
-    if cur is not None and cur.get("content_hash") != head_hash:
+    except ValueError:
+        cur = "corrupt"                 # the pointer changed under us into garbage
+    if cur == "corrupt" or (cur is None and head_hash is not None) or (
+            isinstance(cur, dict) and cur.get("content_hash") != head_hash) or (
+            cur is not None and not isinstance(cur, dict)):
         # lost the CAS race; discard our pointer file
         try:
-            tmp.unlink()
+            durable_fs.unlink_path_durable(tmp)
         except OSError:
             pass
         return finish("rejected_stale", {"detail": "chain head moved during accept; retry against new head"})
-    os.replace(tmp, P["active"])
-    atomic_write_json(P["checkpoint"], cfg)
+    durable_fs.rename_durable(tmp, P["active"], stop_at=state_dir)
+    atomic_write_json(P["checkpoint"], cfg, stop_at=state_dir)
     return finish("accepted", {"activated": True, "revision": {
         "epoch": pointer["epoch"], "revision": pointer["revision"],
         "content_hash": h, "change_id": cid}})
@@ -1960,10 +2245,11 @@ def ack(consumer, state_dir=DEFAULT_STATE, revision_hash=None):
         return {"ok": False, "detail": "ack requires the loaded revision hash "
                                        "(pointer observation is not consumption)"}
     d = Path(state_dir).expanduser() / "config" / "acks"
-    d.mkdir(parents=True, exist_ok=True)
+    durable_fs.make_dirs_durable(d, stop_at=Path(state_dir).expanduser(), mode=0o755)
     atomic_write_json(d / f"{consumer}.json",
                       {"consumer": consumer, "content_hash": revision_hash,
-                       "at": _now()})
+                       "at": _now()},
+                      stop_at=Path(state_dir).expanduser())
     return {"ok": True, "revision": revision_hash[:12]}
 
 
@@ -1971,8 +2257,9 @@ def acks(state_dir=DEFAULT_STATE):
     """-> {consumer: content_hash or None} for every ack file present."""
     d = Path(state_dir).expanduser() / "config" / "acks"
     out = {}
-    if d.is_dir():
-        for p_ in sorted(d.glob("*.json")):
+    if _strict_is_dir(d):
+        # a strict listing (glob swallows a directory read error into "no files")
+        for p_ in [d / n for n in sorted(os.listdir(d)) if n.endswith(".json")]:
             try:
                 rec = json.loads(_read_storage_text(p_))
                 out[p_.stem] = rec.get("content_hash")
@@ -1985,7 +2272,7 @@ def status(state_dir=DEFAULT_STATE):
     r = load(state_dir)
     head = active_head(state_dir)
     rel = sorted([d.name for d in (_paths(state_dir)["releases"]).iterdir()]
-                 ) if (_paths(state_dir)["releases"]).is_dir() else []
+                 ) if _strict_is_dir(_paths(state_dir)["releases"]) else []
     return {"mode": r["mode"], "revision": r["revision"], "head": head,
             "releases": rel, "denials": list(r["denials"]),
             "faults": r["faults"], "acks": acks(state_dir)}

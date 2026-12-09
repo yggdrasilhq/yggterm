@@ -31,12 +31,52 @@ try:
 except ImportError:  # Unsupported hosts fail through the public HOLD boundary.
     fcntl = None
 
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
+
 MAX_FILES = 128
 MAX_BLOB = 2 * 1024 * 1024
 MAX_TOTAL = 8 * 1024 * 1024
 MAX_OBJECT = 2 * 1024 * 1024
 MAX_MANIFEST = 128 * 1024
 TIMEOUT = 10
+
+
+# Absence versus error (closed-set rule; see composer_review "Absence versus error"):
+# a lookup proves absence ONLY for ENOENT/ENOTDIR on the exact path. Any other
+# OSError propagates and is never read as "not there".
+def _strict_stat(path, *, follow=True):
+    import errno as _errno
+    import os as _os
+    try:
+        return _os.stat(path) if follow else _os.lstat(path)
+    except OSError as exc:
+        if exc.errno in (_errno.ENOENT, _errno.ENOTDIR):
+            return None
+        raise
+
+
+def _strict_is_dir(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISDIR(info.st_mode)
+
+
+def _strict_is_file(path, *, follow=True):
+    import stat as _stat
+    info = _strict_stat(path, follow=follow)
+    return info is not None and _stat.S_ISREG(info.st_mode)
+
+
+def _strict_lexists(path):
+    return _strict_stat(path, follow=False) is not None
+
+
+def _strict_exists(path):
+    return _strict_stat(path, follow=True) is not None
+
 
 
 class Hold(Exception):
@@ -213,23 +253,11 @@ def _read(path, cap):
 
 
 def _write(path, data, mode=0o400):
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    try:
-        with os.fdopen(fd, 'wb', closefd=False) as f:
-            f.write(data)
-            f.flush()
-        os.fchmod(fd, mode)
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    durable_fs.write_exclusive_durable(path, data, mode=mode)
 
 
 def _syncdir(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    durable_fs.sync_dir(path, nofollow=True)
 
 
 @dataclass(frozen=True)
@@ -263,8 +291,12 @@ class Store:
         try:
             self._check_root(os.fstat(root_fd))
             self._check_root(_directory(self.root))
-            fd = os.open('.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
-                         0o600, dir_fd=root_fd)
+            fd = durable_fs.open_lock(
+                '.lock',
+                flags=os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                file_mode=0o600,
+                dir_fd=root_fd,
+            )
             info = os.fstat(fd)
             _owned(info, stat.S_ISREG)
             if info.st_nlink != 1:
@@ -292,12 +324,12 @@ class Store:
     def _verify(self, dest, manifest):
         _directory(dest)
         expected = {'manifest.json', 'source'}
-        with os.scandir(dest) as entries:
-            found = set()
-            for entry in entries:
-                if entry.name not in expected or entry.name in found:
-                    raise Hold('artifact_layout')
-                found.add(entry.name)
+        # os.listdir, never scandir/glob: a listing error raises (never "empty")
+        found = set()
+        for name in os.listdir(dest):
+            if name not in expected or name in found:
+                raise Hold('artifact_layout')
+            found.add(name)
         if found != expected:
             raise Hold('artifact_layout')
         raw, mode = _read(dest / 'manifest.json', MAX_MANIFEST)
@@ -314,24 +346,25 @@ class Store:
         seen_files, seen_dirs = set(), {''}
         def visit(directory, relative):
             # Bound listing even for a corrupt directory containing many entries.
-            with os.scandir(directory) as entries:
-                for count, entry in enumerate(entries):
-                    if count > MAX_FILES * 1024:
-                        raise Hold('artifact_layout')
-                    name = relative + '/' + entry.name if relative else entry.name
-                    if name in expected_dirs:
-                        _directory(entry.path)
-                        seen_dirs.add(name)
-                        visit(Path(entry.path), name)
-                    elif name in expected_files:
-                        f = expected_files[name]
-                        data, mode = _read(entry.path, min(MAX_BLOB, f['size']))
-                        if (len(data) != f['size'] or _sha(data) != f['sha256']
-                                or mode != (0o500 if f['mode'] == '100755' else 0o400)):
-                            raise Hold('materialization_mismatch')
-                        seen_files.add(name)
-                    else:
-                        raise Hold('artifact_layout')
+            names = os.listdir(directory)
+            if len(names) > MAX_FILES * 1024:
+                raise Hold('artifact_layout')
+            for entry_name in names:
+                entry_path = os.path.join(directory, entry_name)
+                name = relative + '/' + entry_name if relative else entry_name
+                if name in expected_dirs:
+                    _directory(entry_path)
+                    seen_dirs.add(name)
+                    visit(Path(entry_path), name)
+                elif name in expected_files:
+                    f = expected_files[name]
+                    data, mode = _read(entry_path, min(MAX_BLOB, f['size']))
+                    if (len(data) != f['size'] or _sha(data) != f['sha256']
+                            or mode != (0o500 if f['mode'] == '100755' else 0o400)):
+                        raise Hold('materialization_mismatch')
+                    seen_files.add(name)
+                else:
+                    raise Hold('artifact_layout')
             _syncdir(directory)
         visit(source, '')
         if seen_files != set(expected_files) or seen_dirs != expected_dirs:
@@ -366,11 +399,10 @@ class Store:
         visible = False
         with self._lock():
             try:
-                if not os.path.lexists(dest):
+                if not _strict_lexists(dest):
                     staging = self.root / ('.stage-' + uuid.uuid4().hex)
-                    staging.mkdir(mode=0o700)
                     source = staging / 'source'
-                    source.mkdir(mode=0o700)
+                    durable_fs.make_dirs_durable(source, stop_at=self.root, mode=0o700, exist_ok=False)
                     for f, data in zip(manifest['files'], blobs):
                         path = source / f['path']
                         # pathlib's parents=True applies mode only to the leaf;
@@ -378,37 +410,38 @@ class Store:
                         directory = source
                         for part in f['path'].split('/')[:-1]:
                             directory = directory / part
-                            try:
-                                directory.mkdir(mode=0o700)
-                            except FileExistsError:
-                                pass
+                            durable_fs.make_dirs_durable(
+                                directory, stop_at=directory.parent, mode=0o700, exist_ok=True
+                            )
                             _directory(directory)
-                        _write(path, data, 0o500 if f['mode'] == '100755' else 0o400)
-                    _write(staging / 'manifest.json', encoded)
+                        durable_fs.write_exclusive_durable(
+                            path, data, mode=(0o500 if f['mode'] == '100755' else 0o400)
+                        )
+                    durable_fs.write_exclusive_durable(staging / 'manifest.json', encoded, mode=0o400)
                     self._verify(staging, manifest)
                     self._checkpoint('before_publish')
                     # All trusted controllers share this stable nonblocking fence.
                     # Destination checked under it; never rename onto an existing entry.
-                    if os.path.lexists(dest):
+                    if _strict_lexists(dest):
                         raise Hold('publication_conflict')
-                    os.rename(staging, dest)
+                    durable_fs.rename_durable(staging, dest, stop_at=self.root)
                     visible = True
                     self._checkpoint('after_publish')
                 else:
                     visible = True
                 self._verify(dest, manifest)
                 _syncdir(self.root)
-                if os.path.lexists(receipt_path):
+                if _strict_lexists(receipt_path):
                     actual, mode = _read(receipt_path, MAX_MANIFEST)
                     if actual != receipt or mode != 0o400:
                         raise Hold('provenance_mismatch')
                 else:
                     staged_receipt = self.root / ('.stage-' + uuid.uuid4().hex)
-                    _write(staged_receipt, receipt)
+                    durable_fs.write_exclusive_durable(staged_receipt, receipt, mode=0o400)
                     # Same stable fence and no-existing-entry rule as the artifact.
-                    if os.path.lexists(receipt_path):
+                    if _strict_lexists(receipt_path):
                         raise Hold('publication_conflict')
-                    os.rename(staged_receipt, receipt_path)
+                    durable_fs.rename_durable(staged_receipt, receipt_path, stop_at=self.root)
                 _syncdir(self.root)
                 self._checkpoint('durable')
             except OSError:

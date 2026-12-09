@@ -14,6 +14,11 @@ Protocol invariants encoded here:
   - batch order: authenticated owner, then ingress_seq, then change_id;
   - the journal append is the commit point; head.json is a rebuildable cache.
 """
+
+try:
+    from . import durable_fs
+except ImportError:
+    import durable_fs
 import fcntl
 import hashlib
 import hmac
@@ -25,7 +30,7 @@ from pathlib import Path
 
 from swarmconfig import (  # kernel primitives
     DEFAULT_STATE, DEFAULT_YAML, GENESIS_HASH, HEX64, _agent_unauthorized,
-    accept, active_head, atomic_write, atomic_write_json, canonical_json,
+    _accept_locked, _acceptance_lock, active_head, atomic_write, atomic_write_json, canonical_json,
     content_hash, parse_yaml_bytes, validate, _paths,
 )
 
@@ -58,8 +63,8 @@ class _AreaLock:
 
     def __init__(self, state, area):
         d = _sync_dir(state, area)
-        d.mkdir(parents=True, exist_ok=True)
-        self.fh = open(d / "lock", "a+")
+        durable_fs.mkdir_entry_durable(d, parents=True, exist_ok=True)
+        self.fh = durable_fs.open_lock(d / "lock", "a+")
 
     def __enter__(self):
         fcntl.flock(self.fh, fcntl.LOCK_EX)
@@ -92,7 +97,7 @@ def init_state(state=DEFAULT_STATE, workspace=DEFAULT_YAML, host=None):
     """Bootstrap: owner key, classification manifest, replica manifest with
     workspace_base at GENESIS (or at the currently-installed head)."""
     state = Path(state).expanduser()
-    state.mkdir(parents=True, exist_ok=True)
+    durable_fs.mkdir_entry_durable(state, parents=True, exist_ok=True)
     key_path = state / "control" / "owner.key"
     if not key_path.exists():
         atomic_write(key_path, os.urandom(32).hex().encode() + b"\n")
@@ -218,7 +223,7 @@ def capture(state=DEFAULT_STATE, area="config", workspace=DEFAULT_YAML,
                 break
         cid = str(uuid.uuid4())
         ob = _sync_dir(state, area) / "outbox" / cid
-        ob.mkdir(parents=True, exist_ok=True)
+        durable_fs.mkdir_entry_durable(ob, parents=True, exist_ok=True)
         atomic_write(ob / "candidate.yaml", data)
         envelope = {
             "protocol_version": PROTOCOL_VERSION,
@@ -275,9 +280,9 @@ def _ingress_append(state, area, rec):
     (candidate/envelope hashes) live HERE — replay adjudication compares
     against this record, never against the mutable bundle (sol t9#3)."""
     j = _sync_dir(state, area) / "ingress.jsonl"
-    j.parent.mkdir(parents=True, exist_ok=True)
+    durable_fs.mkdir_entry_durable(j.parent, parents=True, exist_ok=True)
     rec["ingress_seq"] = len(_ingress_all(state, area)) + 1  # dev-sequenced
-    with open(j, "a") as f:
+    with durable_fs.open_stream_durable(j, "a") as f:
         f.write(json.dumps(rec, sort_keys=True) + "\n")
         f.flush()
         os.fsync(f.fileno())
@@ -293,8 +298,8 @@ def _ingress_all(state, area):
 
 def _decisions_append(state, area, rec):
     j = _sync_dir(state, area) / "decisions.jsonl"
-    j.parent.mkdir(parents=True, exist_ok=True)
-    with open(j, "a") as f:
+    durable_fs.mkdir_entry_durable(j.parent, parents=True, exist_ok=True)
+    with durable_fs.open_stream_durable(j, "a") as f:
         f.write(json.dumps(rec, sort_keys=True) + "\n")
         f.flush()
         os.fsync(f.fileno())
@@ -310,7 +315,7 @@ def _decisions_all(state, area):
 
 def _verdict_write(state, area, cid, verdict):
     d = _sync_dir(state, area) / "verdicts"
-    d.mkdir(parents=True, exist_ok=True)
+    durable_fs.mkdir_entry_durable(d, parents=True, exist_ok=True)
     atomic_write_json(d / f"{cid}.json", verdict)
 
 
@@ -380,6 +385,11 @@ def adjudicate(state=DEFAULT_STATE, area="config"):
 
 
 def _adjudicate_one(state, area, p):
+    with _acceptance_lock(state):
+        return _adjudicate_one_locked(state, area, p)
+
+
+def _adjudicate_one_locked(state, area, p):
     env = p["bundle"]["envelope"]
     cid = env["change_id"]
     cand = p["bundle"]["candidate"]
@@ -479,7 +489,7 @@ def _adjudicate_one(state, area, p):
     # COMMIT ORDER (sol t7#3/t9#1): seal -> journal (fsync = commit point) ->
     # activate. A journal failure leaves an uncommitted seal, never a moved
     # pointer; recovery reads committed releases exclusively.
-    r = accept(final_bytes, proposed_by=principal, authority_class=authority_class,
+    r = _accept_locked(final_bytes, proposed_by=principal, authority_class=authority_class,
                parent_expected=head_hash, state_dir=state, change_id=cid,
                reason=final["identity"]["reason"], commit_point="seal-only",
                principal_verifier=_ledger_verifier,
@@ -491,7 +501,7 @@ def _adjudicate_one(state, area, p):
     rec = _journal_record(state, area, r, env, principal,
                           release_bytes_hash=_release_bytes_sha(state, r.get("content_hash")))
     _journal_append(state, area, rec)  # COMMIT POINT (fsync)
-    r = accept(final_bytes, proposed_by=principal, authority_class=authority_class,
+    r = _accept_locked(final_bytes, proposed_by=principal, authority_class=authority_class,
                parent_expected=head_hash, state_dir=state, change_id=cid,
                reason=final["identity"]["reason"], commit_point="activate-only",
                principal_verifier=_ledger_verifier,
@@ -552,8 +562,8 @@ def _journal_record(state, area, accept_receipt, env, principal,
 
 def _journal_append(state, area, rec):
     j = _ledger_dir(state, area) / "journal.jsonl"
-    j.parent.mkdir(parents=True, exist_ok=True)
-    with open(j, "a") as f:
+    durable_fs.mkdir_entry_durable(j.parent, parents=True, exist_ok=True)
+    with durable_fs.open_stream_durable(j, "a") as f:
         f.write(json.dumps(rec, sort_keys=True) + "\n")
         f.flush()
         os.fsync(f.fileno())
@@ -637,6 +647,12 @@ def _refresh_current_yaml(state):
 
 def install_accepted(state, release_hash, origin_bytes=None, area="config",
                      workspace=DEFAULT_YAML, shipped_journal=None):
+    with _acceptance_lock(state):
+        return _install_accepted_locked(state, release_hash, origin_bytes, area, workspace, shipped_journal)
+
+
+def _install_accepted_locked(state, release_hash, origin_bytes=None, area="config",
+                             workspace=DEFAULT_YAML, shipped_journal=None):
     """Replica-side installation: durable intent -> atomic writes -> manifest
     completion. NEVER touches the workspace; workspace_base does NOT advance
     (a dirty workspace stays dirty; current.yaml exposes accepted truth).
@@ -707,9 +723,9 @@ def install_accepted(state, release_hash, origin_bytes=None, area="config",
     # containment, never an active pointer over an uncommitted release.
     if shipped_journal:
         j = _ledger_dir(state, area) / "journal.jsonl"
-        j.parent.mkdir(parents=True, exist_ok=True)
+        durable_fs.mkdir_entry_durable(j.parent, parents=True, exist_ok=True)
         existing = {r.get("event_hash") for r in journal_records(state, area)}
-        with open(j, "a") as f:
+        with durable_fs.open_lock(j, "a") as f:
             for r in shipped_journal:
                 if r.get("event_hash") not in existing:
                     f.write(json.dumps(r, sort_keys=True) + "\n")
@@ -746,11 +762,16 @@ def install_accepted(state, release_hash, origin_bytes=None, area="config",
     except Exception:
         pass
     _save_replica(state, area, rep)
-    ipath.unlink(missing_ok=True)
+    durable_fs.unlink_path_durable(ipath, missing_ok=True)
     return {"installed": True, "target": target}
 
 
 def recover_install(state, area="config"):
+    with _acceptance_lock(state):
+        return _recover_install_locked(state, area)
+
+
+def _recover_install_locked(state, area="config"):
     """First thing every local pass does: finish or roll back an interrupted
     install so its partial writes can never surface as a proposal."""
     ipath = _sync_dir(state, area) / "install-intent.json"
@@ -759,7 +780,7 @@ def recover_install(state, area="config"):
     except FileNotFoundError:
         return {"recovered": False}
     except Exception:
-        ipath.unlink(missing_ok=True)
+        durable_fs.unlink_path_durable(ipath, missing_ok=True)
         return {"recovered": True, "detail": "corrupt intent discarded"}
     target = intent.get("target") or {}
     h = target.get("canonical_hash")
@@ -780,9 +801,9 @@ def recover_install(state, area="config"):
                 rep["active_head"] = target
                 _save_replica(state, area, rep)
                 _refresh_current_yaml(state)
-                ipath.unlink(missing_ok=True)
+                durable_fs.unlink_path_durable(ipath, missing_ok=True)
                 return {"recovered": True, "detail": "install completed from intent"}
-    ipath.unlink(missing_ok=True)
+    durable_fs.unlink_path_durable(ipath, missing_ok=True)
     rep = load_replica(state, area)
     if rep is not None and intent.get("old_manifest"):
         _save_replica(state, area, intent["old_manifest"])
