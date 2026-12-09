@@ -1,11 +1,6 @@
 # How the agent coordination side of yggterm is designed
 
-Besides the desktop terminal, yggterm includes a system for running many AI coding agents across
-several ordinary computers, with `ygg` as its command line. This page explains how that system is
-divided up, defines the words its commands and documents use, and says where its state lives. It
-is for readers who want to understand the design before using `ygg` or reading the detailed
-specifications. What is finished today is listed separately in
-[operating-python-status.md](operating-python-status.md).
+One agent in one terminal is easy. Twenty agents across five ordinary computers need a system: something that knows which agent is where, what it was told, what it costs and whether it is stuck. That system ships inside yggterm, with `ygg` as its command line. Here is how it is divided, the vocabulary its commands and documents use, and where its state lives. What is finished today is listed in [operating-python-status.md](operating-python-status.md).
 
 ## The system owns the state; interfaces only show it
 

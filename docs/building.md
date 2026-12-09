@@ -1,9 +1,6 @@
 # Building, packaging and finding your way around the source
 
-This page is for people who want to build yggterm themselves, produce release packages, or find
-where a piece of the code lives. It covers the toolchain, the build commands, the release
-artifacts, how the repository is laid out, and the evidence pipeline that ties release notes to
-recorded proof. Installing a released build is covered in [getting-started.md](getting-started.md).
+You need this page if you want to build yggterm yourself, cut release packages, or find where a piece of the code lives: the toolchain, the build commands, the release artifacts, the repository layout, and the evidence pipeline that ties every release note to recorded proof. Installing a released build is quicker; see [getting-started.md](getting-started.md).
 
 ## Building from source
 

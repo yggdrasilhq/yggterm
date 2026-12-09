@@ -1,10 +1,6 @@
 # Using the yggterm desktop workspace
 
-This page is a guide to the desktop app: what it is for, the kinds of items it holds, and how to
-work with the sidebar tree, SSH connections, agent sessions and papers. Read it after installing
-([getting-started.md](getting-started.md)) when you want to know what you can do in the window.
-The service that keeps your terminals running behind the window has its own page,
-[background-service.md](background-service.md).
+The window is where you find things again: the sidebar tree, SSH connections, agent sessions and papers, organised so that last week's work is still legible. The service that keeps your terminals running behind the window has its own page, [background-service.md](background-service.md).
 
 ## What the workspace is for
 

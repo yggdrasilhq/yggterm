@@ -1,85 +1,93 @@
 # yggterm
 
-yggterm is a terminal app that keeps your work sessions alive across machines, with a
-command-line tool, `ygg`, for running and watching many AI coding agents at once.
+Browsers like Zen and Arc made a hundred and twenty open tabs livable. Terminals never got that
+upgrade.
 
-Terminal work is rarely one shell doing one thing. It is many long-running sessions on several
-machines, SSH connections that drop, AI agent conversations, and half-finished threads of
-thought. When a laptop sleeps or a window closes, you lose not only the processes but the map
-in your head of what was running where, and why. I built yggterm so that a background service
-on each machine owns the sessions. They survive switching views, and the ones you mark Keep
-Alive survive closing the app. A sidebar tree organizes them and can show generated titles
-and summaries. The same pieces now coordinate AI coding agents spread over several computers,
-and `ygg` is the command line for that side.
+When you run shells on three machines and a dozen AI coding agents at once, losing a process is
+annoying. Losing the map in your head (what was running where, and why) is the real disaster.
+yggterm is a Zen Browser for terminal and agent work: a Rust workspace whose sessions live in a
+background service on each machine, so they outlast a closed window, a dropped SSH link and an
+update. A sidebar tree holds them all, with generated titles and summaries so you can still tell
+them apart next week. `ygg`, its command line, runs and watches fleets of coding agents spread
+over several computers.
 
-## Try it
+<!-- TODO: screenshot of the sidebar tree beside a live terminal and a ychrome viewport -->
 
-Install the desktop app on Linux or macOS:
+## Why it is built this way
+
+The window is the least durable thing on your desk. Laptops sleep, compositors crash, apps update.
+So yggterm never lets the window own a terminal: `yggterm server daemon` owns the
+pseudo-terminals, the restore state and each session's lifetime, and the window is just a view
+onto it. Switching views kills nothing. Sessions marked **Keep Alive** survive closing the app and
+return when it restarts. An update that cannot hand its sessions over safely is postponed rather
+than allowed to drop them.
+
+The terminal is the centre and everything else helps you find, restore, explain and organise
+terminal work. It is not an editor with a terminal panel. Programs built on
+[libyggterm](https://github.com/yggdrasilhq/libyggterm), like
+[ychrome](https://github.com/yggdrasilhq/ychrome), can take over the viewport and sidebars when you
+run them, locally or over SSH.
+
+## Start using it
+
+Linux or macOS:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/yggdrasilhq/yggterm/main/scripts/install.sh | sh
 ```
 
-On Windows, in PowerShell:
+Windows, in PowerShell:
 
 ```powershell
 irm https://raw.githubusercontent.com/yggdrasilhq/yggterm/main/scripts/install.ps1 | iex
 ```
 
-To build from source you need Rust 1.94.0:
+From source, with Rust 1.94.0:
 
 ```bash
 cargo +1.94.0 run
 ```
 
-The `ygg` command line is installed separately from a checkout; the steps are in
+The `ygg` command line installs separately from a checkout; the steps are in
 [docs/getting-started.md](docs/getting-started.md).
 
 ## What works today
 
-- Local shells, SSH sessions and agent sessions (Codex and other agent command-line tools)
-  run in a background service, so switching views does not kill them.
-- Sessions you mark Keep Alive survive closing the app and come back when it restarts.
-  Closing the last window asks the other live sessions to end and force-closes them after an
-  hour. Their saved transcripts stay.
-- A sidebar tree of sessions, terminals, notes and folders, with generated titles.
-- Updates are built to keep running sessions alive. An update that cannot hand them over
-  safely is postponed.
-- `yggterm-headless`, a command you can run over SSH to diagnose a hung or slow session.
-- Release builds for Linux, macOS and Windows on x86-64 and ARM64, plus a Debian package.
+- **Sessions that outlive the window.** Local shells, SSH sessions and agent sessions (Codex and
+  other agent CLIs) run in the background service. Closing the last window asks unkept sessions to
+  end, force-closes them after an hour, and keeps their transcripts.
+- **One tree for everything.** Sessions, terminals, notes and folders, with generated titles.
+  Two sessions can share a split view even when they run on different machines.
+- **Updates that keep your work.** Running sessions are handed to the new service, or the update
+  waits.
+- **A way in when it hangs.** `yggterm-headless` diagnoses a hung or slow session over SSH without
+  needing the desktop app to work.
+- **Everywhere.** Release builds for Linux, macOS and Windows on x86-64 and ARM64, plus a Debian
+  package.
 
-Still in progress:
+Sharp edges:
 
-- Version 4.0 is under way. Its `ygg` command line is published as Python components; the
-  native installer and the Windows desktop for 4.0 are not finished. Current status is in
+- Version 4.0 is under way. Its `ygg` command line ships as Python components; the native
+  installer and the 4.0 Windows desktop are not finished. Status:
   [docs/operating-python-status.md](docs/operating-python-status.md).
-- Installs made through a system package manager are told about updates but do not update
-  themselves.
+- Installs made through a system package manager are told about updates but do not apply them.
 
-## More
+## Where to go next
 
-- [docs/getting-started.md](docs/getting-started.md): installing `ygg`, updates, and the
-  diagnostic and tracing commands.
-- [docs/workspace-guide.md](docs/workspace-guide.md): the desktop app, the sidebar tree,
-  notes, SSH sessions and the background service.
-- [docs/building.md](docs/building.md): building, release packaging and the source layout.
-- [PRODUCT_THESIS.md](PRODUCT_THESIS.md): the longer argument for why this exists.
-- [docs/ygg-system.md](docs/ygg-system.md): how the agent coordination side is designed.
-- [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md),
-  [SECURITY.md](SECURITY.md)
+- **Install and update:** [docs/getting-started.md](docs/getting-started.md)
+- **Use the workspace:** [docs/workspace-guide.md](docs/workspace-guide.md),
+  [docs/split-view.md](docs/split-view.md)
+- **Why sessions survive (and when they do not):** [docs/background-service.md](docs/background-service.md)
+- **When something hangs:** [docs/troubleshooting.md](docs/troubleshooting.md)
+- **The agent side:** [docs/ygg-system.md](docs/ygg-system.md)
+- **The long argument for all of this:** [PRODUCT_THESIS.md](PRODUCT_THESIS.md)
+- **Building it:** [docs/building.md](docs/building.md). Every other page, including design specs
+  and working notes, is indexed in [docs/README.md](docs/README.md).
 
-The shared interface components live in
-[libyggterm](https://github.com/yggdrasilhq/libyggterm).
+[CHANGELOG.md](CHANGELOG.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md)
 
 ## License
 
-- source code: **GPL-3.0-or-later**, full text in `LICENSE`
-- repository documentation (`*.md`): **CC BY-SA 4.0**, see `LICENSE-CC-BY-SA-4.0`
-- names and logos: neither licence covers them — see `TRADEMARKS.md`
-
-Copyright 2026 Avikalpa Kundu <avi@gour.top>.
-
-`LICENSE-APACHE` is still here, and it is not a second licence for yggterm. It is
-the licence text for the third-party code vendored under `vendor/` and
-`third_party/`, which keeps its own terms. `THIRD-PARTY-NOTICES.md` and
-`docs/DEPENDENCY-LICENCES.md` say what that is and what it obliges.
+GPL-3.0-or-later. Documentation is CC BY-SA 4.0; names and logos are covered by
+[TRADEMARKS.md](TRADEMARKS.md). Vendored third-party code keeps its own licences (that is what
+`LICENSE-APACHE` is for); see `NOTICE`. Copyright 2026 Avikalpa Kundu.

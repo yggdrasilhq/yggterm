@@ -1,9 +1,6 @@
 # How sessions stay alive: the background service
 
-Every terminal you open in yggterm actually runs inside a background service, not inside the
-window. This page explains what that service owns, what happens to your sessions when you switch
-views, close the app or update it, and how yggterm works with remote machines over SSH. Read it if
-you want to know why a session survived, or why one did not.
+Close the yggterm window and your terminals keep running. That is not a trick of the window: every terminal you open actually lives in a background service, and the window is only a view onto it. What follows is what that service owns, what happens to your sessions when you switch views, close the app or update it, and how the same arrangement stretches over SSH to remote machines. It is the page to read when a session survived and you want to know why, or when one did not.
 
 ## What the service owns
 

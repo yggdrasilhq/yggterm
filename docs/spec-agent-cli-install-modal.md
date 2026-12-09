@@ -93,7 +93,7 @@ human.
 than a plan a caller might run anyway. The gate travels with the plan so a caller
 cannot hold one without the other.
 
-⭐ A `Manual` CLI stays **recommended** — the owner wants it everywhere — but can
+⭐ A `Manual` CLI stays **recommended** (it belongs on every machine) but can
 never enter an unattended plan, and is surfaced separately as *"install by hand"*.
 Dropping it from the matrix would hide a CLI the user is expected to install;
 putting it in the plan would promise an install that cannot happen.

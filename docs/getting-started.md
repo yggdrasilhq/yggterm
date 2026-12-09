@@ -1,11 +1,6 @@
 # Installing and updating yggterm
 
-This page covers getting yggterm onto a machine and keeping it current. yggterm comes in two
-parts that install separately: the desktop app, which most people want first, and `ygg`, the
-command line for running and watching AI coding agents. After reading it you will be able to
-install either one, know how updates reach you, and run your first `ygg` commands. Using the
-desktop app is covered in [workspace-guide.md](workspace-guide.md), and building from source in
-[building.md](building.md).
+yggterm comes in two parts that install separately. The desktop app is what most people want first. `ygg` is the command line for running and watching AI coding agents, and you can add it later. After the first install, `ynpm` owns every update and keeps the history to roll one back. Using the desktop app is covered in [workspace-guide.md](workspace-guide.md); building from source in [building.md](building.md).
 
 ## Installing the desktop app
 

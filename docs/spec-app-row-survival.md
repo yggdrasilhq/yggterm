@@ -1,9 +1,8 @@
 # App rows survive. Killing the terminal must not kill the user's apps.
 
-**Status: LAW.** Owner-directed 2026-08-14, after a GUI restart destroyed a row
-group he had built — one `New Yedit` and four `New Ychrome` rows — in his words:
-*"We should not kill the terminal/libyggterm apps like when the row group of only
-libyggterm apps was lost. This is the spec."*
+**Status: LAW** (2026-08-14). A GUI restart destroyed a row group built by hand
+(one `New Yedit` and four `New Ychrome` rows). The requirement: restarting the
+terminal must never kill the libyggterm apps running in it.
 
 ---
 

@@ -1,13 +1,11 @@
 # The delegate-session plane — costed gaps and feature asks (2026-08-02)
 
-Written by the IP-estate guiding session after doing the full loop by hand
-twice in one afternoon: find a working agent's open question from another
-session, answer it, then launch a delegate Opus session in a yggterm row for
-the eMudhra copilot job. The user has made this a standing pattern (*"We
-continue like this"*, *"I want this pattern of work to be a cakewalk"*, *"We
-should have easy for you (agents) access layer on yggui automations"*). Every
-ask below carries the concrete cost paid today without it. Companion recipe:
-data-fabric skill §THE BG-SESSION PLANE. Precedent format:
+Written by an agent session after doing the full loop by hand twice in one
+afternoon: find a working agent's open question from another session, answer
+it, then launch a delegate session in a yggterm row. This is a standing pattern
+of work and it should be effortless, with an easy agent access layer over the
+yggui automations. Every ask below carries the concrete cost paid today without
+it. Precedent format:
 [`agent-cobrowse-gaps-2026-07-28.md`](agent-cobrowse-gaps-2026-07-28.md).
 
 ## What already works and must not regress

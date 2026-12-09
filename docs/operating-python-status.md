@@ -1,9 +1,6 @@
 # What the ygg command line can and cannot do yet
 
-During the move to yggterm 4.0, the `ygg` command line is published as Python components. This
-page says what those components do today and where each one stops, so that you do not read more
-into an installed command than it delivers. It is for anyone installing `ygg` from a checkout
-(see [getting-started.md](getting-started.md)) or deciding whether to rely on a part of it.
+During the move to yggterm 4.0 the `ygg` command line ships as Python components, and an installed command can look more finished than it is. Below is what each component does today and exactly where it stops, so you can decide what to rely on. Installing from a checkout is described in [getting-started.md](getting-started.md).
 
 Publishing these components is not a release of yggterm 4.0. It also does not prove that the
 whole system for catching and correcting agents' mistakes across machines works end to end. The

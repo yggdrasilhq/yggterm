@@ -1,11 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-SA-4.0 -->
 # Exploring and reading the ygg inspection commands
 
-The `ygg` inspection commands let you look at agent work, background services, schedules and the
-overall health of a group of machines running AI agents. This page shows how to discover the
-commands, how to read their output without being misled by missing data, how they relate to older
-tools, and how they are tested. It assumes `ygg` is installed as described in
-[getting-started.md](getting-started.md).
+When a dozen agents are working across several machines, the first question is always the same: what is actually running, and is it healthy? The `ygg` inspection commands answer it for agent work, background services, schedules and the machines themselves. The trap is missing data: a value nobody observed shows as `-` or `UNKNOWN`, never as a comforting zero, and the sections below show how to read the difference. `ygg` must be installed first ([getting-started.md](getting-started.md)).
 
 ## Discovering commands
 

@@ -1,10 +1,6 @@
 # Diagnosing a hung, slow or missing session
 
-When a terminal stops responding, draws wrongly, takes seconds to react, or is missing after a
-restart, you usually want facts before you restart anything. This page shows the commands that
-gather those facts, including from another machine over SSH while the app is still running. After
-reading it you will be able to produce an incident report, watch a session over time, read the
-event trace, and capture what the app is showing.
+When a terminal stops responding, draws wrongly, takes seconds to react, or is missing after a restart, the instinct is to restart something. Gather the facts first: a restart destroys the evidence. Every command below works from another machine over SSH while the app is still running, and between them they produce an incident report, a timeline of one session, the event trace, and a capture of what the app is actually showing.
 
 ## Start with yggterm-headless
 

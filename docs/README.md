@@ -1,11 +1,12 @@
 # yggterm documentation
 
-These pages explain how to install and use yggterm, how its background service, terminal view and
-agent tools are designed, and how to build and work on the code. If you are new, start with
-[getting-started.md](getting-started.md) and then [workspace-guide.md](workspace-guide.md). Many
-of the remaining pages are design specifications written while the features were being built, and
-some are internal working notes kept in the open; those are grouped at the end and labelled as
-such, so you can skip them unless you are digging into the project's history.
+Start with [getting-started.md](getting-started.md), then [workspace-guide.md](workspace-guide.md).
+If a session ever hangs, [troubleshooting.md](troubleshooting.md) is the page you will want, ideally
+before you restart anything.
+
+Most of what else lives here is design specifications written while features were built, and
+working notes kept in the open because the reasoning is often the only record of why something is
+shaped the way it is. Both are folded away below.
 
 ## Using it
 
@@ -38,24 +39,28 @@ such, so you can skip them unless you are digging into the project's history.
   updates.
 - [daemon-handoff.md](daemon-handoff.md): how an updated background service takes over without
   losing sessions.
+- [shell-persistence-host-daemon.md](shell-persistence-host-daemon.md): the design for keeping
+  plain shells alive without tmux.
+- [terminal-backends.md](terminal-backends.md): why the terminal view is xterm.js on a
+  service-owned terminal, and what the alternatives were.
+- [observability.md](observability.md): which probes exist, what each measures, and which ones
+  mislead.
+
+<details>
+<summary>Design specifications (37 pages)</summary>
+
 - [spec-hot-restart-relay-gate.md](spec-hot-restart-relay-gate.md): when a background service may
   be swapped, and what it owes its sessions.
 - [spec-bidirectional-version-convergence.md](spec-bidirectional-version-convergence.md): how
   background services also bring an older app up to date.
 - [spec-app-row-survival.md](spec-app-row-survival.md): why restarting the terminal must not
   close apps running in it.
-- [shell-persistence-host-daemon.md](shell-persistence-host-daemon.md): the design for keeping
-  plain shells alive without tmux.
 - [stability.md](stability.md): the contract written to stop session-state bugs from recurring.
-- [terminal-backends.md](terminal-backends.md): why the terminal view is xterm.js on a
-  service-owned terminal, and what the alternatives were.
 - [xterm.md](xterm.md): how the xterm.js terminal view is wired up.
 - [theme.md](theme.md): what the theme engine may and may not colour.
 - [presentation-policy.md](presentation-policy.md): which display backend, GPU path and video
   decoding each platform uses, and why.
 - [telemetry.md](telemetry.md): the terminal incident log and what it records.
-- [observability.md](observability.md): which probes exist, what each measures, and which ones
-  mislead.
 - [spec-trace-plane-contract.md](spec-trace-plane-contract.md): the trace format shared across
   languages.
 - [idle-cost-model.md](idle-cost-model.md): what the running system costs when nobody is using it.
@@ -107,6 +112,8 @@ such, so you can skip them unless you are digging into the project's history.
   at.
 - [spec-ytop-design.md](spec-ytop-design.md): a proposed monitoring tool for machines and agents.
 
+</details>
+
 ## Working on it
 
 - [building.md](building.md): how to build, package and find your way around the source.
@@ -137,12 +144,12 @@ such, so you can skip them unless you are digging into the project's history.
   [slice2a-istrusted-inject](spikes/slice2a-istrusted-inject/README.md) and
   [wpe-lane-a](spikes/wpe-lane-a/README.md).
 
-## Project notes
+## Working notes
 
-These are internal working notes: queues, decision records and dated investigation reports. They
-are kept public because the reasoning is often the only record of why something is shaped the way
-it is, but they are written for the people working on the project and are not maintained as
-user documentation.
+<details>
+<summary>Internal queues, decision records and dated investigations</summary>
+
+Written for the people working on the project and not maintained as user documentation.
 
 - [pending-bugs.md](pending-bugs.md) (internal): the queue of open bugs.
 - [archive/](archive/) (internal): closed bug write-ups, kept for their reasoning.
@@ -175,3 +182,5 @@ user documentation.
   defects found while coordinating several agent sessions.
 - [agent-row-unreachable-versioned-socket-split-2026-08-07.md](agent-row-unreachable-versioned-socket-split-2026-08-07.md)
   (internal, dated): why sessions became unreachable by name after an automatic update.
+
+</details>

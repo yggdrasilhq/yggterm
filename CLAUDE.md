@@ -21,20 +21,17 @@ yggterm replaces the chaotic pre-existing workflow of VSCode terminals + tmux + 
 
 The web view (separate surface) is where JSONL gets pretty-formatted into a chat UI — that path is in active development. Don't confuse the two.
 
-Full mission statement: `[[project-purpose]]` in `~/.claude/projects/-home-user-gh-yggterm/memory/project-purpose.md`.
+Full mission statement: the `project-purpose` memory of this project's agent workspace.
 
 ## ⚖ THE CONSTITUTION — why daemon and GUI are separate (read before every restart decision)
 
 **The daemon/GUI split exists so that yggterm's own development and the other
 agents' work never block each other.** That is not an implementation detail; it
-is the reason the architecture has the shape it has, stated by the person who
-built it:
-
-> *"When I built daemon and gui separate architecture, I knew that yggterm agent
-> work and other agents should work in harmony; in other words, we should not
-> stall updating while the other agents work and they should not stall their work
-> for our work to finish. This basic fundamental architecture philosophy should
-> always be preserved."*
+is the reason the architecture has the shape it has. The design requirement:
+yggterm's own development and every other agent's work run in harmony. Updating
+yggterm never stalls while other agents work, and other agents never stall their
+work waiting for an update to finish. This fundamental property must always be
+preserved.
 
 Two obligations, symmetric, and neither may be traded away:
 
