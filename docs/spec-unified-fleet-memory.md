@@ -52,10 +52,10 @@ Currently, each CLI harness maintains its own isolated memory store. When one ha
 │   ├── grok.json
 │   └── codex.json
 └── namespaces/
-    ├── -home-pi/                        # Fleet-wide memories (rules, hardware topologies)
+    ├── -home-user/                      # Fleet-wide memories (rules, hardware topologies)
     │   ├── MEMORY.md                    # Root door index with intelligent steering block
     │   └── ...
-    └── -home-pi-gh-yggterm/             # Project-specific namespace
+    └── -home-user-gh-yggterm/           # Project-specific namespace
         ├── MEMORY.md                    # Root door index with intelligent steering block
         ├── campaign-*.md                # Campaign ledgers and handover logs (target: all)
         ├── finding-*.md                 # Verified empirical findings (target: all)
@@ -90,7 +90,7 @@ Every memory mutation appends a single JSON record with `target_harness`:
   "seq": 1042,
   "ts": 1786720100,
   "iso": "2026-08-15T14:15:00Z",
-  "ns": "-home-pi-gh-yggterm",
+  "ns": "-home-user-gh-yggterm",
   "file": "steer-gemini-ytop-pixel-test.md",
   "kind": "steer",
   "action": "create",
@@ -108,7 +108,7 @@ Tracks the sequence number and file state absorbed by each CLI harness:
   "last_seq": 1042,
   "last_sync_ts": "2026-08-15T15:15:00Z",
   "namespaces": {
-    "-home-pi-gh-yggterm": {
+    "-home-user-gh-yggterm": {
       "campaign-yggterm-unified.md": "sha256:4f8a...",
       "finding-pty-grid-ssot.md": "sha256:1a2b...",
       "steer-gemini-ytop-pixel-test.md": "sha256:9c8d..."
@@ -221,3 +221,66 @@ it never degrades to a silent no-op that reports success.
    shorter than a full native pass even after these optimizations. Expiry
    still fails. A subprocess falsifier holds the lock beyond ten seconds and
    verifies that the foreground gate waits and actually synchronizes.
+
+## Dream attempt records and retry holds
+
+The auto-dreamer stages the pending brief itself, under the namespace's
+attempt lock, and durably records the pre-dispatch set (`attempt.json`: each
+staged file's digest and the manifest) before it launches the child. The lock
+is held until the child exits. A failed attempt retries after the backoff only
+while pending still matches that record. The child's own writes are ignored:
+`RESPONSE.md`, `CRITIC.md`, and the runner keys it adds to the manifest. The
+child also refuses a brief whose digest differs from the recorded one. Any
+other difference is held and kept, never retried or deleted:
+
+- `pending_changed_since_dispatch`: a recorded file was edited, or a file was
+  added, after the record was written.
+- `pending_occupied`: pending holds files but no manifest, so it is not a
+  staged attempt.
+- `pending_unrecorded`: a failure stamp names an attempt that has no record.
+- `attempt_unresolved`: a record exists but no failure stamp names it, for
+  example after the parent was killed during a run. Once the record is older
+  than the backoff and the attempt lock is free, it retries as the same
+  attempt.
+- `attempt_in_flight`: the attempt lock is held. The child inherits the
+  locked descriptor and passes it to every composer subprocess, so any of
+  them that outlives the parent keeps the lock. The kernel releases it when
+  the last holder closes it or dies.
+
+Apply is all-or-nothing and journal-first. Before it writes anything, it
+saves the pre-apply bytes of every publication target (NOW.md and its index,
+owner-now and its index, each op door, the claim state and the watermark)
+under `apply-pre/`. It then durably writes `apply-journal.json`, which holds
+the file list, those targets, and the digests of the saved response and
+critic. Each of its own writes is logged with its digest. Before writing
+`"committed": true`, it fsyncs every moved file, the source and destination
+directories, every target and its directory, and the journal file.
+
+A tick that finds the journal takes the attempt lock and trusts only the
+committed marker. With the marker, it finishes the cleanup. Without it, every
+target is restored to its saved bytes, newest first. A journaled door gets a
+compensating record, and NOW.md's carries `[rolled back seq N]`, which
+cancels the consumed floor. A target someone else changed after our write is
+left as they made it. The tick then moves the dream files back and writes
+`apply-retry.json`, so the retry applies the same saved response with
+`--apply` and never runs the composer again; a response or critic that
+changed since is held. Section appends compare whole multi-line entries, so
+a re-apply does not duplicate them.
+
+Anything else found in pending after a committed apply is moved to
+`kept/<done name>/` for a human, so it no longer blocks the namespace. Moves
+never replace an existing entry, and a link-then-unlink an earlier crash left
+half done is finished by comparing lstat identity, symlinks included.
+
+## Legacy dream retry holds
+
+An expired, namespace-bound legacy failure without a file snapshot may retry
+when all pending entries and their directory predate the failure stamp. If
+that cannot be established, the auto-dream output reports
+`legacy_pending_unverified` and preserves the pending work. Inspect it before
+clearing the hold. To preserve it outside the pending slot, set `DREAM_DIR` to
+the affected namespace's dream directory and run:
+
+```sh
+mv -- "$DREAM_DIR/pending" "$(mktemp -d "$DREAM_DIR/preserved.XXXXXXXX")/pending"
+```

@@ -296,7 +296,7 @@ class HookOnClaudeSessions(unittest.TestCase):
         proc, _ = run_hook(rows, settings={"autoCompactEnabled": True}, report=True)
         self.assertIn("of the 1M window", proc.stdout)
         self.assertIn("window known", proc.stdout)
-        self.assertIn("advisory only at 70%", proc.stdout)
+        self.assertIn("compaction at 70%", proc.stdout)
 
     def test_unverified_family_is_never_a_handover_command(self):
         rows = [assistant_row("claude-haiku-6-0", 3, cache_read=180_000, cache_write=10_000)]
@@ -333,22 +333,52 @@ class HookOnClaudeSessions(unittest.TestCase):
         self.assertFalse(pub["relay_recommended"])
         self.assertEqual(pub["compaction"], "configured-on")
 
-    def test_native_compaction_on_at_land_commands_no_relay(self):
+    def test_native_compaction_on_at_land_commands_compaction_not_relay(self):
         rows = [assistant_row(HAIKU, 3, cache_read=719_000)]  # 72%
         proc, pub = run_hook(rows, settings={"autoCompactEnabled": True})
-        self.assertIn("does NOT command a relay", proc.stdout)
+        self.assertIn("COMPACT NOW", proc.stdout)
+        self.assertIn("/compact", proc.stdout)
+        self.assertIn("No successor session is needed", proc.stdout)
+        self.assertTrue(pub["compact_recommended"])
         self.assertNotIn("LAND THIS SESSION", proc.stdout)
         self.assertEqual(pub["pressure_band"], "LAND")
         self.assertEqual(pub["verdict"], "NOTICE")
         self.assertEqual(pub["action"], "advisory")
         self.assertFalse(pub["relay_recommended"])
 
-    def test_native_compaction_on_at_notice_stays_advisory(self):
+    def test_native_compaction_on_at_notice_asks_for_handover_notes(self):
         rows = [assistant_row(HAIKU, 3, cache_read=599_000)]  # 60%
-        proc, _ = run_hook(rows, settings={"autoCompactEnabled": True})
-        self.assertIn("No handover is commanded", proc.stdout)
+        proc, pub = run_hook(rows, settings={"autoCompactEnabled": True})
+        self.assertIn("WRITE THE HANDOVER NOTES NOW", proc.stdout)
+        self.assertNotIn("COMPACT NOW", proc.stdout)
+        self.assertFalse(pub["compact_recommended"])
         self.assertNotIn("HANDOVER, DONE", proc.stdout)
         self.assertNotIn("relay boundary", proc.stdout)
+
+    def test_the_configured_autocompact_threshold_is_named(self):
+        rows = [assistant_row(HAIKU, 3, cache_read=599_000)]  # 60%
+        settings = {"autoCompactEnabled": True,
+                    "env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "60"}}
+        proc, pub = run_hook(rows, settings=settings)
+        self.assertIn("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE=60", proc.stdout)
+        self.assertEqual(pub["autocompact_pct"], 60)
+        proc, pub = run_hook(rows, settings={"autoCompactEnabled": True},
+                             env={"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "45"})
+        self.assertIn("compact at 45%", proc.stdout)
+        self.assertEqual(pub["autocompact_pct"], 45)
+
+    def test_without_a_threshold_the_late_compaction_is_said_plainly(self):
+        rows = [assistant_row(HAIKU, 3, cache_read=599_000)]
+        proc, pub = run_hook(rows, settings={"autoCompactEnabled": True,
+                                             "env": {"CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "lots"}})
+        self.assertIn("fires only near the end of the window", proc.stdout)
+        self.assertIsNone(pub["autocompact_pct"])
+
+    def test_compaction_off_never_recommends_compacting(self):
+        rows = [assistant_row(HAIKU, 3, cache_read=719_000)]
+        _, pub = run_hook(rows, settings={"autoCompactEnabled": False})
+        self.assertFalse(pub["compact_recommended"])
+        self.assertTrue(pub["relay_recommended"])
 
     def test_a_disabling_variable_keeps_the_handover_and_names_the_switch(self):
         rows = [assistant_row(HAIKU, 3, cache_read=899_000)]
@@ -476,7 +506,7 @@ class ErrorRecognition(unittest.TestCase):
         proc, pub = run_hook(rows, settings={"autoCompactEnabled": True})
         self.assertIn("CONTEXT OVERFLOW", proc.stdout)
         for forbidden in ("Keep working", "Keep reads", "THE WALL IS CLOSE", "LAND THIS SESSION",
-                          "does NOT command a relay", "advisory only"):
+                          "COMPACT NOW", "WRITE THE HANDOVER NOTES", "advisory only"):
             self.assertNotIn(forbidden, proc.stdout)
         self.assertEqual(pub["pressure_band"], "CRITICAL", "the raw band survives a fault")
         self.assertEqual(pub["verdict"], "FAULT")

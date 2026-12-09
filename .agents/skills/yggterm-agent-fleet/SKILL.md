@@ -358,7 +358,14 @@ round trip, can stall your own loop, and must be **remembered**.
 fires on EVERY prompt** — including the booter's, the caller with no judgement of
 its own. Silent under 55%; **NOTICE 55%** (open no new plane of work), **LAND 70%**
 (commit → update door + queue → spawn successor → unsubscribe → retire),
-**CRITICAL 85%**. On demand: `python3 ~/.local/bin/context-relay-gauge.py --report`.
+**CRITICAL 85%**. Those relay steps apply where native compaction is OFF. Where it is
+ON, the same bands ask for something cheaper: **NOTICE = write the handover notes
+now**, **LAND = compact now** (ask the operator for `/compact`), and the published
+JSON carries `compact_recommended` and `autocompact_pct`. Set
+`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` (for example `60`) in the settings `env` so the CLI
+compacts on its own before the window is nearly full: left at its default it fires
+only near the end, and the turn after it re-reads hundreds of thousands of tokens
+uncached. On demand: `python3 ~/.local/bin/context-relay-gauge.py --report`.
 ⭐ It publishes `~/.claude/context-gauge/<session_id>.json`
 (`pct`/`used`/`window`/`verdict`/`dead`) — **a watchdog cannot see a token count**,
 which is why `ygg-babysit` used to infer liveness from file mtimes, and why a corpse
@@ -1362,35 +1369,417 @@ yggdrasil, ...). Exit 0 = even/landed/found; 1 = behind/diverged/not-found;
 
 ## 3f. ygg-auth — the fleet auth-rotation plane (base)
 
-The owner keeps multiple paid subscriptions per harness so the fleet can
-rotate; `ygg-auth.py` makes rotation a verb instead of a human hand-editing
-`~/.codex/auth.json`. THE rate-limit remedy: when a harness walls you on
-usage, rotate to another account and keep working.
-**Deterministic homes (owner law 2026-09-30):** every account has ONE home
-host (`ygg-auth.py assign <slug> <host>`, fleet-propagated to
-`~/.yggterm/auth/.assignments.json`); `switch`/`rotate` refuse to activate
-an account off its home (`--force` = owner override), and switching away
-refreshes the outgoing grant first so the captured copy never holds a
-consumed token. This is what killed accounts before: rotating refresh
-tokens + ad-hoc cross-host lives = grants invalidated under each other.
+The owner keeps multiple subscriptions per harness. On an auth or usage
+limit failure, stop or defer the job; see **Account placement** below. A human
+or coordinator checks for running sessions and places accounts between jobs.
+**Any host, any account.** Every host may switch to any stored account, and every host may run the same account at the same time.
+The thing that used to kill accounts (rotating refresh tokens plus ad-hoc cross-host use, grants invalidated under each other)
+is prevented by the lineage law, not by pinning accounts to hosts: one host (the writer) holds an account's refresh grant, every
+other host holds an access-token reader copy. `switch` therefore refuses only one case, a FULL copy on this host of an account
+whose writer is a different host (that would be a second refresh writer); `sync` converts it to a reader copy. The older home
+table (`assign <slug> <host>`, `.assignments.json`) is advisory: it never refuses a switch, and the default rotation policy
+mode is `any` (filters nothing by home); `assignment` mode remains available as an explicit opt-in policy.
 
 ```
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py status                  # live identity + every profile
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py capture                 # snapshot the live account
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py switch <email>          # move to a stored account
-python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py rotate                  # next fresh account (the rate-limit verb)
+python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py rotate                  # explicit coordinator placement between jobs
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py usage                   # MEASURED limits per profile (5h + 7d windows)
+python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py router-policy [set --mode M --pin S --disable S]   # the codex routing policy (see account API)
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py login                   # device-code OAuth for a NEW account (owner's browser)
+python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py login --start --name <email> --json   # the same flow, non-blocking: returns the code + URL + login_id
+python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py login --status <login_id> --json      # one poll: pending | ok | expired | error
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py import <flat.json>     # seed from a litellm-prototype record
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py fetch <host> <email> --activate   # pull a profile from another host
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py refresh                 # renew tokens (live by default) — see single-writer law
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py harnesses --json        # what each harness supports
 ```
 
-Every verb takes `--json`; `--harness claude` targets another harness (claude:
-swap supported, login not yet). `CODEX_HOME`/`CLAUDE_CONFIG_DIR` are honored,
+Every verb takes `--json`; `--harness claude` targets another harness (see
+"Claude accounts" below for what differs). `CODEX_HOME`/`CLAUDE_CONFIG_DIR` are honored,
 so `CODEX_HOME=~/.codex-litellm ygg-auth.py rotate` rotates a parallel codex
 root independently.
+
+### One roster for the whole fleet, and an API on top of it
+
+Every account any host signs in is available on every host, with no second sign-in, for
+both **claude** and **codex**:
+
+- **Add.** `sync` installs any account a peer holds (a reader copy; only the writer ever
+  holds the refresh grant). A login (`ygg auth login`, either harness) tells every host at once
+  (`sync --now`, which also installs an account a host has never held); a host that was offline
+  or missed it catches up on its next discovery pass (every 30 min, run by
+  `yggterm-auth-refresh.timer`, and `sync --discover-only` does only that).
+- **Remove.** `ygg auth forget <slug> --harness H` removes an account from the whole fleet
+  (`--local` for this host only). The stored file is moved to `<store>/H/.forgotten/`, never
+  deleted; the live account is refused. Removal is a tombstone `{slug: time}` that peers adopt on
+  their next sync; a copy re-created or re-signed-in AFTER the tombstone wins, so a forget never
+  blocks a later login and a stale peer cannot resurrect it.
+- **Native logins.** An account first seen live on a host is announced to the others by that
+  host's next `sync`.
+
+**ygg auth is the auth control center: everything about accounts and their usage is a ygg-auth
+sentence.** There is no server and no open port. A dashboard, a usage page, or another machine
+asks with a sentence and gets one versioned JSON document, never a token:
+
+    ygg auth accounts [--only claude,codex] [--measure]      # this host,  YGG-AUTH-ACCOUNTS/1
+    ygg auth accounts --fleet [--measure]                     # every host merged, YGG-AUTH-FLEET/1
+
+Each account row: `harness slug email plan live role(writer|reader|unreconciled) writer
+access_expires_at refresh_expires_at auth_health cooling_until usage{measured observed_at
+five_hour seven_day seven_day_opus seven_day_sonnet error stale}`; the fleet row adds
+`held_by{host: role, live, expiries}` and `live_on`, and the freshest reading. Readings come from
+a cache the timer keeps warm; `--measure` takes them fresh.
+
+A codex row's usage also carries the account's **banked reset credits** — a count the provider
+grants, not window fullness: `banked_reset_credits` (int, null when unknown), `banked_weekly_left`
+(percent left in the weekly window), `plan_type` and `redeemable` (a paid plan with at least one
+credit, i.e. `redeem` is worth calling). `plan_type` is one word of a closed vocabulary (`free`, `plus`,
+`pro`, `team`, `business`, `enterprise`, `edu`, `unknown`), never the provider's own text. A codex
+measurement counts only when the reply carries quota evidence (a rate-limit object with at least one numeric
+window): an HTTP 200 whose body is an error object is a failure, keeps the last good reading and says so in a
+fixed sentence. A reader host shows the writer's last reading.
+**Observed harnesses** (antigravity, zcode, autoclaw) own their own grant; ygg auth reports them
+through the same document. Autoclaw's metric is a wallet balance, not windows: `usage.credits =
+{kind:"credits", balance, as_of}` with `windows: []`. The balance is read from the local signing
+relay (plain `http` to a loopback address with no userinfo, path or query; `$YGG_AUTOCLAW_RELAY`, default
+`http://127.0.0.1:8731`; no environment proxy and no redirect is followed) and attributed only to the account
+whose plan this host runs. On a fleet host that relay is the autoclaw proxy run by the user who holds the live
+plan, so it signs for exactly that plan. A relay that is down or mid-rotation leaves the last good balance
+`stale: true` with the error beside it (the failure is stored with the balance, so a later passive read still
+says so), and a host with no relay reports `measured: false`. Errors are fixed sentences plus a numeric
+status, never the relay's words or its address. One malformed stored plan is that account's own unmeasured
+row and never aborts the document, and the fleet merge never lets an unmeasured row replace a balance.
+
+**The codex routing policy is owned here.** A service that fronts the codex accounts reads
+`{mode: "rotate"|"pinned", pinned: <slug|null>, disabled: [<slug>...], updated_at, updated_by}` from
+`<store>/codex/.router-policy.json`, and ygg auth is its only writer: `router-policy --harness codex`
+prints it (the default when nothing was ever set; a damaged file reads as the default with
+`invalid: true`), and `router-policy --harness codex set [--mode rotate|pinned] [--pin SLUG | --unpin]
+[--disable SLUG]... [--enable SLUG]... [--no-propagate]` validates, then writes it atomically (0600) and
+stamps host and time. A pin or disable must name an account this host stores, a pinned account cannot
+be disabled, mode `pinned` needs a pin, and a refused `set` changes nothing (an entry a forgotten
+account left behind can still be enabled away). The policy converges like the roster: `set` tells the
+other hosts at once, every `sync` asks the peers, the newest stamp wins (a tie goes to the larger
+`updated_by`; a stamp far in the future or a body of the wrong shape is ignored), and a pulled policy
+keeps the writer's stamp. The account document carries it as `harnesses.codex.router_policy` (the
+fleet document adds `from_host`, the host whose copy is newest).
+
+**Another machine asks through the gateway.** Give its ssh key an `authorized_keys` entry of
+`restrict,command="<home>/.ygg/bin/ygg/ygg-auth.py gateway --scope read" <key>` (`--scope control`
+adds switch/rotate/redeem/assign/sync/forget/login). Then `ssh <host> accounts --fleet` runs that
+one allowlisted sentence: the client's words are data (tokenised, never shell-evaluated), paths
+and shell punctuation are refused, `--json` is forced, and grant-bearing verbs (`access`, `give`,
+`exec`, `import`, `adopt`, `fetch`, `refresh`) are on no list. `router-policy` has a read form (any
+key) and a `set` form (control key only, exact option spellings, one value each for `--mode`/`--pin`).
+
+### Reading usage (`ygg auth board`)
+
+For a human terminal view or a single agent-ready JSON document (`YGG-AUTH-BOARD/1`), use `board`.
+The board **displays what the readers already hold**: it never measures (there is no `--measure`), never
+writes (no usage cache, no learned ssh destination, no identity sidecar: the reads run with the process's one
+write primitive switched off), and never asks a peer to measure. To refresh readings use `accounts --measure`.
+
+```
+ygg auth board                          # claude + codex, last known readings
+ygg auth board --fleet                  # add per-host liveness, writer, reachability and freshness
+ygg auth board --harness codex,vercel   # pick specific harnesses (or --all)
+ygg auth board --watch [SECONDS]        # refresh in place on a tty (default 30, min 10); not with --json
+ygg auth board --json                   # YGG-AUTH-BOARD/1 document for agents
+```
+
+Every option is spelled in full on every verb (`--meas` is an error, not `--measure`): the parser and each
+subparser are built with abbreviations off, so the gateway's allowlist sees the spelling that will run.
+
+Example rendering (invented labels and numbers):
+
+```
+CLAUDE
+  ● alice@example.test (max)
+    5h           █████░░░░░░░░░░░░░░░  25%  in 2h 14m
+    weekly       ██████████████░░░░░░  72%  tomorrow 09:20
+
+CODEX
+  ○ bob@example.test (pro)  stale (12m)
+    5h           ██░░░░░░░░░░░░░░░░░░   9%  in 3h 02m   (grey: not a current reading)
+
+VERCEL
+  ○ team-alpha
+    credits $12.40 left · $7.60 spent
+
+hosts: hosta ok · hostb unreachable
+incomplete: unreachable hosts may hold accounts or live sessions not shown above
+next with headroom: claude/alice@example.test
+hosta · 09:00:00 · last known readings; the board never measures (`accounts --measure` refreshes)
+```
+
+**What a reading is.** A reading is `current` only if it was measured successfully, is not flagged stale, and
+is at most 5 minutes old (a reading stamped more than a minute in the future is not believed). Otherwise it is
+`stale` (it still carries figures, shown grey with `stale (<age>)`) or `unavailable` (no figures). Only
+`current` readings can be offered as `next_with_headroom`.
+
+**Closed vocabularies.** Nothing a provider or peer wrote as prose is shown. `plan` is one of `free plus pro
+max team business enterprise edu unknown`; `role` one of `writer reader unreconciled native unknown`; `health`
+one of `ok reauthorization_required failed unknown`; `unmeasured_reason` one of `unmeasured unreachable
+timeout auth_required unavailable malformed unknown`; a window `name` one of `5h weekly monthly other
+weekly opus weekly sonnet`, derived from the window's length (a provider's wording only selects among
+these); counter keys are the fixed set `calls successes failures input_tokens output_tokens http_<class>`.
+Host names are printed only if they are this host or in the local fleet list (else `?`). `label` is the
+account's email address or its slug, and `unlabelled` when it is neither.
+
+**`YGG-AUTH-BOARD/1`** (every key is always present; `null` means unknown or not applicable):
+
+| field | type | meaning |
+|---|---|---|
+| `schema` | string | `"YGG-AUTH-BOARD/1"` |
+| `host` | string | the host that produced the document |
+| `generated_at` | number | epoch seconds of the underlying account document |
+| `fleet` | bool | true when built from the fleet document (`--fleet`) |
+| `complete` | bool | every host in `hosts` was reachable; false means accounts or `live_on` may be missing |
+| `hosts[]` | list | per host: `host`, `reachable` (bool), `age_s` (int seconds since that host's document was generated, or null when unreachable). One entry (this host) without `--fleet` |
+| `harnesses[]` | list | one block per requested harness, in request order |
+| `harnesses[].harness` | string | harness name |
+| `harnesses[].scope` | string | `fleet`, or `this-host` for harnesses whose keys live on one host and are never read from peers (so an unreachable peer does not make them incomplete) |
+| `harnesses[].accounts[]` | list | one row per account (below) |
+| `next_with_headroom` | object or null | `{harness, label}`: the non-live, non-cooling, authorised account with the lowest peak usage under 100% among `current` readings |
+
+Account row: `label` (string); `plan`, `role`, `health` (vocabularies above); `live` (bool, live on this host) and
+`live_on` (hosts where it is live: only reachable hosts can be listed); `writer` (host or null);
+`cooling_until` (epoch seconds or null); `windows[]` of `{name, used_percent (0-100 or null), resets_at (epoch
+seconds or null), resets_in_s (int or null)}`; `credits` (`{kind: "balance", balance_text, used_text}` decimal
+strings, in the provider's currency units, or null); `counters` (`{kind: "counts", values{}, estimated_cost_text?}` or null);
+`banked_resets` (int count or null; display only, the board has no action); `observed_at` (epoch seconds or
+null); `reading` (`current`, `stale`, `unavailable`); `stale` (bool, `reading == "stale"`);
+`unmeasured_reason` (null when current); `from_host` (the host whose reading is shown, fleet only, else null);
+`readings` (list of `{host, age_s, state}`: each holding host's reading age in seconds or null, and `state` in
+`current`/`stale`/`unavailable`).
+
+**Fleet semantics and freshness.** With `--fleet` each account appears once, merged across hosts; the reading
+shown is the freshest one any host holds and `from_host` names it, while `readings[]` keeps every holding host's
+own reading age and state. Document age per host is `hosts[].age_s`; an
+unreachable host is listed with `reachable: false` and the text view says `incomplete` and never prints "no
+accounts" for a harness it could not fully see. Balances (vercel) are amounts: no percentage is shown because
+the record carries no budget to divide by.
+
+### Observed harnesses: vercel, opencode, jev
+
+Beside the OAuth/plan harnesses, `accounts` also reports harnesses that ygg auth only *observes*
+(`capabilities()` says so, and every verb that would activate, capture, export or hand over a
+record — `switch`, `rotate`, `capture`, `fallback`, `exec`, `give`, `access`, `fetch`, `adopt`,
+`litellm-switch`, `assign` — refuses them with a typed `unsupported_operation` error before it
+touches any file, process or network; the same entry guard covers `agy`). Each is one function in
+`OBSERVERS` and returns rows already in the account-document shape, with `role: "native"`.
+Behaviour is not identical, so it is stated per kind:
+
+- **HTTP observers (`agy`, `zcode`, `vercel`, `opencode`)** serve a cached reading unless
+  `--measure` is given and the reading is older than 5 minutes. Only a *good* fetch is cached
+  (vercel: a measured balance; opencode: a parsed, non-empty model catalogue), and a failure of any
+  kind — unreachable, truncated or malformed body, HTTP 4xx/5xx, a refused redirect, or a reply of
+  the wrong shape — leaves the stored figures intact. For `vercel` and `opencode` that includes a
+  2xx that holds no usable figure (a number that is not finite, is out of range, or is too large to
+  be a reading; for `opencode` any status but the router's own 200): such a reply is not a reading
+  and replaces nothing. `agy` and `zcode` keep their older acceptance rule: a reply with a window
+  and no error is a measured reading even when a window carries no figure (`agy` stores it as
+  `used_percent: null`, `zcode` as 0), and it is cached as such. **Persisting the outcome
+  of a failed refresh is opt-in per observer, and only `vercel`, `opencode` and `autoclaw` opt in.** They store the
+  outcome beside the figures as `{ok, reason, http, at}`: a code from one fixed table and a numeric HTTP
+  status, never the provider's words or any other text, and the sentence a reader sees is rebuilt from
+  that table. A later passive read therefore still reports the figures as `stale: true` with the
+  failure in `error`, never as fresh, and every row that made a refresh attempt which failed carries
+  `refresh_failed: true` (a row that made no request, such as an uncached passive read, does not).
+  `agy` and `zcode` persist no failure at all: a failed refresh returns the last good figures flagged
+  stale for that call only and writes nothing. Every cache entry carries a format version; an
+  entry without the current one is discarded before it is served, for every observer.
+  **Binding differs by harness.** `vercel` and
+  `opencode` readings are bound to the credential that produced them (a salted digest kept in the
+  cache file's private field): replacing a key under the same label discards the old reading, a
+  refresh that was still on the network when the key changed cannot overwrite the newer key's
+  reading, and a record with no key is reported unmeasured instead of inheriting a cached one. A
+  refresh commits only if, under the lock, the credential stored in the record at that moment still
+  equals the one the fetch used (compared as values, not as times), so the newer key's reading
+  survives whichever refresh finishes first.
+  `agy` is *not* credential-bound: its token rotates on every run of the CLI and its identity is
+  the account e-mail, so binding would defeat the cache; `zcode` is not bound either. The `agy` and
+  `zcode` readings are hardened separately, and their windows keep the shared helper's meaning (a
+  reading with any window and no error is measured); the guarantees below about labels, record shape,
+  failure persistence and remote text are stated for `vercel`, `opencode` and `jev` only. The per-harness cache is updated under an
+  advisory lock, so concurrent measures keep each other's readings.
+- **One shared transport.** `observer_http` never follows a redirect, reads at most 1 MiB,
+  rejects malformed `Content-Length` framing, returns a body **only for a 2xx reply** (any other
+  status is its number and nothing else), and reports a transport fault as the fixed
+  `unreachable`. The `vercel` and `opencode` observers build error strings from fixed text and the
+  numeric status only, and render no free text from a response: a balance is decimal text, a catalogue
+  is a count.
+- **`jev` is a local read, not a cache.** There is no network and no last-good fallback: the feed
+  file is re-read and re-validated on every call, and a feed that fails validation is a row with a
+  named `error` and no figures, never the previous reading. Validation checks what the producer
+  wrote before applying any default: every object field must be an object, every enum list element
+  a string from its closed set, calendar dates must exist, amounts are plain non-negative decimal
+  text, and the call triple (`calls`, `successes`, `failures`) must be present and coherent — a
+  feed with empty totals is refused (`feed_totals_incomplete`), never shown as measured nulls. Every field
+  is checked against the schema's type before anything is rendered: `coverage.complete` must be a
+  boolean (and is never rendered as complete), `balance.state` one of a closed set of strings (a field that
+  is present is validated, an explicit `null` included; only an absent one is accepted), and every
+  counter a non-negative integer within a fixed bound (a string, a boolean, a float, a negative or a
+  huge number is refused with a named reason).
+
+`vercel`, `opencode` and `jev` never put a key in a row, an error string or a cache file. `agy` and `zcode` are hardened
+separately: the `zcode` parser still relays the provider's own message from a 200 failure response, so that guarantee
+is not claimed for them.
+
+| harness | records | what it can honestly say |
+|---|---|---|
+| `vercel` | `<store>/vercel/<label>.json` = `{"key": "..."}` | the AI-gateway credit **balance** (`GET /v1/credits`); no percent window, no reset date, never summed across keys |
+| `opencode` | `<store>/opencode/<tier>-<label>.json` = `{"tier": "free\|go", "key": "..."}` (the tier must match the file name prefix; a record that does not is a named unmeasured row) | **no quota exists** to measure: identity plus a reachability probe, the router's own request — `GET <free base>/models`, a public catalogue, sent **without any credential** and expected to return `{"data": [{"id": ...}]}`, one request per call whatever the label count. `usage.measured` stays false and `error` always says why. `auth_health` is never `ok`: it is `reauthorization_required` for a local record that is invalid (unreadable, no valid tier, a tier that does not match its file name, or no usable key), and `unknown` for a valid record, because the public list never checks a key |
+| `jev` | feed `$YGG_JEV_USAGE_VIEW` (default `<store>/jev/usage-view.json`, fallback `~/.ygg/jev/usage-view.json` if absent), schema `JEV-USAGE-VIEW/1` | whitelisted **counts** for a recorded period, read locally with no network; a stale, future, oversize, symlinked or malformed feed is a row with a named `error` and no figures; no feed file means no row |
+| `juice` | Infisical CLI (`JUICE_API_KEY`, stdout piped, never on argv) | credit **balance** (MCP `get_account` via `POST /mcp`): `available_usd`, `balance_usd`, `held_usd`, `estimated_per_design_usd`, `designs_left`, `in_flight_designs`, `limits`, `active_jobs`, cached under `<store>/juice/.usage-cache.json` and read via `usage --harness juice` or `accounts` |
+
+Open assumptions (staged fixtures under `tests/fixtures/` carry the detail): the provider documents no
+quota API for `opencode`, so `measured=false` is honest only while that stays true; the two `opencode`
+base URLs (free and go tiers) and the public catalogue path are taken from the consuming router's own
+configuration and are not re-derivable from the provider's documentation; the `jev` validation rules
+(closed enums, the call triple, calendar dates) are a re-statement of its producer's whitelist, not a copy
+of it; and `jev` is stricter than that producer on purpose (it refuses a feed with a null call triple and
+checks calendar dates), so a producer emitting those shapes is shown as refused here.
+
+Bounds: a harness named twice in one call is read once. At most 8 credential records are *opened* per
+`accounts` call, ONE budget shared by every credential-store observer (`vercel`, `opencode`), and
+each is read through its opened descriptor, at most 16 KiB + 1 byte, whatever its stat said. After a
+reread (taken to confirm a key did not change while a refresh was on the network) the path is stat'ed again
+and must still be the file the descriptor holds (same device, inode and modification time); otherwise the
+reading is discarded. Every admitted label (file name `[A-Za-z0-9._-]{1,64}.json` for the key stores, up to
+256, every one named) is still *listed*, the
+ones past the read bound without being read (`usage.measured=false, error="not fetched: over the
+per-call bound"`), and labels past 256 are summarised in one row (`slug: "+overflow"`, `error:
+"label overflow: N more"`). A record over 16 KB is unread, a key must be printable ASCII, and the jev
+feed is capped at 64 KB.
+
+**Labels never carry a credential.** For the credential-store harnesses (`vercel`, `opencode`) the
+public label in EVERY verb is `<harness>-` plus the first 8 hex digits of sha256(storage file-name stem):
+no exceptions and no judgement about what a name looks like. It is built where the account name is
+produced, from the name alone, so it resolves without opening a record (`slugs` reports each record's
+modification time by resolving the label through that catalogue and stat-ing the file, never opening it),
+and neither the storage name nor
+a storage path appears in any output (`accounts`, `status`, `list`, `slugs`, `evidence`, `fleet`, an error
+message, or the result of any other verb; a verb that refuses an observed harness does so with a fixed
+reason code). There is no output filter that rewrites arbitrary keys or values, so a record named like a
+schema key (`usage`, `accounts`) cannot change a document's shape. A verb that takes a slug accepts the
+label and resolves it through one catalogue function that lists the store directory and opens nothing; a
+storage name does not resolve. `agy` has no store file: its identity is the account e-mail. **`vercel`, `opencode` and `jev` have no live
+file at all:** `auth_file` is `null` in `status`, in the `harnesses` registry and in the `fleet` row (`list`
+carries no path field at all), and no placeholder path is looked up, stat-ed, read or printed by any of them.
+`vercel` and `opencode` are key stores, not OAuth rosters: `slugs` reports an empty `forgotten` table, `provenance`
+an empty one, and no `.forgotten.json` or `.provenance.json` sidecar is read or written there.
+
+**Records and readings are validated, not trusted.** A wrong-typed `vercel` or `opencode` record is an
+unmeasured row, never an exception. A balance is accepted only as ASCII-digit decimal text matched
+whole (no whitespace, no trailing newline, no exponent, no other script's digits), and a reading whose text
+equals or contains the stored key is refused, with the previous reading kept; the same test is applied to a
+stored balance before it is served or carried forward, so a cache file edited to hold the key is not a way to
+print it. The cache file carries a format version per entry; an entry of another version is dropped when the
+file is read, so a refresh never copies it into the rewritten file. A stored reading of a key store is
+REBUILT from its declared members by ONE entry sanitizer, on every read and again before every write: a
+timestamp or count that is not a bounded JSON number (a boolean, text, a list, a non-finite value, anything
+beyond 10^15 in magnitude, an integer too large to be a float) discards the entry, only a key that is one of
+the harness's own public labels survives in the file, and nothing undeclared (in the entry, the reading, the
+probe, the balance or the failure note) reaches a reader or a rewritten file. A cached `opencode` probe is
+kept only if every field is exactly what a live probe writes (HTTP 200, an integer model count of at least
+1, `reachable: true`, a numeric timestamp); anything else discards the probe rather than substituting a
+value. A cache file that cannot be READ under the refresh lock (anything but being absent) is left exactly
+as it is, and the row shows the pre-refresh reading flagged stale. `fleet --harness <h>` for these
+harnesses never reads or writes the shared roster, and refuses `--save`.
+
+**The usage object consumers render, with no per-harness special cases.** Every field is optional
+except `measured`, and a consumer draws whichever are present:
+
+- `windows` — `[{name, used_percent, resets_at, window_minutes, ...}]`, percent windows (plus the
+  convenience `five_hour` / `seven_day` pickers);
+- `credits` — `{kind: "balance", balance_text, used_text}`: a balance, as the provider's own decimal text, never a float;
+- `counters` — `{kind: "counts", values: {calls, successes, failures, input_tokens, output_tokens, http_2xx, ...},
+  period: {since, until, scope}, latency_ms: {count, p95, scope}, estimated_cost_text, rate_usd_per_1m_input_text,
+  rate_as_of, complete: false, partial_reasons: [...]}`: counts over a period, `null` for what the feed did not state;
+- `probe` — `{reachable, http, models, observed_at, key_checked: false}`: reachability only, no reading.
+
+**Scope: this host only.** Key stores are not replicated: each key lives on the host that holds it, and that host measures it.
+For `vercel`, `opencode` and `jev`, `accounts --fleet` and `fleet --harness <h>` therefore contain THIS HOST'S rows
+only. No peer is asked about them, and nothing a peer says about them is parsed, merged, cached or echoed (a request that
+mixes them with other harnesses asks peers about the others alone, and a row a peer sends for a key store anyway is
+dropped). The fleet document says so in one fixed field per harness: `scopes: {"vercel": "this-host", ...}` at the top,
+`scope: "this-host"` on each such account row, and `scope` on a `fleet --harness` result. A typed fleet view of key stores
+is future work. `agy`, `zcode`, `claude` and `codex` merge across hosts as before. Observed harnesses own no roster and no rotation policy: `vercel`, `opencode` and `jev` skip every OAuth
+sidecar (policy, forgotten, provenance, cooldown: `status` and `list` never open a `.cooldown.json` there), so `status` reports `selection.policy: null` and the `policy` verb reports
+`policy: null` whatever a stray sidecar holds. `jev` has an explicit no-profile path: its store is never listed as
+profiles, so a feed kept under it is read only through the validated observer. A passive `opencode` row after a failed probe keeps
+the status and still says that no quota endpoint exists. When a harness's usage cache cannot be locked or
+written (a full disk, a read-only store), `accounts` still returns the document: a good reading is shown as
+itself, a failed refresh degrades to the newest reading of the same credential seen under the lock (the snapshot taken
+before the fetch only when the lock could not be acquired), flagged `stale` beside the fixed failure text, and
+nothing on disk changes.
+
+### One home: `~/.ygg` (`ygg-home-migrate.py`)
+
+`~/.ygg` is the real fleet home. `~/.yggterm` survives only as a compatibility
+symlink to it, because the product binaries still open that path. `ygg-home-migrate.py
+plan` reports a home's state (`legacy`, `alias`, `split`, `done`); `apply` makes `~/.ygg`
+real with one atomic directory exchange (open files keep their inodes, no instant has
+either name missing), merges a split home without overwriting anything (a differing
+file stops it and lists the conflict), and leaves the compat symlink. Run it per user
+home (the root user of an LXC has its own). The compat symlink is removed with
+`apply --remove-compat` only after the product stops opening the old name.
+
+### Claude accounts (`--harness claude`)
+
+The same verbs (`status`, `capture`, `switch`, `rotate`, `usage`, `list`) work on
+`~/.claude/.credentials.json`, with these differences:
+
+- **Identity is learned, not read.** The credential carries no email. The account
+  is learned once, from the CLI's own `~/.claude.json` `oauthAccount` block or one
+  `/api/oauth/profile` call, then resolved offline by account id and refresh
+  family, so it survives the CLI rotating tokens in place. A `switch` also
+  repoints `oauthAccount`, so `claude auth status` agrees with the credential.
+- **One writer per account, readers everywhere, no second sign-in.** Same lineage
+  law as codex (see "One writer per lineage" below), adapted to an 8-hour access
+  token. The writer host holds the refresh grant and refreshes it when under 3h of
+  access is left. Every other host holds a READER copy (access token, with a sentinel
+  where the refresh token was) and pulls a fresh one over ssh when under 3h is left.
+  Refresh grants never cross hosts. `sync` also installs any account another host
+  holds, so a new account signed in anywhere appears on every host within one
+  discovery interval (30 min, or at once with `sync --now`), and any host can
+  then switch to it between jobs. Accounts live in `~/.ygg/auth/claude/<slug>.json`,
+  like every other harness.
+- **Re-authentication refreshes everything.** If an account must be signed in again
+  (`ygg auth login --harness claude`, open the URL in a browser signed in as that
+  account, then `--code '<code>'`; or a native `claude` login on any host), that
+  host becomes the account's writer and the other hosts are told immediately: they
+  pull from the newest grant and the old writer is demoted to a reader. Anti-bot
+  challenges on the sign-in page are for the human to answer.
+- **Failure shape.** A reader cannot refresh itself. If the writer is unreachable for
+  the last 3h of a reader's token, that reader's `claude` asks for a login when the
+  token expires; the writer returning (or a login) repairs every host on the next
+  sync. Prefer an always-on host as the writer (the first host to refresh wins the
+  role; a re-login on an always-on host moves it).
+- **`usage` is measured** from the OAuth usage endpoint (5h and 7d windows, plus
+  per-model 7d where present). The endpoint throttles; readings back off and
+  retry, and a window already measured as exhausted is carried forward until its
+  reset instead of being forgotten. A reader whose access token has lapsed is not
+  measured until the writer's next sync delivers a fresh one; the live account is
+  refreshed only by the writer's `sync` (or by the CLI itself). A profile whose refresh is rejected is marked
+  `reauthorization_required` and excluded from rotation.
+- **Account placement (no automatic switching).** Automatic account switching
+  is removed for every harness: switching under a running session costs its
+  prompt cache, and a background timer cannot know what is running. Accounts are
+  placed deliberately by a coordinating agent using
+  `ygg-auth --harness <h> switch <slug>`: check what runs on the host before
+  switching, switch between jobs, any host may use any account, owner pins are
+  respected, and never spend a banked reset. `systemd/yggterm-auth-refresh.timer`
+  runs `sync`, `accounts --measure --json`, and `publish` only (user units;
+  enable with `systemctl --user enable --now yggterm-auth-refresh.timer`, and
+  make sure linger is on). `publish` pushes this host's readings to the
+  dashboard feed configured in `<store root>/llmproxy.json`
+  (`{"url": ..., "key": ...}`, mode 0600) or `LLMPROXY_URL`/`LLMPROXY_API_KEY`.
+- A running `claude` session keeps the credential it loaded; a switch applies to
+  new sessions at once and to a running one when it next re-reads its token.
 
 Mechanics an agent must know before relying on it:
 
@@ -1403,7 +1792,7 @@ Mechanics an agent must know before relying on it:
   to change, 0 to disable) so rotation cannot cycle straight back into the
   quota-locked account it just fled. `status` shows the cooldown.
 - **Applies to NEW invocations.** A running codex/claude session keeps the
-  tokens it loaded at start; rotate, then start fresh rows.
+  tokens it loaded at start; check running sessions and place accounts between jobs.
 - **Refresh grants never leave their writer host; access tokens move only by
   pull.** The store is `~/.yggterm/auth/<harness>/` — never in
   `~/.yggterm/memory`, never posted to a board, never synced. A reader receives
@@ -1456,9 +1845,23 @@ piecemeal edit of harness state. Everything else in that law stands.
   auth.json is the only fresh copy — rotation kills its snapshots);
   `litellm-switch <slug>` pushes a profile in, restarts the container, and
   health-checks. After litellm-switch, litellm owns the lineage.
-- **login surfaces its code where the owner looks** (dream ACK-52ebf788f0):
-  the device code also posts as a pinned `infra/auth` card that auto-closes
-  when the poll completes. `--no-notify` silences it.
+- **Blocking login shows its device code only in its own terminal.** The
+  `--no-notify` option is accepted for compatibility; no card is posted.
+- **A UI drives the same login in two steps.** `login --start --name <email> --json` requests the
+  device code and returns at once: `{state:"pending", user_code, verification_url, expires_at,
+  login_id}` (the pending flow is kept 0600 beside the store). `login --status <login_id> --json`
+  makes at most one provider poll per call (none while the provider's interval has not passed, while
+  the flow is finalizing, or once it has ended) and answers `pending | ok | expired | error`. When the
+  approval has landed it completes exactly like the blocking login (account stored and live, daemon
+  teardown, provenance, propagate); `ok` is published only after finalization (lifting a forget marker,
+  telling the fleet) has finished, and a failure there leaves the flow `pending` with `stage:
+  "finalizing"` so the next status call retries it without exchanging the single-use code again. A
+  repeated `--status` after `ok` repeats the answer. The user code lives only in the start/status
+  response and the pending flow file, is deleted when the flow ends, and the stepped flow never posts it
+  to any notification sink (`--no-notify` is accepted and has nothing to silence). Provider text never
+  leaves the process: errors are fixed sentences plus a numeric HTTP status, and a malformed reply is a
+  typed error. Both go through the `control` gateway. Codex only:
+  claude's login is already two-step (`login`, then `login --code`).
 
 Origin: the owner's switch-chatgpt.py prototype on the litellm LXC
 (device-code login + per-account snapshots), productized 2026-09-20 after a
@@ -4796,3 +5199,13 @@ not mere tidiness about whose job it nominally is.
 filed where that row will read it, then the delivery is DONE and a message buys nothing but an
 interruption. **Report what you measured and what you chose** — the weighing is the deliverable, not
 the obedience.
+
+### Run a sentence on another host
+
+Use `ygg fleet buildbox dream ls` to run an installed ygg command on a
+registered host, or `ygg fleet laptop claude -p 'summarise README.md'` for a
+supported harness. Put `--cwd DIR`, `--json`, or `--dry-run` before the host;
+words after the host are forwarded unchanged. The target uses its own login.
+The working directory falls back to the target home when unavailable. Literal
+SSH config aliases and the local host name are also accepted. `ygg fleet pressure`
+remains a fleet view.

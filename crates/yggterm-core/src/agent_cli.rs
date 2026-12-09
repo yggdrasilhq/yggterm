@@ -1,3 +1,5 @@
+// Incident identifiers are redacted; resolve them through local session records.
+// Fixture identifiers marked redacted are synthetic and resolved within each test.
 //! `AgentCliDescriptor` — the per-CLI data (harness spec §3, migration phase 1).
 //!
 //! One value per agent CLI, compile-time constructed, owned by the same crate
@@ -137,7 +139,7 @@ impl CliInstall {
 /// A second axis from [`CliInstall`], because arrival and staying-current are
 /// answered by different things. Antigravity cannot be fetched by yggterm at
 /// all ([`CliInstall::Manual`]) and yet updates itself perfectly (`agy update`,
-/// read off its own `--help` on guihost, 2026-08-08); codex arrives from npm and
+/// read off its own `--help` on redacted host, 2026-08-08); codex arrives from npm and
 /// is updated by re-running that same install. Collapsing the two axes would
 /// have made "yggterm keeps every CLI current" false for the one CLI that needs
 /// no help doing it.
@@ -897,7 +899,7 @@ pub struct AgentCliDescriptor {
     /// Data because "is this session sitting at a prompt I can type into?" was
     /// answered by a hardcoded `›`, which is codex's glyph alone. A Claude Code
     /// row therefore read as never-ready forever, and the readiness-gated
-    /// prompt delivery silently refused to send to it (live, guihost 2026-08-06).
+    /// prompt delivery silently refused to send to it (live, redacted host 2026-08-06).
     pub composer_marker: char,
     /// The labeled rule region this CLI draws AS its composer when it draws no
     /// glyph at all — kimi 1.50.0 rules in `── input ────` with no marker
@@ -2339,7 +2341,7 @@ pub const AGENT_CLIS: &[AgentCliDescriptor] = &[
         wrapper_slug: Some("cc"),
         remote_row_scheme: Some("remote-cc://"),
         runtime_key_scheme: Some("cc-runtime://"),
-        // Measured on guihost 2026-08-07 — see `working_footer_hints` below for the
+        // Measured on redacted host 2026-08-07 — see `working_footer_hints` below for the
         // three-row comparison this came from.
         working_screen_phrases: &[ScreenWorkingPhrase {
             needle: "esc to interrupt",
@@ -2469,7 +2471,7 @@ pub const AGENT_CLIS: &[AgentCliDescriptor] = &[
             "ctrl",
             "esc",
         ],
-        // Measured on guihost 2026-08-07 by comparing three live rows in one
+        // Measured on redacted host 2026-08-07 by comparing three live rows in one
         // snapshot: a working row's footer reads
         // `⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt · ← 1 agent`,
         // an idle row's the same WITHOUT `esc to interrupt`. The owner's paused
@@ -3372,7 +3374,7 @@ pub const AGENT_CLIS: &[AgentCliDescriptor] = &[
         ],
         startup_gate_auto_answer: None,
         plan_limit_choice_screen_phrases: &[],
-        // ⭐ MEASURED 2026-08-08 on guihost, from `muse resume --help` on a real
+        // ⭐ MEASURED 2026-08-08 on redacted host, from `muse resume --help` on a real
         // install: `muse resume` / `muse resume --last` / `muse resume
         // <session-uuid>`. RE-VERIFIED 2026-09-14 on 1.2.1 live: `resume
         // <uuid>` prints the banner `resumed session <uuid>` and rederives the
@@ -3507,7 +3509,7 @@ pub const AGENT_CLIS: &[AgentCliDescriptor] = &[
         slug: "antigravity",
         binary_name: "agy",
         install: CliInstall::Manual,
-        // ⭐ MEASURED on guihost 2026-08-08, `agy --help`: `update  Update CLI`.
+        // ⭐ MEASURED on redacted host 2026-08-08, `agy --help`: `update  Update CLI`.
         // yggterm cannot FETCH agy — a 166 MB self-contained binary served
         // behind a sign-in — but it must not therefore go stale, and the CLI
         // itself is the thing that knows how to replace it.
@@ -3549,7 +3551,7 @@ pub const AGENT_CLIS: &[AgentCliDescriptor] = &[
         ],
         working_screen_negations: &[],
         limit_wait_screen_phrases: &[],
-        // ⭐ MEASURED 2026-09-10, agy 1.2.0, guihost (11.6.4 seat C, bare-PTY
+        // ⭐ MEASURED 2026-09-10, agy 1.2.0, redacted host (11.6.4 seat C, bare-PTY
         // probes rendered through the vendored xterm.js): a non-allowlisted
         // shell command parks the TUI on this picker while the footer still
         // reads "esc to cancel" — the QuestionPrompt phase must outrank
@@ -3573,7 +3575,7 @@ pub const AGENT_CLIS: &[AgentCliDescriptor] = &[
             },
         ],
         background_agent_hint_screen_phrases: &[],
-        // ⭐ MEASURED 2026-09-10, agy 1.2.0, guihost (11.6.4 seat C): a
+        // ⭐ MEASURED 2026-09-10, agy 1.2.0, redacted host (11.6.4 seat C): a
         // first-run folder parks the TUI on this picker BEFORE any composer —
         // typed input during it is discarded and the trailing Enter CONFIRMS
         // trust (pending-bugs [11.94]). Declared so a programmatic send can be
@@ -3599,7 +3601,7 @@ pub const AGENT_CLIS: &[AgentCliDescriptor] = &[
             ready_markers: &["? for shortcuts", "google ai"],
         }),
         plan_limit_choice_screen_phrases: &[],
-        // Read off `agy --help`, v1.0.5 on guihost (2026-08-08): resume is
+        // Read off `agy --help`, v1.0.5 on redacted host (2026-08-08): resume is
         // `--conversation <ID>`, and `-c`/`--continue` takes the most recent.
         // ⭐ RE-VERIFIED 2026-09-15 on 1.2.3 (battery help probe): all six
         // declared flags spell the same; 1.2.3 adds --effort,
@@ -7207,7 +7209,7 @@ fn first_muse_title_candidate(candidates: &[String]) -> Option<String> {
         // 2026-09-05) is read VERBATIM — the condenser below is for raw
         // prompt text, and it title-cases, which would mangle a name like
         // `arctic-exosphere`. Muse names randomly-shaped slugs today
-        // (measured on dev), so the verbatim arm is the measured slug shape
+        // (measured on a redacted host; resolve via session records), so the verbatim arm matches the slug shape
         // and nothing more; when muse ships its promised real-name system
         // this predicate is the seam to revisit. Everything else — often a
         // RAW PROMPT — keeps the condense-first path.
@@ -11151,10 +11153,10 @@ mod tests {
         // CC's layout is EXACTLY one project level — a deeper file is not a
         // session (this is what `*` rather than `**` buys).
         assert!(!claude.store_path_is_session_file(
-            "/home/user/.claude/projects/-home-pi/nested/68c12af2.jsonl"
+            "/home/user/.claude/projects/-home-user/nested/68c12af2.jsonl"
         ));
         assert!(
-            !claude.store_path_is_session_file("/home/user/.claude/projects/-home-pi/session.json")
+            !claude.store_path_is_session_file("/home/user/.claude/projects/-home-user/session.json")
         );
     }
 
@@ -11225,7 +11227,7 @@ mod tests {
             Some(SessionKind::CodexLiteLlm)
         );
         assert_eq!(
-            agent_cli_for_store_session_file("/home/user/.claude/projects/-home-pi/abc.jsonl")
+            agent_cli_for_store_session_file("/home/user/.claude/projects/-home-user/abc.jsonl")
                 .map(|d| d.kind),
             Some(SessionKind::ClaudeCode)
         );

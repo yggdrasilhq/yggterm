@@ -106,15 +106,14 @@ This skill is an agent's "human eye + keyboard/mouse" for a **Dioxus desktop UX*
 - **Two capture layers** (both faithful as of 2.8.0): **app-level** via `app screenshot` (the yggui/webview surface) and **OS-level** via the compositor (on KDE Wayland, Spectacle — see `finding-app-screenshot-unfaithful-on-wayland` in memory; the capture force-activates yggterm and refuses to capture any other window).
 - **Web UX is OUT of scope.** Driving a web app (e.g. samplers / samplenotes-webapp running in Chrome) is the job of the **separate agent-browser CLI skill**, not this one. Clear lanes: this skill = Dioxus desktop; browser skill = web.
 
-> **⚠ 2026-10-07 hostd OOM tragedy — read before agent-browser.** Leaked
+> **⚠ 2026-10-07 server-a OOM tragedy — read before agent-browser.** Leaked
 > agent-browser chromium trees (~1.1GB each, never terminated) exhausted
-> hostd's 512GB RAM; the kernel OOM-killed the host and the fleet lost SSH
+> server-a's 512GB RAM; the kernel OOM-killed the host and the fleet lost SSH
 > (dev/practice/oc down at the banner). **Prefer ychrome** for web automation.
-> If agent-browser is praexamically required: the session is not done until
+> If agent-browser is actually required: the session is not done until
 > the browser is DEAD and VERIFIED — terminate, then `pgrep -c chromium` on
-> the host must return to its pre-session baseline. Full story: msggraph
-> `infra/meta` "TRAGEDY: agent-browser chromium leak OOM-killed hostd"
-> (2026-10-07); also recorded in the data-fabric skill.
+> the host must return to its pre-session baseline. Full story: the msggraph
+> `infra/meta` incident post about the browser leak (title redacted; 2026-10-07); also recorded in the data-fabric skill.
 - **Today this drives yggterm.** It generalizes to any Dioxus desktop app only once app-control is extracted into a reusable crate (`finding-yggui-app-control-not-reusable` in memory) — relevant when samplers / samplenotes-webapp ship desktop builds, not now (they're webapp + Android in the current prototyping phase).
 
 ## Notifications and audio alerts — `server app notify` (WIRED 2026-08-03 · `--session` + honest bars 2026-08-06)
@@ -208,8 +207,7 @@ response's `data.session_path`, which is the row path by construction.
 
 ### ⭐ SEAT THE ROW AT CREATION — never create-then-reorder (3.0.45)
 
-The owner's standing requirement, after he dragged a mis-seated row into place by
-hand: *"From now on, we need to spawn session at the exact row we want."*
+The owner's standing requirement (after manually dragging a mis-seated row into place): sessions must be spawned directly at the exact target row.
 
 ```bash
 # The DURABLE form: a number stored on the row. Survives a restart and every
@@ -452,9 +450,8 @@ process are gone; a successful removal response alone is not proof.
 
 Any probe that changes what the viewport shows — `app open`, view switches,
 search, session inspection — MUST run against a **shadow view client**, not the
-user's GUI. The user reported the foreground-driving probes directly ("can't
-you use the agent control client mode — we built it for exactly this") and the
-answer is yes, it works end-to-end.
+user's GUI. Foreground-driving probes were flagged as disruptive when the agent-control client mode already exists for this purpose, and the shadow client
+works end-to-end.
 
 **The shadow is a FIRST-CLASS tool (user ruling 2026-07-23):**
 pixels-of-a-non-active-view is the most load-bearing bug-bash instrument that
@@ -1007,7 +1004,7 @@ ssh "$LIVE_HOST" "~/.local/bin/yggterm server app media answer block-site"
 
 ⛔ **A prompt only exists for a surface WebKit has PRESENTED.** On a stashed or
 never-revealed surface the engine raises no `permission-request` at all, so
-`pending_media_capture` stays `null` while the page hangs — measured on guihost
+`pending_media_capture` stays `null` while the page hangs — measured on a GUI host
 2026-08-02, both arms on one GUI build. `document.visibilityState` does not tell
 you which arm you are on. See the top entry of `docs/pending-bugs.md`.
 
@@ -1031,8 +1028,8 @@ depending on which surface it started on:
 threshold, so this is still a CLICK: it paints no dim and accepts no drop
 target. `dragging: true` = the live gesture, and it is exactly the flag that
 draws the row's dim. **A non-null `app_pane_row_drag` with no mouse button held
-is a bug** — the gesture must not outlive the button. That was the "rail rows
-look lighter for no reason, and then reorder themselves" report: nothing ended
+is a bug** — the gesture must not outlive the button. That caused the
+symptom where rail rows remained dimmed and then reordered themselves: nothing ended
 a drag released outside a row, so the row stayed dimmed and the next pointer
 move re-armed a drop target.
 
@@ -1136,11 +1133,12 @@ ssh "$LIVE_HOST" "~/.local/bin/yggterm server reorder '<path1>' '<path2>'" # lis
 # response fix the report carries applied:null + applied_unreported_by_daemon:true
 # — that build silently ignored rows with no runtime, so verify with `server order`.
 
+# Resolve <redacted> using the GUI host reported by the local session inventory.
 # Inspect the durable row-order LEDGER (v2.9.64+): per-client-scope memory of
 # row slots, including rows that are NOT currently live.
 ssh "$LIVE_HOST" "~/.local/bin/yggterm server ledger"                      # all scopes
-ssh "$LIVE_HOST" "~/.local/bin/yggterm server ledger --scope gui:guihost"     # one GUI's ledger
-ssh "$LIVE_HOST" "~/.local/bin/yggterm server reorder --stdin --scope gui:guihost" < /tmp/order.bak
+ssh "$LIVE_HOST" "~/.local/bin/yggterm server ledger --scope 'gui:<redacted>'"     # one GUI's ledger
+ssh "$LIVE_HOST" "~/.local/bin/yggterm server reorder --stdin --scope 'gui:<redacted>'" < /tmp/order.bak
 ```
 
 **Row order is durable AND remembered across liveness (v2.9.64+).** Since 2.9.62 the
@@ -1429,8 +1427,8 @@ ssh "$LIVE_HOST" "~/.local/bin/yggterm server app terminal probe-type --mode xte
 ## Driving + monitoring user-granted sessions (end-user testing)
 
 The user may explicitly **grant** specific live sessions for the agent to drive and
-monitor as a production end-user test (e.g. "I give you access to my erome systemd
-and samplenotes sessions"). Only drive sessions the user has explicitly granted in the
+monitor as a production end-user test (for example, granting access to specific
+named sessions). Only drive sessions the user has explicitly granted in the
 current conversation.
 
 ### ⭐ TYPING INTO THE SHELL'S OWN CHROME — `server app chrome type` (3.0.116)
@@ -1547,7 +1545,7 @@ observability surface is currently UNRELIABLE and the readings contradict each o
   shows empty.
 This inconsistency is itself a tracked bug (see the convergent root cause:
 client viewport not reliably live-attached/repainting for retained remote sessions —
-the same root as the user-visible "muffled rendering until I press Esc"). Until it's
+the same root cause as muffled rendering that only clears after pressing Esc). Until it's
 fixed, cross-check at least two surfaces and treat a single read as low-confidence.
 
 ### Rapid-frame capture of loading artifacting
@@ -1618,7 +1616,7 @@ detached via `setsid nohup … </dev/null &`).
 > drops whichever one you did not think of.
 >
 > ⚠ **The under-glass example here has INVERTED — read this before acting on
-> older notes.** This warning used to say guihost runs with
+> older notes.** This warning used to say the GUI host runs with
 > `YGGTERM_WEB_SURFACE_UNDER_GLASS=0` and that dropping it re-arms the F.0
 > incident. **As of 2026-07-31 under-glass is armed BY DEFAULT** (user directive:
 > a web surface that needs an extra flag to sit flush is wrong by default — see

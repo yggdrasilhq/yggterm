@@ -1,0 +1,19 @@
+[Unit]
+Description=ygg auth accounts: converge the fleet's roster, keep claude fresh, measure and publish usage
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Every line is best-effort: a failure in one must not stop the next.
+# 1. claude: the writer refreshes, readers pull access-only copies, missing accounts are installed.
+ExecStart=-%h/.ygg/bin/ygg/ygg-auth.py --harness claude sync
+# 2. codex: install accounts any host holds, drop accounts any host forgot (lineage upkeep stays
+#    on ygg-auth-sync.timer). Throttled inside the tool; a no-op between discovery intervals.
+ExecStart=-%h/.ygg/bin/ygg/ygg-auth.py --harness codex sync --discover-only
+# 3. keep the usage cache warm for every harness ygg auth reports (readings are throttled per account)
+ExecStart=-%h/.ygg/bin/ygg/ygg-auth.py accounts --measure --json
+# 4. report the measurements to the dashboard push feed
+ExecStart=-%h/.ygg/bin/ygg/ygg-auth.py --harness claude publish
+StandardOutput=null
+TimeoutStartSec=300
+# no auto-restart: the timer is the scheduler

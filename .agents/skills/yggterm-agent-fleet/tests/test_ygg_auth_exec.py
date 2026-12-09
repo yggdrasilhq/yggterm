@@ -1,7 +1,7 @@
 """Offline exec/preflight consumer contracts; never read native auth, never network.
 
 Covers the pre-launch consumer surface: preflight receipt binding, proven
-grant gate, one bounded refresh, one typed-failure fallback with CAS dedup,
+grant gate, one bounded refresh, typed-failure refusal,
 concurrent-change refusal before activation, argv/exit passthrough and secret
 hygiene. All auth paths are isolated fixtures; `--preflight-only` is a pure
 read, and spawn is asserted through the _exec_spawn seam or real child exits.
@@ -283,78 +283,20 @@ class AuthExecTests(unittest.TestCase):
         self.assertEqual(m.live_record('codex'), changed)
         self.assertFalse(self.spawns)
 
-    def test_typed_failure_fallback_once_then_spawn_healthy_target(self):
+    def test_typed_failures_refuse_without_switch_or_spawn(self):
         m = self.m
         old = self.profile('a', live=True)
         self.profile('b')
         self.policy()
-        m.cmd_exec(self.args(typed_failure='rate_limited', event_id='e1',
-                             observed_active_hash=m.record_hash(old)))
-        receipt = self.spawn_receipts[-1]
-        self.assertEqual(m.live_record('codex')['tokens']['account_id'], 'b')
-        self.assertEqual(receipt['fallback_event_id'], 'e1')
-        self.assertEqual(receipt['fallback_switched_to'], 'b')
-        self.assertTrue(receipt['activation']['fallback'])
-        self.assertIsNotNone(m.cooling_until('codex', 'a'))
-        self.assertEqual(m.profile_health('codex', 'a', old)['state'], 'unknown')
-        self.assertEqual(self.spawns, [['fixture-native']])
-
-    def test_typed_failure_event_dedup_and_collision(self):
-        m = self.m
-        old = self.profile('a', live=True)
-        self.profile('b')
-        self.policy()
-        m.cmd_exec(self.args(typed_failure='auth_invalid', event_id='e2',
-                             observed_active_hash=m.record_hash(old)))
-        self.assertEqual(self.spawns, [['fixture-native']])
-        m.cmd_exec(self.args(typed_failure='auth_invalid', event_id='e2',
-                             observed_active_hash=m.record_hash(old)))
-        first, second = self.spawn_receipts[0], self.spawn_receipts[-1]
-        self.assertEqual(second['fallback_switched_to'], first['fallback_switched_to'])
-        self.assertEqual(self.spawns, [['fixture-native'], ['fixture-native']])
-        with self.assertRaises(m.AuthError) as ctx:
-            m.cmd_exec(self.args(typed_failure='auth_invalid', event_id='e2',
-                                 observed_active_hash='stale-hash'))
-        self.assertEqual(ctx.exception.code, 6)
-
-    def test_malformed_policy_fails_closed_before_spawn(self):
-        m = self.m
-        old = self.profile('a', live=True)
-        self.profile('b')
-        self.policy(version=2)
-        with self.assertRaises(m.AuthError):
-            m.cmd_exec(self.args(typed_failure='auth_invalid', event_id='e3',
-                                 observed_active_hash=m.record_hash(old)))
-        self.assertEqual(m.live_record('codex'), old)
-        self.assertFalse(self.spawns)
-
-    def test_all_filtered_fallback_keeps_active_and_refuses(self):
-        m = self.m
-        old = self.profile('a', live=True)
-        self.profile('b')
-        self.policy(profiles=['a'])
-        with self.assertRaises(m.AuthError) as ctx:
-            m.cmd_exec(self.args(typed_failure='auth_invalid', event_id='e4',
-                                 observed_active_hash=m.record_hash(old)))
-        self.assertEqual(ctx.exception.details['counts']['policy_filtered'], 1)
-        self.assertEqual(m.live_record('codex'), old)
-        self.assertFalse(self.spawns)
-
-    def test_rate_limited_and_auth_invalid_are_distinct_classes(self):
-        m = self.m
-        old = self.profile('a', live=True)
-        self.profile('b')
-        self.policy()
-        m.cmd_exec(self.args(typed_failure='rate_limited', event_id='r1',
-                             observed_active_hash=m.record_hash(old), native_argv=['n']))
-        self.assertIsNotNone(m.cooling_until('codex', 'a'))
-        self.assertIsNone(m.read_metadata(str(Path(m.health_path('codex')))).get('a'))
-        old2 = self.profile('a', live=True)
-        m.atomic_write_json(str(Path(m.store_dir('codex')) / '.cooldown.json'), {})
-        m.cmd_exec(self.args(typed_failure='auth_invalid', event_id='r2',
-                             observed_active_hash=m.record_hash(old2), native_argv=['n']))
-        self.assertIsNone(m.cooling_until('codex', 'a'))
-        self.assertEqual(m.profile_health('codex', 'a', old2)['state'], 'reauthorization_required')
+        for failure in ('rate_limited', 'auth_invalid'):
+            with self.subTest(failure=failure), patch.object(m, 'cmd_fallback', side_effect=AssertionError('fallback')):
+                with self.assertRaises(m.AuthError) as ctx:
+                    m.cmd_exec(self.args(typed_failure=failure, event_id='event',
+                                         observed_active_hash=m.record_hash(old)))
+                self.assertEqual(ctx.exception.details['reason'], failure)
+                self.assertEqual(ctx.exception.details['event_id'], 'event')
+                self.assertEqual(m.live_record('codex'), old)
+                self.assertFalse(self.spawns)
 
     def test_meter_unknown_unsupported_or_measured_never_carries_secrets(self):
         m = self.m
@@ -389,7 +331,7 @@ class AuthExecTests(unittest.TestCase):
             m.cmd_exec(self.args(preflight_only=True, typed_failure='rate_limited',
                                  event_id='e-preflight',
                                  observed_active_hash=m.record_hash(old)))
-        self.assertEqual(ctx.exception.details['reason'], 'preflight_read_only')
+        self.assertEqual(ctx.exception.details['reason'], 'rate_limited')
         self.assertEqual(m.record_hash(m.live_record('codex')), m.record_hash(old))
         self.assertIsNone(m.cooling_until('codex', 'a'))
         self.assertFalse(os.path.exists(str(Path(m.store_dir('codex')) / '.fallback-events.json')))

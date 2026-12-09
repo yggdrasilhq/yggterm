@@ -1,0 +1,12 @@
+[Unit]
+Description=ygg auth: keep codex lineages alive every 6 hours
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=15min
+Persistent=true
+Unit=ygg-auth-sync.service
+
+[Install]
+WantedBy=timers.target

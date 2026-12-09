@@ -8,7 +8,7 @@ identity:
   change_id: "11111111-2222-4333-8444-555555555555"
   proposed_by: owner
   reason: conformance genesis
-fleet: {authority_host: dev, hosts: [dev, hostc], dispatch_host: dev}
+fleet: {authority_host: dev, hosts: [dev, laptop], dispatch_host: dev}
 kernel:
   contract_version: "2.0"
   minimum_consumer_version: "2.0"

@@ -109,18 +109,18 @@ def test_lobe_adapter_preserves_native_addresses(module, failures):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         lobes = Path(tmp) / "lobes"
-        (lobes / "assetgraph").mkdir(parents=True)
-        (lobes / "healthgraph" / "plans").mkdir(parents=True)
-        (lobes / "assetgraph" / "theses.md").write_text(
-            "depends on lobe://healthgraph/plans/shared-labs.toml#labs\n", encoding="utf-8")
-        (lobes / "healthgraph" / "plans" / "index.md").write_text(
-            "informed by lobe://assetgraph/theses.md\n", encoding="utf-8")
+        (lobes / "finance-store").mkdir(parents=True)
+        (lobes / "health-store" / "plans").mkdir(parents=True)
+        (lobes / "finance-store" / "theses.md").write_text(
+            "depends on lobe://health-store/plans/shared-labs.toml#labs\n", encoding="utf-8")
+        (lobes / "health-store" / "plans" / "index.md").write_text(
+            "informed by lobe://finance-store/theses.md\n", encoding="utf-8")
         first = module.scan_lobe_references(root, lobes)
         if first["created"] != 2:
             failures.append(f"lobe: expected 2 cross-references, got {first}")
         index = module.connections_index(root)
         addresses = [(e["from"], e["to"]) for e in index["edges"]]
-        if not any(to_addr == "lobe://healthgraph/plans/shared-labs.toml#labs" for _, to_addr in addresses):
+        if not any(to_addr == "lobe://health-store/plans/shared-labs.toml#labs" for _, to_addr in addresses):
             failures.append(f"lobe: native address not preserved verbatim: {addresses}")
         second = module.scan_lobe_references(root, lobes)
         if second["created"] != 0:

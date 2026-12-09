@@ -93,6 +93,14 @@
           "deferred"
         ]
       }
+    ],
+    "root": [
+      {
+        "flags": [
+          "--root"
+        ],
+        "help": "Use this ygg filesystem root for this invocation."
+      }
     ]
   },
   "commands": [
@@ -813,6 +821,213 @@
     },
     {
       "path": [
+        "join"
+      ],
+      "summary": "Enroll a peer host over Tailscale or SSH into the fleet registry.",
+      "effect": "mutate",
+      "handler": "mutate",
+      "operand": "target",
+      "optional_operand": true,
+      "options": [
+        {
+          "$ref": "json"
+        },
+        {
+          "$ref": "root"
+        },
+        {
+          "flags": [
+            "--name"
+          ],
+          "help": "Logical fleet alias (defaults to remote short hostname)."
+        },
+        {
+          "flags": [
+            "--check-only"
+          ],
+          "help": "Run preflight diagnostics without mutating local or remote state.",
+          "action": "store_true"
+        },
+        {
+          "flags": [
+            "--install"
+          ],
+          "help": "Install or update the signed ygg release bundle on target if missing.",
+          "action": "store_true"
+        },
+        {
+          "flags": [
+            "--re-enroll"
+          ],
+          "help": "Explicitly accept pinned identity drift for an existing alias.",
+          "action": "store_true"
+        },
+        {
+          "flags": [
+            "--repair-ssh-config"
+          ],
+          "help": "Regenerate the digest-verified ygg ssh_config.",
+          "action": "store_true"
+        },
+        {
+          "flags": [
+            "--trust-key-sha256"
+          ],
+          "help": "Optional out-of-band SHA-256 fingerprint of the release signing public key."
+        },
+        {
+          "flags": [
+            "--via"
+          ],
+          "help": "Force the transport: tailscale or ssh (default: tailscale only for a .ts.net target).",
+          "choices": [
+            "tailscale",
+            "ssh"
+          ]
+        }
+      ],
+      "examples": [
+        {
+          "title": "Run mutation-free preflight checks for a peer host",
+          "command": "ygg join host-b --check-only --json",
+          "tags": "fleet join"
+        }
+      ]
+    },
+    {
+      "path": [
+        "join",
+        "remove"
+      ],
+      "summary": "Unenroll a peer locally from hosts.json and peers.json without touching remote state.",
+      "effect": "mutate",
+      "handler": "mutate",
+      "operand": "name",
+      "options": [
+        {
+          "$ref": "json"
+        },
+        {
+          "$ref": "root"
+        }
+      ]
+    },
+    {
+      "path": [
+        "status"
+      ],
+      "summary": "Show live fleet health, host reachability, active sessions and dispatch leases.",
+      "handler": "query",
+      "options": [
+        {
+          "$ref": "json"
+        },
+        {
+          "$ref": "root"
+        },
+        {
+          "flags": [
+            "--host"
+          ],
+          "help": "Enrolled host alias or 'all' (default: all)."
+        },
+        {
+          "flags": [
+            "--refresh"
+          ],
+          "help": "Bypass fresh cache and probe all enrolled hosts.",
+          "action": "store_true"
+        },
+        {
+          "flags": [
+            "--local"
+          ],
+          "help": "Inspect the local host only.",
+          "action": "store_true"
+        },
+        {
+          "flags": [
+            "--nonce"
+          ],
+          "help": "Expected sample nonce echoed in local status output for replay protection."
+        },
+        {
+          "flags": [
+            "--snapshot"
+          ],
+          "help": "Read an immutable retained snapshot ID."
+        }
+      ],
+      "examples": [
+        {
+          "title": "Show live cross-host fleet status",
+          "command": "ygg status --json",
+          "tags": "fleet status"
+        }
+      ]
+    },
+    {
+      "path": [
+        "whoami"
+      ],
+      "summary": "Emit local host_id, root_id, and ssh_login.",
+      "handler": "query",
+      "options": [
+        {
+          "$ref": "json"
+        },
+        {
+          "$ref": "root"
+        }
+      ]
+    },
+    {
+      "path": [
+        "release"
+      ],
+      "summary": "Release plumbing used by ygg join --install.",
+      "handler": "group",
+      "hidden": true
+    },
+    {
+      "path": [
+        "release",
+        "install"
+      ],
+      "summary": "Verify and activate a release streamed on stdin (peer side of join --install).",
+      "effect": "mutate",
+      "handler": "mutate",
+      "hidden": true,
+      "options": [
+        {
+          "$ref": "json"
+        },
+        {
+          "$ref": "root"
+        },
+        {
+          "flags": [
+            "--stdin"
+          ],
+          "help": "Read the packed release (manifest, signature, archive) from stdin.",
+          "action": "store_true"
+        },
+        {
+          "flags": [
+            "--contract-sha256"
+          ],
+          "help": "Command-contract hash the staged binary must report."
+        },
+        {
+          "flags": [
+            "--trust-key-sha256"
+          ],
+          "help": "SHA-256 of the release signing public key, checked out of band."
+        }
+      ]
+    },
+    {
+      "path": [
         "agents"
       ],
       "summary": "Existing agent registry compatibility view.",
@@ -841,8 +1056,29 @@
       "path": [
         "fleet"
       ],
-      "summary": "Existing fleet compatibility views.",
-      "options": []
+      "summary": "Run a sentence on a fleet host, or inspect fleet pressure.",
+      "options": [
+        {
+          "flags": [
+            "--cwd"
+          ],
+          "help": "Working directory on the target"
+        },
+        {
+          "flags": [
+            "--json"
+          ],
+          "help": "Print dry-run argv as JSON",
+          "action": "store_true"
+        },
+        {
+          "flags": [
+            "--dry-run"
+          ],
+          "help": "Print SSH argv without connecting",
+          "action": "store_true"
+        }
+      ]
     },
     {
       "path": [

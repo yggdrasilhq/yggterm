@@ -103,6 +103,8 @@
   "tier_data": [
     "ygg_command_tree.py",
     "commands.json",
+    "ygg_v1.py",
+    "ygg_fleet_exec.py",
     "ygg-steer-compiler.py",
     "working_ledger.py"
   ]

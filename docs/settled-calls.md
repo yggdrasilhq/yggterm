@@ -1,9 +1,7 @@
-# Settled calls — the user's own answers, not to be re-litigated
+# Settled calls
 
-These were decisions, not defects, and they lived in the bug queue where they
-outnumbered the bugs. They are the user's stated intent, quoted; where a clause
-is still unbuilt it is filed as a bug in [`pending-bugs.md`](pending-bugs.md)
-and referenced from here.
+This file records requirements and decisions. Unbuilt clauses are tracked in
+[`pending-bugs.md`](pending-bugs.md).
 
 ⛔ Do not re-open a call in this file by argument. Re-open it only if the USER
 says the answer changed.
@@ -11,8 +9,7 @@ says the answer changed.
 
 ## ⛔⛔ THE 2026-10-15 GATE SWEEP — TWENTY OWNER-GATED ITEMS CLEARED IN ONE SITTING
 
-Cleared interactively by the owner (zcode sess_b7eff89a), one question at a time, with
-pre-populated recommendations. Recorded here so no seat re-asks any of them.
+These decisions are recorded to prevent repeated questions.
 
 1. **All-CLI greeting run** — TAKE IT in a sandbox home against a headless daemon, scoped to
    CLIs with a working backend; live-client rows NOT required.
@@ -30,16 +27,10 @@ pre-populated recommendations. Recorded here so no seat re-asks any of them.
 7. **⛔ REVERSAL — the site-lore corpus.** The 2026-08-14 ruling above ("an asset, not a leak —
    separate it, do not delete it") is REVERSED by the owner's explicit word today: **REMOVE the
    corpus, bundled into the term-list purge.** The user may reverse their own call; nobody else may.
-8. **Adopted row `0462c0fb66e1`** — leave as is.
-9. **⛔ tsc=reliable is REJECTED, PERMANENTLY — AND IT WAS NEVER NEW.** The owner: it was TRIED
-   FOR TWO MONTHS and reverted — it **broke Chromium/Chrome apps and made life worse**; the
-   kernel defaults it off because the TSC is unreliable there; gains were negligible; the real
-   gains are in bug-fixing the clock-syscall storm. ⛔ **DO NOT RE-PROPOSE.** ⭐ The durable
-   lesson, owner-spoken: *"over the span of months you and many agents have asked me the same
-   question"* — this question sat in owner-attention with a fresh "try it" recommendation ON TOP
-   of a two-month-old reverted incident nobody had logged. **Before parking an owner question,
-   grep this file; when the owner answers anything a second time, the ruling lands HERE the same
-   session. A settled call asked twice is a settled-calls coverage failure.**
+8. **Adopted row `[redacted]` (resolve via the private row registry)** — leave as is.
+9. **`tsc=reliable` is rejected.** It broke Chromium applications, and clock
+   syscall overhead should be addressed directly. Do not re-propose it. Check
+   this file before asking a question and record repeated decisions here.
 10. **⛔ REVERSAL — [6.2] the GUI close path.** The 2026-08-20 "retire the tier" ruling is
     REVERSED: **REPAIR AND ENFORCE.** The product promise ("dies with the GUI") gets kept;
     rows that survive today start dying with the GUI. Repair first with the departure ledger
@@ -55,15 +46,14 @@ pre-populated recommendations. Recorded here so no seat re-asks any of them.
     open-working. The render unit is unblocked (discovery half was already done).
 15. **Phone two-app split** — SPLIT: clean `yggterm` for the stores; sideload-only
     `yggterm-agent` with accessibility/SMS/overlay.
-16. **⛔ THE INTERFACE LLM MOVES — litellm is RETIRED.** The interface LLM points at the NEW
-    **llmproxy** at the same `llm.example.org`; interface-LLM work uses **gpt-6-luna-low**. The
-    owner has been burnt before (an interface LLM burned his whole usage meter through a wiring
-    bug), so: **BUILD the metered route system on llmproxy — `llm.example.org/metered/weekly/500k/`
-    style URL routes that GATE usage by route — and make `/web` display per-metered-route
+16. **⛔ THE INTERFACE LLM MOVES — litellm is RETIRED.** The interface LLM points at a new
+    **LLM proxy** (endpoint redacted); interface-LLM work uses **gpt-6-luna-low**.
+    **BUILD the metered route system on the LLM proxy — example `/metered/weekly/500k/`
+    URL routes that GATE usage by route — and make `/web` display per-metered-route
     usage.** Filed as work in pending-bugs.md.
 17. **Out-of-credits row** — no action, prune (per-row suspension already contains it).
 18. **CLI credentials** — opencode works WITHOUT sign-in; **agy sign-ins ride ygg-auth from the
-    already-authed hosts (hostc, dev, oc), exactly like codex**; **qwen-code stays unsigned-in**
+    already-authed hosts (laptop, server-a, server-b), exactly like codex**; **qwen-code stays unsigned-in**
     (its unmeasured-store question closes as accepted-unmeasured).
 19. **Android v3.2.0 Play publish** — HELD by owner ruling. Do not publish without a fresh word.
 20. **agy trust gate** — AUTO-ANSWER **EVERYWHERE** (spawn path AND interactive GUI opens; the
@@ -81,21 +71,12 @@ the whole UI about **20% more sluggish** to compensate. A remedy that degrades t
 a remedy.
 
 ⇒ ⛔ **Do not propose, pin, or re-measure `balanced` as a thermal remedy.** The machine runs
-`performance`. ⚠ **And the finding it rested on is now a trap:** *"thermals are uncorrelated with
-our CPU (r=0.071)"* was used to argue the heat was not ours to fix. Under this ruling that
-inference is dead — an uncorrelated thermal load still has a cause, and capping the processor to
-hide it spends the user's responsiveness to buy our silence. **The heat is still open and still
-wants a real cause.**
+`performance`. An uncorrelated thermal load still has a cause; investigate
+the cause without degrading responsiveness.
 
-⭐ **RE-CONFIRMED AND ENFORCED 2026-08-27.** The owner restated it unprompted: *"when we are on
-AC power mode, we do not run balanced."* And the reason it needed restating is the durable
-lesson: the TLP config was already right (`PLATFORM_PROFILE_ON_AC=performance`) but TLP had not
-re-applied since the 19:54 pin, so the machine sat on `balanced` for days under a config that
-said otherwise. `sudo tlp start` restored `performance` immediately (AC online, live sysfs
-verified). **A config that is right while the machine runs another way is not the spec in force —
-the live sysfs value is, and the gap between them is silent.** Check the live
-`/sys/firmware/acpi/platform_profile` against `/etc/tlp.conf` before any heat investigation on
-this host.
+On AC power, use the `performance` profile. Check the live
+`/sys/firmware/acpi/platform_profile` against `/etc/tlp.conf` before a thermal
+investigation; configuration alone does not establish the active profile.
 
 ⭐ The general form, worth carrying: **a remedy that degrades the thing being measured is not a
 result.** It will always look good on the metric it was chosen for.
@@ -117,8 +98,7 @@ options that were offered. ⚠ Once it is an asset rather than a byproduct, **it
 question for the ownership plane**, not a ychrome one.
 
 ⭐ **The lesson the campaign owed itself:** framing it as a leak made deletion look responsible.
-A privacy frame can recommend destroying something valuable, and the owner is the only one who
-can see the asset, because only he knows what it becomes at scale.
+A privacy frame can recommend destroying something valuable, and the asset should be evaluated in the ownership plane.
 
 ## FOUR SMALLER CALLS, SAME SESSION (2026-08-14)
 
@@ -139,8 +119,8 @@ can see the asset, because only he knows what it becomes at scale.
 **Settled by the owner**, after an agent's message spliced into a half-typed sentence and the
 confirming carriage return submitted the fusion as that person's own turn. The required behaviour:
 
-> **Check whether the human has typed something. If they have, yank it, send the message, then
-> paste it back into the next prompt as if nothing had happened.**
+Preserve any pending input, send the message, then restore the input at the
+next prompt.
 
 ⇒ **Both things are preserved — the delivery and the keystrokes.** ⛔ **This rules OUT the obvious
 fix**, which was to refuse writing while the input buffer is non-empty: that protects the person by
@@ -182,13 +162,7 @@ repo, and reading one as the other is the mistake this note exists to prevent.
 
 ## ⛔⛔ A GUI RESTART NEEDS NO PERMISSION — EXCEPT ON AN ACTIVE ychrome ROW (2026-08-10)
 
-**Settled by the owner, verbatim:** *"Alwasy do GUI restart. Please write it in
-where all your future sessions will [see] this as a non-issue. This is because
-from the daemon design NOTHING is ever lost and I can resume within 3-4 seconds.
-ONLY when ychrome session is the active session (since a payment might get
-stalled or my work gets cancelled from the restart reload of a webpage) you wait
-for my permission. In this case permission is mandatory. In any other case, the
-mandatory permission is restart."*
+Restart the GUI without permission unless the active session is a ychrome row.
 
 **The rule, in the order it must be applied:**
 
@@ -212,10 +186,7 @@ that hesitating over it costs him more than the restart does.
 
 ### ⛔⛔ THE THREE WAYS THIS RULE GETS ROUTED AROUND (all three happened 2026-08-10)
 
-**He had to ask "why did that steer not work?" — after a session had quoted the
-rule correctly and obeyed it once.** So absence was never the problem. These are
-the actual mechanisms, and each needs naming because none of them feels like
-disobedience from the inside:
+Apply the restart rule without introducing additional gates.
 
 1. ⛔ **"One deploy per session" IS A DAEMON RULE AND NEVER GATES A GUI RESTART.**
    It is not settled — it is a working note in `pending-bugs.md` and the
@@ -243,9 +214,7 @@ reason to wait is one of the three above wearing a justification.
 
 ## ★★ MUSE'S FIRST-RUN QUESTION IS MUSE, NOT US — IT IS ACCOUNT SETUP (2026-08-09)
 
-**Settled by the owner, verbatim:** *"Muse starts for the first time asking
-question but that is normal. That is normal. After account setup the CLI
-launches normally."*
+The Muse first-run question is part of account setup.
 
 **The question it answered:** `muse` was filed as a yggterm bug — it opens with
 18 OSC colour queries plus the Kitty keyboard handshake and exits 0 within
@@ -268,8 +237,7 @@ question**, that is a different observation and needs its own entry.
 
 ## ★★★ QUIET BY DEFAULT — THE CHIME LADDER IS THE ONLY UNQUIET CHANNEL (2026-08-08)
 
-**Settled by the owner, verbatim:** *"Quietly. The only unquiet part is
-notifications with the triple beeps."*
+Operate quietly by default; audible notifications use the chime ladder.
 
 **The question it answered:** a session whose recorded cwd no longer exists
 already resumes in the nearest surviving ancestor
@@ -277,9 +245,9 @@ already resumes in the nearest surviving ancestor
 stays quiet.** ⇒ No code change; the behaviour already matches, and the
 `pending-bugs.md` entry asking the question is deleted rather than implemented.
 
-⚖ **Read it as the general law, because that is how he phrased it.** The product
+The product
 is quiet by default, and **the notification system is the ONE sanctioned loud
-channel.** His *"triple beeps"* is `ChimeTone::Error` — the top of the ladder in
+channel.** The error notification is `ChimeTone::Error` — the top of the ladder in
 `yggterm-core/src/notification_audio.rs`:
 
 | tone | pattern |
@@ -309,17 +277,16 @@ make silence a *false report of health* is allowed to speak.
 
 **Settled by the owner, and it unblocks the CONSTITUTION's unmet guarantee.**
 Full design: [`spec-hot-restart-relay-gate.md`](spec-hot-restart-relay-gate.md).
-His ruling, in his own structure:
+The requirements are:
 
 1. **A relay must force or await the swap BEFORE handing off**, so no successor
-   is born onto a stale daemon. *"The mechanism should not stale the daemons."*
+   is born onto a stale daemon.
 2. **Queue and wait** when sessions are running, whether in relay mode or
    standalone.
 3. **After 30 minutes, force the swap**, stalling the working sessions, **and
    then inject `continue` into their prompts.**
 4. **A session stalled at a question is NOT working** and is freely restarted.
-5. **A session running sub-agents is waited for, without deadline** — *"the 30
-   min rule does not apply here."*
+5. **A session running sub-agents is waited for, without deadline**.
 
 ⛔ **This SUPERSEDES the standing prohibition in the campaign memory** against
 putting a deadline on the idle gate. That review failed a design that was a bare
@@ -355,15 +322,9 @@ in the scan to convert.
 
 ## ★★★ A LOST SESSION SHOWS; A NOISE SESSION IS DELETED (2026-08-08)
 
-**Two rulings, minutes apart, on what the sweep surfaced.** Verbatim: *"They
-should show."* and *"Noise sessions should be deleted."*
+Lost sessions must be visible; noise sessions must be deleted under the sweep policy.
 
-**What they were about.** 125 `.bak.` copies on the GUI host had no live rollout
-at all — **67 distinct sessions that the 2026-03-14 codex migration LOST**: it
-wrote the backup and never produced the replacement. None has a row in codex's
-own `threads` table, so codex did not know about them either, and yggterm hid
-them because `store_excluded_name_fragments` rejects any name containing
-`.bak.`. Among them were two sessions of **11,006 records / 181 user turns**.
+Backup-only sessions may be absent from the CLI index and excluded by filename filters.
 
 **What the two rulings mean together, and it is a design principle, not a
 chore:** *visibility* and *retention* are different questions and were being
@@ -381,17 +342,12 @@ session again". The two now have two answers, both keyed on SUBSTANCE:
   with a `.trashed-<ms>` suffix), never `unlink`, because for these the copy was
   the only one.
 
-**Executed on the GUI host 2026-08-08:** 5 sessions restored (623 live, up from
-618), 118 noise copies trashed, 0 orphans left, 787 KB recoverable.
-
 ⛔ **The floor is RECORDS, not user turns**, and this corrected an error in
 `spec-sweep-policy.md` §4 — see that section.
 
 ## ★★★ THE SWEEP SYSTEM — INVISIBLE BY DEFAULT, AND IT MAY REWRITE A TRANSCRIPT (2026-08-08)
 
-**Settled by the owner, verbatim on the shape:** *"I mostly want the processes
-to be automatically taken care of without me being ever informed. But I can
-manually request too."*
+Sweep processes run automatically and quietly, and may also be requested manually.
 
 Design and thresholds: [`spec-sweep-policy.md`](spec-sweep-policy.md). Three
 clauses were the owner's own calls and are not to be re-litigated:
@@ -408,7 +364,7 @@ clauses were the owner's own calls and are not to be re-litigated:
    conservative arm (incremental only) and the aggressive one (purge any debug
    tree idle 30 days), on the integrator host that regenerates ~13 GB/day.
 3. **The `emd-renderer` low-resolution webview cache stays infinite and is never
-   swept.** The requirement: *"I think it should stay this way."* ⚠ The cache does not
+   swept.** The cache is exempt. ⚠ The cache does not
    exist yet; the exemption is recorded ahead of it on purpose, so that whoever
    builds it does not find it swept by an engine that shipped first.
 
@@ -419,9 +375,7 @@ report of health.
 
 ## ⛔⛔ yggterm AUTO-INSTALLS AND AUTO-UPDATES **EVERY** CLI, ON EVERY CONNECTED SYSTEM INCLUDING LOCALHOST (2026-08-08)
 
-**Settled by the owner, verbatim:** *"Trying to launch Muse CLI shows
-notification to install it. yggterm should auto install, update ALL clis in all
-connected systems including localhost."*
+Automatically install and update all supported CLIs on connected systems, including localhost.
 
 **This overrides two standing design decisions, both of which must now change:**
 
@@ -452,13 +406,10 @@ Build state: [`pending-bugs.md`](pending-bugs.md) ▸ *AUTO-PROVISIONING…*.
 
 ## ★★ `codex-anything` IS NOT A CLI — IT IS A CODEX SESSION'S FLIP SWITCH (2026-08-08)
 
-**Settled by the user, verbatim:** *"we should not have codex-litellm as another
-CLI. It is a special codex session flip switch to codex-litellm (which I will
-later rename to codex-anything). It is a codex ONLY sessions superpower."*
+Codex Anything is a mode of a Codex session, not a separate CLI. Use the
+name `codex-anything` on human-facing surfaces; existing identifiers retain
+their current names.
 
-⛔ **THE NAME IS LOCKED — same day, second directive:** *"Everywhere start
-referencing codex-litellm as codex-anything from now on. The name is locked but
-the repo and binary is still called codex-litellm."*
 ⇒ **`codex-anything` is the name in every surface a human reads** — UI labels,
 docs, specs, commit messages, this file. **`codex-litellm` survives only as an
 identifier**: the repo, the binary at `~/.yggterm/ynpm/bin/codex-litellm`, the
@@ -484,9 +435,7 @@ the session menu.
 
 ## ★★★ A RUNNING SESSION KEEPS ITS START-PAGE CARD (2026-08-06) — REVERSES A 2026-05-26 CALL
 
-**Settled by the user, verbatim:** *"when I launch a session that entry drops
-from the startpage. This is buggy behavior. If the session is open it should
-switch to that not LIE about sessions present."*
+A running session remains visible on the start page; selecting it switches to that session.
 
 This **reverses** the 2026-05-26 call that live sessions are deliberately absent
 from start-page recents. That call is not being re-litigated by argument — the
@@ -513,8 +462,7 @@ hidden dependency.
 
 ## ★★★ 3.0.0 IS THE libyggterm SEPARATION RELEASE (2026-08-02)
 
-**Settled by the user, verbatim:** *"I previously reserved v3 for all platform
-builds but the libyggterm separation is the major change in our repos."*
+Version 3.0.0 is the libyggterm separation release.
 
 This **redefines** 3.0.0. It was scoped as the Windows/macOS platform-builds
 release; it is now the release that separates `libyggterm` from yggterm. Do
@@ -557,11 +505,10 @@ crate whose role he restated. Only the user moves another crate.
 
 ## ★★★ USER-SETTLED CALLS + FEATURE REQUESTS
 
-**★★★ USER-SETTLED CALLS + FEATURE REQUESTS (2026-07-26, verbatim intent).**
+**Settled requirements and feature requests (2026-07-26).**
 These answer questions an agent asked; do NOT re-litigate them.
 1. **PLAIN SHELLS ARE FIRST-CLASS AND MUST SURVIVE A DAEMON BUMP.** Settled by
-   the user. The 2.12.15 bump lost `local://b7ccbab4` ("ychrome HTTP Fixture
-   Support") because a plain shell cannot migrate — no `SCM_RIGHTS` fd passing
+   the user. The 2.12.15 bump lost `[redacted]` (resolve the affected row from private incident records) because a plain shell cannot migrate — no `SCM_RIGHTS` fd passing
    exists anywhere in the tree, so the only way to move a PTY is
    kill-and-re-resume, and a shell is not re-resumable. **That is now a BUG,
    not a documented limitation.** Two levels of fix, both wanted: (a) the ROW
@@ -591,8 +538,8 @@ These answer questions an agent asked; do NOT re-litigate them.
    - The discriminator is deliberately narrow: **a shell whose own PTY exited
      (the user typed `exit`) is still a husk and still disappears.** That is
      the same class `peer_live_row_is_adoptable` refuses, and widening the
-     arm to "any Shell" would put guihost's three ownerless loopback shells
-     (`local://3803a7ed`, `local://5220ce5d`, `local://a689ee28`) back on
+     arm to "any Shell" would put previously observed ownerless loopback shells (row identifiers redacted;
+     resolve them from private incident records) back on
      screen. It also does NOT weaken keep-alive: `PrepareClientClose` still
      removes a non-keep-alive shell from the live order outright, so a GUI
      close never reaches this filter.
@@ -607,7 +554,7 @@ These answer questions an agent asked; do NOT re-litigate them.
    - **Second residual:** nothing CLEARS the mark once the successor spawns
      its own PTY for the row, so a rescued shell the user later exits keeps a
      runtime-less row instead of becoming a husk. That reads as correct under
-     call #4 ("no runtime is none of our business") and as a husk under
+     call #4 (retain runtime-less rows) and as a husk under
      requirement 3 below — which is exactly the question requirement 3 says to
      ask the user rather than guess. Clearing it at the `ensure_session`
      chokepoint is the obvious fix once that answer exists.
@@ -759,11 +706,8 @@ These answer questions an agent asked; do NOT re-litigate them.
    rows, 8 tombstones kept, **0 resurrected**, 0 orphaned processes, and the
    daemon self-retired gracefully in 40 s. Keep this result; it is the
    baseline any future change to the import path must not regress.
-4. **A ROW WITH NO RUNTIME IS CORRECT AND DESIRABLE.** User's words: *"No
-   runtime is none of our business. The user can click to start it."* The
-   model is explicitly GTA 5 vs Crysis — an asset that is not rendered but
-   looks rendered. Do NOT reap runtime-less rows; freeing the runtime while
-   keeping the row IS the feature.
+4. **Keep rows without a runtime.** A user can start the runtime by selecting
+   the row; do not reap it solely because no runtime exists.
 5. **yedit AND ychrome CLOSE ON EVERY RESTART AND MUST NOT.** They should stay
    up and stay on their **libyggterm surface**, not fall back to the terminal
    surface.
@@ -790,7 +734,7 @@ These answer questions an agent asked; do NOT re-litigate them.
    re-arms it and nothing else becomes a per-tick daemon poll; 3 sessions per
    tick; active row first. It never activates a session, moves focus, or opens
    a rail — it restores surface STATE, which the user sees when they visit.
-   ⚠ **NOT yet verified live on guihost.** Unit-locked only (4 decision locks +
+   ⚠ **NOT yet verified live on the GUI host.** Unit-locked only (4 decision locks +
    a wiring scan). The live proof owed: restart the GUI with a yedit and an
    ychrome session running, then confirm both come back on their own surface
    without a manual reopen, and that `app_surface_restore` appears in the
@@ -824,7 +768,7 @@ These answer questions an agent asked; do NOT re-litigate them.
    `server app state` → `handover_paint`; trace events
    `handover_paint_suspended` / `handover_paint_resumed` (component
    `daemon_handover`).
-   **Still open:** (a) live proof on guihost across a real daemon bump — nobody
+   **Still open:** (a) live proof on the GUI host across a real daemon bump — nobody
    has watched this fire yet; (b) detection latency is bounded by the
    runtime-status poll (10 s busy / 60 s idle), so the notification can land
    several seconds into the handover — a cheaper immediate trigger (e.g. an
@@ -847,13 +791,11 @@ These answer questions an agent asked; do NOT re-litigate them.
    script cannot drift into two different chimes.
 
 
-## ★★★ USER REQUIREMENTS FOR THE SESSION-ROW LIFECYCLE (stated 2026-07-26, after
+## Session-row lifecycle requirements
 
-**★★★ USER REQUIREMENTS FOR THE SESSION-ROW LIFECYCLE (stated 2026-07-26, after
-curating the list by hand TWICE).** The user's words: *"A daemon bump and
-restart should not destroy the row order and number of sessions. If destroyed
-this order is supposed to be snapshotted properly. And lastly all the rows not
-connected should die (gracefully is recommended)."*
+Preserve row order and count across daemon restarts, recover order from a
+snapshot if necessary, and gracefully remove explicitly closed rows.
+
 1. **A daemon bump must preserve row ORDER and COUNT.** ✅ Verified for a
    GUI-only restart 2026-07-26 (21 rows, byte-identical order across the swap,
    snapshot at `~/.yggterm/manual-snapshots/pre-gui-restart-*`) and ✅ **PROVEN
@@ -876,9 +818,7 @@ connected should die (gracefully is recommended)."*
    rebuild pass, and the pre-swap receipt at
    `~/.yggterm/manual-snapshots/pre-daemon-swap-<unix-secs>-<pid>.json`.
    See standing-traps item 2 above for the mechanism.
-3. ✅ **"All rows not connected should die" — DECIDED by the user
-   (2026-07-26, asked directly): "not connected" means rows that were
-   explicitly CLOSED — by the user or by an agent.** It does NOT mean
+3. ✅ **Explicitly closed rows are removed**, whether closed by a user or an agent. It does NOT mean
    runtime-less rows (call #4 stands: never reap those). That is exactly the
    tombstone plane: both the GUI close and an agent's session-remove flow
    through the same daemon handler (`tombstone_live_row` before
@@ -907,15 +847,7 @@ not (the ui/block + input latency instruments are the proof surface).
 
 ## THE GUI IS A VIEWER, NEVER A LIFELINE — the row system runs without it (2026-08-22)
 
-Settled while **nothing could attach to the GUI at all**, relayed from a terminal the owner had
-to open outside yggterm to say it:
-
-> *"In spite of no yggterm GUI our row system MUST run. In case of my laptop shutdown I don't
-> want long agents or N.x.y orchestration systems to crash themselves. In fact, quite the
-> opposite. If a GUI is needed then they should spawn a yggterm client in any host and continue
-> work. When I spawn my client, I see everything as if nothing has been the issue."*
-
-He named it a SPEC UPDATE of the orchestration system, and it resolves into five clauses:
+The orchestration system continues independently of GUI availability:
 
 1. **NO GUI IS NOT A STOP CONDITION.** A long-running agent or an `N.x.y` lane must never
    self-terminate, stall, or abandon work because the GUI died, the laptop shut down, or its row

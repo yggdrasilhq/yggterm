@@ -7,10 +7,23 @@ from pathlib import Path
 import sys
 
 try:
-    from ygg_command_tree import TREE, CONTRACT_HASH, PlannedFamily, complete, context, help_text, parse, search_examples
+    from ygg_command_tree import TREE, CONTRACT_HASH, PlannedFamily, children, complete, context, help_text, parse, search_examples
 except (ImportError, ValueError, TypeError, KeyError, OSError) as exc:
     print("ygg: command catalog unavailable (" + type(exc).__name__ + "); install a matching generation", file=sys.stderr)
     raise SystemExit(3)
+
+
+V1_PATHS = frozenset({("join",), ("join", "remove"), ("status",), ("whoami",), ("remote",),
+                      ("release", "install")})
+
+
+def _activated_version():
+    """The release this root last activated, or None when none is recorded."""
+    try:
+        import ygg_v1
+        return ygg_v1.activated_version(ygg_v1.resolve_ygg_root())
+    except Exception:
+        return None
 
 
 def _adapter():
@@ -66,6 +79,20 @@ def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     if argv and argv[0] == "--version":
         argv[0] = "version"
+    # The fleet sentence owns every token after its host, including --help.
+    if argv[:1] == ["fleet"] and len(argv) > 1:
+        tail = argv[1:]
+        i = 0
+        while i < len(tail) and tail[i] in ("--cwd", "--json", "--dry-run"):
+            i += 2 if tail[i] == "--cwd" else 1
+        reserved = set(children(("fleet",)))
+        if i < len(tail) and tail[i] not in ("--help", "-h"):
+            if tail[i] not in reserved or (i + 1 < len(tail) and not tail[i + 1].startswith("-")):
+                import ygg_fleet_exec
+                return ygg_fleet_exec.main(tail)
+        elif any(t in ("--cwd", "--dry-run") for t in tail):
+            import ygg_fleet_exec
+            return ygg_fleet_exec.main(tail)
     # Respect the literal-arguments delimiter. No imported host adapter or
     # subprocess is touched on ANY help route, including legacy leaves.
     before_delimiter = argv[:argv.index("--")] if "--" in argv else argv
@@ -98,6 +125,13 @@ def main(argv=None):
         return 3
     try:
         path, args, rest = parse(argv)
+    except SystemExit as exc:
+        # argparse has written its static usage text; a v1 verb under --json
+        # still owes the caller one parseable object.
+        if exc.code == 2 and context(before_delimiter) in V1_PATHS:
+            import ygg_v1
+            return ygg_v1.parse_failure(context(before_delimiter), argv)
+        raise
     except PlannedFamily as exc:
         # A declared planned family refuses effects explicitly; local help stays.
         print("ygg: " + str(exc), file=sys.stderr)
@@ -108,7 +142,7 @@ def main(argv=None):
     node = TREE[path]
     if node.handler == "version":
         version = {"schema_version": 1,
-                   "frontend": {"name": "ygg-python-compat", "version": None,
+                   "frontend": {"name": "ygg-python-compat", "version": _activated_version(),
                                 "os": sys.platform},
                    "command_contract": {"name": "ygg4-cli", "schema_version": 1,
                                         "sha256": CONTRACT_HASH}}
@@ -152,6 +186,9 @@ complete -F _ygg_complete ygg''')
             print("ygg: compatibility tool unavailable: " + target, file=sys.stderr)
             return 3
         os.execv(str(executable), [str(executable), *fixed, *rest])
+    if path in V1_PATHS:
+        import ygg_v1
+        return ygg_v1.dispatch(path, vars(args), rest)
     # Query/attach leaves resolve real bounded snapshots when the adapter
     # resolves; otherwise the result is an honest unavailable (exit 3) that
     # never pretends an empty fleet.

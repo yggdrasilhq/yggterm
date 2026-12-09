@@ -354,8 +354,14 @@ def stage_tar(spec, files, ssot):
     return buf.getvalue()
 
 
-def ssh_run(dest, argv, input_bytes, timeout=120):
-    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", dest, *argv]
+def ssh_run(dest, argv, input_bytes, timeout=120, ssh_pin=None):
+    if ssh_pin is not None:
+        from ygg_v1 import build_pinned_ssh_argv, split_target
+        login, host = split_target(dest)
+        config, known_hosts, algorithm = ssh_pin
+        cmd = build_pinned_ssh_argv(config, login, known_hosts, algorithm, host, " ".join(argv))
+    else:
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", dest, *argv]
     try:
         return subprocess.run(cmd, input=input_bytes, capture_output=True,
                               timeout=timeout)
@@ -375,16 +381,23 @@ def fleet_hosts(explicit):
 
 def cmd_install(args):
     hosts = fleet_hosts(args.hosts) if (args.fleet or args.hosts) else [hostname()]
+    if not hosts:
+        die("no target hosts resolved")
     me = hostname()
-    ssot = resolve_ssot(args.repo) if any(h != me for h in hosts) else None
+    remote_only = getattr(args, "remote", False)
+    ssot = resolve_ssot(args.repo) if (remote_only or any(h != me for h in hosts)) else None
     spec = files = commit = None
     if ssot is not None:
         spec, files = load_shipment(ssot)
         commit = repo_commit(ssot)
     results = {}
     failed = False
+    ssh_pin = (args.ssh_config, args.ssh_known_hosts, args.ssh_host_key_algorithm) if args.ssh_config else None
+    if any((args.ssh_config, args.ssh_known_hosts, args.ssh_host_key_algorithm)) and not all(
+            (args.ssh_config, args.ssh_known_hosts, args.ssh_host_key_algorithm)):
+        raise ValueError("all pinned SSH options are required")
     for host in hosts:
-        if host == me:
+        if not remote_only and host == me:
             r = subprocess.run(
                 [sys.executable, str(SELF), "install", "--local", "--json",
                  *(["--repo", args.repo] if args.repo else [])],
@@ -396,7 +409,7 @@ def cmd_install(args):
         tar_bytes = stage_tar(spec, files, ssot)
         p = ssh_run(host, ["mkdir", "-p", "~/.yggterm/bin/ygg",
                            "~/.yggterm/config/ygg-verbs", "&&",
-                           "tar", "-xf", "-", "-C", "~/.yggterm/bin/ygg"], tar_bytes)
+                           "tar", "-xf", "-", "-C", "~/.yggterm/bin/ygg"], tar_bytes, ssh_pin=ssh_pin)
         if p is None or p.returncode != 0:
             results[host] = {"error": (p and p.stderr.decode()[:400]) or "ssh failed"}
             failed = True
@@ -404,7 +417,7 @@ def cmd_install(args):
         # self-pipe: finalize runs this very script on the host, from stdin
         self_bytes = (ssot / SCRIPT_NAME).read_bytes()
         p = ssh_run(host, ["python3", "-", "finalize", "--commit", commit,
-                           "--json"], self_bytes)
+                           "--json"], self_bytes, ssh_pin=ssh_pin)
         if p is None or p.returncode != 0:
             results[host] = {"error": (p and p.stderr.decode()[:400]) or "finalize failed"}
             failed = True
@@ -487,7 +500,12 @@ def main():
     p.add_argument("--fleet", action="store_true",
                    help="fan out to ~/.yggterm/auth/.fleet-hosts")
     p.add_argument("--local", action="store_true", help="this host only (default)")
+    p.add_argument("--remote", action="store_true",
+                   help="always install over ssh even if target matches local hostname")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--ssh-config")
+    p.add_argument("--ssh-known-hosts")
+    p.add_argument("--ssh-host-key-algorithm")
 
     p = sub.add_parser("finalize", help="remote tail after tar extract")
     p.add_argument("--commit", required=True)
@@ -510,6 +528,8 @@ def main():
     if args.cmd == "install":
         if args.fleet or args.hosts:
             cmd_install(args)
+        elif args.remote:
+            die("--remote requires --hosts or --fleet")
         else:
             install_local(args)
     else:

@@ -274,7 +274,7 @@ class ComposerHumanView(unittest.TestCase):
              "source_label": "editor@example.test.json", "cursor": 123,
              "generation": "g1", "lineage_id": "l1", "pending_fps": 0},
             {"id": "composer-state:1", "row_type": "state",
-             "state_dir": "/home/oak/.yggterm/swarm/composer",
+             "state_dir": "/home/user/.yggterm/swarm/composer",
              "observations_state": "ok", "scanned_state": "ok",
              "outbox_state": "absent", "scanned_lineages": None,
              "outbox_entries": None}]

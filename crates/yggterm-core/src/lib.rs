@@ -1,3 +1,5 @@
+// Incident identifiers are redacted; resolve them through local session records.
+// Fixture identifiers marked redacted are synthetic and resolved within each test.
 pub mod agent_cli;
 pub mod agent_presence;
 pub mod agent_scheme;
@@ -3119,11 +3121,8 @@ pub fn local_cc_session_jsonl_path_in(projects_dir: &Path, session_id: &str) -> 
 /// a session row's own cwd field must never be trusted for a resume, because a
 /// relaunch path that rebuilds the row can default it to `$HOME`.
 ///
-/// Live-evidenced on guihost 2026-07-11: `20e56a8b-…` was BORN in
-/// `/home/user/gh/yggterm` (spawn cwd correct, transcript written under
-/// `-home-user-gh-yggterm`), but every relaunch from the start page spawned in
-/// `/home/user`, so CC looked in `-home-pi`, found nothing, and refused. The
-/// session was never lost — yggterm was knocking on the wrong door.
+/// A previously observed session was relaunched from the wrong directory,
+/// so its existing transcript could not be found.
 ///
 /// Returns `None` when the session has no transcript at all (quit before its
 /// first turn), which is the caller's signal that there is nothing to resume.
@@ -3213,7 +3212,7 @@ pub fn read_cc_session_identity_fields(path: &Path) -> Result<Option<(String, St
     // The session's cwd is NOT "the first user record's cwd": a `/cd` inside
     // CC re-homes the session — CC moves the transcript into the project dir
     // encoding the NEW cwd, and `claude --resume` only finds it from there.
-    // Live case (guihost 2026-07-23): a session launched in /home/user (the old
+    // Live case (redacted host 2026-07-23): a session launched in /home/user (the old
     // folder-cwd bug), /cd'd to its real project — 307 records say /home/user,
     // the last 4 say the real path, and the FILE lives under the real path's
     // encoding. First-cwd bucketed it under /home/user (invisible among 647
@@ -4381,9 +4380,9 @@ mod tests {
 
     /// A local CC session's cwd comes from its TRANSCRIPT, not from the row.
     ///
-    /// Regression lock for the guihost 2026-07-11 "No conversation found with session ID"
-    /// bug: `20e56a8b-…` was born in `/home/user/gh/yggterm` but every relaunch spawned
-    /// `claude --resume` in `/home/user`, so CC resolved its project dir to `-home-pi`,
+    /// Regression lock for the redacted host 2026-07-11 "No conversation found with session ID"
+    /// bug: `redacted` was born in `/home/user/gh/yggterm` but every relaunch spawned
+    /// `claude --resume` in `/home/user`, so CC resolved its project dir to `-home-user`,
     /// looked for the transcript there, and refused a session that existed. CC keys its
     /// project dir on the process cwd, so resuming in the wrong dir is indistinguishable
     /// from the session not existing. The transcript records the true cwd — read it.
@@ -4427,12 +4426,8 @@ mod tests {
 
     /// A `/cd` inside CC re-homes the session: CC moves the transcript into
     /// the project dir encoding the NEW cwd, so the FIRST user-record cwd is
-    /// the wrong answer for both grouping and resume. Live case (guihost
-    /// 2026-07-23): a session launched in /home/user (the old folder-cwd bug),
-    /// /cd'd to its real project — 307 records said /home/user, the last 4 said
-    /// the real path, and the file lived under the real path's encoding; the
-    /// session bucketed under /home/user, invisible among 647 rows, and its
-    /// healed folder read "0 conversations".
+    /// the wrong answer for both grouping and resume. A session can move its
+    /// transcript after several records, so the latest cwd must be used.
     #[test]
     fn cc_session_cwd_follows_cd_rehoming_not_the_first_record() {
         let root =

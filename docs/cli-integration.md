@@ -91,7 +91,7 @@ The protocol system enforces uniform, structured compliance across all 10 regist
 * **Rule:** Every agent CLI declares its exact store globs in `AGENT_CLIS` (`crates/yggterm-core/src/agent_cli.rs`). No hardcoded store directory paths may exist in product code outside the descriptor registry (enforced by `no_store_path_literal_outside_the_agent_cli_registry`).
 * ⛔ **The scan's home argument is the AGENT STORE home, and `yggterm_core::startpage::agent_store_home` is its ONE resolver (2026-08-20).** `scan_all_durable_sessions` joins descriptor roots onto whatever path it is given, so handing it the yggterm home (`~/.yggterm`) walks `~/.yggterm/.codex/…` and returns **zero rows silently** — a 0 that reads as "no sessions", never as an error. That call shape cost the `ls` verbs once (0 rows, 2026-08-16, each verb then grew a private `dirs::home_dir()` fallback) and then the GUI's local cwd tree for three days (2026-08-17 unification → 2026-08-20): every local durable session without a live row left the sidebar and the start page while the verbs still counted it, and the only visible symptom was a four-row gap between the start page header and `startpage ls`. All five call sites now read the one resolver; `the_local_tree_scan_walks_the_agent_store_home_not_the_yggterm_home` locks the tree builder.
 * ⭐ **The count contract:** "how many durable sessions are there" = the deduplicated union (by session id) of the local store scan + every machine scan + live agent rows. `durable_count` in `startpage ls` / `cwdtree ls` is that number, and the start page header shows the same universe — workspace documents (terminal recipes) are not RECENT WORK candidates (`a_workspace_document_is_not_a_start_page_candidate`). Per-machine sidebar counts are per-scan-scope INSTANCE counts and legitimately sum past the fleet-unique total (two machine keys can name one physical host); dedup is per-view, never cross-view, so the tree must NOT be deduplicated to force the sum to match.
-* ⭐ **The recency contract (2026-09-02, owner falsifier: "the most recent sessions in dev should be some opencode sessions from ~/gh/yggterm"):** RECENT WORK's own header says "most recently used first", so recency is the whole ranking law — `scope > recency > started_at` (`order_candidates_for_startpage`). ⛔ `is_live` is NOT a tier, and no surface may stamp a row's `modified_epoch_ms` with the scan time: the two together let a row idle for days claim "used one second ago" at every scan tick and permanently bury the durable rows whose store mtimes held the truth (62 rows measured sharing one scan millisecond). A live row's truthful recency is the daemon's own `last_activity_epoch_ms` (PTY idle clock, on the snapshot's live rows), else its store epoch; unknown is 0 and ranks honestly last. The gauge is `scripts/check-fs-truth.py` — an independent Python store walk that fails on any claimed recency newer than the store/daemon fact, on scan-stamp collapse, and on ordering inversions.
+* ⭐ **The recency contract (2026-09-02; falsifier: the most recent sessions on the dev host should include recent opencode sessions from the repo):** RECENT WORK's own header says "most recently used first", so recency is the whole ranking law — `scope > recency > started_at` (`order_candidates_for_startpage`). ⛔ `is_live` is NOT a tier, and no surface may stamp a row's `modified_epoch_ms` with the scan time: the two together let a row idle for days claim "used one second ago" at every scan tick and permanently bury the durable rows whose store mtimes held the truth (62 rows measured sharing one scan millisecond). A live row's truthful recency is the daemon's own `last_activity_epoch_ms` (PTY idle clock, on the snapshot's live rows), else its store epoch; unknown is 0 and ranks honestly last. The gauge is `scripts/check-fs-truth.py` — an independent Python store walk that fails on any claimed recency newer than the store/daemon fact, on scan-stamp collapse, and on ordering inversions.
 * **Codex / Codex-LiteLLM:** Glob `~/.codex/sessions/**/rollout-*.jsonl` and `~/.codex-litellm/sessions/**/rollout-*.jsonl`. Parses timestamp from filename and UUID from content payload.
 * **Claude Code:** Glob `~/.claude/projects/*/*.jsonl`. UUID is filename stem; cwd parsed from `cwd` / `relocatedCwd` fields. Excludes `agent-*` subagent logs.
 * **Muse:** Glob `~/.local/share/muse/sessions/**/session.jsonl`. Reads session UUID from parent dir, workspace root & title from SQLite `~/.local/share/muse/session-index.db`, falling back to `route_facts.cwd`.
@@ -791,7 +791,7 @@ orchestrator/relay/sub-session workflows. With N sessions hidden behind one row:
 * a tab spawned from `+ New session` appears nowhere in Live Sessions; a tab
   closed with × leaves its row untouched.
 
-**The contract (owner-specified, verbatim intent):**
+**The contract (owner-specified):**
 
 1. **Every open opencode2 tab ↔ one yggterm Live Sessions row.** Each session
    becomes addressable, ownable and claimable like any agent row.
@@ -1251,11 +1251,7 @@ the same humanized fallback the row label ends at (pending-bugs [11.41]).
 
 ## Issue Heading 30: the metadata plane speaks each CLI's dynamicity language (2026-09-02)
 
-Owner directive: *"We need to make metadata integration with each CLI perfect
-and then address the row title issues of each CLI. Most CLIs can switch
-session midway with internal mechanisms. Yggterm should detect that and our
-metadata system should understand their dynamicity language. Specially
-opencode is very dynamic."*
+Requirement: metadata integration with each CLI must be accurate, followed by fixing per-CLI row title issues. Because most CLIs can switch sessions mid-run via internal mechanisms, yggterm should detect those transitions and its metadata layer should understand each CLI's dynamic session model (especially highly dynamic CLIs such as opencode).
 
 ### Measured defects behind this issue (all live 2026-09-02)
 
@@ -1351,11 +1347,7 @@ only catches non-ses_ ids).
 
 ## Issue Heading 31: live CLI probes — expected vs actual, on the trace plane and in the metadata pane (2026-09-03)
 
-Owner directive: *"why don't we add probe points called cli/common,
-cli/opencode, etc. in the pathways so you can dynamically 'see' in live
-yggterm GUI as you try to launch new session what is expected and what is
-actually happening?"* — for metadata integration, dynamic row updates, the
-working indicator, and daemon switching, CLI by CLI.
+Requirement: add per-pathway probe points (`cli/common`, `cli/opencode`, etc.) so a live GUI launch visibly traces expected versus actual state for metadata integration, dynamic row updates, the working indicator, and daemon switching, CLI by CLI.
 
 ### The gap that motivated it (measured 2026-09-03)
 
@@ -1407,7 +1399,7 @@ screen text and argv strings stay out):
 * **`cli/osc_witness`** — generic OSC classes per PTY reader, first-sight
   per reader epoch (added with the implementation, `lane/dev/osc-witness`):
   classes only, never parameters — titles carry cwds, hyperlinks carry URLs.
-  Answers the owner's "what is the CLI emitting for OSC?" with one filter.
+  Answers which OSC sequences a CLI is emitting with one filter.
 * **`daemon/idle_gate_eval`** — the swap-deferral DECISION mirrored from the
   existing `daemon_cold_shutdown_deferred_idle_gate` trace event (same
   change-or-heartbeat discipline) plus the same-version HotRestart-request
@@ -1527,12 +1519,7 @@ key, active rows only. The wheel gate's first-wheel falsifier
 
 ## Issue Heading 33: the metadata-integration trace — every plane, what is and is not perfect yet (2026-09-04)
 
-Owner directive: *"Trace out all the issues that are yggterm metadata
-integration issues. yggterm should dynamically get and set metadata from cli
-sessions. CLIs can change sessions internally using slash commands and
-yggterm metadata should immediately change. Row titles and other yggterm UX
-should fetch or write to the yggterm metadata layer ... keep iterating until
-the cli integration is complete."*
+Requirement: trace out all yggterm metadata integration issues so yggterm dynamically reads from and writes to CLI sessions; when a CLI switches sessions internally via slash commands, yggterm metadata should update immediately, and row titles and other UX surfaces should read from and write to the yggterm metadata layer until CLI integration is complete.
 
 This section is the trace the directive asked for: the metadata plane cut
 into its six planes, each with its landed state and its open remainder.
@@ -1875,8 +1862,8 @@ stale stragglers (measured 2026-08-29).
 
 ### Issue Heading 36 — LIVE FALSIFIER RUN (2026-09-04/05, dev): the claim was falsified twice, fixed twice, then proven
 
-The owner directive for this round: *"dynamically trace if the
-implementation is flawless — we need observability to falsify the claim."*
+The requirement for this round: dynamically trace whether the
+implementation is flawless by adding observability capable of falsifying the claim.
 The landed store-candidate tier had green unit tests; the live run
 falsified it anyway, twice. Both defects were invisible to the test suite
 by construction, and the run produced the observability that makes the arm
@@ -1945,15 +1932,9 @@ store's real representation first, and give every silent decision arm its
 own probe** (`cli/store_candidate` exists because a silent None cost a full
 falsification cycle to localize).
 
-## Issue Heading 37: the owner titling law — retrieval and push, harmonized per CLI (2026-09-05)
+## Issue Heading 37: the titling law — retrieval and push, harmonized per CLI (2026-09-05)
 
-Owner directive, with the live screenshot that motivated it: *"metadata is
-not harmoniously integrated. We have a title but the cli itself titles it.
-We should instead read it. retrieval and pushing both should work. But cli
-sets the title first IF that CLI is known to title. Currently ALL CLIs
-except codex and muse code does not self title sessions (note this info in
-cli integration campaign). So we should harmoniously play with the said cli
-system."*
+Requirement, motivated by the live screenshot below: metadata must be integrated harmoniously with each CLI. Where a CLI titles sessions itself, yggterm should read that title rather than overriding it, while still supporting both retrieval and push; the CLI sets the title first whenever that CLI is known to self-title (at the time, all integrated CLIs except codex and muse self-title sessions).
 
 The screenshot: an Antigravity row wearing
 "You are being consulted as an independent depth advisor (Gemini 3.8 Flash)
@@ -2016,7 +1997,7 @@ writing the reader (the Issue 36 method law), both stores:
   today (the chatgpt rows carry real curated titles — the shape codex is
   clearly growing into); the projection is codex-maintained, so the reader
   orders by `source_recency_at` and codex+codex-litellm flip to Dynamic
-  mutability. ⛔ The db is ABSENT on dev/oc (older codex) — reader and
+  mutability. ⛔ The db is ABSENT on dev/<redacted-host> (host redacted; resolve from the private fleet inventory for hosts running older codex without the Thread-name catalog) — reader and
   remote probe fail open to the cached/rollout chain. Codex-litellm's
   `~/.codex-litellm` home carries NO catalog on any fleet host (measured);
   its lookups miss and the fallback answers — and the shared reader now
@@ -2046,13 +2027,13 @@ each passed glob's first segment) and the muse remote probe offers
 ### Addendum 6 — the store-silent fallback, the strip law, and the end of prompt-as-title (2026-09-06)
 
 The live falsifier came back FAILING at fleet scale the morning after the
-map closed (owner: "none of the rows are being titled properly"), and the
+map closed (the owner reported that rows were not being titled properly), and the
 failure split three ways:
 
 * **codex — the deleted rollout arm had pumped raw prompts onto rows.**
   "You are being consulted as a depth advisor (gpt-5.6-sol) by ..." wore a
   row for a day: on every codex install too old for the Thread-name
-  catalog (dev, oc — the db is ABSENT there) the reader's rollout arm and
+  catalog (dev, <redacted-host> (host redacted; resolve from the private fleet inventory for hosts running older codex without the Thread-name catalog) — the db is ABSENT there) the reader's rollout arm and
   the remote probe's rollout arm answered the first real prompt, and the
   chore wrote it as a title. **A prompt is INPUT, not a title.** Both arms
   are DELETED (local reader: catalog -> generated-title cache -> None;
@@ -2108,10 +2089,7 @@ agnostic; only the precedence was wrong.
 
 ## Issue Heading 38: the metadata SSOT program — the rows verb, the lifecycle probes, bidirectional titles, CLI-induced switches (2026-09-06)
 
-Owner directive: "Titles of a session as shown by any of our integrated CLIs
-and the corresponding what yggterm shows are different. There is no metadata
-SSOT!" — with the screenshot above as the exemplar. The program, in the
-owner's own breakdown:
+Requirement: session titles shown by integrated CLIs and the corresponding titles shown in yggterm diverge because there is no metadata SSOT (illustrated by the screenshot above). The required program breakdown:
 
 1. **A rows verb, shaped like startpage/cwdtree** — quickly see the rows, a
    particular row's metadata, spawn rows, despawn rows. LANDED this lane:
@@ -2216,8 +2194,7 @@ The owner re-tested with a brand-new codex session + resume and reported
 
 ## Issue Heading 37: the unpaintable edge — every TUI loses the card's right and bottom strip, and the mock that will end such riddles (2026-09-05)
 
-Owner report: "All CLIs have a right edge and bottom edge that the TUI
-cannot take control of. Even in plain shell mode." Measured live the same
+Observed symptom: all CLIs exhibit an unusable right edge and bottom edge that the TUI cannot control, even in plain shell mode. Measured live the same
 hour on a row on the GUI host (build 3.2.60): the terminal CARD was
 **921x904 px** while the xterm canvas painted **912x900** — a 9px right +
 4px bottom strip no PTY cell could ever reach. Filled the grid with a
@@ -2287,8 +2264,8 @@ dream is the whole integration matrix falsifiable in CI without a live CLI).
 
 ## Issue Heading 38: the all-CLI attach plague — rapid fleet churn orphaned CLIs, and the marker test could only recognize one family's orphans (2026-09-05)
 
-Owner eureka, 2026-09-05: the detach/attach failures "are plaguing ALL CLIs,
-not just opencode", and the trigger is the fleet's own update velocity — dev
+Key observation (2026-09-05): the detach/attach failures affect all CLIs,
+not only opencode, and the trigger is the fleet's own update velocity — dev
 yggterm redeploys many times a day, and every daemon generation boundary that
 ends WITHOUT a preserving handover (crash, SIGKILL, cold-shutdown race)
 orphans its CLI children: reparented to init, terminal gone, transcript still
@@ -2396,7 +2373,7 @@ trace (`identity_store_candidate_rebind`), the tick counts it
 Resource shape: one bounded sqlite read per silent row, capped at 8 per
 tick; a correctly-bound row costs nothing.
 
-**The observability contract** — "log what yggterm understands" (owner):
+**The observability contract** — log what yggterm understands:
 - `rows live` carries `ssot_verdict` per row (match / mismatch /
   store_silent) + fleet counts, so the birth-named army is a number.
 - `rows show` carries `ssot.title_sources`: every reader arm asked for this
@@ -2410,3 +2387,22 @@ Falsifier: fresh codex spawn on the GUI host shows codex's own Thread name
 and never an invention; a zcode-tui or muse session switch re-titles the row
 within ticks via the cure; `rows show` answers title_sources for every
 agent row.
+
+
+### Optional host-specific title themes
+
+At process startup, title generation uses the first valid `title-hosts.json`
+from the yggterm home (`$YGGTERM_HOME`, or its resolved default), then
+`$XDG_CONFIG_HOME/yggterm/title-hosts.json` (or the platform config directory
+when XDG_CONFIG_HOME is unset). Missing files are skipped; unreadable, malformed,
+or invalid files log a warning once per process and fall back to the next path.
+The configuration is cached for the lifetime of the process; restart to reload it.
+
+For example, `{"server-a": {"theme": "ssh-load-and-slowness", "triggers":
+["sluggishly slow", "sluggish and slow", "server-a is sluggish"]}}` associates
+these case-insensitive substrings with that host's slowness title, even when
+the host name is absent from the text. Supported themes are `load`, `slowness`,
+and `ssh-load-and-slowness`; the older string form such as
+`{"server-a": "load"}` remains supported. Host keys are ordered lexically if
+multiple entries match. Without configuration, generic slowness uses the system
+title. Never put real host names or phrases in the public repository.

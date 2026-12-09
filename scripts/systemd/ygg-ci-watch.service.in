@@ -1,0 +1,30 @@
+# System unit template for /etc/systemd/system/ygg-ci-watch.service.
+# Render for the configured service user before installing:
+#   SERVICE_USER="$(id -un)"; SERVICE_HOME="$HOME"
+#   sed -e "s|@USER@|$SERVICE_USER|g" -e "s|@HOME@|$SERVICE_HOME|g" \
+#     scripts/systemd/ygg-ci-watch.service.in | sudo tee /etc/systemd/system/ygg-ci-watch.service >/dev/null
+#   sudo systemctl daemon-reload && sudo systemctl enable --now ygg-ci-watch.service
+
+[Unit]
+Description=ygg-ci watcher — the fleet's single build plane (yggterm + every tuned project)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@HOME@/gh/yggterm/.agents/skills/yggterm-agent-fleet
+ExecStart=/usr/bin/python3 @HOME@/gh/yggterm/.agents/skills/yggterm-agent-fleet/ygg-ci.py watch --interval 300
+Restart=on-failure
+RestartSec=30
+Environment=HOME=@HOME@
+Environment=PATH=@HOME@/.local/bin:@HOME@/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+Environment=SCCACHE_BASEDIR=@HOME@
+Environment=SCCACHE_CACHE_SIZE=200G
+# Single-instance is enforced by ygg-ci itself ([11.227]: pidfile + live /proc
+# belt — a subscribe that finds this unit's watcher alive adopts it, never
+# spawns a second). Before `systemctl start`, stop any hand-spawned watcher
+# (kill the pid in ~/.yggterm/relay/ci/ci.pid) so the guard adopts THIS one.
+
+[Install]
+WantedBy=multi-user.target

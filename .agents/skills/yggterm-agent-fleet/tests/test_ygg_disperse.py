@@ -11,6 +11,7 @@ import sys
 import shutil
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 DISPERSE = HERE.parent / "ygg-disperse.py"
@@ -27,16 +28,28 @@ def check(name, ok, detail=""):
 
 
 def run(*args, env_extra=None):
-    env = dict(os.environ)
+    env = {
+        k: v for k, v in os.environ.items()
+        if not k.startswith("YGG_DISPERSE_") and not k.startswith("XDG_")
+    }
     env.update(env_extra or {})
     return subprocess.run([sys.executable, str(DISPERSE), *args],
-                          capture_output=True, text=True, env=env)
+                          capture_output=True, text=True, env=env, timeout=15)
 
 
 def sandbox():
     root = Path(tempfile.mkdtemp(prefix="ygg-disperse-test-"))
+    home = root / "home"
+    home.mkdir()
     env = {
+        "HOME": str(home),
+        "XDG_CONFIG_HOME": str(root / "xdg_config"),
+        "XDG_DATA_HOME": str(root / "xdg_data"),
+        "XDG_STATE_HOME": str(root / "xdg_state"),
+        "XDG_CACHE_HOME": str(root / "xdg_cache"),
         "YGG_DISPERSE_YGGTERM": str(root / "yggterm"),
+        "YGG_DISPERSE_BIN": str(root / "yggterm" / "bin" / "ygg"),
+        "YGG_DISPERSE_MANIFEST": str(root / "yggterm" / "config" / "ygg-verbs" / "manifest.json"),
         "YGG_DISPERSE_LOCALBIN": str(root / "localbin"),
     }
     return root, env
@@ -158,6 +171,52 @@ def main():
     (bin_dir / "__pycache__" / "junk.pyc").write_text("x")
     r = run("verify", env_extra=env)
     check("verify ignores __pycache__", r.returncode == 0, r.stdout[:300])
+
+    # 11. install --remote without --hosts or --fleet exits non-zero with a clear message
+    r = run("install", "--remote", env_extra=env)
+    check("install --remote without target exits non-zero", r.returncode != 0)
+    check("install --remote error mentions --hosts or --fleet",
+          "--hosts" in r.stderr and "--fleet" in r.stderr, r.stderr[:300])
+
+    # 12. install --remote --hosts , (empty resolved host list) exits non-zero with a clear message
+    r = run("install", "--remote", "--hosts", ",", env_extra=env)
+    check("install --remote --hosts , exits non-zero", r.returncode != 0)
+    check("install --remote --hosts , error mentions no target hosts",
+          "no target" in r.stderr, r.stderr[:300])
+
+    # 13. hostile inherited overrides in os.environ never escape the sandbox
+    with tempfile.TemporaryDirectory(prefix="ygg-disperse-sentinel-") as sentinel_tmp:
+        sentinel_root = Path(sentinel_tmp)
+        sentinels = {
+            "HOME": sentinel_root / "home",
+            "XDG_CONFIG_HOME": sentinel_root / "xdg_config",
+            "XDG_DATA_HOME": sentinel_root / "xdg_data",
+            "XDG_STATE_HOME": sentinel_root / "xdg_state",
+            "XDG_CACHE_HOME": sentinel_root / "xdg_cache",
+            "YGG_DISPERSE_YGGTERM": sentinel_root / "yggterm",
+            "YGG_DISPERSE_BIN": sentinel_root / "bin",
+            "YGG_DISPERSE_MANIFEST": sentinel_root / "manifest.json",
+            "YGG_DISPERSE_LOCALBIN": sentinel_root / "localbin",
+        }
+        with mock.patch.dict(os.environ, {k: str(v) for k, v in sentinels.items()}):
+            iso_root, iso_env = sandbox()
+            # Drop destination overrides that derive from YGG_DISPERSE_YGGTERM so
+            # the sandbox does not replace them; inherited filtering in run()
+            # must strip the poisoned os.environ values before launch.
+            iso_env.pop("YGG_DISPERSE_BIN", None)
+            iso_env.pop("YGG_DISPERSE_MANIFEST", None)
+            r = run("install", "--json", env_extra=iso_env)
+        check("hostile env install exits 0", r.returncode == 0, r.stderr[:300])
+        iso_bin = iso_root / "yggterm" / "bin" / "ygg"
+        iso_manifest = iso_root / "yggterm" / "config" / "ygg-verbs" / "manifest.json"
+        check("hostile env installs into sandbox",
+              iso_manifest.is_file()
+              and all((iso_bin / f).is_file() for f in ALL_FILES)
+              and all((iso_root / "localbin" / n).resolve() == iso_bin / n
+                      for n in SPEC["tier_base"]))
+        check("hostile env sentinels untouched",
+              all(not p.exists() for p in sentinels.values()),
+              str([str(p) for p in sentinels.values() if p.exists()]))
 
     print()
     if FAILURES:
