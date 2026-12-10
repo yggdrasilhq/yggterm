@@ -4565,8 +4565,6 @@ BUDGET_TOTALS = {"input": 100_000, "generated": 10_000, "cash_cents": 50}
 BUDGET_BUCKETS = {
     "yin": {"input": 20_000, "generated": 2_000, "cash_cents": 10, "borrowable": True},
     "yang": {"input": 15_000, "generated": 1_500, "cash_cents": 8, "borrowable": True},
-    "work:voicegraph": {"input": 12_000, "generated": 1_200, "cash_cents": 6, "borrowable": True},
-    "work:casegraph": {"input": 10_000, "generated": 1_000, "cash_cents": 5, "borrowable": True},
     "work:infra": {"input": 7_000, "generated": 700, "cash_cents": 4, "borrowable": True},
     "work:conversion": {"input": 16_000, "generated": 1_600, "cash_cents": 8, "borrowable": True},
     "work:consult-docs": {"input": 10_000, "generated": 1_000, "cash_cents": 5, "borrowable": True},
@@ -8296,11 +8294,12 @@ def cmd_work_registry(args):
     elif args.disable:
         op["enabled"] = False
     if args.input is not None or args.generated is not None or args.cash_cents is not None:
-        seed = WORK_REGISTRY_CLASSES.get(class_id, {}).get("per_item", {})
+        # Only the typed dimensions travel: the authority fills the rest, and
+        # it alone is guaranteed to know every declared class.
         op["per_item"] = {
-            "input": args.input if args.input is not None else seed.get("input", 0),
-            "generated": args.generated if args.generated is not None else seed.get("generated", 0),
-            "cash_cents": args.cash_cents if args.cash_cents is not None else seed.get("cash_cents", 0),
+            dim: value
+            for dim, value in zip(BUDGET_DIMS, (args.input, args.generated, args.cash_cents))
+            if value is not None
         }
     if "enabled" not in op and "per_item" not in op:
         raise SystemExit("work-registry: choose --enable / --disable / --set-per-item dimensions")
@@ -8592,9 +8591,6 @@ def cmd_canary(args):
 # means DEFERRED, never a local-only guess: a hub-side journal merge is
 # eventually consistent and cannot serialize admissions.
 
-BUDGET_AUTHORITIES = {"dev", "oc", "hostc"}  # hosts that hold the ledger locally
-
-
 def budget_authority_host() -> str:
     return os.environ.get("YGG_BUDGET_AUTHORITY", "dev").strip().lower()
 
@@ -8610,22 +8606,10 @@ def budget_ledger_path(root: Path) -> Path:
 # mutation may tighten them, never raise them ("changing the registry's own
 # permissions, or raising its budgets" is always outside autonomous authority).
 WORK_REGISTRY_CLASSES = {
-    "voicegraph": {
-        "per_item": {"input": 8_000, "generated": 600, "cash_cents": 4},
-        "bucket": "work:voicegraph",
-        "forbidden": ["new-engine-purchase", "arbitrary-identity-merge"],
-        "owner_authorization_ref": "sol-round4 2026-10-16 (Q2 table)",
-    },
-    "casegraph": {
-        "per_item": {"input": 12_000, "generated": 1_200, "cash_cents": 8},
-        "bucket": "work:casegraph",
-        "forbidden": ["outward-action", "verified-bundle-without-hash-check"],
-        "owner_authorization_ref": "sol-round4 2026-10-16 (Q2 table)",
-    },
     "infra-updates": {
         "per_item": {"input": 4_000, "generated": 400, "cash_cents": 3},
         "bucket": "work:infra",
-        "forbidden": ["hostc-reboot", "outside-target-allowlist"],
+        "forbidden": ["interactive-host-reboot", "outside-target-allowlist"],
         "owner_authorization_ref": "sol-round4 2026-10-16 (Q2 table)",
     },
     "legacy-notes-conversion": {
@@ -8649,6 +8633,54 @@ WORK_REGISTRY_CLASSES = {
 }
 
 
+# ── LOCAL WORK CLASSES — private namespaces are host data, never source ─────
+# The classes above are the generic ones. An owner declares further classes in
+# an untracked file on the budget authority host (override the location with
+# YGG_WORK_CLASSES_FILE):
+#
+#   {"classes": {"alpha-archive": {
+#       "per_item":   {"input": 8000, "generated": 600, "cash_cents": 4},
+#       "bucket_cap": {"input": 12000, "generated": 1200, "cash_cents": 6},
+#       "forbidden": ["outward-action"],
+#       "owner_authorization_ref": "..."}}}
+#
+# Each class draws on the bucket `work:<class-id>`. No file, a bad file or a
+# bad entry declares nothing, so the class stays unknown and is refused.
+WORK_CLASSES_FILE_REL = ".ygg/config/dream/work-classes.json"
+
+
+def _local_work_classes() -> dict:
+    override = os.environ.get("YGG_WORK_CLASSES_FILE")
+    path = Path(override).expanduser() if override else Path.home() / WORK_CLASSES_FILE_REL
+    try:
+        declared = json.loads(path.read_text(encoding="utf-8")).get("classes", {}).items()
+    except (OSError, ValueError, AttributeError):
+        return {}
+    classes = {}
+    for class_id, entry in declared:
+        if class_id in WORK_REGISTRY_CLASSES:
+            continue  # a built-in ceiling is never redefined from a file
+        try:
+            caps = {
+                key: {dim: max(0, min(int(entry[key][dim]), BUDGET_TOTALS[dim])) for dim in BUDGET_DIMS}
+                for key in ("per_item", "bucket_cap")
+            }
+            classes[class_id] = {
+                **caps,
+                "bucket": f"work:{class_id}",
+                "forbidden": [str(op) for op in entry.get("forbidden", [])],
+                "owner_authorization_ref": str(entry.get("owner_authorization_ref", "local file")),
+            }
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    return classes
+
+
+def work_class_seeds() -> dict:
+    """Every declared class: the built-ins plus this host's local ones."""
+    return {**WORK_REGISTRY_CLASSES, **_local_work_classes()}
+
+
 def work_registry_path(root: Path) -> Path:
     return root / "dream" / "budget" / "work-registry.json"
 
@@ -8669,7 +8701,7 @@ def load_work_registry(root: Path) -> dict:
         except Exception:
             pass  # corrupt overrides fall back to seeds
     classes = {}
-    for class_id, seed in WORK_REGISTRY_CLASSES.items():
+    for class_id, seed in work_class_seeds().items():
         stored = (registry.get("classes") or {}).get(class_id, {})
         per_item = {
             dim: min(int(stored.get("per_item", {}).get(dim, seed["per_item"][dim])), seed["per_item"][dim])
@@ -8878,9 +8910,10 @@ def _budget_policy() -> dict:
     def _min_dim(policy: dict, ratified: dict) -> dict:
         return {dim: min(int(policy.get(dim, ratified[dim])), ratified[dim]) for dim in BUDGET_DIMS}
 
+    local_buckets = {cls["bucket"]: cls["bucket_cap"] for cls in _local_work_classes().values()}
     policy = {
         "totals": dict(BUDGET_TOTALS),
-        "buckets": {name: {**spec, "borrowable": bool(spec.get("borrowable", True))} for name, spec in BUDGET_BUCKETS.items()},
+        "buckets": {name: {**spec, "borrowable": bool(spec.get("borrowable", True))} for name, spec in {**BUDGET_BUCKETS, **local_buckets}.items()},
     }
     ledger_policy = os.environ.get("YGG_BUDGET_POLICY_JSON")
     if not ledger_policy:
@@ -9171,7 +9204,8 @@ def _budget_op(root: Path, op: dict) -> dict:
         # Stored deltas are TIGHTENINGS only: load_work_registry clamps
         # against the owner seed ceilings on every read.
         class_id = str(op.get("class_id", ""))
-        if class_id not in WORK_REGISTRY_CLASSES:
+        seeds = work_class_seeds()
+        if class_id not in seeds:
             result = {"updated": False, "reason": f"unknown-class:{class_id}"}
         else:
             reg_path = work_registry_path(root)
@@ -9187,7 +9221,7 @@ def _budget_op(root: Path, op: dict) -> dict:
                 entry["enabled"] = bool(op["enabled"])
                 changes["enabled"] = bool(op["enabled"])
             if op.get("per_item"):
-                seed = WORK_REGISTRY_CLASSES[class_id]["per_item"]
+                seed = seeds[class_id]["per_item"]
                 entry["per_item"] = {
                     dim: min(int(op["per_item"].get(dim, entry.get("per_item", {}).get(dim, seed[dim]))), seed[dim])
                     for dim in BUDGET_DIMS
@@ -9271,7 +9305,7 @@ def budget_op(root: Path, op: dict) -> dict:
     op = {**op, "host": socket.gethostname()}
     authority = budget_authority_host()
     hostname = socket.gethostname().lower()
-    is_authority = authority == "local" or (hostname in BUDGET_AUTHORITIES and authority == hostname)
+    is_authority = authority in ("local", hostname)
     if is_authority:
         return budget_run_local(root, op)
     return budget_run_remote(authority, op)

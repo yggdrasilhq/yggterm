@@ -19,6 +19,7 @@ import datetime
 import importlib.util
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,8 +32,8 @@ POLICY = json.dumps(
     {
         "totals": {"input": 100_000, "generated": 10_000, "cash_cents": 50},
         "buckets": {name: {**spec} for name, spec in {
-            "work:voicegraph": {"input": 12_000, "generated": 1_200, "cash_cents": 6, "borrowable": True},
-            "work:casegraph": {"input": 10_000, "generated": 1_000, "cash_cents": 5, "borrowable": True},
+            "work:alpha-archive": {"input": 12_000, "generated": 1_200, "cash_cents": 6, "borrowable": True},
+            "work:beta-notes": {"input": 10_000, "generated": 1_000, "cash_cents": 5, "borrowable": True},
             "work:infra": {"input": 7_000, "generated": 700, "cash_cents": 4, "borrowable": True},
         }.items()},
     }
@@ -44,6 +45,20 @@ def load_module(path: Path):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+LOCAL_CLASSES = json.dumps(
+    {"classes": {
+        "alpha-archive": {
+            "per_item": {"input": 8_000, "generated": 600, "cash_cents": 4},
+            "bucket_cap": {"input": 12_000, "generated": 1_200, "cash_cents": 6},
+        },
+        "beta-notes": {
+            "per_item": {"input": 12_000, "generated": 1_200, "cash_cents": 8},
+            "bucket_cap": {"input": 10_000, "generated": 1_000, "cash_cents": 5},
+        },
+    }}
+)
 
 
 def cli_env() -> dict:
@@ -99,42 +114,57 @@ metadata:
 """
 
 
+def test_undeclared_local_classes_are_refused(module, failures):
+    """Without the host file only the built-ins exist: fail closed."""
+    declared = os.environ["YGG_WORK_CLASSES_FILE"]
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        os.environ["YGG_WORK_CLASSES_FILE"] = str(root / "absent.json")
+        try:
+            refused = run_cli(module, root, "dream-budget", "--admit", "--class", "alpha-archive",
+                              "--input", "100", "--generated", "10")
+        finally:
+            os.environ["YGG_WORK_CLASSES_FILE"] = declared
+        if refused.get("admitted") or refused.get("reason") != "unknown-class:alpha-archive":
+            failures.append(f"local: an undeclared class was not refused: {refused}")
+
+
 def test_registry_seeds_and_clamps(module, failures):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         registry = module.load_work_registry(root)
         if sorted(registry["classes"].keys()) != sorted(
-            ["voicegraph", "casegraph", "infra-updates", "legacy-notes-conversion", "learning-linkages", "consult-docs"]
+            ["alpha-archive", "beta-notes", "infra-updates", "legacy-notes-conversion", "learning-linkages", "consult-docs"]
         ):
-            failures.append(f"seeds: expected the six owner classes, got {sorted(registry['classes'].keys())}")
+            failures.append(f"seeds: expected four built-in and two local classes, got {sorted(registry['classes'].keys())}")
         if not all(cls["enabled"] for cls in registry["classes"].values()):
             failures.append("seeds: classes must default to enabled")
         # a persisted RAISE is clamped back to the seed; a lowering holds.
         reg_path = module.work_registry_path(root)
         reg_path.parent.mkdir(parents=True, exist_ok=True)
         reg_path.write_text(json.dumps(
-            {"classes": {"voicegraph": {"enabled": False, "per_item": {"input": 99_000, "generated": 9_000, "cash_cents": 90}}}}
+            {"classes": {"alpha-archive": {"enabled": False, "per_item": {"input": 99_000, "generated": 9_000, "cash_cents": 90}}}}
         ))
         registry = module.load_work_registry(root)
-        voicegraph = registry["classes"]["voicegraph"]
-        if voicegraph["enabled"]:
+        archive = registry["classes"]["alpha-archive"]
+        if archive["enabled"]:
             failures.append("clamp: stored disable was ignored")
-        if voicegraph["per_item"]["input"] != 8_000:
-            failures.append(f"clamp: raised per-item ceiling leaked through: {voicegraph['per_item']}")
-        if registry["classes"]["casegraph"]["per_item"]["input"] != 12_000:
+        if archive["per_item"]["input"] != 8_000:
+            failures.append(f"clamp: raised per-item ceiling leaked through: {archive['per_item']}")
+        if registry["classes"]["beta-notes"]["per_item"]["input"] != 12_000:
             failures.append("clamp: untouched class drifted from seed")
 
 
 def test_class_admission_uses_class_bucket(module, failures):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        admit = run_cli(module, root, "dream-budget", "--admit", "--class", "voicegraph",
+        admit = run_cli(module, root, "dream-budget", "--admit", "--class", "alpha-archive",
                         "--input", "5000", "--generated", "400", "--cash-cents", "2", expect_code=0)
-        if not admit.get("admitted") or admit.get("bucket") != "work:voicegraph":
+        if not admit.get("admitted") or admit.get("bucket") != "work:alpha-archive":
             failures.append(f"class-bucket: admission did not route to the class bucket: {admit}")
         ledger = json.loads((root / "dream" / "budget" / "ledger.json").read_text())
         res = ledger["reservations"].get(admit["id"], {})
-        if res.get("class_id") != "voicegraph":
+        if res.get("class_id") != "alpha-archive":
             failures.append(f"class-bucket: reservation lost its class identity: {res}")
 
 
@@ -143,9 +173,9 @@ def test_revoke_before_commit_refuses_settle(module, failures):
     the settle must refuse, book nothing, and forward the remainder once."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        admit = run_cli(module, root, "dream-budget", "--admit", "--class", "casegraph",
+        admit = run_cli(module, root, "dream-budget", "--admit", "--class", "beta-notes",
                         "--input", "6000", "--generated", "500", "--cash-cents", "3", expect_code=0)
-        run_cli(module, root, "work-registry", "--disable", "--class-id", "casegraph")
+        run_cli(module, root, "work-registry", "--disable", "--class-id", "beta-notes")
         settle = run_cli(module, root, "dream-budget", "--settle", admit["id"],
                          "--input", "6000", "--generated", "500", "--cash-cents", "3", expect_code=3)
         if settle.get("reason") != "class-revoked":
@@ -158,7 +188,7 @@ def test_revoke_before_commit_refuses_settle(module, failures):
         if "settle-refused-class-revoked" not in kinds:
             failures.append(f"revoke: no owner remainder forwarded: {kinds}")
         # re-admission while disabled must refuse + forward, not sneak through.
-        again = run_cli(module, root, "dream-budget", "--admit", "--class", "casegraph",
+        again = run_cli(module, root, "dream-budget", "--admit", "--class", "beta-notes",
                         "--input", "1000", "--generated", "100", "--cash-cents", "1")
         if again.get("admitted"):
             failures.append("revoke: disabled class admitted fresh work")
@@ -264,7 +294,7 @@ def test_focus_ranking_in_auto(module, failures):
                 {"ns": name, "last_seq": seq - 1, "last_dream_ts": None, "dreams": []}))
             # a fresh watermark file must exist; deltas come from the journal
             write_journal(root, [{"seq": seq, "ts": time.time() - age_s, "ns": name,
-                                  "file": "d.md", "origin": "host-a", "summary": "write"}])
+                                  "file": "d.md", "origin": "host-a", "summary": "write", "digest": "0" * 64}])
 
         def write_journal(root: Path, records: list) -> None:
             journal = root / "journal.jsonl"
@@ -303,11 +333,11 @@ def test_focus_ranking_in_auto(module, failures):
         try:
             # Equal raw scores (1 pending delta each): the focus doc is the
             # ONLY thing that can decide — ns-small is boosted ×4.
-            seed_ns("ns-big", 104, 4000)
-            seed_ns("ns-small", 102, 4000)
+            seed_ns("-ns-big", 104, 4000)
+            seed_ns("-ns-small", 102, 4000)
             write_journal(root, [
-                {"seq": s, "ts": time.time() - 4000, "ns": "ns-big", "file": "d.md",
-                 "origin": "host-a", "summary": "write"} for s in range(100, 105)
+                {"seq": s, "ts": time.time() - 4000, "ns": "-ns-big", "file": "d.md",
+                 "origin": "host-a", "summary": "write", "digest": "0" * 64} for s in range(100, 105)
             ])
             write_focus_doc(module, root, FOCUS_DOC_TEMPLATE.format(
                 active="- **Focus: the small one** scope: ns-small [as-of: 2026-10-16]",
@@ -316,10 +346,14 @@ def test_focus_ranking_in_auto(module, failures):
             (root / "dream" / "auto-backoff.json").unlink(missing_ok=True)
             module._dream_auto(root, "", Args())
             picked = next((ns for outcome, ns in captured if outcome in ("failed", "applied")), None)
-            if picked != "ns-small":
+            if picked != "-ns-small":
                 failures.append(f"ranking: the focused ns should outrank the churny one, picked {picked}")
-            # Exclusive focus on ns-small excludes ns-big entirely.
+            # Exclusive focus on ns-small: the matching ns still runs.
             captured.clear()
+            # the stubbed failure above left a held attempt behind; clear it
+            shutil.rmtree(root / "dream" / "-ns-small" / "pending", ignore_errors=True)
+            for leftover in ("attempt.json", "auto-backoff.json"):
+                (root / "dream" / "-ns-small" / leftover).unlink(missing_ok=True)
             write_focus_doc(module, root, FOCUS_DOC_TEMPLATE.format(
                 active="- **Focus: exclusive small** scope: ns-small exclusive [as-of: 2026-10-16]",
                 standing="",
@@ -327,13 +361,13 @@ def test_focus_ranking_in_auto(module, failures):
             (root / "dream" / "auto-backoff.json").unlink(missing_ok=True)
             message = module._dream_auto(root, "", Args())
             picked = next((ns for outcome, ns in captured if outcome in ("failed", "applied")), None)
-            if picked != "ns-small":
+            if picked != "-ns-small":
                 failures.append(f"exclusive: the matching ns must still run, picked {picked} ({message})")
             # A blocked (cooldown) namespace is NOT resurrected by its boost.
             captured.clear()
-            dream_dir = root / "dream" / "ns-small"
+            dream_dir = root / "dream" / "-ns-small"
             (dream_dir / "watermark.json").write_text(json.dumps(
-                {"ns": "ns-small", "last_seq": 102,
+                {"ns": "-ns-small", "last_seq": 102,
                  "last_dream_ts": datetime.datetime.now(datetime.timezone.utc).isoformat(), "dreams": []}))
             (root / "dream" / "auto-backoff.json").unlink(missing_ok=True)
             message = module._dream_auto(root, "", Args())
@@ -365,9 +399,8 @@ def test_prepare_manifest_records_focus(module, failures):
             failures.append(f"manifest: focus view missing or unresolved in the manifest: {focus}")
 
 
-def main() -> int:
-    module = load_module(Path(sys.argv[1]) if len(sys.argv) > 1 else MODULE_PATH)
-    failures: list[str] = []
+def run_all(module, failures) -> None:
+    test_undeclared_local_classes_are_refused(module, failures)
     test_registry_seeds_and_clamps(module, failures)
     test_class_admission_uses_class_bucket(module, failures)
     test_revoke_before_commit_refuses_settle(module, failures)
@@ -376,6 +409,16 @@ def main() -> int:
     test_focus_cannot_grant_authority(module, failures)
     test_focus_ranking_in_auto(module, failures)
     test_prepare_manifest_records_focus(module, failures)
+
+
+def main() -> int:
+    module = load_module(Path(sys.argv[1]) if len(sys.argv) > 1 else MODULE_PATH)
+    failures: list[str] = []
+    with tempfile.TemporaryDirectory() as config_dir:
+        classes_file = Path(config_dir) / "work-classes.json"
+        classes_file.write_text(LOCAL_CLASSES, encoding="utf-8")
+        os.environ["YGG_WORK_CLASSES_FILE"] = str(classes_file)
+        run_all(module, failures)
     if failures:
         print(f"work-registry+focus tests: {len(failures)} FAILURE(S)")
         for failure in failures:
