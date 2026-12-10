@@ -12,7 +12,30 @@ fail=0
 
 note() { echo "docs-ssot: $*" >&2; fail=1; }
 
-[ -f "$QUEUE" ] || { note "$QUEUE is missing"; exit 1; }
+# 3. No second file claims the queue.
+# A file that POINTS at the queue is correct and expected (CLAUDE.md must). A
+# file that reproduces one is the failure. Pointing = it names the queue's path.
+check_rivals() {
+  rivals=$(grep -rlniE '^#+ .*(pending bugs|open bugs|bug list|what is left|what.s left)' \
+    --include='*.md' docs/ . 2>/dev/null \
+    | grep -vE "^(\./)?(docs/pending-bugs\.md|docs/docs-ssot\.md|docs/archive/|docs/triage-queue\.md|CHANGELOG\.md)" \
+    | grep -vE '\.claude/worktrees/' \
+    | while IFS= read -r f; do grep -q 'docs/pending-bugs\.md' "$f" || echo "$f"; done \
+    | sort -u || true)
+  if [ -n "$rivals" ]; then
+    note "these files also advertise a bug/status list — point at $QUEUE instead:"
+    echo "$rivals" | head -10 >&2
+  fi
+}
+
+# The ledger is private and only linked into some checkouts. Where it is absent
+# there is nothing to judge, but the rival-list rule still holds.
+if [ ! -f "$QUEUE" ]; then
+  echo "docs-ssot: skipping ledger checks — $QUEUE is not present in this checkout" >&2
+  check_rivals
+  [ "$fail" -eq 0 ] && echo "docs-ssot: ok — ledger checks skipped, no rival list"
+  exit $fail
+fi
 
 # 1. No entry is CLOSED. Judged on the heading, because a live entry may well
 #    say "this half is fixed" in its body and that is honest reporting, not a
@@ -179,18 +202,12 @@ if dups:
 PY
 )
 
-# 3. No second file claims the queue.
-# A file that POINTS at the queue is correct and expected (CLAUDE.md must). A
-# file that reproduces one is the failure. Pointing = it names the queue's path.
-rivals=$(grep -rlniE '^#+ .*(pending bugs|open bugs|bug list|what is left|what.s left)' \
-  --include='*.md' docs/ . 2>/dev/null \
-  | grep -vE "^(\./)?(docs/pending-bugs\.md|docs/docs-ssot\.md|docs/archive/|docs/triage-queue\.md|CHANGELOG\.md)" \
-  | grep -vE '\.claude/worktrees/' \
-  | while IFS= read -r f; do grep -q 'docs/pending-bugs\.md' "$f" || echo "$f"; done \
-  | sort -u || true)
-if [ -n "$rivals" ]; then
-  note "these files also advertise a bug/status list — point at $QUEUE instead:"
-  echo "$rivals" | head -10 >&2
+check_rivals
+
+# 2c reads the ledger's history from this repository. Say so when there is none,
+# so that an "ok" is not mistaken for a check that ran.
+if ! git cat-file -e "origin/main:$QUEUE" 2>/dev/null; then
+  echo "docs-ssot: deleted-entry check not run — origin/main does not track $QUEUE" >&2
 fi
 
 if [ "$fail" -eq 0 ]; then

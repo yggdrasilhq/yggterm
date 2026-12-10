@@ -15,6 +15,11 @@ __pycache__/
 .todos/
 /artifacts/demos/unreleased/
 
+# The bug ledger and local lore are private. A checkout may hold a link to the
+# ledger; neither is ever committed.
+/docs/pending-bugs.md
+/lores/
+
 # Per-machine local config, not part of the repo
 .codex
 .claude/

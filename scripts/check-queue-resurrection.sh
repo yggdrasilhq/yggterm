@@ -47,7 +47,12 @@ while [ $# -gt 0 ]; do
 done
 
 QUEUE=docs/pending-bugs.md
-[ -f "$QUEUE" ] || { echo "queue-resurrection: no $QUEUE here" >&2; exit 2; }
+# The ledger is private: absent from most checkouts, and an untracked link in the
+# rest. This scan reads this repository's history, so in neither case is there
+# anything for it to look at. Say that rather than reporting a clean scan.
+[ -f "$QUEUE" ] || { echo "queue-resurrection: skipped — $QUEUE is not present in this checkout" >&2; exit 0; }
+git ls-files --error-unmatch "$QUEUE" >/dev/null 2>&1 \
+  || { echo "queue-resurrection: skipped — $QUEUE is not tracked here, so there is no history to scan" >&2; exit 0; }
 
 SINCE="$SINCE" QUEUE="$QUEUE" STRICT="$STRICT" AGAINST="$AGAINST" python3 - <<'PY'
 import collections, os, subprocess, sys

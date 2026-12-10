@@ -108,7 +108,14 @@ weakness in our own design.
 
 Open, user-confirmed bugs live in `docs/pending-bugs.md`. When the user says
 "finish the pending bugs" (or similar), that file is the work queue. Remove an
-entry in the same commit as its verified fix.
+entry as soon as its verified fix lands.
+
+⛔ **The ledger is private and is not part of this repository.** In a host's main
+checkout, `docs/pending-bugs.md` is a link to the private ledger location your
+host links in. From a sibling worktree, edit it through the main checkout's path
+(`../yggterm/docs/pending-bugs.md`). **Never create a new
+`docs/pending-bugs.md` in a worktree, and never commit it.** Where the link is
+absent (CI, a fresh clone), the ledger checks skip.
 
 **When something needs the user, it goes in `docs/owner-attention.md` and the
 work continues.** That file is the one answer to *"what is waiting on him?"* —

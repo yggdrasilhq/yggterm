@@ -4,6 +4,8 @@
 //! fixed, because three files each claimed to answer "what is open" and the one
 //! being read was stale. `docs/docs-ssot.md` states the rule; this test is what
 //! makes it hold. See `scripts/check-docs-ssot.sh` for the three conditions.
+//! The ledger itself is private; where a checkout has no link to it, the script
+//! skips the ledger checks and still passes.
 
 #![cfg(unix)]
 
@@ -38,4 +40,7 @@ fn the_bug_file_lists_only_open_items() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
+    // A passing run may still have skipped the private ledger; keep that
+    // visible under `--nocapture`.
+    eprint!("{}", String::from_utf8_lossy(&out.stderr));
 }

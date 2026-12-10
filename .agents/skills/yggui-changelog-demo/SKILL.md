@@ -22,6 +22,11 @@ Observability note: the terminal attempt ledger, viewport classifier, and app-co
 - the relevant macro or app-control path
 - a target proof bundle id under `artifacts/demos/unreleased/`
 
+Unreleased bundles stay local and are never committed: captures contain private
+desktop content. The directory is gitignored; create it if it is missing. Only
+scrubbed, released demo assets are committed, outside that directory, when a
+release needs them.
+
 ## Workflow
 
 1. Identify the user-visible claim.

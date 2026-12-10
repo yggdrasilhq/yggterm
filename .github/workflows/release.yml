@@ -30,6 +30,8 @@ jobs:
         with:
           name: yggterm-proof-bundles
           path: artifacts/demos/unreleased/**
+          # Absent in a clean checkout: unreleased captures are never committed.
+          if-no-files-found: ignore
 
   package:
     name: Package ${{ matrix.label }}
