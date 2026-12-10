@@ -54,7 +54,6 @@ DEFAULT_CONFIG = {
         "autoclaw": {}
     },
     "namespaces": [
-        {"ns": "-home-pi-data-healthgraph", "per_day": 8, "moderate_share": 0.5, "budget": 90000},
         {"ns": "-home-pi-gh-yggterm", "per_day": 8, "moderate_share": 0.5, "budget": 90000},
         {"ns": "_global", "per_day": 6, "moderate_share": 0.5, "budget": 90000}
     ],
