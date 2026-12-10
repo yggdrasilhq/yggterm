@@ -150,6 +150,37 @@ print(json.dumps(out))
 '''
 
 
+# A stand-in for `systemctl --user show`. A test states what the manager would
+# answer in `systemd.json` in the caller's home; without it the manager has no
+# units. No test reaches a real user manager.
+FAKE_SYSTEMCTL = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+path = Path(os.environ["HOME"]) / "systemd.json"
+doc = json.loads(path.read_text()) if path.exists() else {}
+units = doc.get("units", {})
+args = sys.argv[1:]
+wanted = [a.split("=", 1)[1] for a in args if a.startswith("--property=")]
+names = []
+for name in args[args.index("--") + 1:]:
+    if "@." in name:
+        sys.stderr.write("neither a valid invocation ID nor unit name\n")
+        sys.exit(1)
+    if name == "*.timer":
+        names += [n for n in units if n.endswith(".timer")]
+    else:
+        names.append(name)
+blocks = []
+for name in names:
+    known = units.get(name, {"ActiveState": "inactive", "Triggers": ""})
+    blocks.append("".join(f"{k}={v}\n" for k, v in [("Id", name), *known.items()] if k in wanted))
+sys.stdout.write("\n".join(blocks))
+if doc.get("rc", 0):
+    sys.stderr.write("Failed to connect to bus\n")
+sys.exit(doc.get("rc", 0))
+'''
+
+
 # A stand-in for the dispersal installer: records how it was called and, in
 # its default mode, makes `ygg` appear on the peer's non-interactive PATH.
 FAKE_INSTALLER = r'''#!/usr/bin/env python3
@@ -202,7 +233,7 @@ class V1Base(unittest.TestCase):
         self.bin.mkdir()
         self.ssh_log = self.base / "ssh.jsonl"
         self.ts_log = self.base / "ts.jsonl"
-        for name, text in (("ssh", FAKE_SSH), ("tailscale", FAKE_TAILSCALE)):
+        for name, text in (("ssh", FAKE_SSH), ("tailscale", FAKE_TAILSCALE), ("systemctl", FAKE_SYSTEMCTL)):
             (self.bin / name).write_text(text)
             (self.bin / name).chmod(0o755)
         self._env = dict(os.environ)
@@ -244,6 +275,8 @@ class V1Base(unittest.TestCase):
         if alias in self.peers:
             self.ssh["peers"].pop(self.peers[alias]["host"], None)
         self.write_launcher(pbin)
+        (pbin / "systemctl").write_text(FAKE_SYSTEMCTL)
+        (pbin / "systemctl").chmod(0o755)
         self.init_root(phome / ".ygg", f"host-id-{alias}", f"root-id-{alias}")
         key = make_key("server-" + alias)
         self.ssh["peers"][host] = {"home": str(phome), "path": f"{pbin}:/usr/bin:/bin", "login": LOGIN,
@@ -253,28 +286,56 @@ class V1Base(unittest.TestCase):
 
     @property
     def entry_script(self) -> Path:
-        """What a `ygg` invocation runs. Dispatch is not integrated in this
-        lane, so the default is the shipped entry point; a test about the
-        live-dispatch path opts in with `set_dispatch_integrated`."""
-        return self.base / "ygg-integrated.py" if getattr(self, "integrated", False) else SKILL_DIR / "ygg-inspect.py"
+        """What a `ygg` invocation runs: the shipped entry point, unless a test
+        about live rows opted in with `set_session_authority`."""
+        return self.base / "ygg-authority.py" if getattr(self, "authority", False) else SKILL_DIR / "ygg-inspect.py"
 
     def write_launcher(self, pbin: Path):
         launcher = pbin / "ygg"
         launcher.write_text(f'#!/bin/sh\nexec /usr/bin/python3 -B "{self.entry_script}" "$@"\n')
         launcher.chmod(0o755)
 
-    def set_dispatch_integrated(self):
-        """Simulate the future integration: the same entry point with the
-        gate open, for this host and every enrolled test peer."""
-        (self.base / "ygg-integrated.py").write_text(
-            "import runpy, sys\n"
+    def set_session_authority(self):
+        """No shipped component counts sessions or leases, so no shipped row is
+        ever live. To exercise the fleet join over live rows, wrap the entry
+        point for this host and every test peer: a root holding the file that
+        `write_authority` writes reports those counts."""
+        (self.base / "ygg-authority.py").write_text(
+            "import json, runpy, sys\n"
             f"sys.path.insert(0, {str(SKILL_DIR)!r})\n"
             "import ygg_v1\n"
-            "ygg_v1.DISPATCH_INTEGRATED = True\n"
+            "shipped = ygg_v1._local_row\n"
+            "def counted(root, name, nonce, now):\n"
+            "    row, cov, errors = shipped(root, name, nonce, now)\n"
+            "    path = root / 'test-authority.json'\n"
+            "    if not path.exists():\n"
+            "        return row, cov, errors\n"
+            "    row.update(json.loads(path.read_text()), error_code=None)\n"
+            "    return row, ygg_v1.make_coverage(name, 'live', 'ok', row['as_of'], row['ttl_seconds']), []\n"
+            "ygg_v1._local_row = counted\n"
             f"runpy.run_path({str(SKILL_DIR / 'ygg-inspect.py')!r}, run_name='__main__')\n")
-        self.integrated = True
+        self.authority = True
         for peer in self.peers.values():
             self.write_launcher(peer["bin"])
+
+    def install_dispatch(self, home: Path, state: str = "active", timer: str = "example-review.timer"):
+        """An operator's units and the manager's matching answer for them."""
+        service = timer.replace(".timer", ".service")
+        self.systemd(home, {timer: {"ActiveState": state, "Triggers": service},
+                            service: {"ExecStart": self.exec_start()}})
+
+    def exec_start(self, program: str | None = None) -> str:
+        program = program or f"/opt/example/{ygg_v1.DISPATCH_BOOTSTRAP}"
+        return f"{{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I -B {program} ; ignore_errors=no }}"
+
+    def systemd(self, home: Path, units: dict, rc: int = 0):
+        """Unit files by name (their content is never what decides) and what
+        the user manager answers about them."""
+        unit_dir = home / ".config" / "systemd" / "user"
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        for name in units:
+            (unit_dir / name).write_text("")
+        (home / "systemd.json").write_text(json.dumps({"units": units, "rc": rc}))
 
     def fake_installer(self, alias: str, mode: str = "ok") -> dict:
         """Env for a join whose peer has no `ygg`: the installer script is the
@@ -333,15 +394,9 @@ class V1Base(unittest.TestCase):
     def hosts_doc(self) -> dict:
         return json.loads((self.root / "config" / "fleet" / "hosts.json").read_text())
 
-    def write_ledger(self, root: Path, running: int = 0, leases: int = 0, boot: str | None = None,
-                     expires_in: float = 600, lease_expiry: float = 300, sessions: dict | None = None):
-        doc = {"schema_version": 1, "boot_id": boot or ygg_v1.local_boot_id(),
-               "lease_expires_at": iso(expires_in),
-               "sessions_summary": sessions if sessions is not None else dict(ygg_v1.empty_sessions_summary(), running=running),
-               "leases": [{"lease_expires_at": iso(lease_expiry)} for _ in range(leases)]}
-        if sessions == "omit":
-            del doc["sessions_summary"]
-        ygg_v1.atomic_write_json(root / "kernel" / "swarm" / "leases.json", doc)
+    def write_authority(self, root: Path, running: int = 0, leases: int = 0):
+        (root / "test-authority.json").write_text(json.dumps({
+            "sessions_summary": dict(ygg_v1.empty_sessions_summary(), running=running), "leases_active": leases}))
 
     def child_envelope(self, alias: str, **over) -> str:
         """A well-formed peer reply for `status --local`, as JSON with a {nonce} slot."""
