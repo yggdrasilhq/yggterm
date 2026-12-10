@@ -1285,7 +1285,7 @@ class DispatchStateTests(V1Base):
         doc = json.loads((self.home / "systemd.json").read_text())
         self.systemd(self.home, doc["units"], rc=1)  # still prints `active`
         self.assertIsNone(ygg_v1.systemctl_show(("Id", "ActiveState"), ["example-review.timer"]))
-        self.assertEqual(self.local_dispatch(), "off", "no artefact, nothing to be unsure about")
+        self.assertEqual(self.local_dispatch(), "unknown", "systemd could not be asked: an install in custom paths would be invisible")
         pin = self.home / ygg_v1.DISPATCH_FILES[0]
         pin.parent.mkdir(parents=True)
         pin.write_text("{}")

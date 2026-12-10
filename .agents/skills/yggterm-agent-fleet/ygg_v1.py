@@ -869,7 +869,7 @@ def dispatch_state() -> str:
             wanted.update(u for t in timers for u in t.get("Triggers", "").split() if u.endswith(".service"))
             services = systemctl_show(("Id", "ExecStart"), sorted(wanted)) if wanted else []
         if services is None:
-            return "unknown" if files else "off"
+            return "unknown"  # cannot ask systemd: an install in custom paths would read as off
         managed = {u.get("Id") for u in services if DISPATCH_BOOTSTRAP in u.get("ExecStart", "")}
         if any(t.get("ActiveState") in SYSTEMD_RUNNING and managed & set(t.get("Triggers", "").split())
                for t in timers):
