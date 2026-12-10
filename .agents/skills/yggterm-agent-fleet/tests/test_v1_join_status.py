@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -775,8 +776,8 @@ class JoinOrderAndDurabilityTests(V1Base):
         doc = self.hosts_doc()
         doc["hosts"][me] = dict(doc["hosts"]["host-b"])
         (self.root / "config" / "fleet" / "hosts.json").write_text(json.dumps(doc))
-        self.set_dispatch_integrated()
-        self.write_ledger(self.root, running=5, leases=1)
+        self.set_session_authority()
+        self.write_authority(self.root, running=5, leases=1)
         r = self.ygg("status", "--refresh", "--json")
         env = json.loads(r.stdout)
         sources = [c["source"] for c in env["coverage"]]
@@ -1218,46 +1219,126 @@ class TailnetOwnerTests(V1Base):
         self.assertEqual(ygg_v1.login_domain("x@bad domain"), "(no domain)")
 
 
-class DispatchNotIntegratedTests(V1Base):
-    """The authority file has no production writer yet, so a seeded one must
-    never make any session or host look live."""
+class DispatchStateTests(V1Base):
+    """`services.dispatch` is read from what an install leaves in the home."""
 
-    def test_item4_seeded_authority_is_unknown_never_live(self):
-        self.write_ledger(self.root, running=4, leases=2)
-        self.assertIsNone(ygg_v1.read_local_authority(self.root, time.time()))
+    def local_dispatch(self) -> str:
         r = self.ygg("status", "--local", "--json")
         doc = json.loads(r.stdout)
         host = doc["data"]["hosts"][0]
-        self.assertEqual((host["services"]["dispatch"], host["leases_active"]), ("unknown", "unknown"))
-        self.assertEqual(host["sessions_summary"], ygg_v1.empty_sessions_summary())
-        self.assertEqual(doc["coverage"][0]["quality"], "unknown")
-        self.assertEqual(doc["data"]["totals"]["live_hosts"], 0)
-        self.assertEqual(r.returncode, 3)
-        text = self.ygg("status", "--local")
-        self.assertIn("dispatch=unknown (dispatch not integrated)", text.stdout)
+        # no component counts leases or sessions, so the row is never live
+        self.assertEqual((r.returncode, doc["coverage"][0]["quality"], host["leases_active"], host["error_code"],
+                          doc["data"]["totals"]["live_hosts"]), (3, "unknown", "unknown", "ledger_unavailable", 0))
+        return host["services"]["dispatch"]
 
-    def test_item4_a_peer_with_a_seeded_authority_is_not_live_either(self):
+    def test_nothing_installed_is_off(self):
+        self.assertEqual(self.local_dispatch(), "off")
+        self.assertIn("dispatch=off", self.ygg("status", "--local").stdout)
+
+    def test_unrelated_units_are_not_dispatch(self):
+        units = self.home / ".config" / "systemd" / "user"
+        units.mkdir(parents=True)
+        (units / "backup.service").write_text(f"[Unit]\nDescription=not {ygg_v1.DISPATCH_BOOTSTRAP}\n"
+                                              "[Service]\nExecStart=/bin/true\n")
+        (units / "backup.timer").write_text("[Timer]\nOnCalendar=daily\n")
+        (units / "masked.service").symlink_to("/dev/null")
+        (units / "dangling.service").symlink_to(self.home / "gone")
+        self.assertEqual(self.local_dispatch(), "off")
+
+    def test_any_install_artefact_alone_is_installed(self):
+        for rel in (*ygg_v1.DISPATCH_FILES, ygg_v1.DISPATCH_STATE_DIR + "/" + ygg_v1.DISPATCH_MARKER):
+            path = self.home / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("{}")
+            self.assertEqual(self.local_dispatch(), "installed", rel)
+            path.unlink()
+
+    def test_the_timer_decides_between_installed_and_live(self):
+        for word, want in (("inactive", "installed"), ("failed", "installed"), ("active", "live"),
+                           ("something-new", "unknown"), (None, "unknown")):
+            self.install_dispatch(self.home, word)
+            if word is None:
+                (self.home / "systemctl-example-review.timer").unlink()
+            self.assertEqual(self.local_dispatch(), want, word)
+
+    def test_a_timer_may_name_its_service(self):
+        units = self.home / ".config" / "systemd" / "user"
+        units.mkdir(parents=True)
+        (units / "worker.service").write_text("[Service]\nExecStart = /usr/bin/python3 -I -B \\\n"
+                                              f"    /opt/example/{ygg_v1.DISPATCH_BOOTSTRAP}\n")
+        self.assertEqual(self.local_dispatch(), "installed", "a service nothing schedules")
+        (units / "clock.timer").write_text("[Timer]\nOnCalendar=hourly\nUnit=worker.service\n")
+        (self.home / "systemctl-clock.timer").write_text("active\n")
+        self.assertEqual(self.local_dispatch(), "live")
+
+    def test_what_cannot_be_read_is_unknown_never_off(self):
+        for exc in (PermissionError, RuntimeError):
+            with mock.patch.object(ygg_v1.os, "listdir", side_effect=exc):
+                self.assertEqual(ygg_v1.dispatch_state(), "unknown")
+
+    def test_a_hung_or_missing_systemctl_cannot_be_asked(self):
+        for exc in (subprocess.TimeoutExpired("systemctl", 1), FileNotFoundError()):
+            with mock.patch.object(ygg_v1.subprocess, "run", side_effect=exc):
+                self.assertIsNone(ygg_v1.systemctl_active_state("example-review.timer"))
+
+    def test_a_peers_dispatch_state_crosses_the_wire_with_its_counts_unknown(self):
         self.enroll("host-b")
-        self.write_ledger(self.peers["host-b"]["root"], running=4, leases=2)
+        self.install_dispatch(self.peers["host-b"]["home"], "active")
         r = self.ygg("status", "--refresh", "--json")
-        by = {c["source"]: c["quality"] for c in json.loads(r.stdout)["coverage"]}
-        self.assertNotIn("live", by.values())
+        doc = json.loads(r.stdout)
+        rows = {h["name"]: h for h in doc["data"]["hosts"]}
+        self.assertEqual(rows["host-b"]["services"]["dispatch"], "live")
+        self.assertEqual(rows["host-b"]["leases_active"], "unknown")
+        self.assertEqual({c["quality"] for c in doc["coverage"]}, {"unknown"})
+        text = self.ygg("status", "--refresh").stdout
+        self.assertIn("host-b: reachable (unknown) dispatch=live", text)
+        self.assertIn("dispatch=off", text)
+
+    def test_a_peer_on_an_older_release_still_renders(self):
+        self.enroll("host-b")
+        error = {"source": "host-b", "error_code": "ledger_unavailable",
+                 "remediation": ygg_v1.ERROR_CATALOG["ledger_unavailable"]}
+        self.peer_state("host-b")["override_stdout"] = self.child_envelope(
+            "host-b", ok=False, errors=[error],
+            coverage=[{"source": "host-b", "quality": "unknown", "reason": "ledger_unavailable",
+                       "as_of": iso(), "ttl_seconds": 30}],
+            row={"services": {"daemon": "unknown", "dispatch": "unknown"}, "leases_active": "unknown",
+                 "error_code": "ledger_unavailable"})
+        self.peer_state("host-b")["override_rc"] = 3
+        self.save()
+        text = self.ygg("status", "--refresh").stdout
+        self.assertIn("host-b: reachable (unknown) dispatch=unknown\n", text)
+
+    def test_a_peer_without_a_root_is_named_as_that_not_as_drift(self):
+        self.enroll("host-b")
+        (self.peers["host-b"]["root"] / "root.json").unlink()
+        doc = json.loads(self.ygg("status", "--refresh", "--json").stdout)
+        cov = next(c for c in doc["coverage"] if c["source"] == "host-b")
+        self.assertEqual((cov["quality"], cov["reason"]), ("unknown", "fs_root_uninitialized"))
+
+    def test_the_artefact_names_match_the_installer(self):
+        sys.path.insert(0, str(REPO_ROOT))
+        from tools.swarmharness import composer_review, stage_managed_composer
+        tick = runpy.run_path(str(REPO_ROOT / "tools" / "swarmharness" / ygg_v1.DISPATCH_BOOTSTRAP))
+        self.assertEqual(stage_managed_composer.BOOTSTRAP_NAME, ygg_v1.DISPATCH_BOOTSTRAP)
+        self.assertEqual(tick["default_config_path"](), str(self.home / ygg_v1.DISPATCH_FILES[0]))
+        self.assertEqual(composer_review.MANAGED_ENROLLED_MARKER_NAME, ygg_v1.DISPATCH_MARKER)
 
 
 class StatusTests(V1Base):
-    """Status behaviour once dispatch is integrated (the gate is opened by the
-    fixture); `DispatchNotIntegratedTests` pins the shipped, gated behaviour."""
+    """The fleet join over live rows, which only the fixture's stand-in session
+    authority can produce."""
     PEERS = ("host-b", "host-c")
 
     def setUp(self):
         super().setUp()
-        self.set_dispatch_integrated()
+        self.set_session_authority()
 
     def live_fleet(self):
         self.enroll("host-b")
         self.enroll("host-c")
         for root in (self.root, self.peers["host-b"]["root"], self.peers["host-c"]["root"]):
-            self.write_ledger(root, running=1, leases=1)
+            self.write_authority(root, running=1, leases=1)
 
     def status(self, *a):
         r = self.ygg("status", "--json", *a)
@@ -1267,49 +1348,13 @@ class StatusTests(V1Base):
         self.live_fleet()
         peer = self.peer_state("host-b")
         peer["override_stdout"] = self.child_envelope("host-b")
-        peer["override_rc"] = 1
-        self.save()
-        result, doc = self.status("--refresh")
-        self.assertEqual(result.returncode, 3)
-        self.assertNotEqual(next(c for c in doc["coverage"] if c["source"] == "host-b")["quality"], "live")
-
-    def test_finding17_authority_evidence_is_validated_not_assumed(self):
-        patcher = mock.patch.object(ygg_v1, "DISPATCH_INTEGRATED", True)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        now = time.time()
-        self.assertIsNone(ygg_v1.read_local_authority(self.root, now), "no ledger -> unknown")
-        (self.root / "kernel" / "swarm").mkdir(parents=True, exist_ok=True)
-        self.assertIsNone(ygg_v1.read_local_authority(self.root, now), "a readable swarm dir alone is not evidence")
-        self.write_ledger(self.root, running=3, leases=2)
-        self.assertEqual(ygg_v1.read_local_authority(self.root, now)["leases_active"], 2)
-        self.write_ledger(self.root, boot="00000000-wrong-boot")
-        self.assertIsNone(ygg_v1.read_local_authority(self.root, now))
-        self.write_ledger(self.root, expires_in=-5)
-        self.assertIsNone(ygg_v1.read_local_authority(self.root, now))
-        self.write_ledger(self.root, sessions="omit")
-        self.assertIsNone(ygg_v1.read_local_authority(self.root, now))
-        self.write_ledger(self.root, leases=3, lease_expiry=-5)
-        self.assertEqual(ygg_v1.read_local_authority(self.root, now)["leases_active"], 0, "expired leases are not counted")
-        (self.root / "kernel" / "swarm" / "leases.json").write_text("{torn")
-        self.assertIsNone(ygg_v1.read_local_authority(self.root, now))
-
-    def test_row8_missing_or_unprovable_ledger_is_unknown_never_live_with_zero(self):
-        for setup in (lambda: None, lambda: (self.root / "kernel" / "swarm").mkdir(parents=True, exist_ok=True),
-                      lambda: self.write_ledger(self.root, boot="not-this-boot")):
-            setup()
-            r, doc = self.status("--local")
-            self.assertEqual(r.returncode, 3)
-            host = doc["data"]["hosts"][0]
-            self.assertEqual((host["services"]["dispatch"], host["leases_active"], host["error_code"]),
-                             ("unknown", "unknown", "ledger_unavailable"))
-            self.assertEqual(doc["coverage"][0]["quality"], "unknown")
-            self.assertEqual(doc["data"]["totals"]["live_hosts"], 0)
-        self.write_ledger(self.root, running=2, leases=1)
-        r, doc = self.status("--local")
-        self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertEqual(doc["data"]["hosts"][0]["services"]["dispatch"], "live")
-        self.assertEqual(doc["data"]["totals"]["leases_active"], 1)
+        for rc in (1, 3):  # a crash, and an `ok: true` body under the not-ok status
+            peer["override_rc"] = rc
+            self.save()
+            result, doc = self.status("--refresh")
+            self.assertEqual(result.returncode, 3, rc)
+            cov = next(c for c in doc["coverage"] if c["source"] == "host-b")
+            self.assertEqual((cov["quality"], cov["reason"]), ("unknown", "contract_hash_mismatch"), rc)
 
     def test_row7_ttl_cap_exclusion_replay_and_registry_invalidation(self):
         self.live_fleet()
@@ -1567,14 +1612,13 @@ class InitAndWalkthroughTests(V1Base):
         self.assertEqual(self.ygg("join", target, "--check-only", "--json").returncode, 0)
         self.assertEqual(self.ygg("join", target, "--json").returncode, 0)
         self.assertEqual(len(self.installer_calls()), 1, "an enrolled peer is not re-installed")
-        # 7. status: both hosts answer, but dispatch is not integrated, so nothing is live
-        for root in (self.root, peer_root):
-            self.write_ledger(root, running=1, leases=0)
+        # 7. status: both hosts answer and neither has dispatch; nothing counts leases
         r = self.ygg("status", "--json")
         doc = json.loads(r.stdout)
         self.assertEqual(r.returncode, 3, r.stdout)
         self.assertEqual({c["quality"] for c in doc["coverage"]}, {"unknown"})
         self.assertEqual({h["reachability"] for h in doc["data"]["hosts"]}, {"reachable"})
+        self.assertEqual({h["services"]["dispatch"] for h in doc["data"]["hosts"]}, {"off"})
 
 
 class PrivateDenylistScanTests(V1Base):

@@ -34,6 +34,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -137,6 +138,9 @@ RE_DNS_LABEL_SAFE = re.compile(r"[^a-z0-9._-]")
 
 SESSION_STATES = ("running", "waiting_for_input", "needs_attention", "idle", "exited", "unknown")
 SERVICE_STATES = ("live", "down", "unknown")
+# `dispatch` also says how far from live it is. A peer on an older release only
+# ever sends `unknown`.
+DISPATCH_STATES = SERVICE_STATES + ("off", "installed")
 REACHABILITY = ("reachable", "unreachable", "unknown")
 TRANSPORTS = ("tailscale_ssh", "ssh")
 
@@ -297,8 +301,8 @@ def validate_host_row(h) -> None:
     _need(_is_re(h["ygg_version"], RE_SEMVER, 32), "invalid ygg_version")
     svc = h["services"]
     _need(type(svc) is dict and set(svc) == {"daemon", "dispatch"}, "invalid services keys")
-    for state in svc.values():
-        _need(type(state) is str and state in SERVICE_STATES, "invalid service state")
+    for name, allowed in (("daemon", SERVICE_STATES), ("dispatch", DISPATCH_STATES)):
+        _need(type(svc[name]) is str and svc[name] in allowed, "invalid service state")
     validate_sessions_summary(h["sessions_summary"])
     validate_leases(h["leases_active"])
     ec = h["error_code"]
@@ -552,13 +556,6 @@ def local_login() -> str:
     return pwd.getpwuid(os.getuid()).pw_name
 
 
-def local_boot_id() -> str | None:
-    try:
-        return Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip() or None
-    except OSError:
-        return None
-
-
 def contract_hash() -> str:
     from ygg_command_tree import CONTRACT_HASH
     return CONTRACT_HASH
@@ -590,7 +587,6 @@ def fleet_paths(ygg_root: Path) -> dict:
         "ssh_config": fleet_dir / "ssh_config",
         "ssh_config_sha": fleet_dir / "ssh_config.sha256",
         "known_hosts": fleet_dir / "known_hosts",
-        "ledger": swarm_dir / "leases.json",
     }
 
 
@@ -793,53 +789,89 @@ def commit_fleet_views(ygg_root: Path, op: str, alias: str, transform_fn, fault_
 
 
 # ---------------------------------------------------------------------------
-# 3b. Local authority evidence (dispatch ledger) for `status`
+# 3b. Managed dispatch on this host, for `status`
 # ---------------------------------------------------------------------------
 
-# The dispatcher does not yet write or admit this ledger, so a file at that
-# path is a seeded claim, not evidence. Until the dispatch integration lands
-# and flips this constant, no host is ever reported as having live dispatch.
-DISPATCH_INTEGRATED = False
-DISPATCH_NOT_INTEGRATED_TEXT = "unknown (dispatch not integrated)"
+# What installing managed dispatch leaves in the user's home
+# (docs/spec-composer-managed-callsite.md). The unit names are the operator's
+# choice, so a unit is recognised by the bootstrap its ExecStart runs.
+DISPATCH_BOOTSTRAP = "composer-managed-tick.py"
+DISPATCH_FILES = (
+    ".yggterm/config/swarm/composer-managed.json",
+    ".yggterm/swarm/composer/managed/bin/" + DISPATCH_BOOTSTRAP,
+)
+DISPATCH_STATE_DIR = ".yggterm/swarm/composer"
+DISPATCH_MARKER = "managed-review-enrolled.json"
+SYSTEMCTL_TIMEOUT_SECONDS = 3
+SYSTEMD_NOT_RUNNING = ("inactive", "failed", "activating", "deactivating", "maintenance", "unknown")
 
 
-def read_local_authority(ygg_root: Path, now: float) -> dict | None:
-    """Return validated dispatch/session evidence, or None.
-
-    While the dispatcher is not integrated this is always None. The only
-    source is `kernel/swarm/leases.json`, and it is trusted only with
-    evidence: it must parse, carry this boot's id, an unexpired authority
-    lease, and a session summary. Anything less is None, which the caller
-    reports as `unknown` - never as a live host with zero leases."""
-    if not DISPATCH_INTEGRATED:
-        return None
+def systemctl_active_state(unit: str) -> str | None:
+    """`systemctl --user is-active`'s word for `unit`, or None when the user
+    manager could not be asked."""
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())  # absent in some ssh sessions
     try:
-        raw = read_bytes_or_none(fleet_paths(ygg_root)["ledger"])
-        if raw is None:
-            return None
-        doc = json.loads(raw.decode("utf-8"))
-        if type(doc) is not dict or doc.get("schema_version") != 1:
-            return None
-        boot = local_boot_id()
-        if boot is None or doc.get("boot_id") != boot:
-            return None
-        if parse_iso_utc(doc.get("lease_expires_at")) <= now:
-            return None
-        validate_sessions_summary(doc.get("sessions_summary"))
-        leases = doc.get("leases")
-        if type(leases) is not list or len(leases) > 10000:
-            return None
-        active = 0
-        for item in leases:
-            if type(item) is not dict:
-                return None
-            if item.get("boot_id", boot) != boot:
-                continue
-            if parse_iso_utc(item.get("lease_expires_at")) > now:
-                active += 1
-        return {"leases_active": active, "sessions_summary": dict(doc["sessions_summary"])}
-    except (OSError, ValueError, TypeError, UnicodeDecodeError):
+        proc = subprocess.run(["systemctl", "--user", "is-active", "--", unit], env=env, stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=SYSTEMCTL_TIMEOUT_SECONDS)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
+    return proc.stdout.strip() or None
+
+
+def _present(path: Path) -> bool:
+    """False only on proof of absence; any other stat failure propagates."""
+    try:
+        path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return True
+
+
+def _unit_values(path: Path, key: str) -> list:
+    try:
+        if not stat.S_ISREG(os.stat(path).st_mode):  # a masked unit; never open a FIFO
+            return []
+    except FileNotFoundError:  # a dangling link
+        return []
+    with open(path, "rb") as fh:
+        text = fh.read(65536).decode("utf-8", "replace").replace("\\\n", " ")
+    pattern = re.compile(r"\s*%s\s*=(.*)" % key)
+    return [m.group(1).strip() for m in map(pattern.match, text.splitlines()) if m]
+
+
+def _managed_units() -> tuple[list, list]:
+    """-> (services that run the bootstrap, timers that start one of them)."""
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    unit_dir = (Path(xdg) if xdg else Path.home() / ".config") / "systemd" / "user"
+    try:
+        names = sorted(os.listdir(unit_dir))
+    except FileNotFoundError:
+        return [], []
+    services = [n for n in names if n.endswith(".service")
+                and any(DISPATCH_BOOTSTRAP in v for v in _unit_values(unit_dir / n, "ExecStart"))]
+    timers = [n for n in names if services and n.endswith(".timer")
+              and (_unit_values(unit_dir / n, "Unit") or [n[:-len(".timer")] + ".service"])[-1] in services]
+    return services, timers
+
+
+def dispatch_state() -> str:
+    """Managed dispatch here: `off` (nothing installed), `installed` (present,
+    no timer active), `live` (its timer is active) or `unknown` (something is
+    there, or could be, and cannot be read). Read-only; never raises."""
+    try:
+        services, timers = _managed_units()
+        if timers:
+            words = [systemctl_active_state(t) for t in timers]
+            if any(w in ("active", "reloading") for w in words):
+                return "live"
+            return "installed" if all(w in SYSTEMD_NOT_RUNNING for w in words) else "unknown"
+        state_dir = Path(os.environ.get("COMPOSER_STATE") or Path.home() / DISPATCH_STATE_DIR)
+        present = services or any(_present(Path.home() / rel) for rel in DISPATCH_FILES) \
+            or _present(state_dir / DISPATCH_MARKER)
+        return "installed" if present else "off"
+    except Exception:  # noqa: BLE001 - a status read never fails the verb
+        return "unknown"
 
 
 # ---------------------------------------------------------------------------
@@ -2069,26 +2101,16 @@ def _row(name: str, host_id: str, root_id: str, login: str, reach: str, as_of: s
 
 
 def _local_row(root: Path, name: str, nonce: str, now: float) -> tuple[dict, dict, list]:
+    """Dispatch state is observed here. Nothing writes a session or lease
+    summary, so the row itself is never `live` and its counts stay unknown."""
     iso = utc_now_iso(now)
     doc = read_root_json(root)
-    login = local_login()
-    if doc is None:
-        row = _row(name, "unknown", "unknown", login, "unknown", iso, SNAPSHOT_TTL_SECONDS, SNAPSHOT_TTL_SECONDS,
-                   nonce, 0, YGG_VERSION, {"daemon": "unknown", "dispatch": "unknown"},
-                   empty_sessions_summary(), "unknown", "fs_root_uninitialized")
-        return row, make_coverage(name, "unknown", "fs_root_uninitialized", iso, SNAPSHOT_TTL_SECONDS), \
-            [make_error_record(name, "fs_root_uninitialized")]
-    auth = read_local_authority(root, now)
-    if auth is None:
-        row = _row(name, doc["host_id"], doc["root_id"], login, "reachable", iso, SNAPSHOT_TTL_SECONDS,
-                   SNAPSHOT_TTL_SECONDS, nonce, 0, YGG_VERSION, {"daemon": "unknown", "dispatch": "unknown"},
-                   empty_sessions_summary(), "unknown", "ledger_unavailable")
-        return row, make_coverage(name, "unknown", "ledger_unavailable", iso, SNAPSHOT_TTL_SECONDS), \
-            [make_error_record(name, "ledger_unavailable")]
-    row = _row(name, doc["host_id"], doc["root_id"], login, "reachable", iso, SNAPSHOT_TTL_SECONDS,
-               SNAPSHOT_TTL_SECONDS, nonce, 0, YGG_VERSION, {"daemon": "unknown", "dispatch": "live"},
-               auth["sessions_summary"], auth["leases_active"], None)
-    return row, make_coverage(name, "live", "ok", iso, SNAPSHOT_TTL_SECONDS), []
+    code = "fs_root_uninitialized" if doc is None else "ledger_unavailable"
+    row = _row(name, doc["host_id"] if doc else "unknown", doc["root_id"] if doc else "unknown", local_login(),
+               "reachable" if doc else "unknown", iso, SNAPSHOT_TTL_SECONDS, SNAPSHOT_TTL_SECONDS, nonce, 0,
+               YGG_VERSION, {"daemon": "unknown", "dispatch": dispatch_state()}, empty_sessions_summary(),
+               "unknown", code)
+    return row, make_coverage(name, "unknown", code, iso, SNAPSHOT_TTL_SECONDS), [make_error_record(name, code)]
 
 
 def _unreachable_quality(code: str) -> tuple[str, str]:
@@ -2137,17 +2159,20 @@ def _probe_peer(root: Path, alias: str, entry: dict, nonce: str, local_host_id: 
         return _peer_problem(alias, entry, nonce, t0, "contract_hash_mismatch")
     if rc == 127 and not out.strip():
         return _peer_problem(alias, entry, nonce, t0, "remote_path_missing")
-    if rc != 0:
+    if rc not in (0, 3):  # 3 is `status` answering `ok: false`
         return _peer_problem(alias, entry, nonce, t0, "contract_hash_mismatch")
     try:
         env = parse_peer_json(out)
         validate_envelope(env, "status")
         _need(env["command"] == ["status"] and env["data"] and len(env["data"]["hosts"]) == 1, "shape")
+        _need(rc == 0 or not env["ok"], "exit status")
         child_hash = env["data"]["config_hash"]
         _need(RE_HEX64.fullmatch(child_hash) is not None, "config hash")
     except (ValueError, KeyError, TypeError):
         return _peer_problem(alias, entry, nonce, t0, "contract_hash_mismatch")
     ch = env["data"]["hosts"][0]
+    if ch["error_code"] == "fs_root_uninitialized":  # no root, so no identity to compare
+        return _peer_problem(alias, entry, nonce, t0, "fs_root_uninitialized")
     # 1. identity
     if (ch["host_id"], ch["root_id"], ch["ssh_login"]) != (entry["host_id"], entry["root_id"], entry["ssh_login"]):
         return _peer_problem(alias, entry, nonce, t0, "identity_drift")
@@ -2177,7 +2202,8 @@ def _probe_peer(root: Path, alias: str, entry: dict, nonce: str, local_host_id: 
     elif ch["services"]["dispatch"] == "unknown" or ch["leases_active"] == "unknown":
         code = "ledger_unavailable"
     if code is not None:
-        shown = {"version": ch["ygg_version"], "services": {"daemon": ch["services"]["daemon"], "dispatch": "unknown"},
+        # The counts are not trusted; the peer's own dispatch observation is.
+        shown = {"version": ch["ygg_version"], "services": ch["services"],
                  "sessions": empty_sessions_summary(), "leases": "unknown"}
         return _peer_problem(alias, entry, nonce, t0, code, quality="unknown", reach="reachable",
                              as_of=ch["as_of"], ttl=raw_ttl, eff=eff, shown=shown)
@@ -2304,10 +2330,8 @@ def _emit_status(pairs: list, snapshot_id: str, config_hash: str, errors: list, 
     else:
         print("ygg status: live=%d non_live=%d leases=%s" % (totals["live_hosts"], totals["non_live_hosts"], totals["leases_active"]))
         for row, cov in pairs:
-            dispatch = row["services"]["dispatch"]
-            if dispatch == "unknown" and not DISPATCH_INTEGRATED:
-                dispatch = DISPATCH_NOT_INTEGRATED_TEXT
-            print("  %s: %s (%s) dispatch=%s" % (row["name"], row["reachability"], cov["quality"], dispatch))
+            print("  %s: %s (%s) dispatch=%s" % (row["name"], row["reachability"], cov["quality"],
+                                               row["services"]["dispatch"]))
     return 0 if ok else 3
 
 
