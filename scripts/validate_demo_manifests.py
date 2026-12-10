@@ -63,6 +63,10 @@ def validate_bundle(bundle_dir: Path) -> list[str]:
 
 def main() -> int:
     root = Path(__file__).resolve().parents[1] / "artifacts" / "demos" / "unreleased"
+    if not root.is_dir():
+        # Unreleased captures stay on the machine that made them.
+        print("no local demo bundles; nothing to validate")
+        return 0
     bundles = sorted(path for path in root.iterdir() if path.is_dir())
     issues: list[str] = []
     if not bundles:

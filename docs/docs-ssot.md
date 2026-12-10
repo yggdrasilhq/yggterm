@@ -26,7 +26,12 @@ never copy the answer.
 
 ## What `pending-bugs.md` may contain
 
-**Open items only.** An entry is removed in the same commit as its verified fix
+The ledger is private and untracked: a host links it into its main checkout,
+and a sibling worktree edits it through that checkout's path. Never create or
+commit a copy here. Where it is absent, the checks below that read it skip, and
+the history checks have no tracked history to read.
+
+**Open items only.** An entry is removed as soon as its verified fix lands
 — that rule already existed and was not kept, which is how the file reached
 3,001 lines with 1,442 of them describing bugs that were already dead.
 
@@ -68,7 +73,8 @@ the field guide.
 ## Enforcement
 
 `scripts/check-docs-ssot.sh` runs in the test suite
-(`docs_ssot::the_bug_file_lists_only_open_items`). It fails when:
+(`docs_ssot::the_bug_file_lists_only_open_items`). Where the ledger is present,
+or for item 3 in any checkout, it fails when:
 
 1. `docs/pending-bugs.md` contains a closure marker (`✅`, `~~…~~`, `CLOSED`,
    `FIXED AND VERIFIED`, `FOUND AND FIXED`, `SHIPPED`) — a closed entry belongs

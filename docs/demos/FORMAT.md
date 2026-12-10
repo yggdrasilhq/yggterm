@@ -8,6 +8,9 @@ During active development:
 
 - `artifacts/demos/unreleased/<feature-id>/`
 
+This directory is local and gitignored. Captures show real desktop content, so
+they are never committed, and the directory is normally absent from a clone.
+
 At release cut time, selected bundles can be promoted or copied into a release-specific location outside this repo or into a website ingestion pipeline.
 
 ## Required Files
@@ -80,4 +83,4 @@ Daemon hot-update bundles must record whether the update preserved live PTY owne
 
 ## Commit Policy
 
-Small manifests, summaries, and selected screenshots can live in git. Heavy recordings and transient capture outputs may be published externally or attached in CI artifacts rather than committed by default.
+Nothing under `artifacts/demos/unreleased/` is committed or uploaded from a developer machine. If a release needs demo assets, scrub them first and commit only the released copies outside that directory.
