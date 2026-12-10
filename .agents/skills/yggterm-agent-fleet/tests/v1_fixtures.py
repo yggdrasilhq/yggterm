@@ -150,14 +150,34 @@ print(json.dumps(out))
 '''
 
 
-# A stand-in for `systemctl --user is-active <unit>`: a unit's state is the
-# word in a file in the caller's home, so no test reaches a real user manager.
-FAKE_SYSTEMCTL = r'''#!/bin/sh
-state="$HOME/systemctl-$4"
-[ -f "$state" ] || { echo "Failed to connect to bus" >&2; exit 1; }
-word=$(cat "$state")
-echo "$word"
-[ "$word" = active ]
+# A stand-in for `systemctl --user show`. A test states what the manager would
+# answer in `systemd.json` in the caller's home; without it the manager has no
+# units. No test reaches a real user manager.
+FAKE_SYSTEMCTL = r'''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+path = Path(os.environ["HOME"]) / "systemd.json"
+doc = json.loads(path.read_text()) if path.exists() else {}
+units = doc.get("units", {})
+args = sys.argv[1:]
+wanted = [a.split("=", 1)[1] for a in args if a.startswith("--property=")]
+names = []
+for name in args[args.index("--") + 1:]:
+    if "@." in name:
+        sys.stderr.write("neither a valid invocation ID nor unit name\n")
+        sys.exit(1)
+    if name == "*.timer":
+        names += [n for n in units if n.endswith(".timer")]
+    else:
+        names.append(name)
+blocks = []
+for name in names:
+    known = units.get(name, {"ActiveState": "inactive", "Triggers": ""})
+    blocks.append("".join(f"{k}={v}\n" for k, v in [("Id", name), *known.items()] if k in wanted))
+sys.stdout.write("\n".join(blocks))
+if doc.get("rc", 0):
+    sys.stderr.write("Failed to connect to bus\n")
+sys.exit(doc.get("rc", 0))
 '''
 
 
@@ -291,7 +311,6 @@ class V1Base(unittest.TestCase):
             "    if not path.exists():\n"
             "        return row, cov, errors\n"
             "    row.update(json.loads(path.read_text()), error_code=None)\n"
-            "    row['services']['dispatch'] = 'live'\n"
             "    return row, ygg_v1.make_coverage(name, 'live', 'ok', row['as_of'], row['ttl_seconds']), []\n"
             "ygg_v1._local_row = counted\n"
             f"runpy.run_path({str(SKILL_DIR / 'ygg-inspect.py')!r}, run_name='__main__')\n")
@@ -299,17 +318,24 @@ class V1Base(unittest.TestCase):
         for peer in self.peers.values():
             self.write_launcher(peer["bin"])
 
-    def install_dispatch(self, home: Path, state: str | None = None, timer: str = "example-review.timer"):
-        """Lay down what an operator install leaves; `state` is what the user
-        manager answers for the timer (None: it cannot be asked)."""
-        units = home / ".config" / "systemd" / "user"
-        units.mkdir(parents=True, exist_ok=True)
+    def install_dispatch(self, home: Path, state: str = "active", timer: str = "example-review.timer"):
+        """An operator's units and the manager's matching answer for them."""
         service = timer.replace(".timer", ".service")
-        (units / service).write_text("[Service]\nType=oneshot\nExecStart=/usr/bin/python3 -I -B "
-                                     f"%h/bin/{ygg_v1.DISPATCH_BOOTSTRAP}\n")
-        (units / timer).write_text("[Timer]\nOnCalendar=hourly\n")
-        if state is not None:
-            (home / f"systemctl-{timer}").write_text(state + "\n")
+        self.systemd(home, {timer: {"ActiveState": state, "Triggers": service},
+                            service: {"ExecStart": self.exec_start()}})
+
+    def exec_start(self, program: str | None = None) -> str:
+        program = program or f"/opt/example/{ygg_v1.DISPATCH_BOOTSTRAP}"
+        return f"{{ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -I -B {program} ; ignore_errors=no }}"
+
+    def systemd(self, home: Path, units: dict, rc: int = 0):
+        """Unit files by name (their content is never what decides) and what
+        the user manager answers about them."""
+        unit_dir = home / ".config" / "systemd" / "user"
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        for name in units:
+            (unit_dir / name).write_text("")
+        (home / "systemd.json").write_text(json.dumps({"units": units, "rc": rc}))
 
     def fake_installer(self, alias: str, mode: str = "ok") -> dict:
         """Env for a join whose peer has no `ygg`: the installer script is the

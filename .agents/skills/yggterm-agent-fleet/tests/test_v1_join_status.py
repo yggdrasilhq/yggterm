@@ -1254,22 +1254,65 @@ class DispatchStateTests(V1Base):
             path.unlink()
 
     def test_the_timer_decides_between_installed_and_live(self):
-        for word, want in (("inactive", "installed"), ("failed", "installed"), ("active", "live"),
-                           ("something-new", "unknown"), (None, "unknown")):
-            self.install_dispatch(self.home, word)
-            if word is None:
-                (self.home / "systemctl-example-review.timer").unlink()
-            self.assertEqual(self.local_dispatch(), want, word)
+        for state, want in (("inactive", "installed"), ("failed", "installed"), ("active", "live")):
+            self.install_dispatch(self.home, state)
+            self.assertEqual(self.local_dispatch(), want, state)
 
-    def test_a_timer_may_name_its_service(self):
-        units = self.home / ".config" / "systemd" / "user"
-        units.mkdir(parents=True)
-        (units / "worker.service").write_text("[Service]\nExecStart = /usr/bin/python3 -I -B \\\n"
-                                              f"    /opt/example/{ygg_v1.DISPATCH_BOOTSTRAP}\n")
-        self.assertEqual(self.local_dispatch(), "installed", "a service nothing schedules")
-        (units / "clock.timer").write_text("[Timer]\nOnCalendar=hourly\nUnit=worker.service\n")
-        (self.home / "systemctl-clock.timer").write_text("active\n")
+    def test_effective_values_decide_not_the_unit_files(self):
+        timer, service = "example-review.timer", "example-review.service"
+        active = {"ActiveState": "active", "Triggers": service}
+        # a drop-in replaced ExecStart: the file may still name the bootstrap
+        self.systemd(self.home, {timer: active, service: {"ExecStart": self.exec_start("/opt/example/other.py")}})
+        (self.home / ".config" / "systemd" / "user" / service).write_text(
+            f"[Service]\nExecStart=/opt/example/{ygg_v1.DISPATCH_BOOTSTRAP}\n")
+        self.assertEqual(self.local_dispatch(), "off")
+        # the timer's effective Unit= points elsewhere
+        self.systemd(self.home, {timer: {"ActiveState": "active", "Triggers": "other.service"},
+                                 service: {"ExecStart": self.exec_start()},
+                                 "other.service": {"ExecStart": self.exec_start("/opt/example/other.py")}})
+        self.assertEqual(self.local_dispatch(), "installed")
+        # and a drop-in may be what makes a plainly named pair run the bootstrap
+        self.systemd(self.home, {timer: active, service: {"ExecStart": self.exec_start()}})
         self.assertEqual(self.local_dispatch(), "live")
+
+    def test_a_template_unit_file_does_not_blind_the_probe(self):
+        self.install_dispatch(self.home)
+        (self.home / ".config" / "systemd" / "user" / "worker@.service").write_text("")
+        self.assertEqual(self.local_dispatch(), "live")
+
+    def test_an_answer_with_a_failed_exit_is_not_an_answer(self):
+        self.install_dispatch(self.home)
+        doc = json.loads((self.home / "systemd.json").read_text())
+        self.systemd(self.home, doc["units"], rc=1)  # still prints `active`
+        self.assertIsNone(ygg_v1.systemctl_show(("Id", "ActiveState"), ["example-review.timer"]))
+        self.assertEqual(self.local_dispatch(), "off", "no artefact, nothing to be unsure about")
+        pin = self.home / ygg_v1.DISPATCH_FILES[0]
+        pin.parent.mkdir(parents=True)
+        pin.write_text("{}")
+        self.assertEqual(self.local_dispatch(), "unknown")
+
+    def test_a_cached_snapshot_does_not_replay_a_stopped_local_timer(self):
+        self.install_dispatch(self.home)
+        first = json.loads(self.ygg("status", "--refresh", "--json").stdout)
+        self.assertEqual(first["data"]["hosts"][0]["services"]["dispatch"], "live")
+        self.install_dispatch(self.home, "inactive")
+        again = json.loads(self.ygg("status", "--json").stdout)
+        self.assertEqual(again["data"]["snapshot_id"], first["data"]["snapshot_id"], "served from the cache")
+        self.assertEqual(again["data"]["hosts"][0]["services"]["dispatch"], "installed")
+
+    def test_a_cached_snapshot_does_not_replay_a_peers_live(self):
+        self.enroll("host-b")
+        home = self.peers["host-b"]["home"]
+        self.install_dispatch(home)
+        first = json.loads(self.ygg("status", "--refresh", "--json").stdout)
+        self.install_dispatch(home, "inactive")
+        again = json.loads(self.ygg("status", "--json").stdout)
+        self.assertNotEqual(again["data"]["snapshot_id"], first["data"]["snapshot_id"])
+        rows = {h["name"]: h for h in again["data"]["hosts"]}
+        self.assertEqual(rows["host-b"]["services"]["dispatch"], "installed")
+        # nothing is live now, so the next call may use the cache again
+        third = json.loads(self.ygg("status", "--json").stdout)
+        self.assertEqual(third["data"]["snapshot_id"], again["data"]["snapshot_id"])
 
     def test_what_cannot_be_read_is_unknown_never_off(self):
         for exc in (PermissionError, RuntimeError):
@@ -1279,11 +1322,11 @@ class DispatchStateTests(V1Base):
     def test_a_hung_or_missing_systemctl_cannot_be_asked(self):
         for exc in (subprocess.TimeoutExpired("systemctl", 1), FileNotFoundError()):
             with mock.patch.object(ygg_v1.subprocess, "run", side_effect=exc):
-                self.assertIsNone(ygg_v1.systemctl_active_state("example-review.timer"))
+                self.assertIsNone(ygg_v1.systemctl_show(("Id",), ["example-review.timer"]))
 
     def test_a_peers_dispatch_state_crosses_the_wire_with_its_counts_unknown(self):
         self.enroll("host-b")
-        self.install_dispatch(self.peers["host-b"]["home"], "active")
+        self.install_dispatch(self.peers["host-b"]["home"])
         r = self.ygg("status", "--refresh", "--json")
         doc = json.loads(r.stdout)
         rows = {h["name"]: h for h in doc["data"]["hosts"]}

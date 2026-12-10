@@ -34,7 +34,6 @@ import re
 import shlex
 import shutil
 import socket
-import stat
 import subprocess
 import sys
 import tarfile
@@ -803,20 +802,33 @@ DISPATCH_FILES = (
 DISPATCH_STATE_DIR = ".yggterm/swarm/composer"
 DISPATCH_MARKER = "managed-review-enrolled.json"
 SYSTEMCTL_TIMEOUT_SECONDS = 3
-SYSTEMD_NOT_RUNNING = ("inactive", "failed", "activating", "deactivating", "maintenance", "unknown")
+SYSTEMD_RUNNING = ("active", "reloading", "refreshing")
+# A name `systemctl show` accepts: a template (`x@.service`) fails the whole call.
+RE_UNIT_NAME = re.compile(r"[\w:.\\-]+(?:@[\w:.\\-]+)?\.(?:service|timer)")
 
 
-def systemctl_active_state(unit: str) -> str | None:
-    """`systemctl --user is-active`'s word for `unit`, or None when the user
-    manager could not be asked."""
+def systemctl_show(properties: tuple, units: list) -> list | None:
+    """The effective values the user manager holds (drop-ins applied): one dict
+    per unit, a repeated property joined. None when it could not be asked."""
     env = dict(os.environ)
     env.setdefault("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())  # absent in some ssh sessions
+    argv = ["systemctl", "--user", "show", *("--property=" + p for p in properties), "--", *units]
     try:
-        proc = subprocess.run(["systemctl", "--user", "is-active", "--", unit], env=env, stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=SYSTEMCTL_TIMEOUT_SECONDS)
+        proc = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=SYSTEMCTL_TIMEOUT_SECONDS)
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    return proc.stdout.strip() or None
+    if proc.returncode != 0:  # whatever it printed on the way out is not an answer
+        return None
+    blocks = []
+    for chunk in proc.stdout.split("\n\n"):
+        block: dict = {}
+        for key, sep, value in (line.partition("=") for line in chunk.splitlines()):
+            if sep:
+                block[key] = block[key] + " " + value if key in block else value
+        if block:
+            blocks.append(block)
+    return blocks
 
 
 def _present(path: Path) -> bool:
@@ -828,48 +840,41 @@ def _present(path: Path) -> bool:
     return True
 
 
-def _unit_values(path: Path, key: str) -> list:
-    try:
-        if not stat.S_ISREG(os.stat(path).st_mode):  # a masked unit; never open a FIFO
-            return []
-    except FileNotFoundError:  # a dangling link
-        return []
-    with open(path, "rb") as fh:
-        text = fh.read(65536).decode("utf-8", "replace").replace("\\\n", " ")
-    pattern = re.compile(r"\s*%s\s*=(.*)" % key)
-    return [m.group(1).strip() for m in map(pattern.match, text.splitlines()) if m]
-
-
-def _managed_units() -> tuple[list, list]:
-    """-> (services that run the bootstrap, timers that start one of them)."""
+def _user_unit_names() -> list:
+    """Unit files in the user's own directory, so one the manager has not
+    loaded is asked about too. Only the names are used."""
     xdg = os.environ.get("XDG_CONFIG_HOME")
     unit_dir = (Path(xdg) if xdg else Path.home() / ".config") / "systemd" / "user"
     try:
         names = sorted(os.listdir(unit_dir))
     except FileNotFoundError:
-        return [], []
-    services = [n for n in names if n.endswith(".service")
-                and any(DISPATCH_BOOTSTRAP in v for v in _unit_values(unit_dir / n, "ExecStart"))]
-    timers = [n for n in names if services and n.endswith(".timer")
-              and (_unit_values(unit_dir / n, "Unit") or [n[:-len(".timer")] + ".service"])[-1] in services]
-    return services, timers
+        return []
+    return [n for n in names if RE_UNIT_NAME.fullmatch(n)]
 
 
 def dispatch_state() -> str:
     """Managed dispatch here: `off` (nothing installed), `installed` (present,
-    no timer active), `live` (its timer is active) or `unknown` (something is
-    there, or could be, and cannot be read). Read-only; never raises."""
+    no timer of it active), `live` (an active timer triggers a service that runs
+    the bootstrap) or `unknown` (something is there and cannot be read or asked
+    about). Read-only; never raises."""
     try:
-        services, timers = _managed_units()
-        if timers:
-            words = [systemctl_active_state(t) for t in timers]
-            if any(w in ("active", "reloading") for w in words):
-                return "live"
-            return "installed" if all(w in SYSTEMD_NOT_RUNNING for w in words) else "unknown"
         state_dir = Path(os.environ.get("COMPOSER_STATE") or Path.home() / DISPATCH_STATE_DIR)
-        present = services or any(_present(Path.home() / rel) for rel in DISPATCH_FILES) \
-            or _present(state_dir / DISPATCH_MARKER)
-        return "installed" if present else "off"
+        files = any(_present(Path.home() / rel) for rel in DISPATCH_FILES) or _present(state_dir / DISPATCH_MARKER)
+        names = _user_unit_names()
+        timers = systemctl_show(("Id", "ActiveState", "Triggers"),
+                                ["*.timer", *(n for n in names if n.endswith(".timer"))])
+        services = None
+        if timers is not None:
+            wanted = {n for n in names if n.endswith(".service")}
+            wanted.update(u for t in timers for u in t.get("Triggers", "").split() if u.endswith(".service"))
+            services = systemctl_show(("Id", "ExecStart"), sorted(wanted)) if wanted else []
+        if services is None:
+            return "unknown" if files else "off"
+        managed = {u.get("Id") for u in services if DISPATCH_BOOTSTRAP in u.get("ExecStart", "")}
+        if any(t.get("ActiveState") in SYSTEMD_RUNNING and managed & set(t.get("Triggers", "").split())
+               for t in timers):
+            return "live"
+        return "installed" if files or managed else "off"
     except Exception:  # noqa: BLE001 - a status read never fails the verb
         return "unknown"
 
@@ -2382,9 +2387,15 @@ def cmd_status(args: dict) -> int:
 
     if not refresh:
         cached = _fresh_snapshot(root, config_hash, host_filter, now)
-        if cached is not None:
-            return _emit_status(_cached_pairs(cached, now), cached["snapshot_id"], config_hash, [], now_iso, as_json,
-                                ok_allowed=False)
+        # A peer's `live` is never replayed from cache: its timer may have been
+        # stopped since, and only asking it again can tell.
+        if cached is not None and not any(h["name"] != self_n and h["services"]["dispatch"] == "live"
+                                          for h in cached["hosts"]):
+            pairs = _cached_pairs(cached, now)
+            for row, _ in pairs:
+                if row["name"] == self_n:  # cheap enough to observe every time
+                    row["services"] = dict(row["services"], dispatch=dispatch_state())
+            return _emit_status(pairs, cached["snapshot_id"], config_hash, [], now_iso, as_json, ok_allowed=False)
 
     pairs: list = []
     errors: list = []
