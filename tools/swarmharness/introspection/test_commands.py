@@ -64,7 +64,7 @@ class ContractSurface(unittest.TestCase):
             self.assertFalse(node.strict)
 
     def test_planned_families_refuse_with_explicit_role(self):
-        for name in ("daemon", "agent", "work", "relay", "gui"):
+        for name in ("daemon", "work", "relay", "gui"):
             node = commands.TREE[(name,)]
             self.assertEqual(node.role, "planned")
             with self.assertRaises(commands.PlannedFamily):

@@ -2047,9 +2047,142 @@
       "path": [
         "agent"
       ],
-      "summary": "Daemon-owned harness launch, attachment and identity inspection (planned; not implemented in this generation).",
-      "role": "planned",
+      "summary": "List agent sessions across hosts, say which need attention, and resume one exactly.",
       "options": []
+    },
+    {
+      "path": [
+        "agent",
+        "ls"
+      ],
+      "summary": "List every Claude Code and Codex session with its attention state.",
+      "handler": "query",
+      "options": [
+        {
+          "$ref": "json"
+        },
+        {
+          "$ref": "root"
+        },
+        {
+          "flags": [
+            "--host"
+          ],
+          "help": "Enrolled host alias or 'all' (default: all)."
+        },
+        {
+          "flags": [
+            "--harness"
+          ],
+          "help": "Limit to one harness (default: all).",
+          "choices": [
+            "claude-code",
+            "codex",
+            "all"
+          ]
+        },
+        {
+          "flags": [
+            "--local"
+          ],
+          "help": "Inspect this host only (what a peer is asked).",
+          "action": "store_true"
+        },
+        {
+          "flags": [
+            "--match"
+          ],
+          "help": "Only sessions with this handle or id prefix."
+        }
+      ],
+      "examples": [
+        {
+          "title": "See which agent sessions need attention",
+          "command": "ygg agent ls",
+          "tags": "session attention waiting"
+        }
+      ]
+    },
+    {
+      "path": [
+        "agent",
+        "inspect"
+      ],
+      "summary": "Show one session and the evidence for its state.",
+      "handler": "query",
+      "operand": "ref",
+      "options": [
+        {
+          "$ref": "json"
+        },
+        {
+          "$ref": "root"
+        },
+        {
+          "flags": [
+            "--host"
+          ],
+          "help": "Enrolled host alias or 'all' (default: all)."
+        }
+      ],
+      "examples": [
+        {
+          "title": "Explain why a session reads as it does",
+          "command": "ygg agent inspect 0190aaaa",
+          "tags": "session evidence"
+        }
+      ]
+    },
+    {
+      "path": [
+        "agent",
+        "resume"
+      ],
+      "summary": "Resume exactly one session with its official CLI, on the host that holds it.",
+      "effect": "attach",
+      "handler": "mutate",
+      "operand": "ref",
+      "options": [
+        {
+          "$ref": "json"
+        },
+        {
+          "$ref": "root"
+        },
+        {
+          "flags": [
+            "--host"
+          ],
+          "help": "Enrolled host alias or 'all' (default: all)."
+        },
+        {
+          "flags": [
+            "--dry-run"
+          ],
+          "help": "Say what would run, and where.",
+          "action": "store_true"
+        },
+        {
+          "flags": [
+            "--local"
+          ],
+          "help": "Resume on this host (the owning host's half).",
+          "action": "store_true"
+        },
+        {
+          "flags": [
+            "--expect-host-id"
+          ],
+          "help": "Refuse unless this host has this id."
+        }
+      ],
+      "examples": [
+        {
+          "title": "Continue a session by an id prefix",
+          "command": "ygg agent resume 0190aaaa",
+          "tags": "session resume continue"
+        }
+      ]
     },
     {
       "path": [
