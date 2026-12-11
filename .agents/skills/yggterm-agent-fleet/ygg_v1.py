@@ -1305,6 +1305,16 @@ def load_release_state(path: Path) -> dict:
         raise V1Error("release_rollback_rejected") from exc
 
 
+def bundle_version() -> str | None:
+    """The release these files were packaged as, or None outside a bundle. A
+    staged release must name itself before it is activated."""
+    try:
+        v = json.loads(Path(__file__).resolve().with_name("bundle.json").read_bytes()).get("version")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return v if _is_re(v, RE_SEMVER, 32) else None
+
+
 def activated_version(ygg_root: Path) -> str | None:
     """The version this root last activated (read-only; None when unknown)."""
     try:
@@ -2113,7 +2123,7 @@ def _local_row(root: Path, name: str, nonce: str, now: float) -> tuple[dict, dic
     code = "fs_root_uninitialized" if doc is None else "ledger_unavailable"
     row = _row(name, doc["host_id"] if doc else "unknown", doc["root_id"] if doc else "unknown", local_login(),
                "reachable" if doc else "unknown", iso, SNAPSHOT_TTL_SECONDS, SNAPSHOT_TTL_SECONDS, nonce, 0,
-               YGG_VERSION, {"daemon": "unknown", "dispatch": dispatch_state()}, empty_sessions_summary(),
+               bundle_version() or YGG_VERSION, {"daemon": "unknown", "dispatch": dispatch_state()}, empty_sessions_summary(),
                "unknown", code)
     return row, make_coverage(name, "unknown", code, iso, SNAPSHOT_TTL_SECONDS), [make_error_record(name, code)]
 

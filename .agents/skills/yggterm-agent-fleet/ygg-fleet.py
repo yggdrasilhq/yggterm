@@ -14,7 +14,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-YGGBIN = Path.home() / ".yggterm/bin/ygg"
+YGGBIN = Path(os.environ.get("YGG_BIN_DIR") or Path.home() / ".yggterm/bin/ygg")
 FLEET_HOSTS_FILE = Path.home() / ".yggterm/auth/.fleet-hosts"
 
 

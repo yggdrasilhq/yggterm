@@ -18,10 +18,11 @@ V1_PATHS = frozenset({("join",), ("join", "remove"), ("status",), ("whoami",), (
 
 
 def _activated_version():
-    """The release this root last activated, or None when none is recorded."""
+    """This package's own release when it is one, else the release this root
+    last activated; None when neither is recorded."""
     try:
         import ygg_v1
-        return ygg_v1.activated_version(ygg_v1.resolve_ygg_root())
+        return ygg_v1.bundle_version() or ygg_v1.activated_version(ygg_v1.resolve_ygg_root())
     except Exception:
         return None
 
@@ -180,6 +181,9 @@ complete -F _ygg_complete ygg''')
             executable = _ynpm_executable(root)
         elif target in ("ygg-memory", "ygg-memory.py"):
             executable = Path(os.environ.get("YGG_MEMORY_BIN", Path.home() / ".local/bin" / target))
+            # A bundle on a fresh host has no owner copy yet; its own is it.
+            if "YGG_MEMORY_BIN" not in os.environ and not executable.is_file() and (root / "bundle.json").is_file():
+                executable = root / target
         else:
             executable = root / target
         if not executable.is_file():

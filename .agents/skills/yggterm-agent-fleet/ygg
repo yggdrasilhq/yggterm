@@ -3,6 +3,10 @@
 # until it resolves a valid invocation. Missing installation is not fallback
 # permission to execute a backend with unvalidated arguments.
 set -euo pipefail
+# A packaged release carries its verbs beside this launcher (bundle.json marks
+# it) and runs them, wherever it was unpacked.
+here="$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")"
+if [ -f "$here/bundle.json" ]; then export YGG_BIN_DIR="$here"; fi
 YGGBIN="${YGG_BIN_DIR:-$HOME/.yggterm/bin/ygg}"
 if [ ! -r "$YGGBIN/ygg-inspect.py" ] || [ ! -r "$YGGBIN/ygg_command_tree.py" ]; then
   echo 'ygg: command catalog unavailable; refresh with ygg-disperse.py install' >&2

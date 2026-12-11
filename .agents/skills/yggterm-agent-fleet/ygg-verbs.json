@@ -106,6 +106,7 @@
     "ygg_v1.py",
     "ygg_fleet_exec.py",
     "ygg-steer-compiler.py",
-    "working_ledger.py"
+    "working_ledger.py",
+    "durable_fs.py"
   ]
 }

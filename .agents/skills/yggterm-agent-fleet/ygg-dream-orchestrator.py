@@ -207,7 +207,7 @@ try:
     import falsify as _falsify  # kernel sibling: claim/exposure/evaluation ledger
 except ImportError:  # any run context: find the kernel dir beside the verb/repo
     _here = Path(__file__).resolve()
-    for _kp in (_here.parents[3] / "tools" / "swarmharness", _here.parent,
+    for _kp in (_here.parents[3] / "tools" / "swarmharness", _here.parent, _here.parent / "swarmharness",
                 HOME / "gh" / "yggterm" / "tools" / "swarmharness",
                 HOME / ".yggterm" / "swarmkernel"):
         if (_kp / "falsify.py").exists():
@@ -647,7 +647,7 @@ def cmd_topup(cfg):
         # sha guard every topup pass re-enqueued the SAME brief (measured:
         # health-store/yggterm queued 2-3x each on 2026-10-24)
         rc2, sha_out, _ = run(["ssh", cfg["queue"]["host"],
-                               f"sha256sum {staged["brief"]} 2>/dev/null | cut -d\' \' -f1"], 20)
+                               f"sha256sum {staged['brief']} 2>/dev/null | cut -d\' \' -f1"], 20)
         brief_sha = (sha_out or "").strip()
         if brief_sha and st.get("staged_shas", {}).get(pick["ns"]) == brief_sha:
             st["dry"][pick["ns"]] = st["dry"].get(pick["ns"], 0) + 1

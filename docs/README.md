@@ -12,6 +12,8 @@ shaped the way it is. Both are folded away below.
 
 - [getting-started.md](getting-started.md): how to install the desktop app and the `ygg`
   command line, and how updates reach you.
+- [release-bundle.md](release-bundle.md): how to install `ygg` on a server from one signed bundle, and
+  how to build that bundle.
 - [workspace-guide.md](workspace-guide.md): what you can do in the desktop app, from the sidebar
   tree to SSH connections and papers.
 - [background-service.md](background-service.md): why sessions survive switching views, closing
