@@ -132,6 +132,12 @@ class ClaudeTests(AuthBase):
         self.assertIn("--safe-mode", run["argv"])
         self.assertIn("--no-session-persistence", run["argv"])
 
+    def test_the_figure_shown_is_the_one_the_cli_displays(self):
+        reading = usage()
+        reading["five_hour"].update(utilization=42, utilization_precise=41.2)
+        claude_state(self.home, utilization=reading)
+        self.assertEqual(self.row("claude-code")["quota"]["windows"][0]["used_pct"], 42)
+
     def test_refresh_asks_even_when_the_reading_is_recent(self):
         claude_state(self.home, age=1)
         self.row("claude-code", "--refresh")

@@ -40,7 +40,7 @@ AUTH_TIMEOUT_S = 15
 USAGE_TIMEOUT_S = 45
 APP_SERVER_TIMEOUT_S = 20
 PEER_TIMEOUT_S = 100        # above the sum of the three probes a peer may run
-CLAUDE_FRESH_S = 600        # the CLI throttles its own refetch, so younger than this is current
+CLAUDE_FRESH_S = 600        # an older reading is asked for again, and labelled stale if not renewed
 WINDOW_SECONDS = {"5h": 5 * 3600, "weekly": 7 * 86400}
 # Where user-level installs put the CLIs; a non-interactive SSH PATH has none of them.
 USER_BIN_DIRS = (".local/bin", ".ygg/ynpm/bin", ".yggterm/ynpm/bin")
@@ -226,8 +226,9 @@ def claude_quota(claude: str, env: dict, refresh: bool) -> dict:
         # A window that has rolled over since the reading says nothing about now.
         if (resets <= time.time()) if resets is not None else (age >= WINDOW_SECONDS[name]):
             continue
-        precise = raw.get("utilization_precise")
-        window = _window(name, raw.get("utilization") if precise is None else precise, resets)
+        # `utilization` is the figure the CLI itself displays.
+        shown = raw.get("utilization")
+        window = _window(name, raw.get("utilization_precise") if shown is None else shown, resets)
         if window:
             windows.append(window)
     stale = age > CLAUDE_FRESH_S
