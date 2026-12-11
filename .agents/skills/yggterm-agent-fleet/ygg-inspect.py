@@ -14,7 +14,7 @@ except (ImportError, ValueError, TypeError, KeyError, OSError) as exc:
 
 
 V1_PATHS = frozenset({("join",), ("join", "remove"), ("status",), ("whoami",), ("remote",),
-                      ("release", "install")})
+                      ("release", "install"), ("auth", "status")})
 
 
 def _activated_version():

@@ -1380,6 +1380,12 @@ whose writer is a different host (that would be a second refresh writer); `sync`
 table (`assign <slug> <host>`, `.assignments.json`) is advisory: it never refuses a switch, and the default rotation policy
 mode is `any` (filters nothing by home); `assignment` mode remains available as an explicit opt-in policy.
 
+**`ygg auth status` is a different, smaller view** (`ygg_auth_status.py`): the one native
+sign-in of each host and harness, its health and its 5-hour / weekly windows, asked of the
+provider's own CLI on that host (`--host`, `--local`, `--harness`, `--refresh`, `--json`). It
+reads no credential file, moves no token and keeps no cache. The stored-profile view below is
+`ygg-auth.py status`.
+
 ```
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py status                  # live identity + every profile
 python3 .agents/skills/yggterm-agent-fleet/ygg-auth.py capture                 # snapshot the live account
