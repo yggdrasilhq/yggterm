@@ -202,8 +202,9 @@ class LocalEvidenceTests(AgentBase):
 
     def test_a_quiet_prompt_reads_idle(self):
         self.claude(S1, age=3600)
-        self.process(101, ["claude", "--resume", S1])
-        self.assertEqual(self.states()[S1], ("idle", ["process_argv", "turn_closed"]))
+        self.process(101, ["claude"])
+        self.register(101, S1)
+        self.assertEqual(self.states()[S1], ("idle", ["process_registry", "turn_closed"]))
 
     def test_foreign_transcript_in_the_same_directory_is_ignored(self):
         path = self.claude(S1, user(), said())
@@ -226,18 +227,46 @@ class LocalEvidenceTests(AgentBase):
         self.codex(S2, event("task_started"), item("function_call", call_id="c2"),
                    item("function_call_output", call_id="c2"), event("task_complete"))
         self.codex(S3, event("task_started"))
+        working = self.home / ".codex" / "sessions" / "2026" / "01" / "02" / f"rollout-2026-01-02T03-04-05-{S3}.jsonl"
         self.process(300, ["codex"], opens=waiting)
-        self.process(301, ["/opt/example/bin/codex", "resume", S3])
+        self.process(301, ["/opt/example/bin/codex"], opens=working)
         self.process(302, ["codex", "app-server", "proxy"])  # hosts no session
         states = self.states()
         self.assertEqual(states[S1], ("needs_attention", ["process_open_file", "tool_call_pending"]))
         self.assertEqual(states[S2], ("exited", ["no_process"]))
-        self.assertEqual(states[S3], ("running", ["process_argv", "turn_open"]))
+        self.assertEqual(states[S3], ("running", ["process_open_file", "turn_open"]))
 
     def test_an_unbound_codex_process_makes_exit_unprovable(self):
         self.codex(S1, event("task_started"), event("task_complete"))
         self.process(300, ["codex"])
         self.assertEqual(self.states()[S1], ("unknown", ["harness_process_unbound"]))
+
+    def test_a_command_line_id_is_not_current_evidence(self):
+        for make, harness in ((self.codex, "codex"), (self.claude, "claude-code")):
+            session_id = S1 if harness == "codex" else S2
+            make(session_id)
+        self.codex(S3)
+        self.process(300, ["codex", "resume", S1])  # may have switched since
+        self.process(301, ["claude", "--resume", S2])
+        states = self.states()
+        self.assertEqual(states[S1], ("unknown", ["process_argv"]))
+        self.assertEqual(states[S2], ("unknown", ["process_argv"]))
+        self.assertEqual(states[S3], ("unknown", ["harness_process_unbound"]))  # it may have switched to this
+        self.assertEqual(self.ygg("agent", "resume", S1).returncode, 0)
+        self.assertEqual(self.ran()[0]["argv"], ["codex", "resume", S1])
+
+    def test_a_process_holding_another_rollout_does_not_hold_the_named_one(self):
+        self.codex(S1)
+        other = self.codex(S2)
+        self.process(300, ["codex", "resume", S1], opens=other)  # switched from S1 to S2
+        states = self.states()
+        self.assertEqual(states[S1], ("exited", ["no_process"]))
+        self.assertEqual(states[S2][1][0], "process_open_file")
+
+    def test_a_launcher_that_hosts_no_session_leaves_exit_provable(self):
+        self.claude(S1)
+        self.process(300, ["claude", "--dangerously-skip-permissions", "remote-control"])
+        self.assertEqual(self.states()[S1], ("exited", ["no_process"]))
 
     def test_no_process_table_reads_unknown(self):
         self.claude(S1)
@@ -252,18 +281,6 @@ class LocalEvidenceTests(AgentBase):
         self.assertEqual(rows[S1]["workspace"], "client-site")
         self.assertEqual(rows[S2]["workspace"], "~")
         self.assertNotIn(str(self.base), result.stdout)
-
-    def test_the_row_cap_counts_what_it_leaves_out_and_never_hides_a_match(self):
-        for session_id in (S1, S2, S3):
-            self.claude(session_id)
-        os.utime(self.claude(S1), (1, 1))
-        old = ygg_agent.MAX_ROWS
-        ygg_agent.MAX_ROWS = 2
-        self.addCleanup(setattr, ygg_agent, "MAX_ROWS", old)
-        rows, omitted = ygg_agent.scan_host("host-a", "id", ygg_agent.HARNESSES)
-        self.assertEqual((len(rows), omitted), (2, 1))
-        rows, omitted = ygg_agent.scan_host("host-a", "id", ygg_agent.HARNESSES, match=S1[:13])
-        self.assertEqual([r["session_id"] for r in rows], [S1])
 
     def test_inspect_by_prefix_handle_and_typed_reference(self):
         self.claude(S1)
@@ -337,6 +354,22 @@ class LocalResumeTests(AgentBase):
         self.assertEqual(self.codes(self.run_json("agent", "resume", S1, code=3)), ["session_cwd_missing"])
         self.assertEqual(self.ran(), [])
 
+    def test_the_owning_half_has_no_dry_run(self):
+        self.claude(S1)
+        result = self.ygg("agent", "resume", f"session:claude-code:{S1}", "--local", "--dry-run", "--json")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        json.loads(result.stdout)
+        self.assertFalse((self.root / "run" / "locks").exists())
+
+    def test_a_session_that_cannot_be_examined_blocks_a_unique_match(self):
+        self.claude(S1, cwd=self.work("readable"))
+        hidden = self.claude(S2, cwd=self.work("hidden")).parent
+        hidden.chmod(0o400)  # names can be listed, the file cannot be stat'ed
+        self.addCleanup(hidden.chmod, 0o700)
+        doc = self.run_json("agent", "resume", "0190aaaa", code=3)
+        self.assertEqual(self.codes(doc), ["incomplete_coverage_cannot_prove_uniqueness", "store_unreadable"])
+        self.assertEqual(self.ran(), [])
+
     def test_dry_run_runs_nothing(self):
         self.claude(S1)
         plan = self.run_json("agent", "resume", S1, "--dry-run")["data"]["plan"]
@@ -371,6 +404,17 @@ class FleetTests(AgentBase):
         self.assertEqual({c["quality"] for c in doc["coverage"]}, {"live"})
         only = self.run_json("agent", "ls", "--host", "host-b", "--harness", "codex")["data"]["sessions"]
         self.assertEqual([(r["host"], r["session_id"]) for r in only], [("host-b", S2)])
+
+    def test_a_listing_longer_than_one_page_is_complete(self):
+        total = ygg_agent.PAGE_ROWS + 5
+        cwd = self.work(host="host-b")
+        ids = ["0193dddd-0000-4000-8000-%012d" % n for n in range(total)]
+        for session_id in ids:
+            self.claude(session_id, host="host-b", cwd=cwd)
+        self.codex(S1, host="host-b")  # sorts after every page of claude-code
+        doc = self.run_json("agent", "ls", "--host", "host-b")
+        self.assertEqual(sorted(r["session_id"] for r in doc["data"]["sessions"]), sorted(ids + [S1]))
+        self.assertEqual(sum("--after" in c["command"] for c in self.ssh_calls()), 2)
 
     def test_ambiguous_prefix_refuses(self):
         self.claude(S1)

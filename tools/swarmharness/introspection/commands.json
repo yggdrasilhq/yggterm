@@ -2093,6 +2093,12 @@
             "--match"
           ],
           "help": "Only sessions with this handle or id prefix."
+        },
+        {
+          "flags": [
+            "--after"
+          ],
+          "help": "One page of this host: 'start', or the cursor the previous page returned."
         }
       ],
       "examples": [

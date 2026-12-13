@@ -42,8 +42,8 @@ EVIDENCE = frozenset({
     "tool_call_pending", "turn_open", "turn_closed", "no_turn_evidence",
 })
 IDLE_AFTER_SECONDS = 300
-# One host's reply has to fit the peer reply bound; older sessions are counted.
-MAX_ROWS = 800
+# One peer reply has to fit the reply bound, so a longer listing comes in pages.
+PAGE_ROWS = 800
 HEAD_BYTES = 512 * 1024
 TAIL_BYTES = 256 * 1024
 AGENT_SSH_TIMEOUT_SECONDS = 30
@@ -81,8 +81,10 @@ def store_files(home: Path, harness: str) -> dict:
     def add(entry, session_id):
         try:
             mtime = entry.stat().st_mtime
-        except OSError:
+        except FileNotFoundError:
             return  # removed while we were looking
+        except OSError as exc:
+            raise V1Error("store_unreadable") from exc  # it may be the match
         if session_id not in found or mtime > found[session_id][1]:
             found[session_id] = (Path(entry.path), mtime)
 
@@ -258,7 +260,9 @@ def _harness_of(argv: list) -> tuple[str | None, list]:
             name = os.path.basename(args[0])  # codex.js only launches the real binary
         args = args[1:]
     if name in ("claude", "claude.exe"):
-        return (None, []) if args[:1] in (["daemon"], ["mcp"]) else ("claude-code", args)
+        # `remote-control` only launches: each session it serves is a child that registers itself
+        helper = args[:1] in (["daemon"], ["mcp"]) or "remote-control" in args
+        return (None, []) if helper else ("claude-code", args)
     if name == "codex":
         helper = args[:1] == ["mcp-server"] or args[:2] in (["app-server", "proxy"], ["app-server", "daemon"])
         return (None, []) if helper else ("codex", args)
@@ -267,13 +271,15 @@ def _harness_of(argv: list) -> tuple[str | None, list]:
 
 def observe_processes(home: Path) -> dict:
     """{'available', 'live': {(harness, id): (evidence, registry doc)},
-    'gone': {(harness, id): evidence}, 'unbound': {harness}}.
+    'gone': {(harness, id): evidence}, 'named': {(harness, id)},
+    'unbound': {harness}}.
 
     Claude Code registers each process (pid, start time, session, status) under
     its home; Codex does not, so a codex process is bound by the rollout it
-    holds open or the id on its command line."""
+    holds open. An id on a command line only says how a process started (it may
+    have switched sessions since), so it proves neither life nor exit."""
     root = proc_root()
-    seen = {"available": False, "live": {}, "gone": {}, "unbound": set()}
+    seen = {"available": False, "live": {}, "gone": {}, "named": set(), "unbound": set()}
     try:
         pids = [n for n in os.listdir(root) if n.isdigit()]
     except OSError:
@@ -309,20 +315,22 @@ def observe_processes(home: Path) -> dict:
         if harness is None or int(name) in accounted:
             continue
         flags = ("--resume", "-r", "--session-id") if harness == "claude-code" else ("resume",)
-        bound = {a: "process_argv" for flag, a in zip(args, args[1:]) if flag in flags and RE_UUID.fullmatch(a)}
+        held = set()
         if harness == "codex":
             try:
                 for fd in os.listdir(directory / "fd"):
                     target = os.readlink(directory / "fd" / fd)
                     match = RE_ROLLOUT.fullmatch(os.path.basename(target))
                     if match and target.startswith(sessions_dir):
-                        bound[match.group(1)] = "process_open_file"
+                        held.add(match.group(1))
             except OSError:
                 pass
-        for session_id, evidence in bound.items():
-            seen["live"].setdefault((harness, session_id), (evidence, {}))
-        if not bound:
+        for session_id in held:
+            seen["live"].setdefault((harness, session_id), ("process_open_file", {}))
+        if not held:
             seen["unbound"].add(harness)
+            seen["named"].update((harness, a) for flag, a in zip(args, args[1:])
+                                 if flag in flags and RE_UUID.fullmatch(a))
     return seen
 
 
@@ -331,6 +339,8 @@ def attention(key: tuple, facts: dict, seen: dict, now: float) -> tuple[str, lis
     if live is None:
         if not seen["available"]:
             return "unknown", ["process_table_unavailable"]
+        if key in seen["named"]:
+            return "unknown", ["process_argv"]
         if key in seen["gone"]:
             return "exited", [seen["gone"][key]]
         if key[0] in seen["unbound"]:
@@ -396,23 +406,26 @@ def _iso(ts: float | None) -> str | None:
         return None
 
 
-def scan_host(host: str, host_id: str, harnesses: tuple, match: str | None = None) -> tuple[list, int]:
-    """-> (rows newest first, count of older sessions left out). `match` is
-    applied before the cap, so resolving a reference sees every session."""
+def scan_host(host: str, host_id: str, harnesses: tuple, match: str | None = None,
+              after: tuple | None = None, limit: int | None = None) -> tuple[list, str | None]:
+    """-> (rows newest first, cursor of the next page or None). Pages run in
+    (harness, id) order, so activity between two pages cannot move a session
+    past the cursor."""
     home = Path.home()
     seen = observe_processes(home)
     candidates = []
     for harness in harnesses:
         for session_id, (path, mtime) in store_files(home, harness).items():
             handle = handle_for(host_id, harness, session_id)
-            if matches(match, handle, session_id):
-                candidates.append(((harness, session_id) in seen["live"], mtime, harness, session_id, handle, path))
-    candidates.sort(key=lambda c: c[:2], reverse=True)
-    rows, omitted, now = [], 0, time.time()
-    for _, mtime, harness, session_id, handle, path in candidates:
-        if len(rows) >= MAX_ROWS:
-            omitted += 1
-            continue
+            if matches(match, handle, session_id) and (after is None or (harness, session_id) > after):
+                candidates.append((harness, session_id, handle, path, mtime))
+    candidates.sort()
+    rows, cursor, done, now = [], None, None, time.time()
+    for harness, session_id, handle, path, mtime in candidates:
+        if limit is not None and len(rows) >= limit:
+            cursor = "session:%s:%s" % done
+            break
+        done = (harness, session_id)
         try:
             facts = read_session(harness, session_id, path)
         except FileNotFoundError:
@@ -428,18 +441,19 @@ def scan_host(host: str, host_id: str, harnesses: tuple, match: str | None = Non
             "last_activity_at": _iso(facts["last"] or mtime), "attention": state, "evidence": evidence,
         })
     rows.sort(key=lambda r: r["last_activity_at"] or "", reverse=True)
-    return rows, min(omitted, 1_000_000)
+    return rows, cursor
 
 
 def validate_data(data: dict) -> None:
     need, is_re = ygg_v1._need, ygg_v1._is_re
     if not data:
         return
-    need(set(data) <= {"sessions", "omitted", "host_id", "plan"} and {"sessions", "omitted"} <= set(data),
-         "invalid agent data keys")
-    need(ygg_v1._is_int(data["omitted"], 0, 1 << 30), "invalid omitted")
+    need(set(data) <= {"sessions", "next", "host_id", "plan"} and "sessions" in data, "invalid agent data keys")
+    cursor = data.get("next")
+    need(cursor is None or (type(cursor) is str and cursor.startswith("session:") and len(cursor) <= 64),
+         "invalid cursor")
     need("host_id" not in data or is_re(data["host_id"], ygg_v1.RE_ID, 64), "invalid host_id")
-    need(type(data["sessions"]) is list and len(data["sessions"]) <= 257 * MAX_ROWS, "invalid sessions")
+    need(type(data["sessions"]) is list, "invalid sessions")
     for row in data["sessions"]:
         need(type(row) is dict and set(row) == ROW_KEYS, "invalid session keys")
         need(is_re(row["host"], ygg_v1.RE_ALIAS, 64), "invalid host")
@@ -476,19 +490,22 @@ def _identity(root: Path) -> tuple[dict, str, str]:
     return enrolled, ygg_v1.self_name(hosts_doc), own["host_id"] if own else "local"
 
 
-def _probe_peer(root: Path, alias: str, entry: dict, harness: str, match: str | None) -> tuple[list, int]:
+def _probe_peer(root: Path, alias: str, entry: dict, harness: str, match: str | None) -> list:
     enrollment = ygg_v1.Enrollment(root, alias, entry)
     if enrollment.transport == "tailscale_ssh":
         ygg_v1.verify_tailscale_enrollment(enrollment)
-    rc, out = ygg_v1.ssh_call(enrollment, "agent_ls", harness=harness, match=match,
-                              timeout=AGENT_SSH_TIMEOUT_SECONDS)
-    if rc == 127 and not out.strip():
-        raise V1Error("remote_path_missing", source=alias)
-    env = ygg_v1._peer_envelope(rc, out, "agent", ["agent", "ls"], alias)
-    data = env["data"]
-    if not data or data.get("host_id") != entry["host_id"]:
-        raise V1Error("identity_drift", source=alias)
-    return [dict(row, host=alias) for row in data["sessions"]], data["omitted"]
+    rows, after = [], "start"
+    while after is not None:
+        rc, out = ygg_v1.ssh_call(enrollment, "agent_ls", harness=harness, match=match, after=after,
+                                  timeout=AGENT_SSH_TIMEOUT_SECONDS)
+        if rc == 127 and not out.strip():
+            raise V1Error("remote_path_missing", source=alias)
+        data = ygg_v1._peer_envelope(rc, out, "agent", ["agent", "ls"], alias)["data"]
+        if not data or data.get("host_id") != entry["host_id"]:
+            raise V1Error("identity_drift", source=alias)
+        rows.extend(dict(row, host=alias) for row in data["sessions"])
+        after = data.get("next")
+    return rows
 
 
 def gather(root: Path, host_filter: str, harness: str, match: str | None) -> dict:
@@ -497,11 +514,10 @@ def gather(root: Path, host_filter: str, harness: str, match: str | None) -> dic
     enrolled, self_n, host_id = _identity(root)
     if host_filter not in ("all", self_n) and host_filter not in enrolled:
         raise V1Error("not_found", source=host_filter)
-    out = {"sessions": [], "omitted": 0, "coverage": [], "errors": [], "enrolled": enrolled, "self": self_n}
+    out = {"sessions": [], "coverage": [], "errors": [], "enrolled": enrolled, "self": self_n}
 
-    def answered(alias, rows, omitted):
+    def answered(alias, rows):
         out["sessions"].extend(rows)
-        out["omitted"] += omitted
         out["coverage"].append(ygg_v1.make_coverage(alias, "live", "ok"))
 
     def failed(alias, code):
@@ -512,7 +528,7 @@ def gather(root: Path, host_filter: str, harness: str, match: str | None) -> dic
     if host_filter in ("all", self_n):
         harnesses = HARNESSES if harness == "all" else (harness,)
         try:
-            answered(self_n, *scan_host(self_n, host_id, harnesses, match))
+            answered(self_n, scan_host(self_n, host_id, harnesses, match)[0])
         except V1Error as exc:
             failed(self_n, exc.error_code)
     targets = {a: e for a, e in enrolled.items()
@@ -523,7 +539,7 @@ def gather(root: Path, host_filter: str, harness: str, match: str | None) -> dic
             for future in concurrent.futures.as_completed(futures):
                 alias = futures[future]
                 try:
-                    answered(alias, *future.result())
+                    answered(alias, future.result())
                 except V1Error as exc:
                     failed(alias, exc.error_code)
                 except Exception:  # noqa: BLE001 - one host's fault never aborts the listing
@@ -564,9 +580,9 @@ def _line(row: dict) -> str:
         row["last_activity_at"] or "-", row["handle"])
 
 
-def _report(command: list, args: dict, ok: bool, sessions: list, omitted: int, coverage: list,
+def _report(command: list, args: dict, ok: bool, sessions: list, coverage: list,
             errors: list, extra: dict | None = None) -> int:
-    data = dict({"sessions": sessions, "omitted": omitted}, **(extra or {}))
+    data = dict({"sessions": sessions}, **(extra or {}))
     if args.get("json"):
         ygg_v1.emit(ygg_v1.make_envelope(command, ok, data, coverage, errors, "agent"), "agent")
         return 0 if ok else 3
@@ -574,8 +590,6 @@ def _report(command: list, args: dict, ok: bool, sessions: list, omitted: int, c
         print(_line(row))
         if command[1] == "inspect":
             print("  started %s  evidence: %s" % (row["started_at"] or "-", ", ".join(row["evidence"])))
-    if omitted:
-        print("%d older sessions not listed" % omitted)
     for error in errors:
         sys.stderr.write("ygg %s: %s: %s\n" % (" ".join(command), error["source"], error["remediation"]))
     if any(c["quality"] != "live" for c in coverage):
@@ -593,12 +607,17 @@ def cmd_ls(args: dict) -> int:
         _host_arg(args)
         _, self_n, host_id = _identity(root)
         harnesses = HARNESSES if harness == "all" else (harness,)
-        rows, omitted = scan_host(self_n, host_id, harnesses, match)
-        return _report(["agent", "ls"], args, True, rows, omitted,
-                       [ygg_v1.make_coverage(self_n, "live", "ok")], [], {"host_id": host_id})
+        after = args.get("after")
+        if after not in (None, "start") and not after.startswith("session:"):
+            raise UsageError("--after takes 'start' or a cursor")
+        rows, cursor = scan_host(self_n, host_id, harnesses, match,
+                                 after=None if after in (None, "start") else parse_ref(after),
+                                 limit=PAGE_ROWS if after else None)
+        return _report(["agent", "ls"], args, True, rows, [ygg_v1.make_coverage(self_n, "live", "ok")], [],
+                       {"host_id": host_id, "next": cursor})
     found = gather(root, _host_arg(args), harness, match)
-    return _report(["agent", "ls"], args, not found["errors"], found["sessions"], found["omitted"],
-                   found["coverage"], found["errors"])
+    return _report(["agent", "ls"], args, not found["errors"], found["sessions"], found["coverage"],
+                   found["errors"])
 
 
 def resolve(root: Path, command: list, args: dict) -> tuple[dict | None, dict, int]:
@@ -617,7 +636,7 @@ def resolve(root: Path, command: list, args: dict) -> tuple[dict | None, dict, i
     if code is None:
         return rows[0], found, 0
     errors = [ygg_v1.make_error_record("local", code), *found["errors"]]
-    return None, found, _report(command, args, False, rows, found["omitted"], found["coverage"], errors)
+    return None, found, _report(command, args, False, rows, found["coverage"], errors)
 
 
 def cmd_inspect(args: dict) -> int:
@@ -625,7 +644,7 @@ def cmd_inspect(args: dict) -> int:
     row, found, code = resolve(root, ["agent", "inspect"], args)
     if row is None:
         return code
-    return _report(["agent", "inspect"], args, True, [row], 0, found["coverage"], [])
+    return _report(["agent", "inspect"], args, True, [row], found["coverage"], [])
 
 
 def resume_argv(harness: str, session_id: str) -> list:
@@ -635,6 +654,8 @@ def resume_argv(harness: str, session_id: str) -> list:
 def cmd_resume(args: dict) -> int:
     root = ygg_v1.resolve_ygg_root(args.get("root"))
     if args.get("local"):
+        if args.get("dry_run"):
+            raise UsageError("--dry-run cannot be combined with --local")
         return _resume_here(root, args)
     row, found, code = resolve(root, ["agent", "resume"], args)
     if row is None:
@@ -644,7 +665,7 @@ def cmd_resume(args: dict) -> int:
     if args.get("dry_run"):
         plan = {"host": alias, "via": "local" if local else "ssh", "argv": argv}
         if args.get("json"):
-            return _report(["agent", "resume"], args, True, [row], 0, found["coverage"], [], {"plan": plan})
+            return _report(["agent", "resume"], args, True, [row], found["coverage"], [], {"plan": plan})
         print("would run on %s (%s) in %s: %s" % (alias, plan["via"], row["workspace"], " ".join(argv)))
         return 0
     ref = "session:%s:%s" % (row["harness"], row["session_id"])
@@ -692,9 +713,6 @@ def _resume_here(root: Path, args: dict) -> int:
         if not facts["cwd"] or not os.path.isdir(facts["cwd"]):
             raise V1Error("session_cwd_missing")
         argv = resume_argv(harness, session_id)
-        if args.get("dry_run"):
-            print("would run in %s: %s" % (workspace_label(facts["cwd"], home), " ".join(argv)))
-            return 0
         binary = find_binary(argv[0])
         if binary is None:
             raise V1Error("unsupported_binary")

@@ -1095,7 +1095,7 @@ PYTHON_PROBE = ["python3", "-c", "import sys; sys.exit(0 if sys.version_info >= 
 
 def remote_argv(kind: str, nonce: str | None = None, trust_sha: str | None = None,
                 contract_sha: str | None = None, harness: str = "all", match: str | None = None,
-                ref: str | None = None, host_id: str | None = None) -> list:
+                ref: str | None = None, host_id: str | None = None, after: str = "start") -> list:
     if kind == "python_probe":
         return list(PYTHON_PROBE)
     if kind == "whoami":
@@ -1126,7 +1126,9 @@ def remote_argv(kind: str, nonce: str | None = None, trust_sha: str | None = Non
             if not (ygg_agent.RE_HANDLE.fullmatch(match) or ygg_agent.RE_PREFIX.fullmatch(match)):
                 raise ValueError("invalid session match")
             argv += ["--match", match]
-        return argv + ["--json"]
+        if after != "start" and not (after.startswith("session:") and ygg_agent.parse_ref(after)):
+            raise ValueError("invalid cursor")
+        return argv + ["--after", after, "--json"]
     if kind == "agent_resume":
         import ygg_agent
         selected, session_id = ygg_agent.parse_ref(ref)
