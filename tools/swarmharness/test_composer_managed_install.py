@@ -729,9 +729,15 @@ class ManagedComposerInstallTests(unittest.TestCase):
         shim.write_text(f'#!/bin/sh\necho "$@" >> {log}\n{body}', encoding="utf-8")
         self.addCleanup(lambda: shim.write_text(original, encoding="utf-8"))
 
-    def _install_fixture(self) -> tuple[Path, Path, Path]:
+    def _install_fixture(self, *, account_home: bool = True) -> tuple[Path, Path, Path]:
+        """An install home. By default it is the account's own home (the one the old
+        miner's units serve); ``account_home=False`` makes it a separate service home."""
         home = self._tempdir() / "home"
         home.mkdir(mode=0o700)
+        account = Path(os.path.realpath(home)) if account_home else self._tempdir() / "account"
+        patcher = mock.patch.object(smc, "_account_home", return_value=account)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         tick_src = Path(smc.__file__).resolve().with_name(smc.BOOTSTRAP_NAME)
         return home, tick_src, home / "bin"
 
@@ -752,6 +758,28 @@ class ManagedComposerInstallTests(unittest.TestCase):
         expected = ("--user disable --now composer-tick.timer\n"
                     "--user disable --now composer-tick.service\n")
         self.assertEqual(seen_before_publish, [expected])
+
+    def test_a_separate_service_home_leaves_the_old_miner_units_running(self) -> None:
+        # the old units serve the account's own home; an isolated service home shares
+        # no state with them, so the install must not stop the miner that still works
+        home, tick_src, install_dir = self._install_fixture(account_home=False)
+        log = home.parent / "systemctl.log"
+        self._fake_systemctl("echo 'Access denied' >&2; exit 1\n", log)
+        installed = smc.install_bootstrap(tick_src, install_dir, home=home)
+        self.assertTrue(Path(installed["path"]).exists())
+        self.assertFalse(log.exists(), "the service manager must not be asked at all")
+
+    def test_an_unreadable_account_home_refuses_before_touching_either_unit(self) -> None:
+        with mock.patch.object(smc.pwd, "getpwuid", side_effect=KeyError("uid")):
+            self.assertIsNone(smc._account_home())
+        home, tick_src, install_dir = self._install_fixture()
+        log = home.parent / "systemctl.log"
+        self._fake_systemctl("exit 0\n", log)
+        with mock.patch.object(smc, "_account_home", return_value=None):
+            with self.assertRaises(smc.BootstrapInstallError):
+                smc.install_bootstrap(tick_src, install_dir, home=home)
+        self.assertFalse(log.exists(), "neither unit may be touched")
+        self.assertFalse((install_dir / smc.BOOTSTRAP_NAME).exists())
 
     def test_install_tolerates_a_host_without_the_old_units(self) -> None:
         home, tick_src, install_dir = self._install_fixture()

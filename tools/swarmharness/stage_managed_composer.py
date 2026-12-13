@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import json
 import os
+import pwd
 import re
 import shutil
 import stat
@@ -1108,6 +1109,28 @@ def _bootstrap_home(home: Path | None) -> Path:
     return Path(os.path.realpath(raw))
 
 
+def _account_home() -> Path | None:
+    """The home directory the user's service manager gives its units (``%h``), which
+    is the account's passwd entry, not ``$HOME``. None when it cannot be read."""
+    try:
+        return Path(os.path.realpath(pwd.getpwuid(os.geteuid()).pw_dir))
+    except (KeyError, OSError):
+        return None
+
+
+def _serves_legacy_miner(home_dir: Path) -> bool:
+    """The old miner's user units run ``%h/.local/bin/composer-tick.py`` against
+    ``%h/.yggterm/swarm/composer``, so they can only reach a managed state inside the
+    account's own home. A bootstrap installed for a separate service home (its own
+    ``HOME``, its own state) shares no outbox with them and leaves them running. An
+    unreadable account home refuses the install before either unit is touched: a
+    guess either way would stop a working miner or leave an unlocked one running."""
+    account = _account_home()
+    if account is None:
+        raise BootstrapInstallError("account home could not be read")
+    return account == home_dir
+
+
 def install_bootstrap(
     source: Path,
     install_dir: Path,
@@ -1123,8 +1146,9 @@ def install_bootstrap(
     group/world writable (the install directory itself must be private), with no
     symlink component. The bootstrap bytes are written to a random
     ``O_EXCL`` temp file (``0500``), fsynced, renamed into place and the directory
-    fsynced. The old miner's systemd user units are stopped and disabled first
-    (``stop_legacy_miner_units``). Returns the absolute ``path``, its ``sha256`` and the exact absolute
+    fsynced. When ``$HOME`` is the account's own home, the old miner's systemd user
+    units are stopped and disabled first (``stop_legacy_miner_units``); a separate
+    service home leaves them alone (``_serves_legacy_miner``). Returns the absolute ``path``, its ``sha256`` and the exact absolute
     ``exec_start`` line for the managed systemd unit.
     """
     home_dir = _bootstrap_home(home)
@@ -1150,7 +1174,8 @@ def install_bootstrap(
         raise BootstrapInstallError("bootstrap must carry the isolated shebang")
     compile(data, BOOTSTRAP_NAME, "exec")
 
-    stop_legacy_miner_units()
+    if _serves_legacy_miner(home_dir):
+        stop_legacy_miner_units()
     fd = os.open(home_dir, os.O_RDONLY | os.O_DIRECTORY)
     try:
         for index, part in enumerate(rel.parts):

@@ -359,7 +359,12 @@ The shared review lock only serializes callers. For one review state:
    `~/.yggterm/swarm/composer/managed/bin`). Before it writes anything it stops and
    disables the old miner's systemd user units, one `systemctl --user disable --now
    <unit>` call each for `composer-tick.timer` and `composer-tick.service`
-   (`stop_legacy_miner_units`). A host without `systemctl` has nothing to stop, and a
+   (`stop_legacy_miner_units`). Those units run against the account's own home (the
+   passwd entry, systemd's `%h`), so the install stops them only when `$HOME` is that
+   home: a bootstrap installed for a separate service home (its own `HOME`, state,
+   policy and enrollment) shares no outbox with the old miner and leaves it running.
+   An account home that cannot be read refuses the install before either unit is touched.
+   A host without `systemctl` has nothing to stop, and a
    unit the service manager reports as absent needs no stopping; any other failure
    of either unit refuses the install and writes nothing, and one unit's absence
    never hides the other's failure. Cron lines are not edited: a cron-launched
