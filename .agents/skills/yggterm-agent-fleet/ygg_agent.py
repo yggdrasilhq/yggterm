@@ -279,7 +279,7 @@ def observe_processes(home: Path) -> dict:
     holds open. An id on a command line only says how a process started (it may
     have switched sessions since), so it proves neither life nor exit."""
     root = proc_root()
-    seen = {"available": False, "live": {}, "gone": {}, "named": set(), "unbound": set()}
+    seen = {"available": False, "live": {}, "gone": {}, "named": set(), "unbound": set(), "unresolved": set()}
     try:
         pids = [n for n in os.listdir(root) if n.isdigit()]
     except OSError:
@@ -318,13 +318,23 @@ def observe_processes(home: Path) -> dict:
         held = set()
         if harness == "codex":
             try:
-                for fd in os.listdir(directory / "fd"):
-                    target = os.readlink(directory / "fd" / fd)
-                    match = RE_ROLLOUT.fullmatch(os.path.basename(target))
-                    if match and target.startswith(sessions_dir):
-                        held.add(match.group(1))
+                fds = os.listdir(directory / "fd")
+            except FileNotFoundError:
+                continue  # the process exited between the two reads
             except OSError:
-                pass
+                fds = None
+                seen["unresolved"].add(harness)
+            for fd in fds or ():
+                try:
+                    target = os.readlink(directory / "fd" / fd)
+                except FileNotFoundError:
+                    continue  # that descriptor closed meanwhile
+                except OSError:
+                    seen["unresolved"].add(harness)
+                    continue
+                match = RE_ROLLOUT.fullmatch(os.path.basename(target))
+                if match and target.startswith(sessions_dir):
+                    held.add(match.group(1))
         for session_id in held:
             seen["live"].setdefault((harness, session_id), ("process_open_file", {}))
         if not held:
@@ -708,8 +718,12 @@ def _resume_here(root: Path, args: dict) -> int:
         facts = read_session(harness, session_id, entry[0]) if entry else None
         if facts is None:
             raise V1Error("not_found")
-        if (harness, session_id) in observe_processes(home)["live"]:
+        seen = observe_processes(home)
+        if (harness, session_id) in seen["live"]:
             raise V1Error("session_already_live")
+        if harness in seen["unresolved"]:
+            # A descriptor we could not read may be this session's open rollout.
+            raise V1Error("session_liveness_unresolved")
         if not facts["cwd"] or not os.path.isdir(facts["cwd"]):
             raise V1Error("session_cwd_missing")
         argv = resume_argv(harness, session_id)

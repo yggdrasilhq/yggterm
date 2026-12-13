@@ -119,6 +119,7 @@ ERROR_CATALOG = {
     "identity_fingerprint_changed": "Cached quota invalidated because identity_fingerprint changed.",
     "ledger_unavailable": "Authoritative dispatch ledger missing or unreadable on target.",
     "session_already_live": "The session already has a running process on its host; use that terminal or end it first.",
+    "session_liveness_unresolved": "Could not read every running agent process on the host, so the session may already be open; retry shortly.",
     "session_cwd_missing": "The directory the session was recorded in no longer exists on its host.",
     "store_unreadable": "The native session store on this host cannot be read; check its permissions.",
 }
