@@ -65,7 +65,7 @@ COVERAGE_REASONS = frozenset({
     "host_unreachable", "ledger_unavailable", "fleet_view_busy",
     "fleet_journal_pending", "remote_python", "remote_path_missing",
     "fs_root_uninitialized", "contract_hash_mismatch", "clock_skew",
-    "remote_recursion_blocked", "unknown",
+    "remote_recursion_blocked", "store_unreadable", "unknown",
 })
 
 CHECKS_ENUM = frozenset({
@@ -118,12 +118,16 @@ ERROR_CATALOG = {
     "no_admitted_native_observation": "No admitted native quota observation available.",
     "identity_fingerprint_changed": "Cached quota invalidated because identity_fingerprint changed.",
     "ledger_unavailable": "Authoritative dispatch ledger missing or unreadable on target.",
+    "session_already_live": "The session already has a running process on its host; use that terminal or end it first.",
+    "session_liveness_unresolved": "Could not read every running agent process on the host, so the session may already be open; retry shortly.",
+    "session_cwd_missing": "The directory the session was recorded in no longer exists on its host.",
+    "store_unreadable": "The native session store on this host cannot be read; check its permissions.",
 }
 
 # The remediation a peer-side error may carry when it is passed through.
 PASSTHROUGH_PEER_CODES = frozenset({
     "fs_root_uninitialized", "release_signature_invalid", "release_rollback_rejected",
-    "unsafe_archive_entry", "install_lock_held", "contract_hash_mismatch",
+    "unsafe_archive_entry", "install_lock_held", "contract_hash_mismatch", "store_unreadable",
 })
 
 RE_ALIAS = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -352,6 +356,10 @@ def validate_data(verb: str | None, data) -> None:
         _need(type(data["hosts"]) is list and len(data["hosts"]) <= 256, "invalid hosts list")
         for h in data["hosts"]:
             validate_host_row(h)
+        return
+    if verb == "agent":
+        import ygg_agent
+        ygg_agent.validate_data(data)
         return
     _bad("unknown verb")
 
@@ -1087,7 +1095,8 @@ PYTHON_PROBE = ["python3", "-c", "import sys; sys.exit(0 if sys.version_info >= 
 
 
 def remote_argv(kind: str, nonce: str | None = None, trust_sha: str | None = None,
-                contract_sha: str | None = None) -> list:
+                contract_sha: str | None = None, harness: str = "all", match: str | None = None,
+                ref: str | None = None, host_id: str | None = None, after: str = "start") -> list:
     if kind == "python_probe":
         return list(PYTHON_PROBE)
     if kind == "whoami":
@@ -1109,21 +1118,53 @@ def remote_argv(kind: str, nonce: str | None = None, trust_sha: str | None = Non
                 raise ValueError("invalid trust key hash")
             argv += ["--trust-key-sha256", trust_sha]
         return argv + ["--json"]
+    if kind == "agent_ls":
+        import ygg_agent
+        if harness not in ("all",) + ygg_agent.HARNESSES:
+            raise ValueError("invalid harness")
+        argv = [*REMOTE_HOP_ENV, "ygg", "agent", "ls", "--local", "--harness", harness]
+        if match is not None:
+            if not (ygg_agent.RE_HANDLE.fullmatch(match) or ygg_agent.RE_PREFIX.fullmatch(match)):
+                raise ValueError("invalid session match")
+            argv += ["--match", match]
+        if after != "start" and not (after.startswith("session:") and ygg_agent.parse_ref(after)):
+            raise ValueError("invalid cursor")
+        return argv + ["--after", after, "--json"]
+    if kind == "agent_resume":
+        import ygg_agent
+        selected, session_id = ygg_agent.parse_ref(ref)
+        if selected == "all" or not ref.startswith("session:") or not _is_re(host_id, RE_ID, 64):
+            raise ValueError("invalid resume target")
+        return [*REMOTE_HOP_ENV, "ygg", "agent", "resume", "session:%s:%s" % (selected, session_id),
+                "--local", "--expect-host-id", host_id]
     raise ValueError("uncatalogued remote command")
+
+
+def _ssh_argv(enrollment: Enrollment, kind: str, argv_kwargs: dict) -> list:
+    cfg = verify_ssh_config(enrollment.root)
+    remote = remote_argv(kind, **argv_kwargs)
+    if kind != "python_probe":
+        remote = ["sh", "-c", 'PATH="$PATH:$HOME/.local/bin"; export PATH; exec "$@"', "sh", *remote]
+    return build_pinned_ssh_argv(
+        cfg, enrollment.login, fleet_paths(enrollment.root)["known_hosts"] / f"{enrollment.alias}.pub",
+        enrollment.pin["algorithm"], enrollment.host, shlex.join(remote))
+
+
+def exec_interactive(enrollment: Enrollment, kind: str, **argv_kwargs):
+    """Become `ssh -t` to the peer: the user's terminal is the session's."""
+    argv = _ssh_argv(enrollment, kind, argv_kwargs)
+    env = sanitized_ssh_env()
+    del env["LC_ALL"]  # the batch calls pin C; a terminal keeps its own
+    if "LC_ALL" in os.environ:
+        env["LC_ALL"] = os.environ["LC_ALL"]
+    os.execvpe(argv[0], [argv[0], "-t", *argv[1:]], env)
 
 
 def ssh_call(enrollment: Enrollment, kind: str, *, stdin_bytes: bytes | None = None,
              timeout: float = SSH_TIMEOUT_SECONDS, **argv_kwargs) -> tuple[int, bytes]:
     """The single place ssh is spawned. -> (remote rc, remote stdout). Raises
     V1Error for transport faults; peer stderr is classified and discarded."""
-    cfg = verify_ssh_config(enrollment.root)
-    remote = remote_argv(kind, **argv_kwargs)
-    if kind != "python_probe":
-        remote = ["sh", "-c", 'PATH="$PATH:$HOME/.local/bin"; export PATH; exec "$@"', "sh", *remote]
-    command = shlex.join(remote)
-    argv = build_pinned_ssh_argv(
-        cfg, enrollment.login, fleet_paths(enrollment.root)["known_hosts"] / f"{enrollment.alias}.pub",
-        enrollment.pin["algorithm"], enrollment.host, command)
+    argv = _ssh_argv(enrollment, kind, argv_kwargs)
     try:
         rc, out, err = run_bounded(argv, stdin_bytes, timeout)
     except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
@@ -1602,7 +1643,8 @@ def stage_release_for_peer(bundle_dir: Path, local_root: Path, trust_key_sha256:
 # 6. Verbs
 # ---------------------------------------------------------------------------
 
-V1_PATHS = frozenset({("join",), ("join", "remove"), ("status",), ("whoami",), ("remote",), ("release", "install")})
+V1_PATHS = frozenset({("join",), ("join", "remove"), ("status",), ("whoami",), ("remote",), ("release", "install"),
+                      ("agent", "ls"), ("agent", "inspect"), ("agent", "resume")})
 
 
 def _report_failure(command: list, as_json: bool, source: str, code: str | None, *,
@@ -1636,6 +1678,9 @@ def run_verb(command: list, args: dict, fn) -> int:
 def dispatch(path: tuple, args: dict, rest: list) -> int:
     if path == ("remote",):
         return cmd_remote(rest)
+    if path[0] == "agent":
+        import ygg_agent
+        return ygg_agent.dispatch(path, args)
     table = {("join",): cmd_join, ("join", "remove"): cmd_join_remove, ("status",): cmd_status,
              ("whoami",): cmd_whoami, ("release", "install"): cmd_release_install}
     return run_verb(list(path), args, table[path])
