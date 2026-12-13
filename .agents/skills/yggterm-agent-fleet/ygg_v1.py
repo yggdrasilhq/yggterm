@@ -153,6 +153,16 @@ JOIN_DATA_KEYS = frozenset({
 })
 STATUS_DATA_KEYS = frozenset({"snapshot_id", "config_hash", "totals", "hosts"})
 WHOAMI_DATA_KEYS = frozenset({"host_id", "root_id", "ssh_login"})
+AUTH_HARNESSES = ("claude-code", "codex")
+AUTH_HEALTH = ("ok", "expired", "reauthorization_required", "unknown")
+AUTH_HEALTH_REASONS = ("ok", "login_expired", "not_signed_in", "provider_rejected", "unsupported_binary",
+                       "probe_failed", "unverified")
+QUOTA_STATES = ("measured", "stale", "unknown")
+QUOTA_REASONS = ("ok", "no_admitted_native_observation", "identity_fingerprint_changed", "observation_stale",
+                 "probe_failed")
+QUOTA_WINDOWS = ("5h", "weekly")
+AUTH_ROW_KEYS = frozenset({"host", "harness", "account", "plan", "auth_health", "health_reason", "as_of", "quota"})
+RE_ACCOUNT = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 HOST_ROW_KEYS = frozenset({
     "name", "host_id", "root_id", "ssh_login", "reachability", "as_of",
     "ttl_seconds", "effective_ttl_seconds", "sample_nonce", "latency_ms",
@@ -320,6 +330,28 @@ def validate_totals(t) -> None:
     validate_leases(t["leases_active"])
 
 
+def validate_auth_row(row) -> None:
+    _need(type(row) is dict and set(row) == AUTH_ROW_KEYS, "invalid account keys")
+    _need(_is_re(row["host"], RE_ALIAS, 64), "invalid account host")
+    _need(row["harness"] in AUTH_HARNESSES, "invalid harness")
+    _need(row["account"] is None or _is_re(row["account"], RE_ACCOUNT, 64), "invalid account label")
+    _need(row["plan"] is None or _is_re(row["plan"], RE_ACCOUNT, 32), "invalid plan")
+    _need(row["auth_health"] in AUTH_HEALTH, "invalid auth_health")
+    _need(row["health_reason"] in AUTH_HEALTH_REASONS, "invalid health_reason")
+    validate_iso(row["as_of"], "account as_of")
+    quota = row["quota"]
+    _need(type(quota) is dict and set(quota) == {"state", "reason", "as_of", "windows"}, "invalid quota keys")
+    _need(quota["state"] in QUOTA_STATES and quota["reason"] in QUOTA_REASONS, "invalid quota state")
+    if quota["as_of"] is not None:
+        validate_iso(quota["as_of"], "quota as_of")
+    _need(type(quota["windows"]) is list and len(quota["windows"]) <= 4, "invalid quota windows")
+    for w in quota["windows"]:
+        _need(type(w) is dict and set(w) == {"window", "used_pct", "resets_at"}, "invalid window keys")
+        _need(w["window"] in QUOTA_WINDOWS and _is_int(w["used_pct"], 0, 100), "invalid window")
+        if w["resets_at"] is not None:
+            validate_iso(w["resets_at"], "window resets_at")
+
+
 def validate_data(verb: str | None, data) -> None:
     _need(type(data) is dict, "data must be an object")
     if verb is None:
@@ -356,6 +388,14 @@ def validate_data(verb: str | None, data) -> None:
         _need(type(data["hosts"]) is list and len(data["hosts"]) <= 256, "invalid hosts list")
         for h in data["hosts"]:
             validate_host_row(h)
+        return
+    if verb == "auth_status":
+        if not data:
+            return
+        _need(set(data) == {"accounts"}, "invalid auth data keys")
+        _need(type(data["accounts"]) is list and len(data["accounts"]) <= 512, "invalid accounts list")
+        for row in data["accounts"]:
+            validate_auth_row(row)
         return
     if verb == "agent":
         import ygg_agent
@@ -1095,8 +1135,9 @@ PYTHON_PROBE = ["python3", "-c", "import sys; sys.exit(0 if sys.version_info >= 
 
 
 def remote_argv(kind: str, nonce: str | None = None, trust_sha: str | None = None,
-                contract_sha: str | None = None, harness: str = "all", match: str | None = None,
-                ref: str | None = None, host_id: str | None = None, after: str = "start") -> list:
+                contract_sha: str | None = None, harness: str = "all", refresh: bool = False,
+                match: str | None = None, ref: str | None = None, host_id: str | None = None,
+                after: str = "start") -> list:
     if kind == "python_probe":
         return list(PYTHON_PROBE)
     if kind == "whoami":
@@ -1107,6 +1148,11 @@ def remote_argv(kind: str, nonce: str | None = None, trust_sha: str | None = Non
         if not _is_re(nonce, RE_ID, 64):
             raise ValueError("invalid nonce")
         return [*REMOTE_HOP_ENV, "ygg", "status", "--local", "--nonce", nonce, "--json"]
+    if kind == "auth_status_local":
+        if harness not in (*AUTH_HARNESSES, "all"):
+            raise ValueError("invalid harness")
+        return [*REMOTE_HOP_ENV, "ygg", "auth", "status", "--local", "--harness", harness,
+                *(["--refresh"] if refresh else []), "--json"]
     if kind == "release_install":
         argv = [*REMOTE_HOP_ENV, "ygg", "release", "install", "--stdin"]
         if contract_sha is not None:
@@ -1678,6 +1724,9 @@ def run_verb(command: list, args: dict, fn) -> int:
 def dispatch(path: tuple, args: dict, rest: list) -> int:
     if path == ("remote",):
         return cmd_remote(rest)
+    if path == ("auth", "status"):
+        import ygg_auth_status
+        return run_verb(list(path), args, ygg_auth_status.cmd_auth_status)
     if path[0] == "agent":
         import ygg_agent
         return ygg_agent.dispatch(path, args)

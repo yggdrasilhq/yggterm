@@ -2219,19 +2219,48 @@
         "auth",
         "status"
       ],
-      "summary": "Show active bindings, stored profile health and eligibility.",
-      "handler": "legacy",
+      "summary": "Show native sign-in health and quota windows per host and harness.",
+      "handler": "query",
       "component": "auth",
-      "legacy": [
-        "ygg-auth.py",
-        "status"
+      "options": [
+        {
+          "$ref": "json"
+        },
+        {
+          "$ref": "root"
+        },
+        {
+          "flags": [
+            "--harness"
+          ],
+          "help": "claude-code, codex or all (default: all)."
+        },
+        {
+          "flags": [
+            "--host"
+          ],
+          "help": "Enrolled host alias or 'all' (default: all)."
+        },
+        {
+          "flags": [
+            "--local"
+          ],
+          "help": "Inspect this host only.",
+          "action": "store_true"
+        },
+        {
+          "flags": [
+            "--refresh"
+          ],
+          "help": "Ask the native CLI again even if its usage reading is recent.",
+          "action": "store_true"
+        }
       ],
-      "strict": false,
       "examples": [
         {
-          "title": "See vault state across supported harnesses",
-          "command": "ygg auth status --harness all",
-          "tags": "auth vault account profile rotation"
+          "title": "See sign-in health and quota across the fleet",
+          "command": "ygg auth status --json",
+          "tags": "auth account quota sign-in"
         }
       ]
     },
