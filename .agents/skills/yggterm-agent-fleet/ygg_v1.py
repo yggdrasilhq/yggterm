@@ -152,11 +152,11 @@ WHOAMI_DATA_KEYS = frozenset({"host_id", "root_id", "ssh_login"})
 AUTH_HARNESSES = ("claude-code", "codex")
 AUTH_HEALTH = ("ok", "expired", "reauthorization_required", "unknown")
 AUTH_HEALTH_REASONS = ("ok", "login_expired", "not_signed_in", "provider_rejected", "unsupported_binary",
-                       "probe_failed")
+                       "probe_failed", "unverified")
 QUOTA_STATES = ("measured", "stale", "unknown")
 QUOTA_REASONS = ("ok", "no_admitted_native_observation", "identity_fingerprint_changed", "observation_stale",
                  "probe_failed")
-QUOTA_WINDOWS = ("5h", "weekly", "other")
+QUOTA_WINDOWS = ("5h", "weekly")
 AUTH_ROW_KEYS = frozenset({"host", "harness", "account", "plan", "auth_health", "health_reason", "as_of", "quota"})
 RE_ACCOUNT = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 HOST_ROW_KEYS = frozenset({

@@ -13,8 +13,9 @@ pass the wire validator come back.
   codex        `codex app-server`: `account/read` without a token refresh, then
                `account/rateLimits/read`.
 
-What cannot be measured is `unknown` with a closed reason. Rows are observed
-afresh on every call; ygg keeps no cache of its own.
+`ok` means the provider answered for this sign-in: the CLI's local word alone
+is not enough. What cannot be measured or confirmed is `unknown` with a closed
+reason. Rows are observed afresh on every call; ygg keeps no cache of its own.
 """
 from __future__ import annotations
 
@@ -44,18 +45,19 @@ CLAUDE_FRESH_S = 600        # an older reading is asked for again, and labelled 
 WINDOW_SECONDS = {"5h": 5 * 3600, "weekly": 7 * 86400}
 # Where user-level installs put the CLIs; a non-interactive SSH PATH has none of them.
 USER_BIN_DIRS = (".local/bin", ".ygg/ynpm/bin", ".yggterm/ynpm/bin")
-SIGNED_OUT_RE = re.compile(r"\b401\b|unauthorized|(log|sign) ?in again|logged out|refresh token"
+SIGNED_OUT_RE = re.compile(r"\b401\b|unauthorized|(log|sign) ?in again|logged out|refresh token|run /login"
                            r"|token.{0,20}(expired|invalidated|revoked)", re.I)
+# The lines `/usage` prints only once it has figures for the account.
+USAGE_LINE_RE = re.compile(r"^Current (session|week)", re.M)
 PLAN_RE = re.compile(r"^[a-z0-9_]{1,32}$")
 
 
 def probe_env() -> dict:
     """The environment a native CLI is asked in. API keys and the variables of a
-    surrounding agent session would answer for something other than the sign-in
-    stored on this host, so only the two store locations survive."""
+    surrounding agent session, its store overrides included, would answer for
+    something other than this host's own sign-in."""
     env = {k: v for k, v in os.environ.items()
-           if k in ("CLAUDE_CONFIG_DIR", "CODEX_HOME")
-           or not (k.startswith(v1.SECRET_ENV_PREFIXES) or k.startswith("CLAUDECODE")
+           if not (k.startswith(v1.SECRET_ENV_PREFIXES) or k.startswith("CLAUDECODE")
                    or any(s in k for s in v1.SECRET_ENV_SUBSTRINGS))}
     home = Path.home()
     env["PATH"] = os.pathsep.join([env.get("PATH", os.defpath)] + [str(home / d) for d in USER_BIN_DIRS])
@@ -185,15 +187,10 @@ def _epoch(text) -> float | None:
 
 # ---- Claude Code -------------------------------------------------------------
 
-def claude_state_path() -> Path:
-    home = os.environ.get("CLAUDE_CONFIG_DIR")
-    return Path(home) / ".claude.json" if home else Path.home() / ".claude.json"
-
-
 def _claude_cache() -> tuple[dict | None, bool]:
     """-> (the CLI's usage cache, whether it belongs to the signed-in account)."""
     try:
-        doc = json.loads(claude_state_path().read_text(encoding="utf-8"))
+        doc = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8"))
         cache = doc["cachedUsageUtilization"]
         if type(cache["utilization"]) is not dict or type(cache["fetchedAtMs"]) not in (int, float):
             return None, False
@@ -204,13 +201,32 @@ def _claude_cache() -> tuple[dict | None, bool]:
     return cache, bool(uuid_now) and cache.get("accountUuid") == uuid_now
 
 
-def claude_quota(claude: str, env: dict, refresh: bool) -> dict:
+def probe_usage(claude: str, env: dict) -> tuple[str, str]:
+    """Run `/usage` -> the (health, reason) its answer supports."""
+    rc, doc = run_json([claude, *USAGE_ARGS], env, USAGE_TIMEOUT_S)
+    text = str((doc or {}).get("result", ""))
+    if rc != 0 or doc is None or doc.get("is_error"):
+        # Only a failure is searched: a normal report is free to mention 401.
+        if SIGNED_OUT_RE.search(text):
+            return "reauthorization_required", "provider_rejected"
+        return "unknown", "probe_failed"
+    return ("ok", "ok") if USAGE_LINE_RE.search(text) else ("unknown", "probe_failed")
+
+
+def claude_quota(claude: str, env: dict, refresh: bool) -> tuple[str, str, dict]:
+    """-> (health, reason, quota). A recent reading for this account stands for
+    the provider's answer; anything older is asked for again."""
     cache, ours = _claude_cache()
-    probe_failed = False
+    health, reason = "ok", "ok"
     if refresh or not ours or time.time() - cache["fetchedAtMs"] / 1000 > CLAUDE_FRESH_S:
-        rc, doc = run_json([claude, *USAGE_ARGS], env, USAGE_TIMEOUT_S)
-        probe_failed = rc != 0 or doc is None or bool(doc.get("is_error"))
+        health, reason = probe_usage(claude, env)
         cache, ours = _claude_cache()
+    if health == "reauthorization_required":
+        return health, reason, _no_quota("probe_failed")
+    return health, reason, _cached_quota(cache, ours, health != "ok")
+
+
+def _cached_quota(cache: dict | None, ours: bool, probe_failed: bool) -> dict:
     if cache is None:
         return _no_quota("probe_failed" if probe_failed else "no_admitted_native_observation")
     if not ours:
@@ -252,10 +268,11 @@ def observe_claude(host: str, env: dict, refresh: bool) -> dict:
     expires = _epoch(status.get("loginExpiresAt"))
     if expires is not None and expires <= time.time():
         return _row(host, "claude-code", "expired", "login_expired", account=account, plan=plan)
-    # An API key or a third-party provider has no subscription windows to read.
-    subscription = status.get("apiProvider") == "firstParty" and status.get("authMethod") == "claude.ai"
-    quota = claude_quota(claude, env, refresh) if subscription else None
-    return _row(host, "claude-code", "ok", "ok", quota, account, plan)
+    # An API key or a third-party provider is only known to be configured here.
+    if status.get("apiProvider") != "firstParty" or status.get("authMethod") != "claude.ai":
+        return _row(host, "claude-code", "unknown", "unverified", account=account, plan=plan)
+    health, reason, quota = claude_quota(claude, env, refresh)
+    return _row(host, "claude-code", health, reason, quota, account, plan)
 
 
 # ---- codex -------------------------------------------------------------------
@@ -267,7 +284,9 @@ def codex_quota(result) -> dict:
         raw = limits.get(key) if isinstance(limits, dict) else None
         if not isinstance(raw, dict):
             continue
-        name = {300: "5h", 10080: "weekly"}.get(raw.get("windowDurationMins"), "other")
+        name = {300: "5h", 10080: "weekly"}.get(raw.get("windowDurationMins"))
+        if name is None:
+            continue
         resets = raw.get("resetsAt")
         window = _window(name, raw.get("usedPercent"), resets if type(resets) is int else None)
         if window:
@@ -292,8 +311,8 @@ def observe_codex(host: str, env: dict, refresh: bool) -> dict:
             return _row(host, "codex", "reauthorization_required", "not_signed_in")
         return _row(host, "codex", "unknown", "not_signed_in")   # another model provider is configured
     label, plan = account_label(account.get("email")), account.get("planType")
-    if account.get("type") != "chatgpt":
-        return _row(host, "codex", "ok", "ok", account=label, plan=plan)
+    if account.get("type") != "chatgpt":   # a stored key: nothing here asks its provider
+        return _row(host, "codex", "unknown", "unverified", account=label, plan=plan)
     limits = replies.get(3, {})
     if "result" in limits:
         return _row(host, "codex", "ok", "ok", codex_quota(limits["result"]), label, plan)

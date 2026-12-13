@@ -36,14 +36,16 @@ if state.get("renew") is not None:
     doc["cachedUsageUtilization"] = {"fetchedAtMs": int(time.time() * 1000), "accountUuid": "uuid-1",
                                      "utilization": state["renew"]}
     path.write_text(json.dumps(doc))
-print(json.dumps({"type": "result", "is_error": False, "num_turns": 0}))
+answer = state.get("usage") or {"is_error": False, "result": "Current session: 1% used\\nCurrent week (all models): 2% used"}
+print(json.dumps({"type": "result", "num_turns": 0, **answer}))
 '''
 
 FAKE_CODEX = r'''#!/usr/bin/env python3
 import json, os, sys, time
 from pathlib import Path
 home = Path(os.environ["HOME"])
-state = json.loads((home / "fake-codex.json").read_text())
+store = Path(os.environ.get("CODEX_HOME") or home)
+state = json.loads((store / "fake-codex.json").read_text())
 assert sys.argv[1:] == ["app-server"]
 for line in sys.stdin:
     msg = json.loads(line)
@@ -79,11 +81,12 @@ def codex_signed_in(**limits):
                 "secondary": {"usedPercent": 34, "windowDurationMins": 10080, "resetsAt": None}}}}}
 
 
-def install(bin_dir: Path, home: Path, status=None, renew=None, codex=None):
+def install(bin_dir: Path, home: Path, status=None, renew=None, codex=None, answer=None):
     for name, text in (("claude", FAKE_CLAUDE), ("codex", FAKE_CODEX)):
         (bin_dir / name).write_text(text)
         (bin_dir / name).chmod(0o755)
-    (home / "fake-claude.json").write_text(json.dumps({"status": status or LOGGED_IN, "renew": renew}))
+    (home / "fake-claude.json").write_text(json.dumps({"status": status or LOGGED_IN, "renew": renew,
+                                                     "usage": answer}))
     (home / "fake-codex.json").write_text(json.dumps(codex or codex_signed_in()))
 
 
@@ -150,6 +153,29 @@ class ClaudeTests(AuthBase):
         self.assertEqual([w["window"] for w in q["windows"]], ["weekly"])
         self.assertLess(fx.ygg_v1.parse_iso_utc(q["as_of"]), time.time() - 7000)
 
+    def test_a_sign_in_the_usage_probe_cannot_confirm_is_not_called_ok(self):
+        no_figures = {"is_error": False, "result": "What's contributing to your usage?"}
+        for answer, health, reason in (
+                (no_figures, "unknown", "probe_failed"),
+                ({"is_error": True, "result": "network unreachable " + CANARY}, "unknown", "probe_failed"),
+                ({"is_error": True, "result": "API Error: 401. Please run /login " + CANARY},
+                 "reauthorization_required", "provider_rejected")):
+            with self.subTest(result=answer["result"]):
+                claude_state(self.home, age=5000)
+                install(self.bin, self.home, answer=answer)
+                row = self.row("claude-code")
+                self.assertEqual((row["auth_health"], row["health_reason"]), (health, reason))
+                self.assertNotEqual(row["quota"]["state"], "measured")
+
+    def test_the_hosts_own_store_is_read_whatever_the_session_points_at(self):
+        claude_state(self.home)
+        other = self.base / "session-config"
+        other.mkdir()
+        claude_state(other, utilization=usage(five=99, weekly=99))
+        row = self.row("claude-code", env={"CLAUDE_CONFIG_DIR": str(other)})
+        self.assertEqual([w["used_pct"] for w in row["quota"]["windows"]], [40, 70])
+        self.assertNotIn("CLAUDE_CONFIG_DIR", self.claude_runs()[0]["env"])
+
     def test_another_accounts_reading_is_never_shown(self):
         claude_state(self.home, owner="uuid-2")
         q = self.row("claude-code")["quota"]
@@ -165,7 +191,7 @@ class ClaudeTests(AuthBase):
                 ({"loggedIn": False, "authMethod": "none"}, "reauthorization_required", "not_signed_in"),
                 (dict(LOGGED_IN, loginExpiresAt="2000-01-01T00:00:00Z"), "expired", "login_expired"),
                 ("not json " + CANARY, "unknown", "probe_failed"),
-                (dict(LOGGED_IN, authMethod="api_key"), "ok", "ok")):
+                (dict(LOGGED_IN, authMethod="api_key"), "unknown", "unverified")):
             with self.subTest(reason=reason, health=health):
                 install(self.bin, self.home, status=status)
                 row = self.row("claude-code")
@@ -190,6 +216,27 @@ class CodexTests(AuthBase):
         read = [json.loads(x) for x in (self.home / "codex.log").read_text().splitlines()]
         [account] = [m for m in read if m.get("method") == "account/read"]
         self.assertEqual(account["params"], {"refreshToken": False})
+
+    def test_the_hosts_own_store_is_read_whatever_the_session_points_at(self):
+        (self.home / "fake-codex.json").write_text(json.dumps(codex_signed_in()))
+        proxy = self.base / "proxy-store"
+        proxy.mkdir()
+        other = codex_signed_in()
+        other["account"]["account"]["email"] = "proxy@example.org"
+        (proxy / "fake-codex.json").write_text(json.dumps(other))
+        self.assertEqual(self.row("codex", env={"CODEX_HOME": str(proxy)})["account"], "sam_example.org")
+
+    def test_a_stored_key_is_not_called_ok(self):
+        install(self.bin, self.home, codex={"account": {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True},
+                                            "limits": {"result": {}}})
+        row = self.row("codex")
+        self.assertEqual((row["auth_health"], row["health_reason"]), ("unknown", "unverified"))
+
+    def test_a_window_of_another_length_is_not_shown(self):
+        install(self.bin, self.home, codex=codex_signed_in(result={"rateLimits": {
+            "primary": {"usedPercent": 9, "windowDurationMins": 43200, "resetsAt": None},
+            "secondary": {"usedPercent": 34, "windowDurationMins": 10080, "resetsAt": None}}}))
+        self.assertEqual([w["window"] for w in self.row("codex")["quota"]["windows"]], ["weekly"])
 
     def test_refusals_are_classified_and_their_text_dropped(self):
         for state, health, reason in (
