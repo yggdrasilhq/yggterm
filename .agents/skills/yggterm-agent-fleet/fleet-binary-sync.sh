@@ -84,7 +84,7 @@ report() { printf '%s\n' "$*"; }
 
 # SELF is derived, not mapped: every roster entry is treated as a peer and
 # rsync -au is a natural no-op against this host's own alias (same mtimes),
-# so an alias/hostname mismatch (oc's hostname is not its alias) can never
+# so an alias/hostname mismatch (a hostname need not equal its alias) can never
 # silently exclude the local host from convergence.
 SELF="$(hostname)"
 PEERS=("${MESH[@]}")

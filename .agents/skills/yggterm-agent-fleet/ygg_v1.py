@@ -1134,12 +1134,31 @@ REMOTE_HOP_ENV = ["env", "YGG_REMOTE_HOP=1"]
 PYTHON_PROBE = ["python3", "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)"]
 
 
+# Run by the peer's python3 under the PATH every remote `ygg` call gets. The
+# version probe cannot settle this: an older installer updates the activation
+# record, and the copy it leaves on PATH reports that record as its own.
+PEER_ENTRY_PROBE = """
+import json, os, shutil, sys
+root = os.environ.get("YGG_ROOT")
+if not root:
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    try:
+        root = json.load(open(os.path.join(config, "ygg", "root-location.json")))["path"]
+    except (OSError, ValueError, KeyError, TypeError):
+        root = os.path.expanduser("~/.ygg")
+found = shutil.which("ygg")
+sys.exit(0 if found and os.path.realpath(found) == os.path.realpath(os.path.join(root, "bin", "ygg")) else 1)
+"""
+
+
 def remote_argv(kind: str, nonce: str | None = None, trust_sha: str | None = None,
                 contract_sha: str | None = None, harness: str = "all", refresh: bool = False,
                 match: str | None = None, ref: str | None = None, host_id: str | None = None,
                 after: str = "start") -> list:
     if kind == "python_probe":
         return list(PYTHON_PROBE)
+    if kind == "entry_point":
+        return ["python3", "-c", PEER_ENTRY_PROBE]
     if kind == "whoami":
         return [*REMOTE_HOP_ENV, "ygg", "whoami", "--json"]
     if kind == "version":
@@ -1392,16 +1411,14 @@ def load_release_state(path: Path) -> dict:
         raise V1Error("release_rollback_rejected") from exc
 
 
-def activated_version(ygg_root: Path) -> str | None:
-    """The version this root last activated (read-only; None when unknown)."""
+def bundle_version() -> str | None:
+    """The release these files were packaged as, or None outside a bundle. A
+    staged release must name itself before it is activated."""
     try:
-        raw = read_bytes_or_none(trust_paths(ygg_root)["state"])
-        if raw is None:
-            return None
-        v = json.loads(raw.decode("utf-8")).get("last_installed_version")
-        return v if _is_re(v, RE_SEMVER, 32) and v != "0.0.0" else None
-    except (OSError, ValueError, AttributeError, UnicodeDecodeError):
+        v = json.loads(Path(__file__).resolve().with_name("bundle.json").read_bytes()).get("version")
+    except (OSError, ValueError, AttributeError):
         return None
+    return v if _is_re(v, RE_SEMVER, 32) else None
 
 
 def _reconcile_locked(tpaths: dict) -> dict:
@@ -1605,7 +1622,28 @@ def install_release(ygg_root: Path, manifest: bytes, sig: bytes, archive: bytes,
         state.update({"min_release_seq": m["release_seq"], "last_installed_version": m["version"],
                       "last_installed_sha256": m["sha256"], "pending": None, "updated_at": utc_now_iso()})
         atomic_write_json(tpaths["state"], state, mode=0o644)
+        claim_entry_point(tpaths["bin_link"])
         return state
+
+
+def claim_entry_point(active: Path) -> bool:
+    """`~/.local/bin/ygg` is what a peer's non-interactive shell runs. Point it
+    at the active release when it is missing or is the dispersal's own link, so
+    activation changes what runs; anything else is someone's and is left."""
+    link = Path.home() / ".local" / "bin" / "ygg"
+    replica = Path(os.environ.get("YGG_DISPERSE_BIN") or Path.home() / ".yggterm/bin/ygg") / "ygg"
+    try:
+        if os.path.lexists(link) and not (link.is_symlink() and os.path.realpath(link)
+                                          in (os.path.realpath(replica), os.path.realpath(active))):
+            return False
+        ensure_dir(link.parent, 0o755)
+        tmp = link.with_name(f"ygg.new.{os.getpid()}")
+        tmp.unlink(missing_ok=True)
+        tmp.symlink_to(active)
+        os.replace(tmp, link)
+    except OSError:
+        return False  # the release is active; a joining host's version check still sees the old one
+    return True
 
 
 def read_bundle_dir(bundle_dir: Path) -> tuple[bytes, bytes, bytes]:
@@ -2012,7 +2050,7 @@ def cmd_join(args: dict) -> int:
         # the dispersal installer. A staged bundle additionally moves the peer
         # to that release; without one there is nothing further to transfer.
         try:
-            _install_on_peer(root, enr, ver, who, trust_sha)
+            _install_on_peer(root, enr, who, trust_sha)
         except V1Error as exc:
             return fail(alias, exc.error_code, _check_for_code(exc.error_code) if exc.error_code in CHECKS_ENUM else None)
 
@@ -2099,17 +2137,19 @@ def bootstrap_remote_ygg(enr: Enrollment) -> None:
         raise V1Error("remote_path_missing", source=enr.alias)
 
 
-def _install_on_peer(root: Path, enr: Enrollment, ver: dict, who: dict, trust_sha: str | None) -> None:
+def _install_on_peer(root: Path, enr: Enrollment, who: dict, trust_sha: str | None) -> None:
     """Transfer the verified release to the PEER and activate it there. The
-    caller's own binary is never touched; an up-to-date peer is left alone."""
+    caller's own binary is never touched. The bundle is always sent: a version
+    string cannot tell a reissue from what the peer runs, the receiver can."""
     bundle = os.environ.get("YGG_RELEASE_BUNDLE")
     if not bundle:
         return
     stream, manifest = stage_release_for_peer(Path(bundle), root, trust_sha)
-    if ver["version"] != manifest["version"]:
-        rc, out = ssh_call(enr, "release_install", stdin_bytes=stream, timeout=120,
-                           trust_sha=trust_sha.lower() if trust_sha else None, contract_sha=contract_hash())
-        _peer_envelope(rc, out, None, ["release", "install"], enr.alias)
+    rc, out = ssh_call(enr, "release_install", stdin_bytes=stream, timeout=120,
+                       trust_sha=trust_sha.lower() if trust_sha else None, contract_sha=contract_hash())
+    _peer_envelope(rc, out, None, ["release", "install"], enr.alias)
+    if ssh_call(enr, "entry_point")[0] != 0:
+        raise V1Error("contract_hash_mismatch", source=enr.alias)
     after = remote_version(enr)
     again, _, _, _ = remote_whoami(enr)
     if after["version"] != manifest["version"] or after["contract_sha256"] != contract_hash() \
@@ -2207,7 +2247,7 @@ def _local_row(root: Path, name: str, nonce: str, now: float) -> tuple[dict, dic
     code = "fs_root_uninitialized" if doc is None else "ledger_unavailable"
     row = _row(name, doc["host_id"] if doc else "unknown", doc["root_id"] if doc else "unknown", local_login(),
                "reachable" if doc else "unknown", iso, SNAPSHOT_TTL_SECONDS, SNAPSHOT_TTL_SECONDS, nonce, 0,
-               YGG_VERSION, {"daemon": "unknown", "dispatch": dispatch_state()}, empty_sessions_summary(),
+               bundle_version() or YGG_VERSION, {"daemon": "unknown", "dispatch": dispatch_state()}, empty_sessions_summary(),
                "unknown", code)
     return row, make_coverage(name, "unknown", code, iso, SNAPSHOT_TTL_SECONDS), [make_error_record(name, code)]
 

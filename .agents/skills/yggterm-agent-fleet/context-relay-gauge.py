@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """context-relay-gauge — tell a session how much of its window is gone, BEFORE the wall.
 
-⛔⛔ THE DEFECT THIS EXISTS FOR — measured, not imagined (practice-rs, 2026-08-09/10).
+⛔⛔ THE DEFECT THIS EXISTS FOR — measured, not imagined (one campaign, 2026-08-09/10).
 
-Session `569e15eb` (row "8. practice") ran a relay for 8.5 hours on `opus[1m]` with
+One session ran a relay for 8.5 hours on `opus[1m]` with
 `autoCompactEnabled:false`. It grew 49k → **976,493** tokens and at 00:00:37 the API
 began answering **"Prompt is too long"**. It never recovered. The booter then kicked
 the corpse every ~10 minutes for the next TEN HOURS, and the owner found it by
@@ -142,7 +142,7 @@ KNOWN_200K_MODEL_TOKENS = ("opus-4",)
 # where this gauge's formula (input+cacheRead+cacheWrite = 423,902 tokens)
 # lands 21.2% of 2M (sub-point agreement), while the 1M assumption read a
 # The token matches the MODEL FAMILY on purpose: the [max]/[high] suffix is
-# a reasoning-effort variant, not a window property (dev's [high] session
+# a reasoning-effort variant, not a window property (another host's [high] session
 # reads the same model); the window is the model's. Measured on [max] against
 # the owner's instrument; the effort variants share the model.
 KNOWN_2M_MODEL_TOKENS = ("glm-5.3-flash",)

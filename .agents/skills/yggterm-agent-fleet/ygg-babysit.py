@@ -33,7 +33,7 @@ critical agentic pipeline like now."*
    is a human's problem, not a `continue`.
 
 Usage:
-    ygg-babysit.py --row remote-cc://dev/<uuid> [--row ...]      # explicit
+    ygg-babysit.py --row remote-cc://host-a/<uuid> [--row ...]      # explicit
     ygg-babysit.py --spawned-by <my-uuid>                        # from the state file
     ygg-babysit.py --row ... --watch 1800                        # loop until done
     ygg-babysit.py --row ... --dry-run                           # classify only

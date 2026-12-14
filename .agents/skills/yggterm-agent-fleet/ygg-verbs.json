@@ -2,7 +2,7 @@
   "_doc": [
     "SSOT shipment list for the dispersed ygg verbs (spec: docs/spec-ygg-verb-dispersal.md).",
     "tier_base: required and PATH-linked on EVERY fleet host - the daemon-independent verbs an agent seat needs anywhere.",
-    "tier_gui: ships in the same identical shipment to every host, but only means anything where the yggterm GUI/daemon lives (the GUI hosts: dev/oc locally).",
+    "tier_gui: ships in the same identical shipment to every host, but only means anything where the yggterm GUI/daemon lives.",
     "owner_managed: shipped into bin/ygg/ for completeness but NEVER linked or adopted - ygg-memory self-disperses its runners",
     "  (sync-fleet scp's them to ~/.local/bin + ~/.yggterm/bin and unlinks symlinks by design) and bootstrap.sh installs ygg-memory-sync.",
     "  Two owners on one path is a war the fs spec's one-owner law forbids.",
@@ -108,6 +108,8 @@
     "ygg_agent.py",
     "ygg_fleet_exec.py",
     "ygg-steer-compiler.py",
-    "working_ledger.py"
+    "working_ledger.py",
+    "durable_fs.py",
+    "ygg_site.py"
   ]
 }

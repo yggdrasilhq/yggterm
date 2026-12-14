@@ -49,9 +49,13 @@ import argparse, errno, fcntl, json, math, os, re, socket, subprocess, sys, temp
 from contextlib import contextmanager
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ygg_site  # noqa: E402
+
 ID_RE = re.compile(r"^\d+(\.\d+)+(R|\.0)*$")
 ROLES = ("worker", "orchestrator", "relay")
-REMOTE_PATH = "~/gh/yggterm/.agents/skills/yggterm-agent-fleet/ygg_row.py"
+# the configured layout, assumed the same on every fleet host
+REMOTE_PATH = ygg_site.checkouts()[0] + "/yggterm/.agents/skills/yggterm-agent-fleet/ygg_row.py"
 FRESH_SECS = 600          # heartbeat newer than this = FRESH (owner: ~10 min)
 DEFAULT_TTL_HOURS = 24    # metadata expiry; not evidence of a dead process
 

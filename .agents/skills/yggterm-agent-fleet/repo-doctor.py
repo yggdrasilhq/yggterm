@@ -12,7 +12,7 @@ Usage:
   repo-doctor <repo> --grep PATTERN       search ORIGIN/<branch> commit log
   repo-doctor <repo> --branch main        compare against another upstream branch
 
-<repo> is a path, or a fleet name resolved via ~/git/<name> then ~/gh/<name>.
+<repo> is a path, or a name looked up in the configured checkout directories.
 
 Exit codes: 0 = even (or subject landed / pattern found),
 1 = behind/diverged (or subject not landed / pattern not found), 2 = error.
@@ -34,11 +34,13 @@ def resolve_repo(name):
     p = Path(name).expanduser()
     if p.exists():
         return p.resolve()
-    for base in ("~/git", "~/gh"):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import ygg_site
+    for base in ygg_site.checkouts():
         c = Path(base, name).expanduser()
         if c.exists():
             return c.resolve()
-    die(f"repo not found: {name} (tried the path, ~/git/<name>, ~/gh/<name>)")
+    die(f"repo not found: {name} (tried the path and {', '.join(ygg_site.checkouts())})")
 
 
 def git(*args):

@@ -23,6 +23,10 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import model
+try:
+    from .. import ygg_site
+except ImportError:
+    import ygg_site
 
 # Documented defaults when the optional introspection config subtree is not
 # activated (the subtree is classified, not enrolled; readers already support
@@ -231,9 +235,10 @@ def resolve_queue_source():
             if tail and repo:
                 return tail, host or "local", [repo]
     bun = _HOME / ".bun/bin/bun"
-    script = _HOME / "gh/zcode-tui/src/bin/queue.ts"
+    queue_repo = Path(ygg_site.checkout("zcode-tui").replace("~", str(_HOME)))
+    script = queue_repo / "src/bin/queue.ts"
     if bun.exists() and script.exists():
-        return [str(bun), "run", str(script)], "local", [str(_HOME / "gh/zcode-tui")]
+        return [str(bun), "run", str(script)], "local", [str(queue_repo)]
     return None, "queue cli not resolvable", None
 
 
