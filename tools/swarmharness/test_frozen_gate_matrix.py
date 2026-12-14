@@ -746,6 +746,36 @@ class T8RealSigkillTransitionsTests(_GateMatrixBase):
         self._assert_effect_recovery(
             cfg, lambda: self._journal_has("outcome"), started=True, cut="p11", claude_delay=0.2)
 
+    def test_p11_reconcile_frees_the_lease_and_keeps_the_ok_batch_held(self) -> None:
+        """An ok outcome with no terminal record (a cut after the outcome, or a lookup
+        that failed before the record was written) holds without a kept marker; the
+        operator verb still frees its STARTING lease, keeps the batch held, and only a
+        named retry reviews it again."""
+        cfg = self._setup_tick(claude_delay=0.2)
+        self._kill_at(cfg, lambda: self._journal_has("outcome"), claude_delay=0.2)
+        held = self._run_real_tick(cfg)
+        self.assertEqual(self._emitted(held)[-1].get("status"), "hold:managed-reconciliation")
+        batch = self._batch_id()
+        binding = json.loads(cr._batch_file(self.dispatch_root, "binding", batch).read_text())
+        store = LeaseStore(self.store_path)
+        self.assertEqual(store.get_lease(binding["attempt_id"]).state, LeaseState.STARTING)
+        before = self._launches()
+        done = self._run_real_tick(cfg, "--reconcile", batch)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(self._emitted(done)[-1]["held"])
+        self.assertEqual(store.get_lease(binding["attempt_id"]).state, LeaseState.RELEASED)
+        again = self._run_real_tick(cfg)
+        self.assertEqual(again.returncode, 2, again.stdout + again.stderr)
+        self.assertEqual(self._emitted(again)[-1].get("status"), "hold:managed-reconciliation")
+        self.assertEqual(self._launches(), before)                 # held: never relaunched
+        self.assertEqual(self._run_real_tick(cfg, "--reconcile", batch).returncode, 0)
+        retried = self._run_real_tick(cfg, "--reconcile", batch, "--retry")
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        review = self._run_real_tick(cfg)
+        self.assertEqual(self._emitted(review)[-1].get("review"), "advisory-ok",
+                         review.stdout + review.stderr)
+        self.assertEqual(len(self._launches()), len(before) + 1)
+
     def test_p12_sigkill_at_terminal_evidence(self) -> None:
         cfg = self._setup_tick(claude_delay=0.2)
         self._assert_effect_recovery(

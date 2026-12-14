@@ -54,15 +54,20 @@ _MONTHS: dict[str, int] = {
     "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
 }
 
-_SESSION_LINE_RE = re.compile(
-    r"^Current session: (\d{1,3})% used \u00b7 resets "
-    r"([A-Z][a-z]{2}) (\d{1,2}), (\d{1,2}):(\d{2})(am|pm) \(([^()\s]+)\)$"
-)
-_WEEKLY_LINE_RE = re.compile(
-    r"^Current week \(all models\): (\d{1,3})% used \u00b7 resets "
-    r"([A-Z][a-z]{2}) (\d{1,2}), (\d{1,2}):(\d{2})(am|pm) \(([^()\s]+)\)$"
-)
+# Later CLI releases print a progress note between the percentage and the reset
+# ("2h 5m of 5h", "day 2 of 7") and drop the minutes of an on-the-hour reset ("9am").
+# The note is informational and never feeds a number; it is bounded and cannot hold
+# another separator, so it cannot carry a second percentage or reset.
+_PROGRESS = r"(?: \u00b7 [0-9a-z ]{1,24} of [0-9a-z]{1,8})?"
+_RESET = r" \u00b7 resets ([A-Z][a-z]{2}) (\d{1,2}), (\d{1,2})(?::(\d{2}))?(am|pm) \(([^()\s]+)\)$"
+_SESSION_LINE_RE = re.compile(r"^Current session: (\d{1,3})% used" + _PROGRESS + _RESET)
+_WEEKLY_LINE_RE = re.compile(r"^Current week \(all models\): (\d{1,3})% used" + _PROGRESS + _RESET)
 _CURRENT_LINE_RE = re.compile(r"^Current\b")
+# A window that has not been opened yet prints no reset at all, and only at exactly
+# 0%. It cannot reset later than one window length after first use, so that bound is
+# its reset; any other figure without a reset still rejects.
+_UNOPENED_WINDOWS = {"Current session: 0% used": ("five_hour", 5 * 3600),
+                     "Current week (all models): 0% used": ("weekly", 7 * 86400)}
 
 
 class ClaudeProducerHold(RuntimeError):
@@ -71,8 +76,12 @@ class ClaudeProducerHold(RuntimeError):
 
 def _snapshot_credential_metadata(
     config_dir: str,
-) -> tuple[tuple[int, int, int, int, int], dict[str, tuple[int, int, int, int, int, int]]]:
-    """Capture lstat metadata of the config dir and matching credential files without reading contents."""
+) -> tuple[tuple[int, int, int], dict[str, tuple[int, int, int, int, int, int]]]:
+    """Capture the config dir's identity and the credential files' lstat metadata
+    without reading contents. The directory's own timestamps are NOT compared: the
+    CLI rewrites its state file in that directory on every run, so they move on every
+    real bracket. A credential file added and removed inside one bracket is therefore
+    invisible; that needs the controller's own UID and is out of scope (C12)."""
     try:
         dir_st = os.lstat(config_dir)
     except OSError:
@@ -81,13 +90,7 @@ def _snapshot_credential_metadata(
         raise ClaudeProducerHold("credential_symlink_not_allowed")
     if not stat.S_ISDIR(dir_st.st_mode):
         raise ClaudeProducerHold("credential_config_dir_not_dir")
-    dir_meta = (
-        stat.S_IFMT(dir_st.st_mode),
-        dir_st.st_dev,
-        dir_st.st_ino,
-        dir_st.st_mtime_ns,
-        dir_st.st_ctime_ns,
-    )
+    dir_meta = (stat.S_IFMT(dir_st.st_mode), dir_st.st_dev, dir_st.st_ino)
     files: dict[str, tuple[int, int, int, int, int, int]] = {}
     for name in sorted(CLAUDE_CREDENTIAL_FILENAMES):
         path = os.path.join(config_dir, name)
@@ -240,6 +243,7 @@ def _resolve_reset_epoch(
 
 def _parse_window_match(match: re.Match[str], acquired_at: float | int) -> dict[str, Any] | None:
     pct_str, mon_str, day_str, hour_str, min_str, ampm, tz_name = match.groups()
+    min_str = "00" if min_str is None else min_str
     pct = int(pct_str)
     if not 0 <= pct <= 100:
         return None
@@ -264,6 +268,13 @@ def parse_claude_usage_windows(
     windows: dict[str, dict[str, Any]] = {}
     for line in result_text.splitlines():
         if not (_CURRENT_LINE_RE.match(line.lstrip()) or "% used" in line or "\u00b7 resets " in line):
+            continue
+        if line in _UNOPENED_WINDOWS:
+            name, length_s = _UNOPENED_WINDOWS[line]
+            if name in windows:
+                return None
+            windows[name] = {"used_percent": 0, "remaining_fraction": 1.0,
+                             "reset_at": int(acquired_at) + length_s}
             continue
         session_m = _SESSION_LINE_RE.fullmatch(line)
         if session_m is not None:

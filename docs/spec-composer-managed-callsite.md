@@ -305,9 +305,18 @@ The enrollment file follows the trusted file rule. Allowed keys only:
     markers, fsync the recovery directory (the sweep syncs the batch directory FIRST, so
     the intent's absence is durable before any record it protected is removed); an
     interruption leaves (intent + binding) or (no intent), never an intent without its
-    binding. An operator reconciles a preserved batch by reconciling its
-    STARTING lease with the authority and removing the intent and
-    `<dispatch_root>/recovery/*-<batch>.json`.
+    binding. An operator reconciles a preserved batch (an unresolved or refused
+    decision, or an ok outcome whose terminal record was never written) with the
+    installed tick's `--config <cfg> --reconcile <batch>`, under the review lock. It writes a
+    deterministic reconciliation record into the recovery directory, releases the
+    attempt's STARTING lease with that record's digest as the terminal reference, and
+    reads the authority back. The batch STAYS HELD: its result is unknown, so freeing
+    the slot never makes it eligible again. Only `--reconcile <batch> --retry` clears
+    the intent and its records so the next tick reviews it as a new attempt. The verb is
+    idempotent: a re-run reuses the record (one that disagrees refuses) and takes an
+    already-released lease as it stands, so a cut ssh call or a crash mid-run is resumed
+    by running it again. Removing the intent by hand instead makes the next tick launch
+    the same review again.
   - Each dispatch creates one private `run-<random>` directory under `state_root`
     (job store, stdin artifact); nothing sweeps them (an operator cleanup item).
   - A dispatch costs three quota brackets (route selection, planning, activation) and one transcript per session stays in the config directory.
@@ -359,7 +368,12 @@ The shared review lock only serializes callers. For one review state:
    `~/.yggterm/swarm/composer/managed/bin`). Before it writes anything it stops and
    disables the old miner's systemd user units, one `systemctl --user disable --now
    <unit>` call each for `composer-tick.timer` and `composer-tick.service`
-   (`stop_legacy_miner_units`). A host without `systemctl` has nothing to stop, and a
+   (`stop_legacy_miner_units`). Those units run against the account's own home (the
+   passwd entry, systemd's `%h`), so the install stops them only when `$HOME` is that
+   home: a bootstrap installed for a separate service home (its own `HOME`, state,
+   policy and enrollment) shares no outbox with the old miner and leaves it running.
+   An account home that cannot be read refuses the install before either unit is touched.
+   A host without `systemctl` has nothing to stop, and a
    unit the service manager reports as absent needs no stopping; any other failure
    of either unit refuses the install and writes nothing, and one unit's absence
    never hides the other's failure. Cron lines are not edited: a cron-launched
