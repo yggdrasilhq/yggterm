@@ -249,7 +249,7 @@ def build(cfg_sw, floors, queue_rows, state_dir, out_path, now=None,
 
     # ---- deeper-evidence pointers (bounded view -> full records)
     lines.append("## deeper evidence")
-    lines.append("- tasks: queue.sqlite3 (dev:~/.local/state/zcode-tui/queue/)")
+    lines.append("- tasks: queue.sqlite3 (queue host, ~/.local/state/zcode-tui/queue/)")
     lines.append("- audit ledger: /tmp/dreamer/{dream,audit}-ledger.jsonl")
     lines.append("- registry: ~/.yggterm/swarm/registry/ (receipts.jsonl = change log)")
     lines.append("- boards: ~/data/msggraph/boards/ (dreams/features, infra/meta)")

@@ -8609,8 +8609,9 @@ def cmd_canary(args):
 # eventually consistent and cannot serialize admissions.
 
 def budget_authority_host() -> str:
-    return (os.environ.get("YGG_BUDGET_AUTHORITY") or _site_value("primary_host")
-            or os.uname().nodename.split(".")[0]).strip().lower()
+    """"" when nothing names one, or the site file cannot be read: a standalone
+    host says so (`local`, or its own name) before it admits against itself."""
+    return (os.environ.get("YGG_BUDGET_AUTHORITY") or _site_value("primary_host") or "").strip().lower()
 
 
 def budget_ledger_path(root: Path) -> Path:
@@ -9322,6 +9323,9 @@ def budget_op(root: Path, op: dict) -> dict:
     the authority host, over ssh otherwise. op["host"] records the requester."""
     op = {**op, "host": socket.gethostname()}
     authority = budget_authority_host()
+    if not authority:
+        return {"admitted": False, "error": "authority-unreachable",
+                "detail": "no budget authority: set primary_host in the site file, or YGG_BUDGET_AUTHORITY=local"}
     hostname = socket.gethostname().lower()
     is_authority = authority in ("local", hostname)
     if is_authority:

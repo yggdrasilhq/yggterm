@@ -1086,10 +1086,29 @@ REMOTE_HOP_ENV = ["env", "YGG_REMOTE_HOP=1"]
 PYTHON_PROBE = ["python3", "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)"]
 
 
+# Run by the peer's python3 under the PATH every remote `ygg` call gets. The
+# version probe cannot settle this: an older installer updates the activation
+# record, and the copy it leaves on PATH reports that record as its own.
+PEER_ENTRY_PROBE = """
+import json, os, shutil, sys
+root = os.environ.get("YGG_ROOT")
+if not root:
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    try:
+        root = json.load(open(os.path.join(config, "ygg", "root-location.json")))["path"]
+    except (OSError, ValueError, KeyError, TypeError):
+        root = os.path.expanduser("~/.ygg")
+found = shutil.which("ygg")
+sys.exit(0 if found and os.path.realpath(found) == os.path.realpath(os.path.join(root, "bin", "ygg")) else 1)
+"""
+
+
 def remote_argv(kind: str, nonce: str | None = None, trust_sha: str | None = None,
                 contract_sha: str | None = None) -> list:
     if kind == "python_probe":
         return list(PYTHON_PROBE)
+    if kind == "entry_point":
+        return ["python3", "-c", PEER_ENTRY_PROBE]
     if kind == "whoami":
         return [*REMOTE_HOP_ENV, "ygg", "whoami", "--json"]
     if kind == "version":
@@ -2035,6 +2054,8 @@ def _install_on_peer(root: Path, enr: Enrollment, who: dict, trust_sha: str | No
     rc, out = ssh_call(enr, "release_install", stdin_bytes=stream, timeout=120,
                        trust_sha=trust_sha.lower() if trust_sha else None, contract_sha=contract_hash())
     _peer_envelope(rc, out, None, ["release", "install"], enr.alias)
+    if ssh_call(enr, "entry_point")[0] != 0:
+        raise V1Error("contract_hash_mismatch", source=enr.alias)
     after = remote_version(enr)
     again, _, _, _ = remote_whoami(enr)
     if after["version"] != manifest["version"] or after["contract_sha256"] != contract_hash() \

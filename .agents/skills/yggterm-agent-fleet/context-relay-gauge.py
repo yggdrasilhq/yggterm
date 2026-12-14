@@ -142,7 +142,7 @@ KNOWN_200K_MODEL_TOKENS = ("opus-4",)
 # where this gauge's formula (input+cacheRead+cacheWrite = 423,902 tokens)
 # lands 21.2% of 2M (sub-point agreement), while the 1M assumption read a
 # The token matches the MODEL FAMILY on purpose: the [max]/[high] suffix is
-# a reasoning-effort variant, not a window property (dev's [high] session
+# a reasoning-effort variant, not a window property (another host's [high] session
 # reads the same model); the window is the model's. Measured on [max] against
 # the owner's instrument; the effort variants share the model.
 KNOWN_2M_MODEL_TOKENS = ("glm-5.3-flash",)

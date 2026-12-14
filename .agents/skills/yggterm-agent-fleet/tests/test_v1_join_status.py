@@ -578,6 +578,32 @@ class JoinOrderAndDurabilityTests(V1Base):
         state = json.loads((peer_root / "config" / "trust" / "release-state.json").read_text())
         self.assertEqual(state["min_release_seq"], 11)
 
+    def test_join_fails_when_the_peers_older_installer_leaves_the_dispersed_copy_on_path(self):
+        keys = Release(self)
+        keys.trust_locally()
+        link = self.disperse_peer("host-b")
+        # that peer's copy: its installer records the activation and repoints
+        # nothing, and `version` answers from the record
+        older = self.base / "older-ygg.py"
+        older.write_text(
+            "import json, runpy, sys\n"
+            f"sys.path.insert(0, {str(SKILL_DIR)!r})\n"
+            "import ygg_v1\n"
+            "ygg_v1.claim_entry_point = lambda active: False\n"
+            "def recorded():\n"
+            "    path = ygg_v1.resolve_ygg_root() / 'config' / 'trust' / 'release-state.json'\n"
+            "    return json.loads(path.read_text())['last_installed_version'] if path.exists() else None\n"
+            "ygg_v1.bundle_version = recorded\n"
+            f"sys.argv[0] = {str(SKILL_DIR / 'ygg-inspect.py')!r}\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n")
+        link.resolve().write_text(f'#!/bin/sh\nexec /usr/bin/python3 -B "{older}" "$@"\n')
+        self.pin("host-b")
+        r = self.install(keys.bundle("b101", "1.0.1", 10))
+        state = json.loads((self.peers["host-b"]["root"] / "config" / "trust" / "release-state.json").read_text())
+        self.assertEqual(state["last_installed_version"], "1.0.1", "the old installer did record it")
+        self.assertEqual((r.returncode, codes(json.loads(r.stdout))), (3, ["contract_hash_mismatch"]), r.stdout)
+        self.assertFalse((self.root / "config" / "fleet" / "hosts.json").exists())
+
     def test_join_does_not_report_success_over_a_peer_entry_point_it_may_not_repoint(self):
         keys = Release(self)
         keys.trust_locally()

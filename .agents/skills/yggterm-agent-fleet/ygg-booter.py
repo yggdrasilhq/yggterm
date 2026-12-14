@@ -1366,7 +1366,7 @@ def cmd_subscribe(args):
         if not addressable:
             log(f"⛔ REFUSING to arm — --row {args.row!r} is not an addressable row.")
             log("   It must be <scheme>://<machine>/<full-uuid> for a remote row, e.g.")
-            log("     remote-cc://dev/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
+            log("     remote-cc://host-a/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
             log("   or <scheme>://<full-uuid> for a row on the GUI host, e.g.")
             log("     local://xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
             log("   A bare uuid resolves ABSENT on every tick, and this watchdog")

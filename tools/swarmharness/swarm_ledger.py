@@ -281,7 +281,7 @@ def _ingress_append(state, area, rec):
     against this record, never against the mutable bundle (sol t9#3)."""
     j = _sync_dir(state, area) / "ingress.jsonl"
     durable_fs.mkdir_entry_durable(j.parent, parents=True, exist_ok=True)
-    rec["ingress_seq"] = len(_ingress_all(state, area)) + 1  # dev-sequenced
+    rec["ingress_seq"] = len(_ingress_all(state, area)) + 1  # authority-sequenced
     with durable_fs.open_stream_durable(j, "a") as f:
         f.write(json.dumps(rec, sort_keys=True) + "\n")
         f.flush()
@@ -325,7 +325,7 @@ def adjudicate(state=DEFAULT_STATE, area="config"):
     summary list of verdicts."""
     with _AreaLock(state, area):
         recover_install(state, area)
-        # ingest any dev-side inbox bundles not yet in ingress
+        # ingest any authority-side inbox bundles not yet in ingress
         base = _sync_dir(state, area)
         known = {r["change_id"] for r in _ingress_all(state, area)}
         inbox = base / "inbox"
@@ -351,7 +351,7 @@ def adjudicate(state=DEFAULT_STATE, area="config"):
             env_i = json.loads((cid_dir / "envelope.json").read_text())
             cand_i = (cid_dir / "candidate.yaml").read_bytes()
             _ingress_append(state, area, {"change_id": cid_dir.name,
-                                          "origin_host": "dev-local",
+                                          "origin_host": "authority-local",
                                           "candidate_bytes_hash": env_i.get("candidate_bytes_hash"),
                                           "envelope_hash": _sha256(json.dumps(env_i, sort_keys=True).encode()),
                                           "received_at": _now()})

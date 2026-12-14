@@ -7,8 +7,8 @@ Read from $YGG_SITE_CONFIG, else ~/.ygg/config/site.json:
      "checkouts": ["~/src"],
      "critical_namespaces": []}
 
-`primary_host` runs builds, holds the budget ledger and is assumed for a row
-that names no machine. `checkouts` are the directories holding repository
+`primary_host` runs builds, holds the budget ledger (admission defers while it
+is unset) and is assumed for a row that names no machine. `checkouts` are the directories holding repository
 checkouts. Everything is optional; unset means this machine only.
 """
 import json

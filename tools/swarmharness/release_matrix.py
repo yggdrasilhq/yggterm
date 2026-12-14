@@ -128,7 +128,7 @@ def scenario_10():
     durable_fs.make_dirs_cache(hub_sync)
     durable_fs.write_cache(hub_sync / "candidate.yaml", ab)
     env = {"protocol_version": 1, "area": "config", "change_id": hub_sync.name,
-           "origin_host": "dev-local",
+           "origin_host": "authority-local",
            "parent": {"authority_epoch": 1, "revision": 1, "canonical_hash": base},
            "candidate_bytes_hash": hashlib.sha256(ab).hexdigest(),
            "claimed_principal": "core-keeper", "authority_ref": None,

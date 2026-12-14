@@ -56,6 +56,7 @@ The shipped files carry no host names. Tools that act across machines read
 ```
 
 `primary_host` runs builds, holds the budget ledger and is assumed for a row that names no machine.
+Budget admission defers until it is set, on a standalone host too (its own name, or `local`).
 `checkouts` lists the directories that hold repository clones. `critical_namespaces` lists the
 memory namespaces the session hook syncs before the current one.
 

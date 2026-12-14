@@ -168,6 +168,25 @@ class BundleQualification(unittest.TestCase):
         self.assertEqual(json.loads(host.run("python3", "-B", "-c", probe, self.release).stdout),
                          ["host-a", ["host-a", "host-b"], ["~/code"]])
 
+    def test_admission_defers_without_a_readable_authority(self):
+        probe = ("import importlib.util as u, sys, json; from pathlib import Path;"
+                 "s = u.spec_from_file_location('m', sys.argv[1]); m = u.module_from_spec(s); s.loader.exec_module(m);"
+                 "print(json.dumps(m.budget_op(Path(sys.argv[2]), {'action': 'status'})))")
+        host = CleanHost(self.base / "budget")
+        site = host.home / ".ygg" / "config" / "site.json"
+        site.parent.mkdir(parents=True)
+
+        def ask():
+            result = host.run("python3", "-B", "-c", probe, self.release / "ygg-memory.py", host.home / "hub")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout).get("error")
+
+        self.assertEqual(ask(), "authority-unreachable")  # nothing names one
+        site.write_text('{"primary_host": "host-a",}')  # a hand edit that does not parse
+        self.assertEqual(ask(), "authority-unreachable")
+        site.write_text('{"primary_host": "local"}')
+        self.assertIsNone(ask())
+
     def test_the_other_local_verbs_load_their_modules(self):
         for argv in (("memory", "now"), ("ynpm", "--version"), ("fs", "status"),
                      ("agents", "ps", "--json")):
