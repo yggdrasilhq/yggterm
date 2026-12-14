@@ -1343,7 +1343,7 @@ def cmd_subscribe(args):
     # consecutive row listings". Indistinguishable from a genuine retirement.
     #
     # Reported 2026-08-14 by an orchestrator who repaired a live instance: a
-    # delegate stored `row=<bare-uuid>, host=dev` while the GUI runs elsewhere.
+    # delegate stored `row=<bare-uuid>, host=host-a` while the GUI runs elsewhere.
     # ⚠ AND THE ROOT IS STRUCTURAL, NOT CARELESSNESS. Their spawn wrapper raced
     # (the transcript takes ~75 s to appear, the check waited 60), exited non-zero
     # on a spawn that had SUCCEEDED, and never reached its arming step — so a human
@@ -1366,7 +1366,7 @@ def cmd_subscribe(args):
         if not addressable:
             log(f"⛔ REFUSING to arm — --row {args.row!r} is not an addressable row.")
             log("   It must be <scheme>://<machine>/<full-uuid> for a remote row, e.g.")
-            log("     remote-cc://dev/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
+            log("     remote-cc://host-a/xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
             log("   or <scheme>://<full-uuid> for a row on the GUI host, e.g.")
             log("     local://xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
             log("   A bare uuid resolves ABSENT on every tick, and this watchdog")

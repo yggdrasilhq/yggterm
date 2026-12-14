@@ -14,7 +14,7 @@ import unicodedata
 from datetime import datetime, timezone
 from pathlib import Path
 
-YGGBIN = Path.home() / ".yggterm/bin/ygg"
+YGGBIN = Path(os.environ.get("YGG_BIN_DIR") or Path.home() / ".yggterm/bin/ygg")
 FLEET_HOSTS_FILE = Path.home() / ".yggterm/auth/.fleet-hosts"
 
 
@@ -131,9 +131,15 @@ def cmd_pressure(as_json):
         out["hosts"][h] = {"uptime": up.strip() if rc == 0 else f"UNREACHABLE: {(err or up).strip()[:60]}"}
     # zai plan quotas (local credentials)
     out["zai_plans"] = zai_plans_local()
-    # executor queue depth (dev by convention — honest line if unreachable)
-    rc, q, err = ssh("dev", "cd ~/gh/zcode-tui && ~/.bun/bin/bun run src/bin/queue.ts status 2>/dev/null | head -10", 40)
-    out["queue"] = q.strip() if rc == 0 else f"unreachable: {(err or q).strip()[:80]}"
+    # executor queue depth, from the dream config — honest line if unreachable
+    try:
+        queue = json.loads((Path.home() / ".yggterm/config/dream/floors.json").read_text())["queue"]
+        host, repo, cli = queue["host"], queue["repo"], queue["cli"]
+    except (OSError, ValueError, KeyError, TypeError):
+        out["queue"] = "not configured"
+    else:
+        rc, q, err = ssh(host, f"cd {repo} && {cli} status 2>/dev/null | head -10", 40)
+        out["queue"] = q.strip() if rc == 0 else f"unreachable: {(err or q).strip()[:80]}"
     # dream orchestrator state (local)
     rc, d, _ = run(["python3", str(YGGBIN / "ygg-dream-orchestrator.py"), "status", "--json"], 60)
     if rc == 0:

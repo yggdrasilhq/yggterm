@@ -109,10 +109,13 @@ def resolve_ssot(explicit):
             die(f"--repo {p} is not a directory")
         return p
     # in-repo default: <repo>/.agents/skills/yggterm-agent-fleet/
-    if (SELF.parent / LIST_NAME).is_file() and SELF.parent.parent.parent.name == ".agents":
+    # ...or the release bundle this script was installed from
+    if (SELF.parent / LIST_NAME).is_file() and (
+            SELF.parent.parent.parent.name == ".agents" or (SELF.parent / "bundle.json").is_file()):
         return SELF.parent
-    for base in ("~/gh/yggterm", "~/git/yggterm"):
-        cand = Path(base).expanduser() / ".agents" / "skills" / "yggterm-agent-fleet"
+    import ygg_site
+    for base in ygg_site.checkouts():
+        cand = Path(base).expanduser() / "yggterm" / ".agents" / "skills" / "yggterm-agent-fleet"
         if (cand / LIST_NAME).is_file():
             return cand
     die("cannot find the SSOT skill dir; pass --repo")
@@ -125,8 +128,11 @@ def repo_commit(ssot):
         if (parent / ".git").exists():
             marker = parent
             break
-    r = subprocess.run(["git", "-C", str(marker), "rev-parse", "--short", "HEAD"],
-                       capture_output=True, text=True)
+    try:
+        r = subprocess.run(["git", "-C", str(marker), "rev-parse", "--short", "HEAD"],
+                           capture_output=True, text=True)
+    except FileNotFoundError:  # a release bundle on a host without git
+        return "unknown"
     return r.stdout.strip() if r.returncode == 0 else "unknown"
 
 

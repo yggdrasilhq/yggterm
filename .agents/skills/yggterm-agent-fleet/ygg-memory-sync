@@ -21,8 +21,6 @@ fi
 # Auto-detect namespace from cwd if not provided
 if [ -z "$NS" ]; then
   NS=$(pwd | sed 's|/|-|g')
-  # Handle empty case
-  [ -z "$NS" ] && NS="-home-pi"
 fi
 
 YGG_MEM="${HOME}/.local/bin/ygg-memory"
@@ -39,9 +37,11 @@ if ! mkdir -p "$SYNC_SCRATCH" 2>/dev/null; then
   SYNC_LOG=/dev/null
 fi
 
-# Blocking: sync current namespace + yggterm (fast, <500ms)
+# Blocking: sync the configured namespaces + the current one (fast, <500ms)
 # These are the "at least these regions" you asked for
-CRITICAL_NS=("-home-pi-gh-yggterm" "$NS")
+SITE="${YGG_SITE_CONFIG:-$HOME/.ygg/config/site.json}"
+read -ra CRITICAL_NS <<< "$(python3 -c 'import json,sys; print(*json.load(open(sys.argv[1]))["critical_namespaces"])' "$SITE" 2>/dev/null)"
+CRITICAL_NS+=("$NS")
 seen=" "
 for cns in "${CRITICAL_NS[@]}"; do
   case "$seen" in *" $cns "*) continue;; esac

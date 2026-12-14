@@ -41,6 +41,7 @@ import time
 import sys as _sys, os as _os
 _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 import ygg_plane  # noqa: E402
+import ygg_site  # noqa: E402
 import ygg_transcript  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -99,7 +100,7 @@ def main():
     ap.add_argument("--ack", help="token that must appear in the transcript; "
                                   "default: the first line of the brief")
     ap.add_argument("--kind", default="claude-code")
-    ap.add_argument("--machine-key", default="dev")
+    ap.add_argument("--machine-key", default=ygg_site.primary_host())
     ap.add_argument("--model", default="claude-opus-5")
     ap.add_argument("--host")
     ap.add_argument("--dry-run", action="store_true")

@@ -35,7 +35,7 @@ def check(name, cond, detail=""):
 
 
 def transfer_outbox(src_state, src_host, dst_state):
-    """Mock of the ssh tar pull: dev ingests a replica's outbox bundles."""
+    """Mock of the ssh tar pull: hub ingests a replica's outbox bundles."""
     src = Path(src_state).expanduser() / "sync" / "config" / "outbox"
     dst = Path(dst_state).expanduser() / "sync" / "config" / "inbox" / src_host
     durable_fs.make_dirs_cache(dst)
@@ -88,22 +88,22 @@ def transfer_release(src_state, dst_state):
 
 def scenario_10():
     """Replica-originated convergence: owner edit on replica while disconnected
-    beats a conflicting agent proposal on dev; chain distributes; repeated
+    beats a conflicting agent proposal on hub; chain distributes; repeated
     reconcile is idempotent."""
-    dev = Path(tempfile.mkdtemp(prefix="s10-dev-"))
+    hub = Path(tempfile.mkdtemp(prefix="s10-hub-"))
     replica = Path(tempfile.mkdtemp(prefix="s10-replica-"))
     ws = replica / "workspace.yaml"
 
     # both hosts start at H (genesis); the owner key distributes to the
-    # replica at bootstrap (local authority token; dev verifies signatures)
-    sc.accept(GENESIS, proposed_by="owner", authority_class="owner", state_dir=dev)
-    sl.init_state(dev, host="dev")
+    # replica at bootstrap (local authority token; hub verifies signatures)
+    sc.accept(GENESIS, proposed_by="owner", authority_class="owner", state_dir=hub)
+    sl.init_state(hub, host="hub")
     sc.atomic_write(ws, GENESIS)
     sl.init_state(replica, workspace=ws, host="replica")
     durable_fs.mkdir_entry_durable(replica / "control", parents=True, exist_ok=True)
-    durable_fs.copy_file_durable(dev / "control" / "owner.key", replica / "control" / "owner.key")
-    transfer_release(dev, replica)
-    base = sc.active_head(dev)["content_hash"]
+    durable_fs.copy_file_durable(hub / "control" / "owner.key", replica / "control" / "owner.key")
+    transfer_release(hub, replica)
+    base = sc.active_head(hub)["content_hash"]
     check("S10 both hosts at H",
           sc.active_head(replica)["content_hash"] == base
           and sl.load_replica(replica)["active_head"]["canonical_hash"] == base)
@@ -120,43 +120,43 @@ def scenario_10():
     check("S10 replica captures owner edit", cap["captured"] is True)
     sl.endorse_outbox(replica, "config", cap["change_id"])  # owner endorses on replica
 
-    # conflicting AGENT proposal against H on dev (supply edit; agent-delegated)
+    # conflicting AGENT proposal against H on hub (supply edit; agent-delegated)
     cfgA = copy.deepcopy(g)
     cfgA["supply"]["schedules"] = {"wake_interval_min": 42}
     ab = sc.canonical_json(cfgA)
-    dev_sync = dev / "sync" / "config" / "outbox" / str(uuid.uuid4())
-    durable_fs.make_dirs_cache(dev_sync)
-    durable_fs.write_cache(dev_sync / "candidate.yaml", ab)
-    env = {"protocol_version": 1, "area": "config", "change_id": dev_sync.name,
-           "origin_host": "dev-local",
+    hub_sync = hub / "sync" / "config" / "outbox" / str(uuid.uuid4())
+    durable_fs.make_dirs_cache(hub_sync)
+    durable_fs.write_cache(hub_sync / "candidate.yaml", ab)
+    env = {"protocol_version": 1, "area": "config", "change_id": hub_sync.name,
+           "origin_host": "authority-local",
            "parent": {"authority_epoch": 1, "revision": 1, "canonical_hash": base},
            "candidate_bytes_hash": hashlib.sha256(ab).hexdigest(),
            "claimed_principal": "core-keeper", "authority_ref": None,
            "reason": "agent schedule tweak", "derived_from": None}
-    durable_fs.write_cache(dev_sync / "envelope.json", json.dumps(env, sort_keys=True))
+    durable_fs.write_cache(hub_sync / "envelope.json", json.dumps(env, sort_keys=True))
 
-    # RECONNECT: dev reconcile — capture-before-pull, frozen batch, owner wins
-    pulled = transfer_outbox(replica, "replica", dev)
+    # RECONNECT: hub reconcile — capture-before-pull, frozen batch, owner wins
+    pulled = transfer_outbox(replica, "replica", hub)
     check("S10 reconcile pulled replica outbox", pulled == 1)
-    verdicts = sl.adjudicate(dev)
+    verdicts = sl.adjudicate(hub)
     dec = {v["change_id"]: v["decision"] for v in verdicts}
     check("S10 owner proposal accepted (batch priority)",
           dec.get(cap["change_id"]) == "accepted", json.dumps(dec))
     check("S10 agent proposal STALE_PARENT (loser preserved)",
-          dec.get(dev_sync.name) == "STALE_PARENT", json.dumps(dec))
+          dec.get(hub_sync.name) == "STALE_PARENT", json.dumps(dec))
     check("S10 loser bytes preserved (outbox + verdict)",
-          (dev_sync / "candidate.yaml").exists()
-          and (dev / "sync" / "config" / "verdicts" / f"{dev_sync.name}.json").exists())
+          (hub_sync / "candidate.yaml").exists()
+          and (hub / "sync" / "config" / "verdicts" / f"{hub_sync.name}.json").exists())
 
     # distribution: replica installs the accepted chain
-    inst = transfer_release(dev, replica)
+    inst = transfer_release(hub, replica)
     check("S10 replica installed accepted chain", inst.get("installed") is True,
           json.dumps(inst))
     check("S10 both hosts converge to H2",
-          sc.active_head(dev)["content_hash"] == sc.active_head(replica)["content_hash"])
+          sc.active_head(hub)["content_hash"] == sc.active_head(replica)["content_hash"])
     lr = sc.load(state_dir=replica)
     check("S10 replica load active at H2", lr["mode"] == "active"
-          and lr["revision"]["content_hash"] == sc.active_head(dev)["content_hash"])
+          and lr["revision"]["content_hash"] == sc.active_head(hub)["content_hash"])
     check("S10 replica workspace still dirty (never auto-overwritten)",
           sl.load_replica(replica)["workspace_base_bytes_hash"]
           == hashlib.sha256(GENESIS).hexdigest())
@@ -165,13 +165,13 @@ def scenario_10():
     cap2 = sl.capture(replica, workspace=ws)
     check("S10 repeat capture dedupes", cap2.get("deduped") is True
           and cap2.get("change_id") == cap["change_id"])
-    journal_before = len(sl.journal_records(dev))
-    v2 = sl.adjudicate(dev)
-    journal_after = len(sl.journal_records(dev))
+    journal_before = len(sl.journal_records(hub))
+    v2 = sl.adjudicate(hub)
+    journal_after = len(sl.journal_records(hub))
     check("S10 repeat adjudicate commits nothing (journal append-only, unchanged)",
           journal_after == journal_before, f"{journal_before} -> {journal_after}")
 
-    for p in (dev, replica):
+    for p in (hub, replica):
         durable_fs.remove_tree_ephemeral(p, ignore_errors=True)
 
 

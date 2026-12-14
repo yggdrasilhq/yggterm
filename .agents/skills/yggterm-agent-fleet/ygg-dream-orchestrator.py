@@ -28,7 +28,11 @@ import fcntl, json, os, random, shlex, subprocess, sys, time, uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ygg_site  # noqa: E402
+
 HOME = Path.home()
+CHECKOUT_TOOLS = Path(ygg_site.checkout("yggterm")).expanduser() / "tools"
 CFG_DIR = HOME / ".yggterm/config/dream"
 CFG = CFG_DIR / "floors.json"
 ENABLED = CFG_DIR / "enabled"
@@ -42,7 +46,8 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 DEFAULT_CONFIG = {
     "_doc": "dream orchestrator config — mold freely; a tuned file is never overwritten",
-    "queue": {"host": "dev", "repo": "~/gh/zcode-tui", "cli": "~/.bun/bin/bun run src/bin/queue.ts"},
+    "queue": {"host": ygg_site.primary_host(), "repo": ygg_site.checkout("zcode-tui"),
+              "cli": "~/.bun/bin/bun run src/bin/queue.ts"},
     "supply": {"prepare_timeout_s": 240, "pass_max_enqueues": 2, "pass_wall_budget_s": 420},
     "targets": {"day": 60, "moderate": 20, "backlog_cap": 14},
     "routes": ["zai-coding-plan", "autoclaw", "codex", "opencode-free"],
@@ -54,7 +59,6 @@ DEFAULT_CONFIG = {
         "autoclaw": {}
     },
     "namespaces": [
-        {"ns": "-home-pi-gh-yggterm", "per_day": 8, "moderate_share": 0.5, "budget": 90000},
         {"ns": "_global", "per_day": 6, "moderate_share": 0.5, "budget": 90000}
     ],
     "kinds": ["synthesis", "recon", "verify", "sweep"],
@@ -207,8 +211,8 @@ try:
     import falsify as _falsify  # kernel sibling: claim/exposure/evaluation ledger
 except ImportError:  # any run context: find the kernel dir beside the verb/repo
     _here = Path(__file__).resolve()
-    for _kp in (_here.parents[3] / "tools" / "swarmharness", _here.parent,
-                HOME / "gh" / "yggterm" / "tools" / "swarmharness",
+    for _kp in (_here.parents[3] / "tools" / "swarmharness", _here.parent, _here.parent / "swarmharness",
+                CHECKOUT_TOOLS / "swarmharness",
                 HOME / ".yggterm" / "swarmkernel"):
         if (_kp / "falsify.py").exists():
             sys.path.insert(0, str(_kp))
@@ -242,7 +246,7 @@ def v2_blocked_routes(routes):
         try:
             here = Path(__file__).resolve()
             for kpath in [here.parents[3] / "tools", here.parent,
-                          HOME / "gh" / "yggterm" / "tools"]:
+                          CHECKOUT_TOOLS]:
                 if (kpath / "swarmharness" / "__init__.py").exists():
                     sys.path.insert(0, str(kpath))
                     break
@@ -551,7 +555,7 @@ def enqueue(cfg, route, ns, kind, moderate, prompt):
         repo = str(HOME) + repo[1:]
     remote = (f"cd {shlex.quote(repo)} && {q['cli']} enqueue"
               f" --route {shlex.quote(route)} --prompt-file {shlex.quote(str(pf))}"
-              f" --workspace {shlex.quote(str(HOME / 'gh/zcode-tui'))}"
+              f" --workspace {shlex.quote(repo)}"
               f" --title {shlex.quote(title)}")
     up_rc, _, up_err = run(["scp", "-q", str(pf), f"{q['host']}:{pf}"], 30)
     rc, out, err = run(["ssh", q["host"], remote], 90)
@@ -572,7 +576,7 @@ def cmd_topup(cfg):
         if _SWRES is None:
             here = Path(__file__).resolve()
             for kpath in [here.parents[3] / "tools", here.parent,
-                          HOME / "gh" / "yggterm" / "tools"]:
+                          CHECKOUT_TOOLS]:
                 if (kpath / "swarmharness" / "__init__.py").exists():
                     sys.path.insert(0, str(kpath))
                     break
@@ -647,7 +651,7 @@ def cmd_topup(cfg):
         # sha guard every topup pass re-enqueued the SAME brief (measured:
         # health-store/yggterm queued 2-3x each on 2026-10-24)
         rc2, sha_out, _ = run(["ssh", cfg["queue"]["host"],
-                               f"sha256sum {staged["brief"]} 2>/dev/null | cut -d\' \' -f1"], 20)
+                               f"sha256sum {staged['brief']} 2>/dev/null | cut -d\' \' -f1"], 20)
         brief_sha = (sha_out or "").strip()
         if brief_sha and st.get("staged_shas", {}).get(pick["ns"]) == brief_sha:
             st["dry"][pick["ns"]] = st["dry"].get(pick["ns"], 0) + 1
@@ -808,7 +812,7 @@ def cmd_supervise(cfg):
         if _SWRES is None:
             here = Path(__file__).resolve()
             for kpath in [here.parents[3] / "tools", here.parent,
-                          HOME / "gh" / "yggterm" / "tools"]:
+                          CHECKOUT_TOOLS]:
                 if (kpath / "swarmharness" / "__init__.py").exists():
                     sys.path.insert(0, str(kpath))
                     break
@@ -945,7 +949,7 @@ def cmd_supervise(cfg):
         _here = Path(__file__).resolve()
         _cont = None
         for _kp in [_here.parents[3] / "tools", _here.parent,
-                    HOME / "gh" / "yggterm" / "tools",
+                    CHECKOUT_TOOLS,
                     HOME / ".yggterm" / "swarmkernel"]:
             try:
                 if (_kp / "swarmharness" / "continuation.py").exists():
@@ -1010,7 +1014,7 @@ def build_ux_parity_enqueue_cmd(repo, cli, route, prompt_file, workspace=None, e
     """Build the remote enqueue shell command for the UX-parity watch."""
     env_map = os.environ if env is None else env
     raw_ws = workspace if workspace is not None else env_map.get("YGG_UX_PARITY_WORKSPACE")
-    ws_arg = shlex.quote(raw_ws) if raw_ws else '"$HOME/gh/zcode-tui--ux-sol-2"'
+    ws_arg = shlex.quote(raw_ws) if raw_ws else repo  # unquoted: `~` is the remote home
     return (
         f"cd {repo} && {cli} enqueue"
         f" --route {route} --prompt-file {prompt_file}"
@@ -1094,7 +1098,7 @@ def load_swarmconfig():
     candidates = [
         here.parents[3] / "tools",                              # repo SSOT run
         here.parent,                                            # dispersed: kernel beside the verb
-        Path.home() / "gh" / "yggterm" / "tools",               # dispersed, repo present
+        CHECKOUT_TOOLS,               # dispersed, repo present
     ]
     for kpath in candidates:
         if (kpath / "swarmharness" / "__init__.py").exists():

@@ -14,14 +14,15 @@ except (ImportError, ValueError, TypeError, KeyError, OSError) as exc:
 
 
 V1_PATHS = frozenset({("join",), ("join", "remove"), ("status",), ("whoami",), ("remote",),
-                      ("release", "install")})
+                      ("release", "install"), ("auth", "status"), ("agent", "ls"), ("agent", "inspect"), ("agent", "resume")})
 
 
-def _activated_version():
-    """The release this root last activated, or None when none is recorded."""
+def _package_version():
+    """The release these running files are, or None when they are not a package.
+    Never the root's activation record: that names files this copy is not."""
     try:
         import ygg_v1
-        return ygg_v1.activated_version(ygg_v1.resolve_ygg_root())
+        return ygg_v1.bundle_version()
     except Exception:
         return None
 
@@ -142,7 +143,7 @@ def main(argv=None):
     node = TREE[path]
     if node.handler == "version":
         version = {"schema_version": 1,
-                   "frontend": {"name": "ygg-python-compat", "version": _activated_version(),
+                   "frontend": {"name": "ygg-python-compat", "version": _package_version(),
                                 "os": sys.platform},
                    "command_contract": {"name": "ygg4-cli", "schema_version": 1,
                                         "sha256": CONTRACT_HASH}}
@@ -180,6 +181,9 @@ complete -F _ygg_complete ygg''')
             executable = _ynpm_executable(root)
         elif target in ("ygg-memory", "ygg-memory.py"):
             executable = Path(os.environ.get("YGG_MEMORY_BIN", Path.home() / ".local/bin" / target))
+            # A bundle on a fresh host has no owner copy yet; its own is it.
+            if "YGG_MEMORY_BIN" not in os.environ and not executable.is_file() and (root / "bundle.json").is_file():
+                executable = root / target
         else:
             executable = root / target
         if not executable.is_file():

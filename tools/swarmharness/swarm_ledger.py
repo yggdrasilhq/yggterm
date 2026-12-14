@@ -1,6 +1,6 @@
 """swarm_ledger — the multi-directional config ledger (protocol v1, sol
 turn-6). The editable YAML is a WORKSPACE; active.json selects operational
-truth. Any host may propose; dev adjudicates a frozen batch and commits the
+truth. Any host may propose; the authority host adjudicates a frozen batch and commits the
 accepted chain; replicas converge by verified ancestry.
 
 Protocol invariants encoded here:
@@ -131,7 +131,7 @@ def init_state(state=DEFAULT_STATE, workspace=DEFAULT_YAML, host=None):
 
 def owner_key(state=DEFAULT_STATE):
     """The owner authority token. Distributed to replicas at bootstrap
-    (a local authority token, never an external credential); dev verifies.
+    (a local authority token, never an external credential); the authority verifies.
     Bootstraps its state dir if touched before init."""
     kp = Path(state).expanduser() / "control" / "owner.key"
     if not kp.exists():
@@ -249,7 +249,7 @@ def capture(state=DEFAULT_STATE, area="config", workspace=DEFAULT_YAML,
 
 
 def load_proposal(state, area, cid, origin=None):
-    """Read a proposal bundle (outbox, or dev inbox with origin host)."""
+    """Read a proposal bundle (outbox, or authority inbox with origin host)."""
     base = _sync_dir(state, area)
     for d in ([base / "inbox" / origin / cid] if origin else []) + [base / "outbox" / cid]:
         try:
@@ -281,7 +281,7 @@ def _ingress_append(state, area, rec):
     against this record, never against the mutable bundle (sol t9#3)."""
     j = _sync_dir(state, area) / "ingress.jsonl"
     durable_fs.mkdir_entry_durable(j.parent, parents=True, exist_ok=True)
-    rec["ingress_seq"] = len(_ingress_all(state, area)) + 1  # dev-sequenced
+    rec["ingress_seq"] = len(_ingress_all(state, area)) + 1  # authority-sequenced
     with durable_fs.open_stream_durable(j, "a") as f:
         f.write(json.dumps(rec, sort_keys=True) + "\n")
         f.flush()
@@ -325,7 +325,7 @@ def adjudicate(state=DEFAULT_STATE, area="config"):
     summary list of verdicts."""
     with _AreaLock(state, area):
         recover_install(state, area)
-        # ingest any dev-side inbox bundles not yet in ingress
+        # ingest any authority-side inbox bundles not yet in ingress
         base = _sync_dir(state, area)
         known = {r["change_id"] for r in _ingress_all(state, area)}
         inbox = base / "inbox"
@@ -344,14 +344,14 @@ def adjudicate(state=DEFAULT_STATE, area="config"):
                             "candidate_bytes_hash": env_i.get("candidate_bytes_hash"),
                             "envelope_hash": _sha256(json.dumps(env_i, sort_keys=True).encode()),
                             "received_at": _now()})
-        # local outbox proposals too (dev proposes to itself the same way)
+        # local outbox proposals too (the authority proposes to itself the same way)
         for cid_dir in sorted((base / "outbox").glob("*/")):
             if cid_dir.name in known or not (cid_dir / "envelope.json").exists():
                 continue
             env_i = json.loads((cid_dir / "envelope.json").read_text())
             cand_i = (cid_dir / "candidate.yaml").read_bytes()
             _ingress_append(state, area, {"change_id": cid_dir.name,
-                                          "origin_host": "dev-local",
+                                          "origin_host": "authority-local",
                                           "candidate_bytes_hash": env_i.get("candidate_bytes_hash"),
                                           "envelope_hash": _sha256(json.dumps(env_i, sort_keys=True).encode()),
                                           "received_at": _now()})
@@ -474,7 +474,7 @@ def _adjudicate_one_locked(state, area, p):
                     "preserved": True}
         authority_class, principal = "agent", f"agent:{verified_agent}"
 
-    # dev constructs the final release with machine-owned identity fields
+    # the authority constructs the final release with machine-owned identity fields
     final = dict(cfg)
     final["identity"] = {
         "config_id": (cfg.get("identity") or {}).get("config_id", "fleet-swarm"),

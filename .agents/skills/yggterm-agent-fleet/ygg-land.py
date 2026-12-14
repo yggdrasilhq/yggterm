@@ -63,7 +63,7 @@ def ahead_behind(branch):
     `rev-list --count` compares refs. A lane that rebased, or whose patches were
     landed by cherry-pick, leaves a branch whose commits are all *already in main
     under different SHAs* — and the count reports it as carrying unlanded work
-    forever. Measured 2026-08-21: `lane/dev/11.9-cli-practice` read ahead=3 with
+    forever. Measured 2026-08-21: `lane/host-a/topic` read ahead=3 with
     all three commits equivalent to main's. It had nothing to land.
 
     ⚠ And believing the count is not merely cosmetic: merging such a branch takes

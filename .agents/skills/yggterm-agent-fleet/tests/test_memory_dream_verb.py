@@ -326,10 +326,12 @@ def test_self_disperse_guard(module, failures):
     """[11.236] sync-fleet may push runner bytes only from the repo SSOT."""
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
-        ssot_dir = home / "gh/yggterm/.agents/skills/yggterm-agent-fleet"
+        (home / ".ygg/config").mkdir(parents=True)
+        (home / ".ygg/config/site.json").write_text('{"checkouts": ["~/code"]}')
+        ssot_dir = home / "code/yggterm/.agents/skills/yggterm-agent-fleet"
         ssot_dir.mkdir(parents=True)
         (ssot_dir / "ygg-memory.py").write_text("SSOT BYTES\n", encoding="utf-8")
-        worktree = home / "gh/yggterm--stale"
+        worktree = home / "code/yggterm--stale"
         worktree.mkdir()
         stale = worktree / "ygg-memory.py"
         stale.write_text("STALE BYTES\n", encoding="utf-8")

@@ -3340,7 +3340,7 @@ def cmd_publish(args):
                     "PUBLISH_BASE_CHANGED: retain intent and reread current source")
         # Dream ACK-bccf702553: warn when minting a basename the namespace
         # has never seen — scratch-name publishes are how junk duplicate
-        # doors get minted (ten of them in -home-pi-gh-yggterm alone).
+        # doors get minted (ten of them in -home-user-src-project alone).
         if not dest_path.exists() and not any(
             r.get("file") == dest_filename
             for r in read_journal_entries(root, namespace=ns)
@@ -4090,6 +4090,23 @@ def migrate_legacy_store(root: Path) -> int:
     return migrated
 
 
+def _site_value(key: str, home: Path | None = None):
+    """One value from the local site file (see ygg_site; this runner travels
+    without it)."""
+    path = os.environ.get("YGG_SITE_CONFIG") or (home or Path.home()) / ".ygg/config/site.json"
+    try:
+        return json.loads(Path(path).read_text()).get(key)
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _site_checkout(home: Path) -> Path:
+    """This repository's checkout under the first configured directory that has it."""
+    dirs = [str(d) for d in _site_value("checkouts", home) or ["~/src"]]
+    found = [Path(str(home) + d[1:] if d.startswith("~") else d) / "yggterm" for d in dirs]
+    return next((p for p in found if p.is_dir()), found[0])
+
+
 def _fleet_ssh_command(connect_timeout: int) -> list[str]:
     return [
         "ssh",
@@ -4117,7 +4134,7 @@ def _self_disperse_source(module_path: Path, home: Path | None = None) -> Path |
     behavior — nothing better to compare against.
     """
     base = (home or Path.home()).resolve()
-    ssot_dir = base / "gh/yggterm/.agents/skills/yggterm-agent-fleet"
+    ssot_dir = _site_checkout(base) / ".agents/skills/yggterm-agent-fleet"
     if module_path.parent == ssot_dir:
         return module_path.parent
     ssot_file = ssot_dir / "ygg-memory.py"
@@ -4131,7 +4148,7 @@ def _self_disperse_source(module_path: Path, home: Path | None = None) -> Path |
 def _peer_busy_lock(stderr_text: str) -> bool:
     """A peer whose hub lock is busy is DEFERRING, not diverging — the same
     law cmd_sync_fleet applies to the local lock (measured 2026-10-06:
-    'did not converge: failed=dev:migrate' while dev's own tick held its
+    'did not converge: failed=<peer>:migrate' while that peer's own tick held its
     lock past the 60s patience; the catch-up tick re-runs the exchange)."""
     return "Lock held by another process" in str(stderr_text or "")
 
@@ -6186,7 +6203,7 @@ def dream_fence_violation(
     # [fence fix 2026-10-16] dream_live_activity folds in ALL _global records
     # (the dreamer writes owner-now.md there for every ns dream), so a bare
     # filename match fences cross-namespace: one _global/advisors-doctrine.md
-    # mirror record blocked a -home-pi-data-msggraph dream composing
+    # mirror record blocked a -home-user-data-boards dream composing
     # msggraph/advisors-doctrine.md FOREVER (measured 2026-10-16 live, seq
     # 33180 vs watermark 33143). Namespace-qualify the match: a record in the
     # dreamed ns matches by filename; a _global record only matches when the
@@ -8586,13 +8603,15 @@ def cmd_canary(args):
 # ── [slice 1] FLEET BUDGET ADMISSION — one serialized authority ─────────────
 # The race falsifier (two requests against the last allowance: both admitted
 # = fail) requires a SINGLE serialized check-and-reserve point. The ledger
-# lives on the authority host (dev — the same plane ygg-ci/deploy leases use)
+# lives on the authority host (the same plane ygg-ci/deploy leases use)
 # under flock; every other host reaches it through ssh. Authority-unreachable
 # means DEFERRED, never a local-only guess: a hub-side journal merge is
 # eventually consistent and cannot serialize admissions.
 
 def budget_authority_host() -> str:
-    return os.environ.get("YGG_BUDGET_AUTHORITY", "dev").strip().lower()
+    """"" when nothing names one, or the site file cannot be read: a standalone
+    host says so (`local`, or its own name) before it admits against itself."""
+    return (os.environ.get("YGG_BUDGET_AUTHORITY") or _site_value("primary_host") or "").strip().lower()
 
 
 def budget_ledger_path(root: Path) -> Path:
@@ -9304,6 +9323,9 @@ def budget_op(root: Path, op: dict) -> dict:
     the authority host, over ssh otherwise. op["host"] records the requester."""
     op = {**op, "host": socket.gethostname()}
     authority = budget_authority_host()
+    if not authority:
+        return {"admitted": False, "error": "authority-unreachable",
+                "detail": "no budget authority: set primary_host in the site file, or YGG_BUDGET_AUTHORITY=local"}
     hostname = socket.gethostname().lower()
     is_authority = authority in ("local", hostname)
     if is_authority:
@@ -9414,7 +9436,7 @@ def cmd_dream(args):
             # F4 fix 2026-10-22: a clean tick is not a failure. The auto
             # dreamer treated rc!=0 here as a composer failure and stamped
             # the 1h failure backoff on every quiet tick, deadlocking the
-            # whole auto leg (measured on dev 2026-10-21..22: 12 failed +
+            # whole auto leg (measured 2026-10-21..22: 12 failed +
             # 50 backoff-deferred receipts, 0 applied). Exit 0 honestly.
             print("dream --run: nothing to dream (clean tick)")
             return
@@ -10157,13 +10179,13 @@ def main():
     common_parser = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
     common_parser.add_argument("--root", help="Root path for ~/.yggterm/memory")
     common_parser.add_argument("--harness", help="Agent CLI harness name")
-    common_parser.add_argument("--ns", help="Project namespace (e.g. -home-pi-gh-yggterm)")
+    common_parser.add_argument("--ns", help="Project namespace (e.g. -home-user-src-project)")
     common_parser.add_argument("--json", action="store_true", help="Format output as JSON for tool calls")
 
     parser = argparse.ArgumentParser(description="Unified Cross-Harness Fleet Memory Tool")
     parser.add_argument("--root", default=str(DEFAULT_MEMORY_ROOT), help="Root path for ~/.yggterm/memory")
     parser.add_argument("--harness", default=None, help="Agent CLI harness name")
-    parser.add_argument("--ns", default=None, help="Project namespace (e.g. -home-pi-gh-yggterm)")
+    parser.add_argument("--ns", default=None, help="Project namespace (e.g. -home-user-src-project)")
     parser.add_argument("--json", action="store_true", help="Format output as JSON for tool calls")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
@@ -10245,7 +10267,7 @@ def main():
         parents=[common_parser],
         help="Pin the owner-managed ygg-memory runner to a repo SSOT (run on every host after a merge touching it; [11.236])",
     )
-    p_pin.add_argument("--repo", default=str(Path.home() / "gh" / "yggterm"), help="yggterm checkout to pin from")
+    p_pin.add_argument("--repo", default=str(_site_checkout(Path.home())), help="yggterm checkout to pin from")
 
     # dream [mem-dream slice 2]
     p_dream = subparsers.add_parser(
