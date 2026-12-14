@@ -32,6 +32,22 @@ def this_host() -> str:
     return socket.gethostname().split(".")[0]
 
 
+def primary_host_strict() -> str:
+    """Like primary_host, but a site file that exists and cannot be read is an
+    error rather than "unset": a caller that persists the answer (the CI host)
+    must not record this machine because of one failed read."""
+    path = Path(os.environ.get("YGG_SITE_CONFIG") or "~/.ygg/config/site.json").expanduser()
+    if os.environ.get("YGG_PRIMARY_HOST"):
+        return os.environ["YGG_PRIMARY_HOST"]
+    try:
+        doc = json.loads(path.read_text())
+    except FileNotFoundError:
+        return this_host()
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f"site configuration unreadable: {path.name}") from exc
+    return (doc.get("primary_host") if isinstance(doc, dict) else None) or this_host()
+
+
 def configured_primary():
     """The configured primary host, or None."""
     return os.environ.get("YGG_PRIMARY_HOST") or load().get("primary_host") or None

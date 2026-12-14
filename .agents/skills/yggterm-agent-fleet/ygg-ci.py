@@ -74,7 +74,10 @@ LOGPATH = CI_STATE / "ci.log"
 DISARMFILE = CI_STATE / "ci.disarmed"
 HOLDFILE = CI_STATE / "ci.hold"
 
-CI_HOST = ygg_site.primary_host()  # auto host for all ci builds
+try:  # auto host for all ci builds; persisted by subscribe, so never guessed
+    CI_HOST = ygg_site.primary_host_strict()
+except RuntimeError as exc:
+    sys.exit(f"ygg-ci: {exc}; refusing to guess the CI host")
 DEFAULT_INTERVAL = 300
 DISARM_HOURS = 4.0
 DEFAULT_BUILD_TIMEOUT_SECS = 3600

@@ -688,7 +688,7 @@ def _host_of(sub, *keys):
     """⛔ `.get(k, default)` DEFAULTS ON A MISSING KEY, NOT ON AN EMPTY VALUE.
 
     A subscription written without `--machine` stores `host: ""` — the key is
-    PRESENT and empty. So `sub.get("host", "dev")` returns `""`, and the row path
+    PRESENT and empty. So `sub.get("host", <primary>)` returns `""`, and the row path
     composes as `remote-cc:///<uuid>`: an empty authority, unroutable, and it
     reaches nobody while every field involved looks populated.
 
@@ -1543,7 +1543,7 @@ def report_escalation_gap(subs):
             for u in unarmed:
                 rec_s = by_stub.get(u, {})
                 full = rec_s.get("uuid") or ""
-                # An empty host means this machine; see the note at `sub.get("host", "dev")`.
+                # An empty host means this machine; see the note at `sub.get("host", <primary>)`.
                 host = (rec_s.get("host") or "").strip() or _this_host()
                 if host != _this_host():
                     # ⚠ BLIND IS NOT DEAD. A remote row's process cannot be seen
@@ -1634,7 +1634,7 @@ def _transcript_for(uuid, host=None):
     """(path, bytes, mtime) for a row's transcript, local or over ssh.
 
     ⛔⛔ THE HOST THAT COUNTS AS "LOCAL" IS THIS MACHINE, AND IT USED TO BE THE
-    LITERAL STRING "dev". That is correct on exactly one host and wrong on every
+    LITERAL NAME of one host. That is correct on exactly one host and wrong on every
     other: run anywhere else, every row belonging to that peer was looked up in
     the LOCAL filesystem, found nothing, and returned None — which `fishy_audit`
     renders as "⚠ has NO TRANSCRIPT — its brief may never have been delivered".
