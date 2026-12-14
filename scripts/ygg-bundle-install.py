@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """First install of a signed `ygg` bundle on a host that has no `ygg` yet.
 
-    python3 -I ygg-bundle-install.py --trust-key-sha256 HEX
+    python3 -I ygg-bundle-install.py --bundle DIR --trust-key-sha256 HEX
 
-Run it from the bundle directory. HEX is the hash of the release key, obtained
+Take this file from the repository, not from whatever served the bundle: it
+runs before anything is checked. HEX is the hash of the release key, obtained
 from the publisher by a route other than the bundle itself. The signature and
 the archive hash are checked before anything from the archive runs; the install
 is then the one `ygg release install` performs. Needs python3 and openssl.
@@ -27,7 +28,7 @@ def refuse(why: str):
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--trust-key-sha256", required=True)
-    ap.add_argument("--bundle", type=Path, default=Path(__file__).resolve().parent)
+    ap.add_argument("--bundle", type=Path, required=True)
     args = ap.parse_args()
     pin = args.trust_key_sha256.lower()
     try:
@@ -70,13 +71,10 @@ def main() -> int:
     print(f"installed ygg {doc['version']}: {active}")
     local = Path.home() / ".local" / "bin"
     local.mkdir(parents=True, exist_ok=True)
-    # ~/.local/bin is where fleet peers look for `ygg`. Existing files are left
-    # alone; the wrappers follow `active` across upgrades.
-    link = local / "ygg"
-    if not os.path.lexists(link):
-        link.symlink_to(active)
-    elif link.resolve() != active.resolve():
-        print(f"note: {link} already exists and still runs its own copy")
+    # install_release pointed ~/.local/bin/ygg at `active` unless it belonged to
+    # someone; the wrappers follow `active` across upgrades.
+    if (local / "ygg").resolve() != active.resolve():
+        print(f"note: {local / 'ygg'} already exists and still runs its own copy")
     for name in ("yggterm-headless", "ynpm"):
         wrapper = local / name
         if not os.path.lexists(wrapper):

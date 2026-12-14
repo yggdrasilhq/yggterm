@@ -6,7 +6,7 @@
 # stay deliberate, never a background mtime race). That exclusion is CORRECT and
 # must stay. But nothing ever replaced it with a VISIBILITY step, so a daemon
 # could sit 26 versions behind for a week with no instrument saying so — and one
-# did: dev ran 2.12.19 from Jul 30 to Aug 6 owning 12 of the owner's sessions,
+# did: one host ran 2.12.19 from Jul 30 to Aug 6 owning 12 of the owner's sessions,
 # and it was noticed by a person, not by a tool.
 #
 # ⛔ THIS REPORTS. IT NEVER DEPLOYS, RESTARTS, OR KILLS ANYTHING. The whole
@@ -37,7 +37,7 @@ report() { printf '%s\n' "$*"; }
 #
 # This hook used to read `yggterm-headless` at exactly two paths and print one
 # number per host. It was therefore structurally blind to the case that actually
-# bit, measured on dev 2026-08-07:
+# bit, measured on one host 2026-08-07:
 #
 #   ~/.local/bin/yggterm            3.0.40      <- what `which yggterm` resolves
 #   ~/.local/bin/yggterm-headless   3.0.44
@@ -47,7 +47,7 @@ report() { printf '%s\n' "$*"; }
 # Three copies updated, the one on PATH missed — the mirror image of edcc4927
 # ("the refresh was updating a binary no session ever runs"), now updating the
 # binaries no session TYPES while missing the one it does. The hook said "all
-# audited hosts on 3.0.44" while every delegate typing `yggterm` on dev ran
+# audited hosts on 3.0.44" while every delegate typing `yggterm` on one of them ran
 # 3.0.40 and bound a 3.0.40 socket. **A version audit that reads ONE path cannot
 # see a split install**, so this one enumerates BOTH names in BOTH directories
 # plus whatever PATH actually resolves, and its headline is whether they AGREE.
@@ -108,13 +108,13 @@ probe_host() {
             /^endpoint:/            { ep=\$2; sub(/.*\//, \"\", ep) }
             /^build_commit:/        { bc=\$2 }
             /^is_default_endpoint:/ { df=\$2 }
-            /^owned_terminal_session_count:/ { oc=\$2 }
+            /^owned_terminal_session_count:/ { owned=\$2 }
             /^}/ { if (ep != \"\") {
                      printf \"%s%s build=%s owned=%s%s\", (n++ ? \"; \" : \"\"), ep,
-                            (bc == \"\" ? \"?\" : bc), (oc == \"\" ? \"?\" : oc),
+                            (bc == \"\" ? \"?\" : bc), (owned == \"\" ? \"?\" : owned),
                             (df == \"true\" ? \" (default)\" : \"\")
                    }
-                   ep=\"\"; bc=\"\"; df=\"\"; oc=\"\" }
+                   ep=\"\"; bc=\"\"; df=\"\"; owned=\"\" }
           ")
     fi
     printf "%s|%s\n" "${installs# }" "$running"
@@ -175,7 +175,7 @@ if [ ${#behind[@]} -gt 0 ]; then
 fi
 # ⛔ The split is the headline, and it OUTRANKS "everyone is current": a host can
 # hold the newest build at three paths and still run an old one at the fourth,
-# which is exactly how "all audited hosts on 3.0.44" was printed over a dev that
+# which is exactly how "all audited hosts on 3.0.44" was printed over a host that
 # ran 3.0.40 for every `yggterm` a delegate typed.
 # ⛔ `${#SPLIT[@]}` ON A DECLARED-BUT-NEVER-ASSIGNED ASSOCIATIVE ARRAY IS AN
 # `unbound variable` UNDER `set -u`, so this line crashed the hook on exactly one
@@ -198,7 +198,7 @@ fi
 # ⛔⛔ CORRECTED 2026-08-21 20:55 — THIS CHECK WAS REPORTING ITSELF. It derived the
 # file from the matched process's CWD, on the stated belief that the watcher is
 # invoked by a RELATIVE path. The live watcher's argv is ABSOLUTE
-# (`python3 /home/user/gh/<tree>/.agents/skills/.../ygg-booter.py watch …`), so cwd
+# (`python3 /home/user/src/<tree>/.agents/skills/.../ygg-booter.py watch …`), so cwd
 # decided nothing — and worse, `pgrep -f "ygg-booter.py watch"` matches any shell
 # whose COMMAND STRING contains that text, which includes THIS HOOK'S OWN
 # `bash -lc` subshell. So the probe found its own session, read that session's

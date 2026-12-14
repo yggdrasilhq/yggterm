@@ -545,13 +545,57 @@ class JoinOrderAndDurabilityTests(V1Base):
         self.assertEqual(r.returncode, 0)
         self.assertTrue(ygg_v1.ssh_config_ok(self.root))
 
+    def disperse_peer(self, alias: str) -> Path:
+        """The layout the dispersal leaves: a replica, linked into ~/.local/bin,
+        which is where the peer's non-interactive PATH finds `ygg`."""
+        peer = self.peers[alias]
+        replica = peer["home"] / ".yggterm" / "bin" / "ygg"
+        replica.mkdir(parents=True, exist_ok=True)
+        self.write_launcher(replica)
+        (peer["bin"] / "ygg").unlink()
+        link = peer["home"] / ".local" / "bin" / "ygg"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(replica / "ygg")
+        return link
+
+    def peer_runs(self, link: Path) -> str:
+        return link.resolve().read_text().splitlines()[1]
+
+    def install(self, bundle: Path):
+        sha = hashlib.sha256((self.root / "config" / "trust" / "release-signing.pub").read_bytes()).hexdigest()
+        return self.join("host-b", "--install", "--trust-key-sha256", sha, env={"YGG_RELEASE_BUNDLE": str(bundle)})
+
+    def test_a_same_version_reissue_reaches_the_peer(self):
+        keys = Release(self)
+        keys.trust_locally()
+        peer_root = self.peers["host-b"]["root"]
+        link = self.disperse_peer("host-b")
+        self.pin("host-b")
+        r = self.install(keys.bundle("first", "1.0.1", 10, tag="first"))
+        self.assertEqual((r.returncode, self.peer_runs(link)), (0, "# first"), r.stdout + r.stderr)
+        r = self.install(keys.bundle("fixed", "1.0.1", 11, tag="fixed"))
+        self.assertEqual((r.returncode, self.peer_runs(link)), (0, "# fixed"), r.stdout + r.stderr)
+        state = json.loads((peer_root / "config" / "trust" / "release-state.json").read_text())
+        self.assertEqual(state["min_release_seq"], 11)
+
+    def test_join_does_not_report_success_over_a_peer_entry_point_it_may_not_repoint(self):
+        keys = Release(self)
+        keys.trust_locally()
+        self.pin("host-b")  # the peer's `ygg` is its own launcher, not a dispersal link
+        launcher = (self.peers["host-b"]["bin"] / "ygg").read_text()
+        r = self.install(keys.bundle("b101", "1.0.1", 10))
+        self.assertEqual((r.returncode, codes(json.loads(r.stdout))), (3, ["contract_hash_mismatch"]), r.stdout)
+        self.assertEqual((self.peers["host-b"]["bin"] / "ygg").read_text(), launcher)
+        self.assertFalse((self.root / "config" / "fleet" / "hosts.json").exists())
+
     def test_finding2_install_activates_on_the_peer_after_pre_effect_whoami(self):
         keys = Release(self)
         keys.trust_locally()
         peer_root = self.peers["host-b"]["root"]
+        link = self.disperse_peer("host-b")
         self.write_peer_state(peer_root, "1.0.0", 9)
         self.pin("host-b")
-        bundle = keys.bundle("b101", "1.0.1", 10)
+        bundle = keys.bundle("b101", "1.0.1", 10, tag="released")
         sha = hashlib.sha256((self.root / "config" / "trust" / "release-signing.pub").read_bytes()).hexdigest()
         caller_bin = self.root / "bin" / "ygg"
         r = self.join("host-b", "--install", "--trust-key-sha256", sha, env={"YGG_RELEASE_BUNDLE": str(bundle)})
@@ -559,15 +603,14 @@ class JoinOrderAndDurabilityTests(V1Base):
         state = json.loads((peer_root / "config" / "trust" / "release-state.json").read_text())
         self.assertEqual((state["last_installed_version"], state["min_release_seq"]), ("1.0.1", 10))
         self.assertTrue((peer_root / "bin" / "ygg").is_symlink())
+        self.assertEqual((link.resolve(), self.peer_runs(link)), ((peer_root / "bin" / "ygg").resolve(), "# released"))
         self.assertFalse(caller_bin.exists(), "the caller's own binary must not be replaced")
         self.assertFalse((self.root / "config" / "trust" / "release-state.json").exists())
         order = [c["command"] for c in self.ssh_calls()]
         self.assertLess(next(i for i, c in enumerate(order) if "whoami" in c), next(i for i, c in enumerate(order) if "release" in c))
-        # the peer already runs this version: install is skipped by VERSION, not by PATH presence
-        self.ssh_log.unlink()
+        # an exact repeat is sent again and accepted: the peer decides what it already has
         r = self.join("host-b", "--install", "--trust-key-sha256", sha, env={"YGG_RELEASE_BUNDLE": str(bundle)})
         self.assertEqual(r.returncode, 0, r.stdout)
-        self.assertFalse(any("release" in c["command"] for c in self.ssh_calls()))
 
     def write_peer_state(self, peer_root: Path, version: str, floor: int):
         ygg_v1.atomic_write_json(peer_root / "config" / "trust" / "release-state.json", {

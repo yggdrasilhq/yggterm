@@ -4,7 +4,9 @@
     scripts/package-ygg-bundle.py --release-seq N --key KEY.pem [--bin-dir DIR] [--out DIR]
 
 The output directory is what `ygg join --install` reads (manifest.json, its
-signature and the archive), plus the public key and the first-install script.
+signature and the archive), plus the public key. The first-install script,
+scripts/ygg-bundle-install.py, is deliberately not in it: publish it by a
+channel the bundle's mirror does not control.
 The key is a PEM Ed25519 private key, given by --key or $YGG_RELEASE_SIGNING_KEY.
 Nothing is compiled here: the binaries must already be built, on the
 architecture the bundle is for.
@@ -17,7 +19,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -113,8 +114,8 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if not args.key or not Path(args.key).is_file():
         ap.error("a signing key is required: --key or $YGG_RELEASE_SIGNING_KEY")
-    if args.release_seq < 0:
-        ap.error("--release-seq must not be negative")
+    if not 0 < args.release_seq <= 1 << 40:  # a fresh host's floor is 0, which only an identical release meets
+        ap.error("--release-seq must be a positive integer up to 2**40")
 
     version = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
     arch = ygg_v1.local_arch()
@@ -146,8 +147,6 @@ def main(argv=None) -> int:
     pub = openssl("pkey", "-in", args.key, "-pubout")
     (args.out / "release-signing.pub").write_bytes(pub)
     (args.out / f"ygg-{version}-{arch}.tar.gz").write_bytes(archive)
-    shutil.copy2(ROOT / "scripts" / "ygg-bundle-install.py", args.out / "ygg-bundle-install.py")
-    ygg_v1._verify_signature(manifest, (args.out / "manifest.json.sig").read_bytes(), pub)
 
     print(f"bundle: {args.out}  version {version} {arch} release_seq {args.release_seq}")
     print(f"trust key sha256: {hashlib.sha256(pub).hexdigest()}")

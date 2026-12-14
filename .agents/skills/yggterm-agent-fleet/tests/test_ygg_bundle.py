@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -27,6 +28,7 @@ sys.path.insert(0, str(SKILL_DIR))
 import ygg_v1  # noqa: E402
 
 BUILDER = REPO_ROOT / "scripts" / "package-ygg-bundle.py"
+INSTALLER = REPO_ROOT / "scripts" / "ygg-bundle-install.py"
 VERSION = tomllib.loads((REPO_ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
 # What a bundle declares it needs, plus what `ygg init` checks for.
 HOST_COMMANDS = ("bash", "sh", "env", "python3", "openssl", "readlink", "dirname", "flock")
@@ -56,6 +58,8 @@ class CleanHost:
         self.home.mkdir(parents=True, mode=0o700)
         path = base / "path"
         path.mkdir()
+        # the install script arrives by its own channel, never with the bundle
+        self.installer = Path(shutil.copy2(INSTALLER, base / "ygg-bundle-install.py"))
         for name in HOST_COMMANDS:
             found = shutil.which(name)
             if found is None:
@@ -73,7 +77,7 @@ class CleanHost:
         return self.run(self.home / ".local" / "bin" / "ygg", *argv)
 
     def install(self, bundle: Path, pin: str):
-        return self.run("python3", "-I", "-B", bundle / "ygg-bundle-install.py", "--trust-key-sha256", pin)
+        return self.run("python3", "-I", "-B", self.installer, "--bundle", bundle, "--trust-key-sha256", pin)
 
 
 class BundleQualification(unittest.TestCase):
@@ -107,13 +111,62 @@ class BundleQualification(unittest.TestCase):
         version = json.loads(self.host.ygg("version", "--json").stdout)
         self.assertEqual(version["frontend"]["version"], VERSION)
 
-    def test_local_status_reports_this_release_and_what_it_cannot_see(self):
+    def test_local_status_is_the_documented_degraded_answer(self):
+        """The v1 contract: nothing counts sessions or leases, so a healthy
+        host answers exit 3, `ledger_unavailable`, and is never called live.
+        Anything else about the answer is a failed install."""
+        who = json.loads(self.host.ygg("whoami", "--json").stdout)["data"]
         result = self.host.ygg("status", "--local", "--json")
         doc = json.loads(result.stdout)
-        row = doc["data"]["hosts"][0]
-        # nothing counts sessions or leases yet, so v1 never calls a host live
-        self.assertEqual((result.returncode, row["error_code"], row["reachability"], row["ygg_version"]),
-                         (3, "ledger_unavailable", "reachable", VERSION), result.stderr)
+        ygg_v1.validate_envelope(doc, "status")
+        self.assertEqual((result.returncode, doc["ok"]), (3, False), result.stderr)
+        self.assertEqual([e["error_code"] for e in doc["errors"]], ["ledger_unavailable"])
+        self.assertEqual([(c["quality"], c["reason"]) for c in doc["coverage"]], [("unknown", "ledger_unavailable")])
+        [row] = doc["data"]["hosts"]
+        self.assertEqual({k: row[k] for k in ("host_id", "root_id", "ssh_login", "reachability", "ygg_version",
+                                              "leases_active", "services", "error_code")},
+                         {**who, "reachability": "reachable", "ygg_version": VERSION, "leases_active": "unknown",
+                          "services": {"daemon": "unknown", "dispatch": "unknown"},
+                          "error_code": "ledger_unavailable"})
+        self.assertEqual(doc["data"]["totals"]["live_hosts"], 0)
+        documented = (REPO_ROOT / "docs" / "release-bundle.md").read_text()
+        self.assertIn("exits 3 with\n`ledger_unavailable`", documented)
+
+    def test_the_bundle_carries_nothing_that_runs_before_the_pin_is_checked(self):
+        arch = ygg_v1.local_arch()
+        self.assertEqual(sorted(p.name for p in (self.base / "out").iterdir()),
+                         ["manifest.json", "manifest.json.sig", "release-signing.pub", f"ygg-{VERSION}-{arch}.tar.gz"])
+
+    def test_no_deployment_value_is_shipped(self):
+        """A deployment's own names stay out of this public file: its release
+        process points $YGG_DEPLOYMENT_PATTERNS at a private list, one regular
+        expression per line, added to the generic check here."""
+        forbidden = [r"-home-(?!user\b)[a-z]+-"]  # a namespace made from a real home
+        listed = os.environ.get("YGG_DEPLOYMENT_PATTERNS")
+        if listed:
+            forbidden += [p for p in Path(listed).read_text().splitlines() if p and not p.startswith("#")]
+        found = []
+        for path in sorted(self.release.rglob("*")):
+            if path.name in ("yggterm-headless", "ynpm") or not path.is_file() or "__pycache__" in path.parts:
+                continue
+            for number, line in enumerate(path.read_text().splitlines(), 1):
+                if any(re.search(pattern, line) for pattern in forbidden):
+                    found.append(f"{path.relative_to(self.release)}:{number}: {line.strip()[:90]}")
+        self.assertEqual(found, [])
+
+    def test_deployment_values_come_from_the_local_site_file(self):
+        probe = ("import sys, json; sys.path.insert(0, sys.argv[1]); import ygg_site as s;"
+                 "print(json.dumps([s.primary_host(), s.fleet_hosts(), s.checkouts()]))")
+        host = CleanHost(self.base / "site")
+        unset = json.loads(host.run("python3", "-B", "-c", probe, self.release).stdout)
+        me = ygg_v1.socket.gethostname().split(".")[0]
+        self.assertEqual(unset, [me, [me], ["~/src"]])
+        site = host.home / ".ygg" / "config" / "site.json"
+        site.parent.mkdir(parents=True)
+        site.write_text(json.dumps({"primary_host": "host-a", "fleet_hosts": ["host-a", "host-b"],
+                                    "checkouts": ["~/code"]}))
+        self.assertEqual(json.loads(host.run("python3", "-B", "-c", probe, self.release).stdout),
+                         ["host-a", ["host-a", "host-b"], ["~/code"]])
 
     def test_the_other_local_verbs_load_their_modules(self):
         for argv in (("memory", "now"), ("ynpm", "--version"), ("fs", "status"),
@@ -210,6 +263,13 @@ class BundleQualification(unittest.TestCase):
 
 
 class BuilderRefusals(unittest.TestCase):
+    def test_a_sequence_no_fresh_host_accepts_is_not_built(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            result = build(base / "out", make_key(base / "key.pem"), fake_binaries(base / "bin", VERSION), seq=0)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertFalse((base / "out").exists())
+
     def test_stale_binaries_are_not_packaged(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

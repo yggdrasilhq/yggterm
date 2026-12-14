@@ -4,7 +4,7 @@
 # Sibling of fleet-memory-sync.sh, same mesh and same algorithm: snapshot, pull
 # from every peer, then push to every peer, newest mtime wins per file, nothing
 # is ever auto-deleted on either side. Two passes means a skill that exists only
-# on oc reaches dev via this host in one run.
+# on one host reaches the others via this host in one run.
 #
 # WHY: skills are shared fleet knowledge exactly like memory (data-fabric,
 # an evidentiary-graph skill), and they were drifting silently — that skill

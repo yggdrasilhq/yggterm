@@ -22,7 +22,7 @@ class TestUxParityCommand(unittest.TestCase):
             workspace=None,
             env={},
         )
-        self.assertIn('--workspace "$HOME/gh/zcode-tui--ux-sol-2"', cmd)
+        self.assertIn("--workspace ~/gh/repo --title", cmd)
         self.assertNotIn(str(Path.home()), cmd)
 
     def test_env_override_is_shlex_quoted(self):

@@ -17,12 +17,12 @@ V1_PATHS = frozenset({("join",), ("join", "remove"), ("status",), ("whoami",), (
                       ("release", "install")})
 
 
-def _activated_version():
-    """This package's own release when it is one, else the release this root
-    last activated; None when neither is recorded."""
+def _package_version():
+    """The release these running files are, or None when they are not a package.
+    Never the root's activation record: that names files this copy is not."""
     try:
         import ygg_v1
-        return ygg_v1.bundle_version() or ygg_v1.activated_version(ygg_v1.resolve_ygg_root())
+        return ygg_v1.bundle_version()
     except Exception:
         return None
 
@@ -143,7 +143,7 @@ def main(argv=None):
     node = TREE[path]
     if node.handler == "version":
         version = {"schema_version": 1,
-                   "frontend": {"name": "ygg-python-compat", "version": _activated_version(),
+                   "frontend": {"name": "ygg-python-compat", "version": _package_version(),
                                 "os": sys.platform},
                    "command_contract": {"name": "ygg4-cli", "schema_version": 1,
                                         "sha256": CONTRACT_HASH}}

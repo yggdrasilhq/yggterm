@@ -113,8 +113,9 @@ def resolve_ssot(explicit):
     if (SELF.parent / LIST_NAME).is_file() and (
             SELF.parent.parent.parent.name == ".agents" or (SELF.parent / "bundle.json").is_file()):
         return SELF.parent
-    for base in ("~/gh/yggterm", "~/git/yggterm"):
-        cand = Path(base).expanduser() / ".agents" / "skills" / "yggterm-agent-fleet"
+    import ygg_site
+    for base in ygg_site.checkouts():
+        cand = Path(base).expanduser() / "yggterm" / ".agents" / "skills" / "yggterm-agent-fleet"
         if (cand / LIST_NAME).is_file():
             return cand
     die("cannot find the SSOT skill dir; pass --repo")

@@ -42,6 +42,7 @@ import time
 import sys as _sys, os as _os
 _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
 import ygg_appctl  # noqa: E402
+import ygg_site  # noqa: E402
 import ygg_transcript  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -245,7 +246,7 @@ def live_agent_uuids(host=None):
 
 
 def host_of(uri):
-    """`remote-cc://dev/<uuid>` → `dev`; a local scheme → None (this machine)."""
+    """`remote-cc://host-a/<uuid>` → `host-a`; a local scheme → None (this machine)."""
     if "://" not in uri:
         return None
     rest = uri.split("://", 1)[1]
@@ -283,7 +284,7 @@ def screen_state(uuid, host):
     #    it is left exactly as it was here, because moving the aim and moving the
     #    addressing in one change makes neither of them reviewable.
     cmd = PLANE.at(host).shell(
-        f"server app terminal read-buffer 'remote-cc://{host or 'dev'}/{uuid}' "
+        f"server app terminal read-buffer 'remote-cc://{host or ygg_site.primary_host()}/{uuid}' "
         f"--mode screen")
     r = PLANE.at(host).run_shell(cmd, timeout=120)
     text = ""
@@ -720,7 +721,7 @@ def respawn(row, why, plane, apply_it):
     if not os.path.exists(spawn):
         log("  ⛔ ygg-spawn.py is missing — leaving the predecessor alone")
         return False
-    cwd = row.get("session_cwd") or os.path.expanduser("~/gh/yggterm")
+    cwd = row.get("session_cwd") or os.path.expanduser(ygg_site.checkout("yggterm"))
     r = subprocess.run(
         [sys.executable, spawn, "--seat", row["seat"],
          "--title", row["label"] or f"seat {row['seat']}",
@@ -895,7 +896,7 @@ def fold(row, verdict, why, plane, apply_it, force=False):
 # ── worktree hygiene ────────────────────────────────────────────────────────
 #
 # ⛔⛔ A LANE'S WORKTREE OUTLIVES THE LANE, AND IT IS VISIBLE TO THE PERSON USING
-# THE APP. Every lane gets `~/gh/<repo>--<name>`, and nothing has ever removed
+# THE APP. Every lane gets `<checkouts>/<repo>--<name>`, and nothing has ever removed
 # one. They accumulate in the cwd tree as folders holding a handful of dead
 # sessions each — the owner reported it as a hygiene problem, and he is right
 # that it is the orchestrator's: the same seat that creates a worktree is the

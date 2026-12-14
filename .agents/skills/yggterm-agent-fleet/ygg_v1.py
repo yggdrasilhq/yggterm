@@ -1315,18 +1315,6 @@ def bundle_version() -> str | None:
     return v if _is_re(v, RE_SEMVER, 32) else None
 
 
-def activated_version(ygg_root: Path) -> str | None:
-    """The version this root last activated (read-only; None when unknown)."""
-    try:
-        raw = read_bytes_or_none(trust_paths(ygg_root)["state"])
-        if raw is None:
-            return None
-        v = json.loads(raw.decode("utf-8")).get("last_installed_version")
-        return v if _is_re(v, RE_SEMVER, 32) and v != "0.0.0" else None
-    except (OSError, ValueError, AttributeError, UnicodeDecodeError):
-        return None
-
-
 def _reconcile_locked(tpaths: dict) -> dict:
     state = load_release_state(tpaths["state"])
     pending = state.get("pending")
@@ -1528,7 +1516,28 @@ def install_release(ygg_root: Path, manifest: bytes, sig: bytes, archive: bytes,
         state.update({"min_release_seq": m["release_seq"], "last_installed_version": m["version"],
                       "last_installed_sha256": m["sha256"], "pending": None, "updated_at": utc_now_iso()})
         atomic_write_json(tpaths["state"], state, mode=0o644)
+        claim_entry_point(tpaths["bin_link"])
         return state
+
+
+def claim_entry_point(active: Path) -> bool:
+    """`~/.local/bin/ygg` is what a peer's non-interactive shell runs. Point it
+    at the active release when it is missing or is the dispersal's own link, so
+    activation changes what runs; anything else is someone's and is left."""
+    link = Path.home() / ".local" / "bin" / "ygg"
+    replica = Path(os.environ.get("YGG_DISPERSE_BIN") or Path.home() / ".yggterm/bin/ygg") / "ygg"
+    try:
+        if os.path.lexists(link) and not (link.is_symlink() and os.path.realpath(link)
+                                          in (os.path.realpath(replica), os.path.realpath(active))):
+            return False
+        ensure_dir(link.parent, 0o755)
+        tmp = link.with_name(f"ygg.new.{os.getpid()}")
+        tmp.unlink(missing_ok=True)
+        tmp.symlink_to(active)
+        os.replace(tmp, link)
+    except OSError:
+        return False  # the release is active; a joining host's version check still sees the old one
+    return True
 
 
 def read_bundle_dir(bundle_dir: Path) -> tuple[bytes, bytes, bytes]:
@@ -1928,7 +1937,7 @@ def cmd_join(args: dict) -> int:
         # the dispersal installer. A staged bundle additionally moves the peer
         # to that release; without one there is nothing further to transfer.
         try:
-            _install_on_peer(root, enr, ver, who, trust_sha)
+            _install_on_peer(root, enr, who, trust_sha)
         except V1Error as exc:
             return fail(alias, exc.error_code, _check_for_code(exc.error_code) if exc.error_code in CHECKS_ENUM else None)
 
@@ -2015,17 +2024,17 @@ def bootstrap_remote_ygg(enr: Enrollment) -> None:
         raise V1Error("remote_path_missing", source=enr.alias)
 
 
-def _install_on_peer(root: Path, enr: Enrollment, ver: dict, who: dict, trust_sha: str | None) -> None:
+def _install_on_peer(root: Path, enr: Enrollment, who: dict, trust_sha: str | None) -> None:
     """Transfer the verified release to the PEER and activate it there. The
-    caller's own binary is never touched; an up-to-date peer is left alone."""
+    caller's own binary is never touched. The bundle is always sent: a version
+    string cannot tell a reissue from what the peer runs, the receiver can."""
     bundle = os.environ.get("YGG_RELEASE_BUNDLE")
     if not bundle:
         return
     stream, manifest = stage_release_for_peer(Path(bundle), root, trust_sha)
-    if ver["version"] != manifest["version"]:
-        rc, out = ssh_call(enr, "release_install", stdin_bytes=stream, timeout=120,
-                           trust_sha=trust_sha.lower() if trust_sha else None, contract_sha=contract_hash())
-        _peer_envelope(rc, out, None, ["release", "install"], enr.alias)
+    rc, out = ssh_call(enr, "release_install", stdin_bytes=stream, timeout=120,
+                       trust_sha=trust_sha.lower() if trust_sha else None, contract_sha=contract_hash())
+    _peer_envelope(rc, out, None, ["release", "install"], enr.alias)
     after = remote_version(enr)
     again, _, _, _ = remote_whoami(enr)
     if after["version"] != manifest["version"] or after["contract_sha256"] != contract_hash() \

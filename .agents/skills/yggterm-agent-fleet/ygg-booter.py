@@ -1343,7 +1343,7 @@ def cmd_subscribe(args):
     # consecutive row listings". Indistinguishable from a genuine retirement.
     #
     # Reported 2026-08-14 by an orchestrator who repaired a live instance: a
-    # delegate stored `row=<bare-uuid>, host=dev` while the GUI runs elsewhere.
+    # delegate stored `row=<bare-uuid>, host=host-a` while the GUI runs elsewhere.
     # ⚠ AND THE ROOT IS STRUCTURAL, NOT CARELESSNESS. Their spawn wrapper raced
     # (the transcript takes ~75 s to appear, the check waited 60), exited non-zero
     # on a spawn that had SUCCEEDED, and never reached its arming step — so a human

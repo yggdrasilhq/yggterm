@@ -221,7 +221,7 @@ ASSIGNMENTS_FILE = os.path.join(STORE_ROOT, ".assignments.json")
 CHATGPT_AUTH_BASE = "https://auth.openai.com"
 CHATGPT_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 CODEX_USER_AGENT = "codex_cli_rs/0.0.0"
-# Measured live 2026-09-20 (dev, real token): bearer + ChatGPT-Account-Id →
+# Measured live 2026-09-20 (real token): bearer + ChatGPT-Account-Id →
 # {email, plan_type, rate_limit:{allowed, limit_reached, primary_window{used_percent,
 # limit_window_seconds, reset_after_seconds, reset_at}, secondary_window{...}}}.
 CODEX_USAGE_URL = "https://chatgpt.com/backend-api/codex/usage"
@@ -932,7 +932,7 @@ def codex_daemon_pids(home):
 
     codex runs a managed `codex app-server` daemon per CODEX_HOME and every
     TUI delegates auth to it; the daemon reads auth.json ONCE at startup, so
-    a swapped file never reaches a running daemon (measured on dev,
+    a swapped file never reaches a running daemon (measured,
     2026-10-28: switch reported success while the TUI kept the old account).
 
     Matching is structural, by the process's OWN environment — never by
@@ -1413,7 +1413,7 @@ def switch(harness, slug, lock_held=False, expected_active_hash=None, expected_a
 
     # The app-server daemon caches auth at startup and every TUI delegates
     # auth to it — swapping under a live daemon leaves every session on the
-    # OLD account while status already reports the new one (dev 2026-10-28,
+    # OLD account while status already reports the new one (2026-10-28,
     # dream ACK-59bf86a578). Pull it down FIRST so nothing writes or serves
     # the old tokens across the swap; sweep again after, for a daemon a
     # client respawned mid-window (it may have read the previous file).

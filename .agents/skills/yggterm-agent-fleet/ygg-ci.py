@@ -12,14 +12,14 @@ DEFECT THIS EXISTS FOR:
   3.1.61 fleet-wide, and the census named a version that was a mixture.
 
 SHAPE:
-  N lanes SUBSCRIBE a branch -> ONE watcher on dev wakes on a timer (not a
+  N lanes SUBSCRIBE a branch -> ONE watcher on the ci host wakes on a timer (not a
   burn), merges main + subs into an ephemeral integration worktree under
   ~/.yggterm/scratchpad/ci, builds ONCE, deploys via the project's own deploy
   script (yggterm: scripts/deploy-fleet.sh) which already proves identity and
   converges the fleet. Many agents test the same artefact.
 
-  Host: dev is the auto host for all ci builds. The watcher only builds on dev;
-  any agent on any fleet host subscribes by ssh-ing to dev.
+  Host: the configured primary host runs all ci builds. The watcher only builds there;
+  any agent on any fleet host subscribes by ssh-ing to it.
 
   Project recipe: any gitcoding project defines how it builds. The ci.json in
   the ci state (and optionally .ygg-ci.json in the repo) carries build/deploy
@@ -30,13 +30,13 @@ SHAPE:
   booter/monitor, no core burn.
 
 Usage:
-  ygg-ci.py subscribe --lane lane/foo --project yggterm [--repo ~/gh/yggterm]
+  ygg-ci.py subscribe --lane lane/foo --project yggterm [--repo ~/src/yggterm]
   ygg-ci.py unsubscribe --lane lane/foo --project yggterm
   ygg-ci.py list [--project yggterm] [--json]
   ygg-ci.py status [--json]
   ygg-ci.py tick [--project yggterm] [--dry-run]
   ygg-ci.py watch [--interval 300] [--project yggterm]
-  ygg-ci.py tune --project yggterm --interval 300 --build "cargo build --release" --deploy "scripts/deploy-fleet.sh" --repo ~/gh/yggterm [--host dev]
+  ygg-ci.py tune --project yggterm --interval 300 --build "cargo build --release" --deploy "scripts/deploy-fleet.sh" --repo ~/src/yggterm [--host host-a]
   ygg-ci.py config [--project yggterm] [--json]
   ygg-ci.py disarm [--hours 4|--forever] [--note why]
   ygg-ci.py arm
@@ -58,7 +58,9 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 import ygg_appctl  # noqa: E402
+import ygg_site  # noqa: E402
 
 # ─── state ───────────────────────────────────────────────────────────────────
 HOME_PLANE_STATE = Path(ygg_appctl.relay_dir())
@@ -72,7 +74,7 @@ LOGPATH = CI_STATE / "ci.log"
 DISARMFILE = CI_STATE / "ci.disarmed"
 HOLDFILE = CI_STATE / "ci.hold"
 
-CI_HOST = "dev"  # auto host for all ci builds — see yggsteer
+CI_HOST = ygg_site.primary_host()  # auto host for all ci builds
 DEFAULT_INTERVAL = 300
 DISARM_HOURS = 4.0
 DEFAULT_BUILD_TIMEOUT_SECS = 3600
@@ -92,7 +94,7 @@ def _ci_default_config():
     return {
         "projects": {
             "yggterm": {
-                "repo": str(Path.home() / "gh/yggterm"),
+                "repo": os.path.expanduser(ygg_site.checkout("yggterm")),
                 "remote": "origin",
                 "main_branch": "main",
                 "integration_branch": "integration",
@@ -119,7 +121,8 @@ def _load_config():
     # (repo file wins for build/deploy fields, not for host/interval fleet tuning)
     try:
         # try yggterm repo's .ygg-ci.json or ci.json
-        for p in [Path.home() / "gh/yggterm/.ygg-ci.json", Path.home() / "gh/yggterm/.yggterm-ci.json"]:
+        own = Path(ygg_site.checkout("yggterm")).expanduser()
+        for p in [own / ".ygg-ci.json", own / ".yggterm-ci.json"]:
             if p.exists():
                 d = json.loads(p.read_text())
                 if isinstance(d, dict) and "projects" in d:
@@ -138,9 +141,9 @@ def _project_cfg(project):
     cfg = _load_config()
     pcfg = cfg.get("projects", {}).get(project)
     if not pcfg:
-        # lazy create generic entry: repo ~/gh/<project>
+        # lazy create generic entry: repo <checkouts>/<project>
         pcfg = {
-            "repo": str(Path.home() / f"gh/{project}"),
+            "repo": os.path.expanduser(ygg_site.checkout(project)),
             "remote": "origin",
             "main_branch": "main",
             "integration_branch": "integration",
@@ -197,7 +200,7 @@ def _reap_bounded(pid, secs=2.0):
 
     ⛔ NEVER block past `secs` here: a child wedged in uninterruptible sleep
     (measured 2026-09-12: the docs-ssot gate's grep in zfs dbuf_find during the
-    dev IO stall) ignores even SIGKILL, and waiting for it to die is the exact
+    host IO stall) ignores even SIGKILL, and waiting for it to die is the exact
     wedge the step watchdog exists to prevent. The caller hands an un-reaped
     pid to a daemon thread and moves on."""
     end = time.time() + secs
@@ -324,18 +327,15 @@ def _gui_host():
                 pass
     return ""
 
-DEFAULT_FLEET_HOSTS = ["dev", "oc", "practice"]
-
 def _default_fleet_hosts():
-    hosts = ["dev", "oc"]
+    hosts = ygg_site.fleet_hosts()
     gui = _gui_host()
-    if gui:
+    if gui and gui not in hosts:
         hosts.append(gui)
-    else:
+    elif not gui:
         print("ygg-ci: GUI host unresolved (set $YGG_GUI_HOST or run from a repo "
-              "checkout) — cache sweep covers the static fleet hosts only",
+              "checkout) — cache sweep covers the configured fleet hosts only",
               file=sys.stderr)
-    hosts.append("practice")
     return hosts
 
 _SCCACHE_TRIES = ["sccache", "/usr/local/bin/sccache", str(Path.home() / ".local" / "bin" / "sccache")]
@@ -948,7 +948,8 @@ def cmd_subscribe(a):
     # tail -1 ate the warning). FORWARD to the CI host; local storage is
     # the fallback only when ssh fails.
     ci_host = pcfg.get("host", CI_HOST)
-    if this_host() != CI_HOST and this_host() != ci_host:
+    # An unconfigured primary host must not look like "this is the ci host".
+    if this_host() != ci_host and this_host() != ygg_site.configured_primary():
         remote_cli = "~/.yggterm/bin/ygg/ygg-ci.py"
         fwd = ["ssh", ci_host, sys.executable, remote_cli,
                "subscribe", "--lane", lane, "--project", project]
@@ -1154,9 +1155,9 @@ def cmd_tune(a):
     if cfg2.get("projects", {}).get(project) != pcfg:
         log("⛔ tune did not read back")
         return 1
-    wire = _cache_wire_probe(pcfg.get("host") or "dev")
+    wire = _cache_wire_probe(pcfg.get("host") or CI_HOST)
     if wire.get("wrapper") is False or wire.get("binary") is False:
-        log(f"⚠ compile-cache wire incomplete on host '{pcfg.get('host') or 'dev'}' "
+        log(f"⚠ compile-cache wire incomplete on host '{pcfg.get('host') or CI_HOST}' "
             f"(wrapper={wire.get('wrapper')}, binary={wire.get('binary')}) — builds there run uncached, "
             f"or fail hard under drivers that need the wrapper; wire per docs/spec-ygg-ci.md §2.1")
     return 0
@@ -1951,7 +1952,7 @@ def _do_tick_project_locked(project, dry=False, *, pcfg):
     # ACK-3b75d1a48f). A build or deploy that rewrites tracked files
     # (Cargo.lock via a drifted adjacent path dep) must not leave the
     # integration floor dirty, or the hygiene gate blocks EVERY later tick
-    # behind "non-untracked change(s)" — measured 2026-09-12: practice-rs
+    # behind "non-untracked change(s)" — measured 2026-09-12: one repository
     # built+pushed green, then every following tick sat BLOCKED on
     # ` M Cargo.lock` until an agent hand-restored it. The failed paths
     # already reset --hard to pre_tick; the success path leaked. This must
@@ -2325,7 +2326,7 @@ def main():
     s.add_argument("--build", help="build command (shell)")
     s.add_argument("--deploy", help="deploy command (shell, empty to disable)")
     s.add_argument("--interval", type=int, help="watch interval seconds")
-    s.add_argument("--host", help="ci host (default dev)")
+    s.add_argument("--host", help="ci host (default: the configured primary host)")
     s.add_argument("--remote", help="git remote name")
     s.add_argument("--gates", help="space-separated gate scripts run after the build, before the push (e.g. 'scripts/check-privacy.sh')")
     s.add_argument("--push", choices=["true", "false"], help="push main to the upstream after a green build (default true)")

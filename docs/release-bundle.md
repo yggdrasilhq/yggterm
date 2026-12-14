@@ -6,12 +6,17 @@ command line, its Python modules and the two Rust binaries it calls into one use
 
 ## Install it
 
-You need the bundle directory and the SHA-256 of the publisher's release key. Get the hash by a
-different route from the bundle: a key that travels with the files it signs proves nothing alone.
+You need three things, and only the first may come from a download mirror:
+
+- the bundle directory;
+- `scripts/ygg-bundle-install.py`, taken from this repository;
+- the SHA-256 of the publisher's release key.
+
+The script runs before anything has been checked, so a copy that travelled with the bundle would
+prove nothing about it. Save it in a directory of its own and point it at the bundle:
 
 ```sh
-cd ygg-bundle
-python3 -I ygg-bundle-install.py --trust-key-sha256 <hex>
+python3 -I ygg-bundle-install.py --bundle /path/to/ygg-bundle --trust-key-sha256 <hex>
 ~/.local/bin/ygg init
 ```
 
@@ -19,8 +24,9 @@ Nothing from the archive runs until the key, the signature and the archive hash 
 The release lands under `~/.ygg`, and `~/.local/bin/ygg` points at the active one. A newer bundle
 installs the same way. An older `release_seq` is refused.
 
-An existing `~/.local/bin/ygg`, `ynpm` or `yggterm-headless` is left alone. If `ygg` was already
-there, it keeps running its own copy and the installer says so.
+A `~/.local/bin/ygg` left by `ygg-disperse.py` is pointed at the release. Any other existing
+`~/.local/bin/ygg`, and an existing `ynpm` or `yggterm-headless`, is left alone; the installer says
+when `ygg` still runs its own copy.
 
 ## What the host needs
 
@@ -33,9 +39,25 @@ there, it keeps running its own copy and the installer says so.
 
 ## What to expect from a fresh host
 
-`ygg whoami --json` answers once `ygg init` has run. `ygg status --local --json` exits 3 with
-`ledger_unavailable`: nothing counts sessions or leases yet, so no host is reported as live.
+`ygg whoami --json` answers once `ygg init` has run. A healthy `ygg status --local --json` exits 3 with
+`ledger_unavailable`: nothing counts sessions or leases yet, so no host is reported as live. The
+answer is otherwise complete: this host's identity, the release version, `dispatch` as observed.
 Commands that drive terminal rows need a running yggterm daemon.
+
+## Name your hosts and checkouts
+
+The shipped files carry no host names. Tools that act across machines read
+`~/.ygg/config/site.json`; without it each one assumes this machine only.
+
+```json
+{"primary_host": "host-a",
+ "fleet_hosts": ["host-a", "host-b"],
+ "checkouts": ["~/src"]}
+```
+
+`primary_host` runs builds, holds the budget ledger and is assumed for a row that names no machine.
+`checkouts` lists the directories that hold repository clones. `critical_namespaces` lists the
+memory namespaces the session hook syncs before the current one.
 
 ## Build and publish one
 
@@ -52,7 +74,8 @@ cargo build --release -p yggterm --bin yggterm-headless -p ynpm --bin ynpm --no-
 scripts/package-ygg-bundle.py --release-seq <n> --key release.key
 ```
 
-The result is in `dist/ygg-bundle/`, and the command prints the key hash to publish. Raise
+The result is in `dist/ygg-bundle/`, and the command prints the key hash to publish. Publish the
+install script and that hash somewhere a mirror of the bundle cannot change. Raise
 `--release-seq` for every published release. The build refuses binaries whose version differs from
 the workspace version, which catches a stale `target/` directory.
 
@@ -76,5 +99,6 @@ YGG_RELEASE_BUNDLE=/path/to/ygg-bundle ygg join <host> --install --trust-key-sha
 ```
 
 The peer's SSH host key has to be pinned and its root initialised first, and both sides must run
-the same command contract. A release that changes the contract is refused with
+the same command contract. The join fails if the peer's `ygg` is not one it may point at the new
+release. A release that changes the contract is refused with
 `contract_hash_mismatch`: install that one on the peer with the script instead.

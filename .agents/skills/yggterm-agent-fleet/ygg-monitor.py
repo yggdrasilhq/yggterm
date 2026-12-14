@@ -66,6 +66,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ygg_appctl  # noqa: E402
+import ygg_site  # noqa: E402
 from ygg_host import resolve_gui_host  # noqa: E402
 from ygg_rowarg import add_row_argument, bare_uuid, resolve_row, row_session_id  # noqa: E402
 import ygg_transcript  # noqa: E402
@@ -699,7 +700,7 @@ def _host_of(sub, *keys):
         v = (sub.get(k) or "").strip()
         if v and v != "local":
             return v
-    return "dev"
+    return ygg_site.primary_host()
 
 
 def _bare_uuid(v):
@@ -2145,7 +2146,7 @@ def main():
     p.add_argument("--machine", default="")
     p.add_argument("--role", choices=["orchestrator", "relay", "standalone"], default="relay")
     p.add_argument("--escalate-to", default="", help="orchestrator UUID; empty = escalate to a human")
-    p.add_argument("--escalate-host", default="dev")
+    p.add_argument("--escalate-host", default=ygg_site.primary_host())
     p.add_argument("--campaign", default="")
     p.add_argument("--seat", default="")
     p.add_argument("--intent", default="", help="what this row is for, in one line")

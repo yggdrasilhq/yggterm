@@ -5,7 +5,7 @@ boundary (sol turn-5/6). No model. No network creativity. It:
   captures workspace edits as proposals (multi-directional ledger),
   as controller: reconciles every host (capture-before-pull), adjudicates the
     frozen batch, publishes accepted releases, collects acknowledgements,
-  as replica: pushes its outbox to dev and installs verified accepted chain,
+  as replica: pushes its outbox to the authority and installs verified accepted chain,
   supervises the executor adapter (bounded restarts, incident escalation),
   writes a heartbeat the whole fleet can inspect.
 
@@ -37,6 +37,12 @@ sys.path.insert(0, str(HERE))
 
 import swarm_ledger as sl  # noqa: E402
 import swarmconfig as sc   # noqa: E402
+import ygg_site           # noqa: E402
+
+
+def _checkout_kernel():
+    """Where a replica's kernel checkout sits, by this host's configured layout."""
+    return ygg_site.checkouts()[0] + "/yggterm/tools/swarmharness"
 
 DEFAULT_EXECUTOR_UNIT = "ygg-swarm-executor@zcode.service"
 SAFE_HOST = frozenset("abcdefghijklmnopqrstuvwxyz0123456789-.")
@@ -61,7 +67,7 @@ def _role(cfg, host):
     sup = ((cfg.get("maintenance") or {}).get("supervisor")) or {}
     if not fleet:
         return "controller"  # no config: deterministic defaults keep containment alive
-    if host == (fleet.get("authority_host") or "dev"):
+    if host == (fleet.get("authority_host") or (fleet.get("hosts") or [host])[0]):
         return "controller"
     if host in (sup.get("replica_hosts") or []):
         return "replica"
@@ -110,7 +116,7 @@ def reconcile(state=sc.DEFAULT_STATE):
         remote_code = (
             "import sys, json, os; "
             "sys.path.insert(0, os.path.expanduser('~/.yggterm/swarmkernel'));"
-            "sys.path.insert(0, os.path.expanduser('~/gh/yggterm/tools/swarmharness'));"
+            f"sys.path.insert(0, os.path.expanduser({_checkout_kernel()!r}));"
             "import swarm_ledger as sl; "
             "r = sl.capture(os.path.expanduser('~/.yggterm/swarm'), reason='controller-invoked'); "
             "print(json.dumps(r))"
@@ -195,7 +201,7 @@ def reconcile(state=sc.DEFAULT_STATE):
             inst_code = (
                 "import sys, json, io, tarfile, pathlib, os; "
                 "sys.path.insert(0, os.path.expanduser('~/.yggterm/swarmkernel'));"
-                "sys.path.insert(0, os.path.expanduser('~/gh/yggterm/tools/swarmharness'));"
+                f"sys.path.insert(0, os.path.expanduser({_checkout_kernel()!r}));"
                 "import swarm_ledger as sl, swarmconfig as sc; "
                 "b = pathlib.Path('~/.yggterm/swarm/sync/config/published/bundle.tar').expanduser().read_bytes(); "
                 "tf = tarfile.open(fileobj=io.BytesIO(b)); "
@@ -217,16 +223,17 @@ def reconcile(state=sc.DEFAULT_STATE):
     return out
 
 
-def replica_sync(state=sc.DEFAULT_STATE, dev_host="dev"):
-    """Replica: push outbox to dev's inbox, pull + verify + install accepted."""
+def replica_sync(state=sc.DEFAULT_STATE, dev_host=None):
+    """Replica: push outbox to the authority's inbox, pull + verify + install accepted."""
     res = sc.load(state)
     cfg = _cfg(res)
-    authority = (cfg.get("fleet") or {}).get("authority_host") or dev_host
+    fleet = cfg.get("fleet") or {}
+    authority = fleet.get("authority_host") or dev_host or (fleet.get("hosts") or [ygg_site.primary_host()])[0]
     sl.init_state(state)
     cap = sl.capture(state)
     out = {"role": "replica", "captured": cap.get("captured")}
     sync_dir = Path(state).expanduser() / "sync" / "config"
-    # push outbox bundles (at-least-once; dev dedupes by change_id)
+    # push outbox bundles (at-least-once; the authority dedupes by change_id)
     bundles = sync_dir / "outbox"
     if bundles.is_dir() and any(bundles.iterdir()):
         t = subprocess.run(["tar", "-cf", "-", "."], cwd=bundles, capture_output=True)
