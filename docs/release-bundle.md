@@ -39,10 +39,11 @@ when `ygg` still runs its own copy.
 
 ## What to expect from a fresh host
 
-`ygg whoami --json` answers once `ygg init` has run. A healthy `ygg status --local --json` exits 3 with
-`ledger_unavailable`: nothing counts sessions or leases yet, so no host is reported as live. The
-answer is otherwise complete: this host's identity, the release version, `dispatch` as observed.
-Commands that drive terminal rows need a running yggterm daemon.
+`ygg whoami --json` answers once `ygg init` has run. A healthy `ygg status --local --json` exits 0:
+the host is `live` once it has scanned its own agent sessions, and reports how many are in each
+attention state, with no session ids, paths or text. `leases_active` stays `unknown`, since nothing
+counts leases yet. If the scan cannot run, the counts read `unknown` with a reason and the command
+exits 3. Commands that drive terminal rows need a running yggterm daemon.
 
 ## Name your hosts and checkouts
 

@@ -470,5 +470,61 @@ class FleetTests(AgentBase):
         self.assertEqual([r["session_id"] for r in doc["data"]["sessions"]], [S1])
 
 
+class StatusCountTests(AgentBase):
+    PEERS = ("host-b",)
+
+    def setUp(self):
+        super().setUp()
+        self.enroll("host-b")
+
+    def counts(self, **nonzero) -> dict:
+        return dict(ygg_v1.empty_sessions_summary(), **nonzero)
+
+    def rows(self, doc) -> dict:
+        return {("peer" if h["name"] == "host-b" else "local"): h for h in doc["data"]["hosts"]}
+
+    def test_status_counts_each_hosts_own_scan_and_a_healthy_fleet_exits_0(self):
+        self.claude(S1)                                        # no process: exited
+        self.claude(S2, user(), tool_use())
+        self.process(101, ["claude"])
+        self.register(101, S2)                                 # an unanswered call: needs a person
+        self.claude(S3, host="host-b")
+        for _ in range(2):  # the second ask must not fall back to a cache that cannot say `live`
+            result = self.ygg("status", "--json")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            doc = json.loads(result.stdout)
+            self.assertEqual({c["quality"] for c in doc["coverage"]}, {"live"})
+            self.assertEqual(self.rows(doc)["local"]["sessions_summary"], self.counts(exited=1, needs_attention=1))
+            self.assertEqual(self.rows(doc)["peer"]["sessions_summary"], self.counts(exited=1))
+            self.assertEqual(doc["data"]["totals"]["sessions_summary"], self.counts(exited=2, needs_attention=1))
+            self.assertEqual(doc["data"]["totals"]["leases_active"], "unknown")
+            for private in (S1, S2, S3, "project", str(self.home), str(self.home_of("host-b"))):
+                self.assertNotIn(private, result.stdout)
+        self.assertIn("dispatch=off sessions=needs_attention:1,exited:1", self.ygg("status").stdout)
+
+    def test_a_scan_that_cannot_run_reads_unknown_never_zero(self):
+        for host in ("local", "host-b"):
+            self.claude(S1, host=host)
+        for broken, other in (("local", "peer"), ("peer", "local")):
+            projects = self.home_of("local" if broken == "local" else "host-b") / ".claude" / "projects"
+            projects.chmod(0)
+            self.addCleanup(projects.chmod, 0o700)
+            doc = self.run_json("status", "--refresh", code=3)
+            rows = self.rows(doc)
+            self.assertEqual((rows[broken]["sessions_summary"], rows[broken]["error_code"]),
+                             ("unknown", "store_unreadable"), broken)
+            self.assertEqual(self.codes(doc), ["store_unreadable"])
+            self.assertEqual(sorted((c["quality"], c["reason"]) for c in doc["coverage"]),
+                             [("live", "ok"), ("unknown", "store_unreadable")])
+            self.assertEqual(rows[other]["sessions_summary"], self.counts(exited=1))
+            self.assertEqual(doc["data"]["totals"]["sessions_summary"], self.counts(exited=1))
+            projects.chmod(0o700)
+        for host in ("local", "host-b"):
+            projects = self.home_of(host) / ".claude" / "projects"
+            projects.chmod(0)
+            self.addCleanup(projects.chmod, 0o700)
+        doc = self.run_json("status", "--refresh", code=3)
+        self.assertEqual(doc["data"]["totals"]["sessions_summary"], "unknown")
+
 if __name__ == "__main__":
     unittest.main()

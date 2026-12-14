@@ -1166,7 +1166,7 @@ class JoinInstallTests(V1Base):
         self.save()
         r = self.join("host-b", "--install", env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.ygg("status", "--json").returncode, 3)
+        self.assertEqual(self.ygg("status", "--json").returncode, 0)
         self.assertEqual(json.loads(self.ygg("status", "--json").stdout)["data"]["hosts"][1]["reachability"], "reachable")
 
     def test_install_bootstraps_a_peer_without_ygg_then_enrols_it(self):
@@ -1295,9 +1295,9 @@ class DispatchStateTests(V1Base):
         r = self.ygg("status", "--local", "--json")
         doc = json.loads(r.stdout)
         host = doc["data"]["hosts"][0]
-        # no component counts leases or sessions, so the row is never live
+        # the session scan succeeded, so the row is live; nothing counts leases
         self.assertEqual((r.returncode, doc["coverage"][0]["quality"], host["leases_active"], host["error_code"],
-                          doc["data"]["totals"]["live_hosts"]), (3, "unknown", "unknown", "ledger_unavailable", 0))
+                          doc["data"]["totals"]["live_hosts"]), (0, "live", "unknown", None, 1))
         return host["services"]["dispatch"]
 
     def test_nothing_installed_is_off(self):
@@ -1360,7 +1360,15 @@ class DispatchStateTests(V1Base):
         pin.write_text("{}")
         self.assertEqual(self.local_dispatch(), "unknown")
 
+    def one_host_down(self):
+        self.add_peer("host-c")
+        self.save()
+        self.enroll("host-c")
+        self.peer_state("host-c")["down"] = True
+        self.save()
+
     def test_a_cached_snapshot_does_not_replay_a_stopped_local_timer(self):
+        self.one_host_down()
         self.install_dispatch(self.home)
         first = json.loads(self.ygg("status", "--refresh", "--json").stdout)
         self.assertEqual(first["data"]["hosts"][0]["services"]["dispatch"], "live")
@@ -1370,6 +1378,7 @@ class DispatchStateTests(V1Base):
         self.assertEqual(again["data"]["hosts"][0]["services"]["dispatch"], "installed")
 
     def test_a_cached_snapshot_does_not_replay_a_peers_live(self):
+        self.one_host_down()
         self.enroll("host-b")
         home = self.peers["host-b"]["home"]
         self.install_dispatch(home)
@@ -1393,7 +1402,7 @@ class DispatchStateTests(V1Base):
             with mock.patch.object(ygg_v1.subprocess, "run", side_effect=exc):
                 self.assertIsNone(ygg_v1.systemctl_show(("Id",), ["example-review.timer"]))
 
-    def test_a_peers_dispatch_state_crosses_the_wire_with_its_counts_unknown(self):
+    def test_a_peers_dispatch_state_crosses_the_wire_with_its_leases_unknown(self):
         self.enroll("host-b")
         self.install_dispatch(self.peers["host-b"]["home"])
         r = self.ygg("status", "--refresh", "--json")
@@ -1401,10 +1410,19 @@ class DispatchStateTests(V1Base):
         rows = {h["name"]: h for h in doc["data"]["hosts"]}
         self.assertEqual(rows["host-b"]["services"]["dispatch"], "live")
         self.assertEqual(rows["host-b"]["leases_active"], "unknown")
-        self.assertEqual({c["quality"] for c in doc["coverage"]}, {"unknown"})
+        self.assertEqual((r.returncode, {c["quality"] for c in doc["coverage"]}), (0, {"live"}))
         text = self.ygg("status", "--refresh").stdout
-        self.assertIn("host-b: reachable (unknown) dispatch=live", text)
+        self.assertIn("host-b: reachable (live) dispatch=live sessions=none", text)
         self.assertIn("dispatch=off", text)
+        # a peer whose scan fails still says what it saw of dispatch
+        store = self.peers["host-b"]["home"] / ".claude" / "projects"
+        store.mkdir(parents=True)
+        store.chmod(0)
+        self.addCleanup(store.chmod, 0o700)
+        doc = json.loads(self.ygg("status", "--refresh", "--json").stdout)
+        row = next(h for h in doc["data"]["hosts"] if h["name"] == "host-b")
+        self.assertEqual((row["error_code"], row["sessions_summary"], row["services"]["dispatch"]),
+                         ("store_unreadable", "unknown", "live"))
 
     def test_a_peer_on_an_older_release_still_renders(self):
         self.enroll("host-b")
@@ -1419,7 +1437,7 @@ class DispatchStateTests(V1Base):
         self.peer_state("host-b")["override_rc"] = 3
         self.save()
         text = self.ygg("status", "--refresh").stdout
-        self.assertIn("host-b: reachable (unknown) dispatch=unknown\n", text)
+        self.assertIn("host-b: reachable (unknown) dispatch=unknown sessions=unknown\n", text)
 
     def test_a_peer_without_a_root_is_named_as_that_not_as_drift(self):
         self.enroll("host-b")
@@ -1552,13 +1570,18 @@ class StatusTests(V1Base):
 
     def test_finding19_cache_is_keyed_by_registry_filter_and_row_ttl(self):
         self.live_fleet()
+        for _ in range(2):  # a healthy answer is asked again, never replayed
+            r, healthy = self.status()
+            self.assertEqual((r.returncode, {c["quality"] for c in healthy["coverage"]}), (0, {"live"}))
+        self.peer_state("host-b")["down"] = True
+        self.save()
         r, first = self.status("--refresh")
-        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.returncode, 3)
         r, cached = self.status()
         self.assertEqual(r.returncode, 3)
-        self.assertTrue(all(c["quality"] == "cached_fresh" for c in cached["coverage"]))
+        self.assertEqual({c["source"]: c["quality"] for c in cached["coverage"]}["host-c"], "cached_fresh")
         self.assertEqual(cached["data"]["totals"]["live_hosts"], 0)
-        self.assertEqual(cached["data"]["totals"]["sessions_summary"]["running"], 0, "cached counts are never totalled")
+        self.assertEqual(cached["data"]["totals"]["sessions_summary"], "unknown", "cached counts are never totalled")
         self.assertEqual(cached["data"]["snapshot_id"], first["data"]["snapshot_id"])
         # a single-host snapshot must not answer another scope
         r, one = self.status("--host", "host-b", "--refresh")
@@ -1570,14 +1593,14 @@ class StatusTests(V1Base):
         # per-row TTL: stale/unreachable rows are not relabelled cached_fresh
         snaps = [p for p in (self.root / "run" / "status" / "snapshots").glob("*.json")
                  if json.loads(p.read_text())["host_filter"] == "all"]
-        self.assertEqual(len(snaps), 1)
-        doc = json.loads(snaps[0].read_text())
+        newest = max(snaps, key=lambda p: p.stat().st_mtime_ns)
+        doc = json.loads(newest.read_text())
         for row, cov in zip(doc["hosts"], doc["coverage"]):
             if row["name"] == "host-c":
                 row["as_of"], row["effective_ttl_seconds"] = iso(-50), 10      # sample expired within a fresh snapshot
             if row["name"] == "host-b":
                 cov["quality"], cov["reason"], row["reachability"] = "unreachable", "host_unreachable", "unreachable"
-        snaps[0].write_text(json.dumps(doc))
+        newest.write_text(json.dumps(doc))
         r, cached = self.status()
         by = {c["source"]: (c["quality"], c["reason"]) for c in cached["coverage"]}
         self.assertEqual(by["host-c"], ("stale", "ttl_expired"))
@@ -1724,11 +1747,11 @@ class InitAndWalkthroughTests(V1Base):
         self.assertEqual(self.ygg("join", target, "--check-only", "--json").returncode, 0)
         self.assertEqual(self.ygg("join", target, "--json").returncode, 0)
         self.assertEqual(len(self.installer_calls()), 1, "an enrolled peer is not re-installed")
-        # 7. status: both hosts answer and neither has dispatch; nothing counts leases
+        # 7. status: both hosts answer and scan their sessions; neither has dispatch
         r = self.ygg("status", "--json")
         doc = json.loads(r.stdout)
-        self.assertEqual(r.returncode, 3, r.stdout)
-        self.assertEqual({c["quality"] for c in doc["coverage"]}, {"unknown"})
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual({c["quality"] for c in doc["coverage"]}, {"live"})
         self.assertEqual({h["reachability"] for h in doc["data"]["hosts"]}, {"reachable"})
         self.assertEqual({h["services"]["dispatch"] for h in doc["data"]["hosts"]}, {"off"})
 
