@@ -830,10 +830,11 @@ def build_managed_runner(
     return built.runner if isinstance(built, ManagedDispatch) else built
 
 
-# The module has no command line. A format cutover and its ``reconcile`` verb are
+# The module has no command line. A format cutover and its old ``reconcile`` verb are
 # not supported: a journal written before the artifacts format is held by the tick,
 # never converted. Running the module as a script is therefore a refusal with a
-# fixed nonzero status, never a successful no-op.
+# fixed nonzero status, never a successful no-op. (Reconciling a batch recovery
+# preserved is the installed tick's ``--reconcile <batch>``, not this module.)
 RETIRED_INVOCATION_EXIT = 2
 
 

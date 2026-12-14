@@ -43,6 +43,10 @@ absolute ``ExecStart`` (see the spec).
 ``config-env-removed`` rather than silently falling back to the default pin file;
 pass the config with ``--config``.
 
+``--config <cfg> --reconcile <batch> [--retry]`` is the operator's reconciliation of
+one batch recovery preserved (``composer_review.reconcile_kept_batch``): it releases
+the attempt's lease and leaves the batch held; ``--retry`` also makes it eligible.
+
 Miner-upgrade sequence:
 1. Stage a new generation with ``stage_managed_composer.py``, which verifies that
    ``composer-tick.py`` declares ``OUTBOX_LOCK_PROTOCOL = 1`` and pins its
@@ -499,7 +503,7 @@ def _legacy_wrapper_current(sources: dict) -> bool:
     return True
 
 
-def run_managed_tick(config: dict) -> int:
+def run_managed_tick(config: dict, reconcile=None) -> int:
     expected_digest = config.get("expected_digest")
     if expected_digest is None or expected_digest == "":
         raise Refusal(DIAG_PIN_MISSING)
@@ -525,6 +529,7 @@ def run_managed_tick(config: dict) -> int:
         dispatch_factory=lambda: cme.build_managed_dispatch(
             {"enrollment_path": config.get("enrollment_path")}
         ),
+        reconcile=reconcile,
     ))
 
 
@@ -552,6 +557,11 @@ def main(argv=None) -> int:
         return _emit_refusal(DIAG_BOOTSTRAP_UNTRUSTED)
     args = list(sys.argv[1:] if argv is None else argv)
     config_path = None
+    reconcile = None
+    if len(args) in (4, 5) and args[2] == "--reconcile" and args[4:] in ([], ["--retry"]):
+        # the operator's reconciliation of ONE preserved batch: --retry, naming the
+        # batch, is the only way a preserved batch becomes eligible again
+        reconcile, args = (args[3], len(args) == 5), args[:2]
     if args:
         if len(args) == 2 and args[0] == "--config":
             config_path = args[1]
@@ -560,7 +570,7 @@ def main(argv=None) -> int:
     exit_code = None
     try:
         config = load_config(config_path if config_path is not None else default_config_path())
-        return run_managed_tick(config)
+        return run_managed_tick(config, reconcile=reconcile)
     except Refusal as refusal:
         return _emit_refusal(refusal.diagnostic, refusal.code)
     except Exception:  # noqa: BLE001 - never leak exception text or paths

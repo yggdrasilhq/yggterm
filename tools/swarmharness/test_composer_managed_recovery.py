@@ -552,6 +552,79 @@ class RealKillTests(_TickBase):
         self.assertEqual(self._failures(), failures)
 
 
+class OperatorReconcileTests(_TickBase):
+    """``--reconcile <batch>``: the lease slot is freed, the preserved batch stays held,
+    and only ``--retry`` naming the batch makes it eligible again."""
+
+    def _preserved(self) -> tuple[Path, str]:
+        cfg = self._config("hang")
+        proc = self._popen(cfg)
+        try:
+            _op_dir, pid = self._wait_for_child(proc)
+            os.kill(pid, signal.SIGKILL)
+            proc.communicate(timeout=120)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+        settled = self._run_real_tick(cfg)
+        self.assertEqual(self._emitted(settled.stdout)[-1]["status"], "hold:managed-reconciliation")
+        self._write_claude("normal")            # a relaunch, if one happened, would now succeed
+        return cfg, self._binding()["attempt_id"]
+
+    def _assert_held(self, cfg: Path, attempt: str) -> None:
+        self.assertTrue(self._intent().exists())
+        self.assertTrue(self._record("unresolved").exists())
+        self.assertEqual(self._lease(attempt).state, LeaseState.RELEASED)
+        tick = self._run_real_tick(cfg)
+        self.assertEqual(tick.returncode, 2, tick.stdout + tick.stderr)
+        self.assertEqual(self._emitted(tick.stdout)[-1]["status"], "hold:managed-reconciliation")
+        self.assertEqual(len(self._ops()), 1)    # never launched a second time
+
+    def test_release_keeps_the_batch_held_until_a_retry_names_it(self) -> None:
+        cfg, attempt = self._preserved()
+        batch = self._batch()
+        done = self._run_real_tick(cfg, "--reconcile", batch)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self._emitted(done.stdout)[-1],
+                         {"review": "reconciled", "batch": batch, "attempt_id": attempt,
+                          "lease": "released", "held": True})
+        self._assert_held(cfg, attempt)
+        again = self._run_real_tick(cfg, "--reconcile", batch)      # idempotent
+        self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+        self._assert_held(cfg, attempt)
+        other = self._run_real_tick(cfg, "--reconcile", "b" + batch[1:], "--retry")
+        self.assertEqual(other.returncode, 2, other.stdout + other.stderr)
+        self._assert_held(cfg, attempt)          # a retry naming another batch changes nothing
+        retried = self._run_real_tick(cfg, "--reconcile", batch, "--retry")
+        self.assertEqual(retried.returncode, 0, retried.stdout + retried.stderr)
+        self.assertFalse(self._intent().exists())
+        self.assertFalse(self._record("unresolved").exists())
+        review = self._run_real_tick(cfg)
+        self.assertEqual(review.returncode, 0, review.stdout + review.stderr)
+        self.assertEqual(self._emitted(review.stdout)[-1]["review"], "advisory-ok")
+        self.assertEqual(len(self._ops()), 2)
+        self.assertEqual(self._run_real_tick(cfg, "--reconcile", batch, "--retry").returncode, 0)
+        self.assertEqual(len(self._ops()), 2)
+
+    def test_a_reconcile_cut_by_the_authority_or_a_crash_resumes_on_the_next_run(self) -> None:
+        cfg, attempt = self._preserved()
+        batch = self._batch()
+        self.ssh_drop.write_text("get_lease:99")                     # never reaches the release
+        cut = self._run_real_tick(cfg, "--reconcile", batch)
+        self.ssh_drop.unlink()
+        self.assertEqual(cut.returncode, 2, cut.stdout + cut.stderr)
+        self.assertEqual(self._emitted(cut.stdout)[-1]["review"], "reconcile-refused")
+        self.assertEqual(self._lease(attempt).state, LeaseState.STARTING)
+        self.ssh_kill.write_text("release")                          # the release commits, we die
+        crashed = self._run_real_tick(cfg, "--reconcile", batch)
+        self.assertEqual(crashed.returncode, -signal.SIGKILL, crashed.stdout + crashed.stderr)
+        self.assertEqual(self._lease(attempt).state, LeaseState.RELEASED)
+        resumed = self._run_real_tick(cfg, "--reconcile", batch)
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        self.assertTrue(self._emitted(resumed.stdout)[-1]["held"])
+        self._assert_held(cfg, attempt)
+
+
 class CompetingTickTests(_TickBase):
     def test_two_simultaneous_ticks_dispatch_exactly_once(self) -> None:
         cfg = self._config("pause")

@@ -202,7 +202,8 @@ class _CallsiteBase(unittest.TestCase):
             del data[key]
         return self._write_private(path or (self.config_dir / "composer-managed.json"), json.dumps(data))
 
-    def _run_tick(self, cfg: Path | str, *, extra_env: dict | None = None, cwd: Path | None = None):
+    def _run_tick(self, cfg: Path | str, *, extra_env: dict | None = None, cwd: Path | None = None,
+                  args: tuple = ()):
         env = {
             "HOME": str(self.home),
             "PATH": os.environ.get("PATH", ""),
@@ -210,7 +211,7 @@ class _CallsiteBase(unittest.TestCase):
         }
         env.update(extra_env or {})
         return subprocess.run(
-            [sys.executable, "-I", "-B", str(self.bootstrap), "--config", str(cfg)],
+            [sys.executable, "-I", "-B", str(self.bootstrap), "--config", str(cfg), *args],
             env=env,
             cwd=str(cwd or self.base),
             capture_output=True,

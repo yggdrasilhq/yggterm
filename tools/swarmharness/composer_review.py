@@ -5322,6 +5322,106 @@ def _runner_hold_exit(managed_review, batch):
     return _hold_exit(f"hold:{managed_review.hold_code}", _Fixed("reason=" + reason), batch)
 
 
+_RECONCILED_KIND = "reconciled"
+
+
+def reconcile_kept_batch(receipt_authority, batch, *, retry: bool = False) -> int:
+    """The operator's reconciliation of ONE batch recovery preserved (an ``unresolved``
+    or ``refused`` decision), run under the review lock by the installed tick's
+    ``--reconcile <batch>``.
+
+    It frees the attempt's lease slot and nothing else: the attempt's result is
+    unknown (or refused), so the batch STAYS HELD. Releasing never makes the batch
+    eligible again; only ``retry``, which the operator must ask for by naming the
+    batch, clears the intent and its records so the next tick reviews it anew.
+
+    Idempotent, and safe to re-run after any failure. The reconciliation record is a
+    deterministic function of the preserved records, written once and reused (a
+    record that disagrees refuses); its digest is the terminal reference the lease is
+    released with. A STARTING lease is released; an already-released one (a reply
+    that never arrived, an earlier run) is taken as it stands. Nothing is cleared
+    until the authority's readback shows the slot free."""
+    from .auth_lease_authority import LeaseAuthorityUnavailable
+
+    def refuse(why):
+        _emit({"review": "reconcile-refused", "batch": batch, "why": why})
+        return 2
+
+    root = _evidence_root_of(receipt_authority)
+    store = getattr(receipt_authority, "lease_store", None)
+    if not isinstance(receipt_authority, ManagedReceiptAuthority) or root is None or store is None:
+        return refuse("receipt authority unavailable")
+    try:
+        binding_path = _batch_file(root, "binding", batch)
+    except OSError:
+        return refuse("invalid batch name")
+    try:
+        state, facts = _derive_attempt_state(REVIEWS / f"batch-{batch}", receipt_authority)
+        if state == ST_SETTLED_ABSENT:
+            if any(n.startswith(f"{_RECONCILED_KIND}-{batch}-")
+                   for n in os.listdir(_recovery_dir(root))):
+                _emit({"review": "reconciled", "batch": batch, "held": False, "already": True})
+                return 0
+            return refuse("batch holds no managed intent")
+        if state != ST_KEPT:
+            return refuse(f"batch is not preserved for reconciliation: {state}")
+        raw = _read_exact(binding_path, 65536)
+    except (OSError, _RecordOversize):
+        return refuse("managed state lookup failed")
+    try:
+        binding = json.loads(raw.decode("utf-8")) if raw is not None else None
+        attempt = binding["attempt_id"]
+        job, bid = _binding_lease_job_id(binding), binding["lease_binding_id"]
+        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", attempt) is None:
+            raise ValueError(attempt)
+    except (ValueError, UnicodeError, KeyError, TypeError):
+        return refuse("binding unreadable")
+    body = json.dumps({
+        "schema": "managed-operator-reconciliation-v1", "batch": batch,
+        "kept": facts["kept"], "intent_sha256": facts.get("intent_sha256"),
+        "binding_sha256": hashlib.sha256(raw).hexdigest(), "attempt_id": attempt,
+        "lease_job_id": job, "lease_binding_id": bid,
+        "operation_id": binding.get("operation_id"),
+    }, sort_keys=True, separators=(",", ":")).encode("utf-8") + b"\n"
+    name = f"{_RECONCILED_KIND}-{batch}-{attempt}.json"
+    try:
+        existing = _read_exact(_recovery_dir(root) / name, 65536)
+        if existing is None:
+            _write_recovery_bytes(root, name, body)
+        elif existing != body:
+            return refuse("an earlier reconciliation record disagrees")
+    except (OSError, _RecordOversize):
+        return refuse("reconciliation record could not be made durable")
+    digest = hashlib.sha256(body).hexdigest()
+    try:
+        row = store.get_lease(attempt)
+        if _lease_class(row, binding) == "starting":
+            extra = ({"terminal_evidence": {"attempt_id": attempt, "job_id": job,
+                                            "binding_id": bid, "terminal_digest": digest}}
+                     if getattr(store, "accepts_terminal_evidence", False) else {})
+            extra.update(_tuple_condition(store, binding))
+            store.release(attempt, terminal_ref=digest, **extra)
+            row = store.get_lease(attempt)
+    except (LeaseAuthorityUnavailable, OSError):
+        return refuse("lease authority unreachable; re-run to resume")
+    lease = _lease_class(row, binding)
+    if lease not in ("terminal", "cancelled"):
+        return refuse(f"lease is not released: {lease}")
+    try:
+        if retry:
+            _record_recovery_decision(root, batch, facts.get("intent_sha256"), binding,
+                                      "operator_retry_cleared", state=ST_KEPT)
+            _clear_managed_intent(REVIEWS / f"batch-{batch}", root)
+        else:
+            _record_recovery_decision(root, batch, facts.get("intent_sha256"), binding,
+                                      "operator_released_held", state=ST_KEPT)
+    except OSError:
+        return refuse("managed state could not be updated; re-run to resume")
+    _emit({"review": "reconciled", "batch": batch, "attempt_id": attempt,
+           "lease": "released", "held": not retry})
+    return 0
+
+
 def _deferred_hold_exit(deferred):
     """A managed tick never reports a successful noop while recovery
     left a batch on hold. The earliest such batch's own hold is reported (nonzero);
@@ -6073,7 +6173,7 @@ def _managed_presence_check():
 
 
 def main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None, quota_source_factory=None,
-         dispatch_factory=None):
+         dispatch_factory=None, reconcile=None):
     global _MANAGED_REDACT, _QUOTA_SOURCE_FACTORY
     previous = _MANAGED_REDACT
     previous_factory = _QUOTA_SOURCE_FACTORY
@@ -6083,13 +6183,14 @@ def main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None, quota_source_
     _QUOTA_SOURCE_FACTORY = quota_source_factory if _MANAGED_REDACT else None
     try:
         return _main(managed_review=managed_review, receipt_authority=receipt_authority,
-                     dispatch_factory=dispatch_factory)
+                     dispatch_factory=dispatch_factory, reconcile=reconcile)
     finally:
         _MANAGED_REDACT = previous
         _QUOTA_SOURCE_FACTORY = previous_factory
 
 
-def _main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None, dispatch_factory=None):
+def _main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None, dispatch_factory=None,
+          reconcile=None):
     global _QUOTA_SOURCE_FACTORY
     host = host_id()
     is_managed = (managed_review is not _DIRECT_REVIEW) or (dispatch_factory is not None)
@@ -6144,6 +6245,9 @@ def _main(*, managed_review=_DIRECT_REVIEW, receipt_authority=None, dispatch_fac
             if managed_enrolled():
                 return _hold_exit("hold:managed-enrolled-legacy-refused",
                                   "managed review owns this state")
+        if reconcile is not None:
+            # (batch, retry): the operator's verb, under the same lock as a tick
+            return reconcile_kept_batch(receipt_authority, reconcile[0], retry=reconcile[1])
         return _dispatch(host, managed_review=managed_review, receipt_authority=receipt_authority)
     finally:
         for handle in (legacyf, lockf):

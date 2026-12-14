@@ -305,9 +305,17 @@ The enrollment file follows the trusted file rule. Allowed keys only:
     markers, fsync the recovery directory (the sweep syncs the batch directory FIRST, so
     the intent's absence is durable before any record it protected is removed); an
     interruption leaves (intent + binding) or (no intent), never an intent without its
-    binding. An operator reconciles a preserved batch by reconciling its
-    STARTING lease with the authority and removing the intent and
-    `<dispatch_root>/recovery/*-<batch>.json`.
+    binding. An operator reconciles a preserved batch with the installed tick's
+    `--config <cfg> --reconcile <batch>`, under the review lock. It writes a
+    deterministic reconciliation record into the recovery directory, releases the
+    attempt's STARTING lease with that record's digest as the terminal reference, and
+    reads the authority back. The batch STAYS HELD: its result is unknown, so freeing
+    the slot never makes it eligible again. Only `--reconcile <batch> --retry` clears
+    the intent and its records so the next tick reviews it as a new attempt. The verb is
+    idempotent: a re-run reuses the record (one that disagrees refuses) and takes an
+    already-released lease as it stands, so a cut ssh call or a crash mid-run is resumed
+    by running it again. Removing the intent by hand instead makes the next tick launch
+    the same review again.
   - Each dispatch creates one private `run-<random>` directory under `state_root`
     (job store, stdin artifact); nothing sweeps them (an operator cleanup item).
   - A dispatch costs three quota brackets (route selection, planning, activation) and one transcript per session stays in the config directory.

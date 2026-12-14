@@ -269,10 +269,10 @@ class _AssemblyBase(_CallsiteBase):
         return cme.build_managed_dispatch({"enrollment_path": str(self.enrollment_path)},
                                           dependencies=deps)
 
-    def _run_real_tick(self, cfg: Path):
+    def _run_real_tick(self, cfg: Path, *args: str):
         """The installed bootstrap itself (isolated interpreter, verified generation);
         only PATH differs from a deployment: ``ssh`` is the local fake."""
-        return self._run_tick(cfg, extra_env={
+        return self._run_tick(cfg, args=args, extra_env={
             "PATH": f"{self.bindir}:{os.environ.get('PATH', '')}"})
 
     def assertHeld(self, built, code: str, reason: str) -> None:
