@@ -305,8 +305,9 @@ The enrollment file follows the trusted file rule. Allowed keys only:
     markers, fsync the recovery directory (the sweep syncs the batch directory FIRST, so
     the intent's absence is durable before any record it protected is removed); an
     interruption leaves (intent + binding) or (no intent), never an intent without its
-    binding. An operator reconciles a preserved batch with the installed tick's
-    `--config <cfg> --reconcile <batch>`, under the review lock. It writes a
+    binding. An operator reconciles a preserved batch (an unresolved or refused
+    decision, or an ok outcome whose terminal record was never written) with the
+    installed tick's `--config <cfg> --reconcile <batch>`, under the review lock. It writes a
     deterministic reconciliation record into the recovery directory, releases the
     attempt's STARTING lease with that record's digest as the terminal reference, and
     reads the authority back. The batch STAYS HELD: its result is unknown, so freeing

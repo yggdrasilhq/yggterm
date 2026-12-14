@@ -5327,7 +5327,8 @@ _RECONCILED_KIND = "reconciled"
 
 def reconcile_kept_batch(receipt_authority, batch, *, retry: bool = False) -> int:
     """The operator's reconciliation of ONE batch recovery preserved (an ``unresolved``
-    or ``refused`` decision), run under the review lock by the installed tick's
+    or ``refused`` decision, or an ok outcome whose terminal record was never written),
+    run under the review lock by the installed tick's
     ``--reconcile <batch>``.
 
     It frees the attempt's lease slot and nothing else: the attempt's result is
@@ -5363,7 +5364,11 @@ def reconcile_kept_batch(receipt_authority, batch, *, retry: bool = False) -> in
                 _emit({"review": "reconciled", "batch": batch, "held": False, "already": True})
                 return 0
             return refuse("batch holds no managed intent")
-        if state != ST_KEPT:
+        # KEPT: recovery preserved an unresolved or refused decision. SETTLED_OK_NO_TERMINAL:
+        # the durable journal holds an ok outcome and the lease row matches the binding's
+        # exact tuple (both verified by the derivation), but no terminal record was written.
+        # Either way the attempt's lease may be STARTING and the batch stays held.
+        if state not in (ST_KEPT, ST_SETTLED_OK_NO_TERMINAL):
             return refuse(f"batch is not preserved for reconciliation: {state}")
         raw = _read_exact(binding_path, 65536)
     except (OSError, _RecordOversize):
@@ -5378,7 +5383,8 @@ def reconcile_kept_batch(receipt_authority, batch, *, retry: bool = False) -> in
         return refuse("binding unreadable")
     body = json.dumps({
         "schema": "managed-operator-reconciliation-v1", "batch": batch,
-        "kept": facts["kept"], "intent_sha256": facts.get("intent_sha256"),
+        "kept": facts.get("kept"), "state": state,
+        "intent_sha256": facts.get("intent_sha256"),
         "binding_sha256": hashlib.sha256(raw).hexdigest(), "attempt_id": attempt,
         "lease_job_id": job, "lease_binding_id": bid,
         "operation_id": binding.get("operation_id"),
@@ -5410,11 +5416,11 @@ def reconcile_kept_batch(receipt_authority, batch, *, retry: bool = False) -> in
     try:
         if retry:
             _record_recovery_decision(root, batch, facts.get("intent_sha256"), binding,
-                                      "operator_retry_cleared", state=ST_KEPT)
+                                      "operator_retry_cleared", state=state)
             _clear_managed_intent(REVIEWS / f"batch-{batch}", root)
         else:
             _record_recovery_decision(root, batch, facts.get("intent_sha256"), binding,
-                                      "operator_released_held", state=ST_KEPT)
+                                      "operator_released_held", state=state)
     except OSError:
         return refuse("managed state could not be updated; re-run to resume")
     _emit({"review": "reconciled", "batch": batch, "attempt_id": attempt,
