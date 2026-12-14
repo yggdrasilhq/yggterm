@@ -65,7 +65,7 @@ COVERAGE_REASONS = frozenset({
     "host_unreachable", "ledger_unavailable", "fleet_view_busy",
     "fleet_journal_pending", "remote_python", "remote_path_missing",
     "fs_root_uninitialized", "contract_hash_mismatch", "clock_skew",
-    "remote_recursion_blocked", "unknown",
+    "remote_recursion_blocked", "store_unreadable", "unknown",
 })
 
 CHECKS_ENUM = frozenset({
@@ -118,12 +118,16 @@ ERROR_CATALOG = {
     "no_admitted_native_observation": "No admitted native quota observation available.",
     "identity_fingerprint_changed": "Cached quota invalidated because identity_fingerprint changed.",
     "ledger_unavailable": "Authoritative dispatch ledger missing or unreadable on target.",
+    "session_already_live": "The session already has a running process on its host; use that terminal or end it first.",
+    "session_liveness_unresolved": "Could not read every running agent process on the host, so the session may already be open; retry shortly.",
+    "session_cwd_missing": "The directory the session was recorded in no longer exists on its host.",
+    "store_unreadable": "The native session store on this host cannot be read; check its permissions.",
 }
 
 # The remediation a peer-side error may carry when it is passed through.
 PASSTHROUGH_PEER_CODES = frozenset({
     "fs_root_uninitialized", "release_signature_invalid", "release_rollback_rejected",
-    "unsafe_archive_entry", "install_lock_held", "contract_hash_mismatch",
+    "unsafe_archive_entry", "install_lock_held", "contract_hash_mismatch", "store_unreadable",
 })
 
 RE_ALIAS = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -149,6 +153,16 @@ JOIN_DATA_KEYS = frozenset({
 })
 STATUS_DATA_KEYS = frozenset({"snapshot_id", "config_hash", "totals", "hosts"})
 WHOAMI_DATA_KEYS = frozenset({"host_id", "root_id", "ssh_login"})
+AUTH_HARNESSES = ("claude-code", "codex")
+AUTH_HEALTH = ("ok", "expired", "reauthorization_required", "unknown")
+AUTH_HEALTH_REASONS = ("ok", "login_expired", "not_signed_in", "provider_rejected", "unsupported_binary",
+                       "probe_failed", "unverified")
+QUOTA_STATES = ("measured", "stale", "unknown")
+QUOTA_REASONS = ("ok", "no_admitted_native_observation", "identity_fingerprint_changed", "observation_stale",
+                 "probe_failed")
+QUOTA_WINDOWS = ("5h", "weekly")
+AUTH_ROW_KEYS = frozenset({"host", "harness", "account", "plan", "auth_health", "health_reason", "as_of", "quota"})
+RE_ACCOUNT = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 HOST_ROW_KEYS = frozenset({
     "name", "host_id", "root_id", "ssh_login", "reachability", "as_of",
     "ttl_seconds", "effective_ttl_seconds", "sample_nonce", "latency_ms",
@@ -316,6 +330,28 @@ def validate_totals(t) -> None:
     validate_leases(t["leases_active"])
 
 
+def validate_auth_row(row) -> None:
+    _need(type(row) is dict and set(row) == AUTH_ROW_KEYS, "invalid account keys")
+    _need(_is_re(row["host"], RE_ALIAS, 64), "invalid account host")
+    _need(row["harness"] in AUTH_HARNESSES, "invalid harness")
+    _need(row["account"] is None or _is_re(row["account"], RE_ACCOUNT, 64), "invalid account label")
+    _need(row["plan"] is None or _is_re(row["plan"], RE_ACCOUNT, 32), "invalid plan")
+    _need(row["auth_health"] in AUTH_HEALTH, "invalid auth_health")
+    _need(row["health_reason"] in AUTH_HEALTH_REASONS, "invalid health_reason")
+    validate_iso(row["as_of"], "account as_of")
+    quota = row["quota"]
+    _need(type(quota) is dict and set(quota) == {"state", "reason", "as_of", "windows"}, "invalid quota keys")
+    _need(quota["state"] in QUOTA_STATES and quota["reason"] in QUOTA_REASONS, "invalid quota state")
+    if quota["as_of"] is not None:
+        validate_iso(quota["as_of"], "quota as_of")
+    _need(type(quota["windows"]) is list and len(quota["windows"]) <= 4, "invalid quota windows")
+    for w in quota["windows"]:
+        _need(type(w) is dict and set(w) == {"window", "used_pct", "resets_at"}, "invalid window keys")
+        _need(w["window"] in QUOTA_WINDOWS and _is_int(w["used_pct"], 0, 100), "invalid window")
+        if w["resets_at"] is not None:
+            validate_iso(w["resets_at"], "window resets_at")
+
+
 def validate_data(verb: str | None, data) -> None:
     _need(type(data) is dict, "data must be an object")
     if verb is None:
@@ -352,6 +388,18 @@ def validate_data(verb: str | None, data) -> None:
         _need(type(data["hosts"]) is list and len(data["hosts"]) <= 256, "invalid hosts list")
         for h in data["hosts"]:
             validate_host_row(h)
+        return
+    if verb == "auth_status":
+        if not data:
+            return
+        _need(set(data) == {"accounts"}, "invalid auth data keys")
+        _need(type(data["accounts"]) is list and len(data["accounts"]) <= 512, "invalid accounts list")
+        for row in data["accounts"]:
+            validate_auth_row(row)
+        return
+    if verb == "agent":
+        import ygg_agent
+        ygg_agent.validate_data(data)
         return
     _bad("unknown verb")
 
@@ -1104,7 +1152,9 @@ sys.exit(0 if found and os.path.realpath(found) == os.path.realpath(os.path.join
 
 
 def remote_argv(kind: str, nonce: str | None = None, trust_sha: str | None = None,
-                contract_sha: str | None = None) -> list:
+                contract_sha: str | None = None, harness: str = "all", refresh: bool = False,
+                match: str | None = None, ref: str | None = None, host_id: str | None = None,
+                after: str = "start") -> list:
     if kind == "python_probe":
         return list(PYTHON_PROBE)
     if kind == "entry_point":
@@ -1117,6 +1167,11 @@ def remote_argv(kind: str, nonce: str | None = None, trust_sha: str | None = Non
         if not _is_re(nonce, RE_ID, 64):
             raise ValueError("invalid nonce")
         return [*REMOTE_HOP_ENV, "ygg", "status", "--local", "--nonce", nonce, "--json"]
+    if kind == "auth_status_local":
+        if harness not in (*AUTH_HARNESSES, "all"):
+            raise ValueError("invalid harness")
+        return [*REMOTE_HOP_ENV, "ygg", "auth", "status", "--local", "--harness", harness,
+                *(["--refresh"] if refresh else []), "--json"]
     if kind == "release_install":
         argv = [*REMOTE_HOP_ENV, "ygg", "release", "install", "--stdin"]
         if contract_sha is not None:
@@ -1128,21 +1183,53 @@ def remote_argv(kind: str, nonce: str | None = None, trust_sha: str | None = Non
                 raise ValueError("invalid trust key hash")
             argv += ["--trust-key-sha256", trust_sha]
         return argv + ["--json"]
+    if kind == "agent_ls":
+        import ygg_agent
+        if harness not in ("all",) + ygg_agent.HARNESSES:
+            raise ValueError("invalid harness")
+        argv = [*REMOTE_HOP_ENV, "ygg", "agent", "ls", "--local", "--harness", harness]
+        if match is not None:
+            if not (ygg_agent.RE_HANDLE.fullmatch(match) or ygg_agent.RE_PREFIX.fullmatch(match)):
+                raise ValueError("invalid session match")
+            argv += ["--match", match]
+        if after != "start" and not (after.startswith("session:") and ygg_agent.parse_ref(after)):
+            raise ValueError("invalid cursor")
+        return argv + ["--after", after, "--json"]
+    if kind == "agent_resume":
+        import ygg_agent
+        selected, session_id = ygg_agent.parse_ref(ref)
+        if selected == "all" or not ref.startswith("session:") or not _is_re(host_id, RE_ID, 64):
+            raise ValueError("invalid resume target")
+        return [*REMOTE_HOP_ENV, "ygg", "agent", "resume", "session:%s:%s" % (selected, session_id),
+                "--local", "--expect-host-id", host_id]
     raise ValueError("uncatalogued remote command")
+
+
+def _ssh_argv(enrollment: Enrollment, kind: str, argv_kwargs: dict) -> list:
+    cfg = verify_ssh_config(enrollment.root)
+    remote = remote_argv(kind, **argv_kwargs)
+    if kind != "python_probe":
+        remote = ["sh", "-c", 'PATH="$PATH:$HOME/.local/bin"; export PATH; exec "$@"', "sh", *remote]
+    return build_pinned_ssh_argv(
+        cfg, enrollment.login, fleet_paths(enrollment.root)["known_hosts"] / f"{enrollment.alias}.pub",
+        enrollment.pin["algorithm"], enrollment.host, shlex.join(remote))
+
+
+def exec_interactive(enrollment: Enrollment, kind: str, **argv_kwargs):
+    """Become `ssh -t` to the peer: the user's terminal is the session's."""
+    argv = _ssh_argv(enrollment, kind, argv_kwargs)
+    env = sanitized_ssh_env()
+    del env["LC_ALL"]  # the batch calls pin C; a terminal keeps its own
+    if "LC_ALL" in os.environ:
+        env["LC_ALL"] = os.environ["LC_ALL"]
+    os.execvpe(argv[0], [argv[0], "-t", *argv[1:]], env)
 
 
 def ssh_call(enrollment: Enrollment, kind: str, *, stdin_bytes: bytes | None = None,
              timeout: float = SSH_TIMEOUT_SECONDS, **argv_kwargs) -> tuple[int, bytes]:
     """The single place ssh is spawned. -> (remote rc, remote stdout). Raises
     V1Error for transport faults; peer stderr is classified and discarded."""
-    cfg = verify_ssh_config(enrollment.root)
-    remote = remote_argv(kind, **argv_kwargs)
-    if kind != "python_probe":
-        remote = ["sh", "-c", 'PATH="$PATH:$HOME/.local/bin"; export PATH; exec "$@"', "sh", *remote]
-    command = shlex.join(remote)
-    argv = build_pinned_ssh_argv(
-        cfg, enrollment.login, fleet_paths(enrollment.root)["known_hosts"] / f"{enrollment.alias}.pub",
-        enrollment.pin["algorithm"], enrollment.host, command)
+    argv = _ssh_argv(enrollment, kind, argv_kwargs)
     try:
         rc, out, err = run_bounded(argv, stdin_bytes, timeout)
     except (subprocess.TimeoutExpired, OSError, ValueError) as exc:
@@ -1640,7 +1727,8 @@ def stage_release_for_peer(bundle_dir: Path, local_root: Path, trust_key_sha256:
 # 6. Verbs
 # ---------------------------------------------------------------------------
 
-V1_PATHS = frozenset({("join",), ("join", "remove"), ("status",), ("whoami",), ("remote",), ("release", "install")})
+V1_PATHS = frozenset({("join",), ("join", "remove"), ("status",), ("whoami",), ("remote",), ("release", "install"),
+                      ("agent", "ls"), ("agent", "inspect"), ("agent", "resume")})
 
 
 def _report_failure(command: list, as_json: bool, source: str, code: str | None, *,
@@ -1674,6 +1762,12 @@ def run_verb(command: list, args: dict, fn) -> int:
 def dispatch(path: tuple, args: dict, rest: list) -> int:
     if path == ("remote",):
         return cmd_remote(rest)
+    if path == ("auth", "status"):
+        import ygg_auth_status
+        return run_verb(list(path), args, ygg_auth_status.cmd_auth_status)
+    if path[0] == "agent":
+        import ygg_agent
+        return ygg_agent.dispatch(path, args)
     table = {("join",): cmd_join, ("join", "remove"): cmd_join_remove, ("status",): cmd_status,
              ("whoami",): cmd_whoami, ("release", "install"): cmd_release_install}
     return run_verb(list(path), args, table[path])

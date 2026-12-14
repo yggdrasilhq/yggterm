@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""`ygg agent ls|inspect|resume`.
+
+Native stores live in throwaway HOMEs, processes in a stand-in process table
+(`YGG_PROC_ROOT`), and `claude`/`codex` are scripts that record how they were
+run. Two enrolled hosts are reached through the loopback ssh stand-in.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from v1_fixtures import V1Base, ygg_v1  # noqa: E402
+
+import ygg_agent  # noqa: E402
+
+S1 = "0190aaaa-1111-4000-8000-000000000001"
+S2 = "0190aaaa-2222-4000-8000-000000000002"
+S3 = "0191bbbb-3333-4000-8000-000000000003"
+
+FAKE_CLI = r'''#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+home = Path(os.environ["HOME"])
+keys = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "YGG_REMOTE_HOP")
+with open(home / "cli.jsonl", "a") as fh:
+    fh.write(json.dumps({"argv": [os.path.basename(sys.argv[0]), *sys.argv[1:]], "cwd": os.getcwd(),
+                         "env": [k for k in keys if k in os.environ]}) + "\n")
+while (home / "cli.hold").exists():
+    time.sleep(0.05)
+sys.exit(7 if (home / "cli.fail").exists() else 0)
+'''
+
+
+def stamp(age: float = 0.0) -> str:
+    return ygg_v1.utc_now_iso(time.time() - age)
+
+
+def user(text="go", **extra):
+    return {"type": "user", "message": {"role": "user", "content": text}, **extra}
+
+
+def tool_use(call="t1"):
+    return {"type": "assistant", "message": {"role": "assistant", "stop_reason": "tool_use",
+                                             "content": [{"type": "tool_use", "id": call, "name": "Bash"}]}}
+
+
+def tool_result(call="t1"):
+    return user([{"type": "tool_result", "tool_use_id": call}])
+
+
+def said(text="done"):
+    return {"type": "assistant", "message": {"role": "assistant", "stop_reason": "end_turn",
+                                             "content": [{"type": "text", "text": text}]}}
+
+
+def event(name, **payload):
+    return {"type": "event_msg", "payload": {"type": name, **payload}}
+
+
+def item(name, **payload):
+    return {"type": "response_item", "payload": {"type": name, **payload}}
+
+
+class AgentBase(V1Base):
+    PEERS = ()
+
+    def setUp(self):
+        self.proc = {}  # peers are built inside the base setUp
+        super().setUp()
+        self.proc["local"] = self.base / "proc-local"
+        self.proc["local"].mkdir()
+        os.environ["YGG_PROC_ROOT"] = str(self.proc["local"])
+        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+            os.environ.pop(name, None)
+        self.install_clis(self.bin)
+
+    def write_launcher(self, pbin: Path):
+        proc = pbin.parent / "proc"
+        proc.mkdir(exist_ok=True)
+        (pbin / "ygg").write_text(f'#!/bin/sh\nYGG_PROC_ROOT="{proc}" exec /usr/bin/python3 -B '
+                                  f'"{self.entry_script}" "$@"\n')
+        (pbin / "ygg").chmod(0o755)
+
+    def add_peer(self, alias, host=None):
+        peer = super().add_peer(alias, host)
+        self.proc[alias] = peer["home"] / "proc"
+        self.install_clis(peer["bin"])
+        return peer
+
+    def install_clis(self, directory: Path):
+        for name in ("claude", "codex"):
+            (directory / name).write_text(FAKE_CLI)
+            (directory / name).chmod(0o755)
+
+    def home_of(self, host="local") -> Path:
+        return self.home if host == "local" else self.peers[host]["home"]
+
+    def work(self, name="project", host="local") -> Path:
+        path = self.home_of(host) / "work" / name
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def claude(self, session_id, *records, host="local", cwd=None, age=0.0, filed_under=None) -> Path:
+        cwd = cwd or self.work(host=host)
+        project = "".join(c if c.isalnum() and c.isascii() else "-" for c in str(filed_under or cwd))
+        path = self.home_of(host) / ".claude" / "projects" / project / f"{session_id}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [{"sessionId": session_id, "cwd": str(cwd), "timestamp": stamp(age), **r}
+                 for r in (records or (user(), said()))]
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        return path
+
+    def codex(self, session_id, *records, host="local", cwd=None, age=0.0) -> Path:
+        cwd = cwd or self.work(host=host)
+        path = (self.home_of(host) / ".codex" / "sessions" / "2026" / "01" / "02"
+                / f"rollout-2026-01-02T03-04-05-{session_id}.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        meta = {"type": "session_meta", "payload": {"id": session_id, "cwd": str(cwd), "timestamp": stamp(age)}}
+        path.write_text("".join(json.dumps(dict(r, timestamp=stamp(age))) + "\n" for r in (meta, *records)))
+        return path
+
+    def process(self, pid, argv, host="local", start="555", opens=None):
+        directory = self.proc[host] / str(pid)
+        (directory / "fd").mkdir(parents=True)
+        (directory / "cmdline").write_bytes(b"".join(a.encode() + b"\0" for a in argv))
+        fields = ["S"] + ["0"] * 18 + [start, "0"]
+        (directory / "stat").write_text(f"{pid} (name with ) paren) " + " ".join(fields) + "\n")
+        if opens:
+            (directory / "fd" / "9").symlink_to(opens)
+
+    def register(self, pid, session_id, host="local", start="555", status=None):
+        path = self.home_of(host) / ".claude" / "sessions" / f"{pid}.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        doc = {"pid": pid, "sessionId": session_id, "procStart": start}
+        if status:
+            doc.update(status=status, statusUpdatedAt=int(time.time() * 1000))
+        path.write_text(json.dumps(doc))
+
+    def run_json(self, *args, code=0, env=None):
+        result = self.ygg(*args, "--json", env=env)
+        self.assertEqual(result.returncode, code, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def states(self, *args) -> dict:
+        doc = self.run_json("agent", "ls", *args)
+        return {r["session_id"]: (r["attention"], r["evidence"]) for r in doc["data"]["sessions"]}
+
+    def ran(self, host="local") -> list:
+        path = self.home_of(host) / "cli.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def codes(self, doc) -> list:
+        return [e["error_code"] for e in doc["errors"]]
+
+
+class LocalEvidenceTests(AgentBase):
+    def test_pid_reuse_is_not_a_live_session(self):
+        self.claude(S1)
+        self.claude(S2)
+        self.process(101, ["claude"], start="555")
+        self.process(102, ["unrelated-program"], start="999")  # pid handed to something else
+        self.register(101, S1, status="busy")
+        self.register(102, S2, start="555", status="busy")
+        states = self.states()
+        self.assertEqual(states[S1], ("running", ["process_registry", "native_status_busy"]))
+        self.assertEqual(states[S2], ("exited", ["pid_reused"]))
+
+    def test_a_dead_pid_and_no_process_read_exited(self):
+        self.claude(S1, user(), tool_use())
+        self.claude(S2)
+        self.register(103, S1, status="busy")
+        states = self.states()
+        self.assertEqual(states[S1], ("exited", ["process_dead"]))
+        self.assertEqual(states[S2], ("exited", ["no_process"]))
+
+    def test_claude_states_come_from_structure_not_from_text(self):
+        cases = {
+            # a call with no result, harness not busy with it
+            S1: ((user(), tool_use()), None, "needs_attention"),
+            # the same call while the harness says it is running it
+            S2: ((user(), tool_use()), "busy", "running"),
+            # prompt-looking words are not a pending approval
+            S3: ((user("Do you want to proceed? [y/N]"), said("Approve? (y/n)")), "idle", "waiting_for_input"),
+            "0192cccc-4444-4000-8000-000000000004": ((user(), tool_use(), tool_result()), "waiting", "needs_attention"),
+            "0192cccc-5555-4000-8000-000000000005": ((user(), tool_use(), user("never mind"), said()), None,
+                                                     "waiting_for_input"),
+        }
+        for pid, (session_id, (records, status, _)) in enumerate(cases.items(), start=200):
+            self.claude(session_id, *records)
+            self.process(pid, ["claude"])
+            self.register(pid, session_id, status=status)
+        states = self.states()
+        for session_id, (_, _, expected) in cases.items():
+            self.assertEqual(states[session_id][0], expected, session_id)
+
+    def test_a_quiet_prompt_reads_idle(self):
+        self.claude(S1, age=3600)
+        self.process(101, ["claude"])
+        self.register(101, S1)
+        self.assertEqual(self.states()[S1], ("idle", ["process_registry", "turn_closed"]))
+
+    def test_foreign_transcript_in_the_same_directory_is_ignored(self):
+        path = self.claude(S1, user(), said())
+        self.claude(S2, user(), tool_use())  # same project directory, open call
+        with open(path, "a") as fh:  # and a stray line naming another session inside S1's own file
+            fh.write(json.dumps(dict(tool_use("x"), sessionId=S2, cwd="/elsewhere", timestamp=stamp())) + "\n")
+        self.process(101, ["claude"])
+        self.register(101, S1)
+        self.assertEqual(self.states()[S1], ("waiting_for_input", ["process_registry", "turn_closed"]))
+
+    def test_a_file_that_is_not_its_own_session_is_not_listed(self):
+        path = self.claude(S1)
+        (path.parent / f"{S2}.jsonl").write_text(json.dumps({"sessionId": S1, "cwd": "/x"}) + "\n")
+        rollout = self.codex(S3)
+        rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": S1, "cwd": "/x"}}) + "\n")
+        self.assertEqual(set(self.states()), {S1})
+
+    def test_codex_binding_and_turns(self):
+        waiting = self.codex(S1, event("task_started"), item("function_call", call_id="c1"))
+        self.codex(S2, event("task_started"), item("function_call", call_id="c2"),
+                   item("function_call_output", call_id="c2"), event("task_complete"))
+        self.codex(S3, event("task_started"))
+        working = self.home / ".codex" / "sessions" / "2026" / "01" / "02" / f"rollout-2026-01-02T03-04-05-{S3}.jsonl"
+        self.process(300, ["codex"], opens=waiting)
+        self.process(301, ["/opt/example/bin/codex"], opens=working)
+        self.process(302, ["codex", "app-server", "proxy"])  # hosts no session
+        states = self.states()
+        self.assertEqual(states[S1], ("needs_attention", ["process_open_file", "tool_call_pending"]))
+        self.assertEqual(states[S2], ("exited", ["no_process"]))
+        self.assertEqual(states[S3], ("running", ["process_open_file", "turn_open"]))
+
+    def test_an_unbound_codex_process_makes_exit_unprovable(self):
+        self.codex(S1, event("task_started"), event("task_complete"))
+        self.process(300, ["codex"])
+        self.assertEqual(self.states()[S1], ("unknown", ["harness_process_unbound"]))
+
+    def test_a_command_line_id_is_not_current_evidence(self):
+        for make, harness in ((self.codex, "codex"), (self.claude, "claude-code")):
+            session_id = S1 if harness == "codex" else S2
+            make(session_id)
+        self.codex(S3)
+        self.process(300, ["codex", "resume", S1])  # may have switched since
+        self.process(301, ["claude", "--resume", S2])
+        states = self.states()
+        self.assertEqual(states[S1], ("unknown", ["process_argv"]))
+        self.assertEqual(states[S2], ("unknown", ["process_argv"]))
+        self.assertEqual(states[S3], ("unknown", ["harness_process_unbound"]))  # it may have switched to this
+        self.assertEqual(self.ygg("agent", "resume", S1).returncode, 0)
+        self.assertEqual(self.ran()[0]["argv"], ["codex", "resume", S1])
+
+    def test_a_process_holding_another_rollout_does_not_hold_the_named_one(self):
+        self.codex(S1)
+        other = self.codex(S2)
+        self.process(300, ["codex", "resume", S1], opens=other)  # switched from S1 to S2
+        states = self.states()
+        self.assertEqual(states[S1], ("exited", ["no_process"]))
+        self.assertEqual(states[S2][1][0], "process_open_file")
+
+    def test_a_launcher_that_hosts_no_session_leaves_exit_provable(self):
+        self.claude(S1)
+        self.process(300, ["claude", "--dangerously-skip-permissions", "remote-control"])
+        self.assertEqual(self.states()[S1], ("exited", ["no_process"]))
+
+    def test_no_process_table_reads_unknown(self):
+        self.claude(S1)
+        os.environ["YGG_PROC_ROOT"] = str(self.base / "absent")
+        self.assertEqual(self.states()[S1], ("unknown", ["process_table_unavailable"]))
+
+    def test_only_a_workspace_name_leaves_the_host(self):
+        self.claude(S1, cwd=self.work("client-site"))
+        self.claude(S2, cwd=self.home)
+        result = self.ygg("agent", "ls", "--json")
+        rows = {r["session_id"]: r for r in json.loads(result.stdout)["data"]["sessions"]}
+        self.assertEqual(rows[S1]["workspace"], "client-site")
+        self.assertEqual(rows[S2]["workspace"], "~")
+        self.assertNotIn(str(self.base), result.stdout)
+
+    def test_inspect_by_prefix_handle_and_typed_reference(self):
+        self.claude(S1)
+        row = self.run_json("agent", "inspect", S1[:13])["data"]["sessions"][0]
+        for ref in (row["handle"], f"session:claude-code:{S1}", S1):
+            self.assertEqual(self.run_json("agent", "inspect", ref)["data"]["sessions"][0]["session_id"], S1)
+        self.assertEqual(self.codes(self.run_json("agent", "inspect", f"session:codex:{S1}", code=3)),
+                         ["not_found"])
+        self.assertEqual(self.ygg("agent", "inspect", "0190").returncode, 2)
+        text = self.ygg("agent", "inspect", S1)
+        self.assertIn("evidence: no_process", text.stdout)
+
+    def test_an_unreadable_store_is_not_an_empty_one(self):
+        projects = self.claude(S1).parent.parent
+        projects.chmod(0)
+        self.addCleanup(projects.chmod, 0o700)
+        doc = self.run_json("agent", "ls", code=3)
+        self.assertEqual(self.codes(doc), ["store_unreadable"])
+        self.assertNotEqual(doc["coverage"][0]["quality"], "live")
+
+
+class LocalResumeTests(AgentBase):
+    def test_resume_runs_exactly_the_selected_session_in_its_directory(self):
+        wanted, other = self.work("wanted"), self.work("other")
+        self.claude(S1, cwd=wanted)
+        self.claude(S2, cwd=other)
+        env = {"CLAUDE_CONFIG_DIR": "/tmp/elsewhere", "CODEX_HOME": "/tmp/elsewhere", "YGG_REMOTE_HOP": "1"}
+        result = self.ygg("agent", "resume", S1[:13], env=env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.ran(), [{"argv": ["claude", "--resume", S1], "cwd": str(wanted), "env": []}])
+
+    def test_codex_resume_and_the_clis_exit_code(self):
+        self.codex(S3, cwd=self.work("tool"))
+        (self.home / "cli.fail").touch()
+        self.assertEqual(self.ygg("agent", "resume", S3).returncode, 7)
+        self.assertEqual(self.ran()[0]["argv"], ["codex", "resume", S3])
+
+    def test_a_moved_session_resumes_from_the_directory_it_is_filed_under(self):
+        first, second = self.work("first"), self.work("second")
+        path = self.claude(S1, cwd=first, filed_under=second)
+        with open(path, "a") as fh:
+            fh.write(json.dumps(dict(said(), sessionId=S1, cwd=str(second), timestamp=stamp())) + "\n")
+        self.assertEqual(self.ygg("agent", "resume", S1).returncode, 0)
+        self.assertEqual(self.ran()[0]["cwd"], str(second))
+
+    def test_concurrent_resume_is_refused_and_the_lock_ends_with_the_cli(self):
+        self.claude(S1)
+        hold = self.home / "cli.hold"
+        hold.touch()
+        first = subprocess.Popen([sys.executable, "-B", str(self.entry_script), "agent", "resume", S1],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (hold.unlink(missing_ok=True), first.wait(timeout=30)))
+        deadline = time.time() + 30
+        while not self.ran() and time.time() < deadline:
+            time.sleep(0.05)
+        self.assertEqual(self.codes(self.run_json("agent", "resume", S1, code=3)), ["resume_locked"])
+        self.assertEqual(len(self.ran()), 1)
+        hold.unlink()
+        self.assertEqual(first.wait(timeout=30), 0)
+        self.assertEqual(self.ygg("agent", "resume", S1).returncode, 0)
+
+    def test_a_session_with_a_live_process_is_not_opened_twice(self):
+        self.claude(S1)
+        self.process(101, ["claude"])
+        self.register(101, S1)
+        self.assertEqual(self.codes(self.run_json("agent", "resume", S1, code=3)), ["session_already_live"])
+        self.assertEqual(self.ran(), [])
+
+    def test_an_unreadable_codex_descriptor_refuses_instead_of_opening_twice(self):
+        self.codex(S3, cwd=self.work("tool"))
+        self.process(103, ["codex"])
+        (self.proc["local"] / "103" / "fd" / "8").write_text("")  # readlink fails with EINVAL
+        self.assertEqual(self.codes(self.run_json("agent", "resume", S3, code=3)),
+                         ["session_liveness_unresolved"])
+        self.assertEqual(self.ran(), [])
+
+    def test_a_vanished_directory_refuses(self):
+        self.claude(S1, cwd=self.home / "work" / "gone")
+        self.assertEqual(self.codes(self.run_json("agent", "resume", S1, code=3)), ["session_cwd_missing"])
+        self.assertEqual(self.ran(), [])
+
+    def test_the_owning_half_has_no_dry_run(self):
+        self.claude(S1)
+        result = self.ygg("agent", "resume", f"session:claude-code:{S1}", "--local", "--dry-run", "--json")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        json.loads(result.stdout)
+        self.assertFalse((self.root / "run" / "locks").exists())
+
+    def test_a_session_that_cannot_be_examined_blocks_a_unique_match(self):
+        self.claude(S1, cwd=self.work("readable"))
+        hidden = self.claude(S2, cwd=self.work("hidden")).parent
+        hidden.chmod(0o400)  # names can be listed, the file cannot be stat'ed
+        self.addCleanup(hidden.chmod, 0o700)
+        doc = self.run_json("agent", "resume", "0190aaaa", code=3)
+        self.assertEqual(self.codes(doc), ["incomplete_coverage_cannot_prove_uniqueness", "store_unreadable"])
+        self.assertEqual(self.ran(), [])
+
+    def test_dry_run_runs_nothing(self):
+        self.claude(S1)
+        plan = self.run_json("agent", "resume", S1, "--dry-run")["data"]["plan"]
+        self.assertEqual((plan["via"], plan["argv"]), ("local", ["claude", "--resume", S1]))
+        self.assertIn("would run", self.ygg("agent", "resume", S1, "--dry-run").stdout)
+        self.assertEqual(self.ran(), [])
+
+    def test_the_owning_half_refuses_the_wrong_host(self):
+        self.claude(S1)
+        doc = self.run_json("agent", "resume", f"session:claude-code:{S1}", "--local",
+                            "--expect-host-id", "some-other-id", code=3)
+        self.assertEqual(self.codes(doc), ["host_id_mismatch"])
+        self.assertEqual(self.ran(), [])
+
+
+class FleetTests(AgentBase):
+    PEERS = ("host-b", "host-c")
+
+    def setUp(self):
+        super().setUp()
+        for alias in self.PEERS:
+            self.enroll(alias)
+
+    def test_ls_lists_every_host(self):
+        self.claude(S1)
+        self.codex(S2, host="host-b")
+        self.claude(S3, host="host-c")
+        doc = self.run_json("agent", "ls")
+        self.assertEqual({(r["host"], r["session_id"]) for r in doc["data"]["sessions"]},
+                         {(ygg_v1.default_self_name(), S1), ("host-b", S2), ("host-c", S3)})
+        self.assertEqual(sorted(r["session_id"] for r in doc["data"]["sessions"]), [S1, S2, S3])
+        self.assertEqual({c["quality"] for c in doc["coverage"]}, {"live"})
+        only = self.run_json("agent", "ls", "--host", "host-b", "--harness", "codex")["data"]["sessions"]
+        self.assertEqual([(r["host"], r["session_id"]) for r in only], [("host-b", S2)])
+
+    def test_a_listing_longer_than_one_page_is_complete(self):
+        total = ygg_agent.PAGE_ROWS + 5
+        cwd = self.work(host="host-b")
+        ids = ["0193dddd-0000-4000-8000-%012d" % n for n in range(total)]
+        for session_id in ids:
+            self.claude(session_id, host="host-b", cwd=cwd)
+        self.codex(S1, host="host-b")  # sorts after every page of claude-code
+        doc = self.run_json("agent", "ls", "--host", "host-b")
+        self.assertEqual(sorted(r["session_id"] for r in doc["data"]["sessions"]), sorted(ids + [S1]))
+        self.assertEqual(sum("--after" in c["command"] for c in self.ssh_calls()), 2)
+
+    def test_ambiguous_prefix_refuses(self):
+        self.claude(S1)
+        self.claude(S2, host="host-b")
+        doc = self.run_json("agent", "resume", "0190aaaa", code=3)
+        self.assertEqual(self.codes(doc), ["ambiguous_reference"])
+        self.assertEqual(sorted(r["session_id"] for r in doc["data"]["sessions"]), [S1, S2])
+        self.assertEqual(self.ran() + self.ran("host-b"), [])
+
+    def test_unreachable_host_refuses_even_with_one_match(self):
+        self.claude(S1)
+        self.peer_state("host-c")["down"] = True
+        self.save()
+        for verb in ("resume", "inspect"):
+            doc = self.run_json("agent", verb, S1, code=3)
+            self.assertEqual(self.codes(doc),
+                             ["incomplete_coverage_cannot_prove_uniqueness", "host_unreachable"])
+        self.assertEqual(self.ran(), [])
+        listing = self.run_json("agent", "ls", code=3)
+        self.assertEqual({c["source"]: c["quality"] for c in listing["coverage"]}["host-c"], "unreachable")
+        self.assertIn("coverage incomplete", self.ygg("agent", "ls").stderr)
+        # pinning the host that does answer removes the doubt
+        self.assertEqual(self.ygg("agent", "resume", S1, "--host", "host-b").returncode, 3)
+        self.run_json("agent", "inspect", S1, "--host", ygg_v1.default_self_name())
+
+    def test_remote_resume_runs_on_the_owning_host(self):
+        remote = self.work("remote-project", host="host-b")
+        self.claude(S1, host="host-b", cwd=remote)
+        # the stand-in ssh forwards stdin to its end, so give it one
+        result = self.ygg("agent", "resume", S1[:13], env={"CLAUDE_CONFIG_DIR": "/tmp/elsewhere"}, input="")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.ran("host-b"), [{"argv": ["claude", "--resume", S1], "cwd": str(remote), "env": []}])
+        self.assertEqual(self.ran() + self.ran("host-c"), [])
+        last = self.ssh_calls()[-1]
+        self.assertIn("-t", last["argv"])
+        self.assertIn("--expect-host-id host-id-host-b", last["command"])
+        self.assertNotIn(str(remote), last["command"])
+
+    def test_a_peer_without_the_verb_is_incomplete_coverage(self):
+        self.claude(S1)
+        self.peer_state("host-c").update(override_stdout="", override_rc=3)
+        self.save()
+        doc = self.run_json("agent", "ls", code=3)
+        self.assertEqual(self.codes(doc), ["contract_hash_mismatch"])
+        self.assertEqual([r["session_id"] for r in doc["data"]["sessions"]], [S1])
+
+
+if __name__ == "__main__":
+    unittest.main()
