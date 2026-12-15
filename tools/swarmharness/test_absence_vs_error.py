@@ -107,6 +107,7 @@ ALLOWLIST = {
     ("composer_review.py", "_read_capped"): (1, "verifier"),
     ("composer_review.py", "_read_verified_result"): (1, "verifier"),
     ("composer_review.py", "_persist_refusal"): (1, "hold"),   # unreadable binding/intent: refusal unpersisted -> hold
+    ("composer_review.py", "reconcile_kept_batch"): (2, "hold"),       # operator verb: a lookup or record error refuses (rc 2), nothing is cleared
     ("composer_review.py", "_snapshot_managed_basis"): (2, "hold"),   # unreadable miners' outbox: hold:outbox-unreadable; unremovable retired mirror: hold:storage-failure
     ("composer_review.py", "_retract_marker"): (2, "contain"),   # an unreadable marker or prior record leaves the marker untouched (never discards a generation)
     ("composer_review.py", "_marker_generation"): (1, "hold"),   # an unreadable marker is Retryable: recovery holds pending

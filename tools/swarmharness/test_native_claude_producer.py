@@ -765,6 +765,51 @@ class NativeClaudeProducerTests(unittest.TestCase):
         self.assertIsNone(parse_claude_usage_windows(
             MEASURED_USAGE_TEXT + "Current session: 99% used \u00b7 resets Nov 30, 10:40am (Asia/Kolkata)\n", now))
 
+    def test_current_cli_progress_note_and_on_the_hour_reset_parse(self) -> None:
+        # Shape of a later CLI release (invented values): a progress note sits between
+        # the percentage and the reset, and an on-the-hour reset has no minutes.
+        from tools.swarmharness.native_claude_producer import parse_claude_usage_windows
+
+        utc = ZoneInfo("UTC")
+        now = int(datetime(2026, 11, 30, 0, 30, tzinfo=utc).timestamp())
+        session = "Current session: 37% used \u00b7 2h 5m of 5h \u00b7 resets Nov 30, 9am (UTC)"
+        weekly = "Current week (all models): 61% used \u00b7 day 2 of 7 \u00b7 resets Dec 3, 6:15pm (UTC)"
+        text = ("You are currently using your subscription to power your Claude Code usage\n\n"
+                + session + "\n" + weekly + "\n")
+        windows = parse_claude_usage_windows(text, now)
+        self.assertIsNotNone(windows)
+        self.assertEqual(windows["five_hour"]["used_percent"], 37)
+        self.assertEqual(windows["weekly"]["used_percent"], 61)
+        self.assertEqual(windows["five_hour"]["reset_at"],
+                         int(datetime(2026, 11, 30, 9, 0, tzinfo=utc).timestamp()))
+        self.assertEqual(windows["weekly"]["reset_at"],
+                         int(datetime(2026, 12, 3, 18, 15, tzinfo=utc).timestamp()))
+        # the note cannot smuggle a second figure or reset
+        for bad in ("Current session: 37% used \u00b7 9% used of 5h \u00b7 resets Nov 30, 9am (UTC)",
+                    "Current session: 37% used \u00b7 2h 5m of 5h \u00b7 resets Nov 30, 9am \u00b7 resets Nov 30, 10am (UTC)",
+                    "Current session: 37% used \u00b7 resets Nov 30, 9:7am (UTC)"):
+            with self.subTest(line=bad):
+                self.assertIsNone(parse_claude_usage_windows(bad + "\n" + weekly + "\n", now))
+
+    def test_an_unopened_window_at_zero_percent_has_no_reset_and_parses(self) -> None:
+        # Invented values: an idle account's session window has not started, so the CLI
+        # prints the percentage with no reset at all.
+        from tools.swarmharness.native_claude_producer import parse_claude_usage_windows
+
+        utc = ZoneInfo("UTC")
+        now = int(datetime(2026, 11, 30, 0, 30, tzinfo=utc).timestamp())
+        weekly = "Current week (all models): 61% used \u00b7 day 2 of 7 \u00b7 resets Dec 3, 6:15pm (UTC)"
+        windows = parse_claude_usage_windows("Current session: 0% used\n" + weekly + "\n", now)
+        self.assertIsNotNone(windows)
+        self.assertEqual(windows["five_hour"],
+                         {"used_percent": 0, "remaining_fraction": 1.0, "reset_at": now + 5 * 3600})
+        self.assertEqual(windows["weekly"]["used_percent"], 61)
+        # only an unopened window may omit its reset; a duplicate still rejects
+        for bad in ("Current session: 12% used\n" + weekly,
+                    "Current session: 0% used\nCurrent session: 0% used\n" + weekly):
+            with self.subTest(text=bad):
+                self.assertIsNone(parse_claude_usage_windows(bad + "\n", now))
+
     def test_duplicate_json_keys_rejected_in_status_and_usage(self) -> None:
         from tools.swarmharness.native_claude_producer import ClaudeProducerHold
 
@@ -985,7 +1030,7 @@ class NativeClaudeProducerTests(unittest.TestCase):
             cred_file.unlink()
 
             # 5. Unreadable regular credential file (contents never read) with clean dir succeeds;
-            # writing an unrelated file in the same config dir holds (fail closed).
+            # writing an unrelated file in the same config dir does NOT hold (the CLI does it on every run).
             cred_file.write_text('{"token":"unreadable"}', encoding="utf-8")
             os.chmod(cred_file, 0o000)
             self.addCleanup(lambda: os.chmod(cred_file, 0o600) if cred_file.exists() else None)
@@ -1013,29 +1058,14 @@ class NativeClaudeProducerTests(unittest.TestCase):
                 clock=lambda: NOW,
                 executable=EXE,
             )
-            with self.assertRaisesRegex(ClaudeProducerHold, "credential_changed_during_bracket"):
-                p_unrelated.acquire(binding)
+            # the real CLI rewrites its own state file beside the credentials on every
+            # run; that moves the directory's timestamps and must not hold the bracket
+            self.assertTrue(p_unrelated.acquire(binding)["payload"]["ok"])
 
-            # 6. Add-then-remove credential file inside the bracket holds via config_dir lstat.
+            # 6. (A credential file added and removed inside one bracket is same-UID
+            # tampering, out of scope (C12): the directory timestamps are not compared.)
             os.chmod(cred_file, 0o600)
             cred_file.unlink()
-
-            def runner_add_then_remove(argv, env):
-                if argv == [EXE, "auth", "status"]:
-                    return 0, _status_for_dir(str(cfg_path))
-                cred_file.write_text('{"token":"transient"}', encoding="utf-8")
-                cred_file.unlink()
-                return 0, _usage_bytes()
-
-            p_atr = NativeClaudeProducer(
-                runner=runner_add_then_remove,
-                config_dir=str(cfg_path),
-                acquisition_log=TrustedAcquisitionLog(clock=lambda: NOW),
-                clock=lambda: NOW,
-                executable=EXE,
-            )
-            with self.assertRaisesRegex(ClaudeProducerHold, "credential_changed_during_bracket"):
-                p_atr.acquire(binding)
 
             # 7. Non-directory and symlinked config_dir hold.
             file_cfg = Path(td) / "not-a-dir"
