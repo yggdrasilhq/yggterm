@@ -261,6 +261,8 @@ def validate_iso(v, what: str) -> None:
 
 
 def validate_sessions_summary(s) -> None:
+    if type(s) is str and s == "unknown":  # nobody counted; never written as zeros
+        return
     _need(type(s) is dict and set(s) == set(SESSION_STATES), "invalid sessions_summary keys")
     for k in SESSION_STATES:
         _need(_is_int(s[k], 0, 10000), "invalid sessions_summary count")
@@ -2240,16 +2242,28 @@ def _row(name: str, host_id: str, root_id: str, login: str, reach: str, as_of: s
 
 
 def _local_row(root: Path, name: str, nonce: str, now: float) -> tuple[dict, dict, list]:
-    """Dispatch state is observed here. Nothing writes a session or lease
-    summary, so the row itself is never `live` and its counts stay unknown."""
+    """The row is `live` when this host's own session scan (`ygg agent ls`)
+    succeeded. Only its counts by attention go on the row. Nothing counts
+    leases, so those stay unknown."""
+    import ygg_agent
     iso = utc_now_iso(now)
     doc = read_root_json(root)
-    code = "fs_root_uninitialized" if doc is None else "ledger_unavailable"
+    sessions, code = "unknown", "fs_root_uninitialized"
+    if doc is not None:
+        try:
+            found, _ = ygg_agent.scan_host(name, doc["host_id"], ygg_agent.HARNESSES)
+            sessions = {s: min(sum(r["attention"] == s for r in found), 10000) for s in SESSION_STATES}
+            code = None
+        except V1Error as exc:
+            code = exc.error_code
+        except OSError:
+            code = "store_unreadable"
     row = _row(name, doc["host_id"] if doc else "unknown", doc["root_id"] if doc else "unknown", local_login(),
                "reachable" if doc else "unknown", iso, SNAPSHOT_TTL_SECONDS, SNAPSHOT_TTL_SECONDS, nonce, 0,
-               bundle_version() or YGG_VERSION, {"daemon": "unknown", "dispatch": dispatch_state()}, empty_sessions_summary(),
+               bundle_version() or YGG_VERSION, {"daemon": "unknown", "dispatch": dispatch_state()}, sessions,
                "unknown", code)
-    return row, make_coverage(name, "unknown", code, iso, SNAPSHOT_TTL_SECONDS), [make_error_record(name, code)]
+    quality, errors = ("live", []) if code is None else ("unknown", [make_error_record(name, code)])
+    return row, make_coverage(name, quality, _reason_for(code or "ok"), iso, SNAPSHOT_TTL_SECONDS), errors
 
 
 def _unreachable_quality(code: str) -> tuple[str, str]:
@@ -2276,7 +2290,7 @@ def _peer_problem(alias: str, entry: dict, nonce: str, t0: float, code: str, *, 
                safe("ssh_login", RE_LOGIN, "unknown"), reach, iso, ttl, eff, nonce,
                int((time.monotonic() - t0) * 1000), shown.get("version", UNKNOWN_VERSION),
                shown.get("services", {"daemon": "unknown", "dispatch": "unknown"}),
-               shown.get("sessions", empty_sessions_summary()), shown.get("leases", "unknown"),
+               shown.get("sessions", "unknown"), shown.get("leases", "unknown"),
                code if error else None)
     cov = make_coverage(alias, quality, reason or _reason_for(code), iso, eff)
     return row, cov, ([make_error_record(alias, code)] if error else [])
@@ -2291,7 +2305,8 @@ def _probe_peer(root: Path, alias: str, entry: dict, nonce: str, local_host_id: 
         enr = Enrollment(root, alias, entry)
         if enr.transport == "tailscale_ssh":
             verify_tailscale_enrollment(enr)
-        rc, out = ssh_call(enr, "status_local", nonce=nonce)
+        import ygg_agent  # the peer scans its sessions to answer, as for `agent ls`
+        rc, out = ssh_call(enr, "status_local", nonce=nonce, timeout=ygg_agent.AGENT_SSH_TIMEOUT_SECONDS)
     except V1Error as exc:
         return _peer_problem(alias, entry, nonce, t0, exc.error_code)
     except Exception:  # noqa: BLE001 - one host's fault never aborts the fan-out
@@ -2334,16 +2349,16 @@ def _probe_peer(root: Path, alias: str, entry: dict, nonce: str, local_host_id: 
         return _stale_row(alias, entry, nonce, latency, ch, raw_ttl, eff)
     # 5. the child's own envelope must also say live
     code = None
-    if not env["ok"] or env["errors"] or ch["error_code"] is not None:
+    # A peer that could not observe its dispatch answers not-ok for that alone:
+    # its counts still stand, and the unknown dispatch fails this command too.
+    if env["errors"] or ch["error_code"] is not None or not (env["ok"] or ch["services"]["dispatch"] == "unknown"):
         code = ch["error_code"] or (env["errors"][0]["error_code"] if env["errors"] else "ledger_unavailable")
-    elif len(env["coverage"]) != 1 or env["coverage"][0]["quality"] != "live":
-        code = "ledger_unavailable"
-    elif ch["services"]["dispatch"] == "unknown" or ch["leases_active"] == "unknown":
+    elif len(env["coverage"]) != 1 or env["coverage"][0]["quality"] != "live" or ch["sessions_summary"] == "unknown":
         code = "ledger_unavailable"
     if code is not None:
         # The counts are not trusted; the peer's own dispatch observation is.
         shown = {"version": ch["ygg_version"], "services": ch["services"],
-                 "sessions": empty_sessions_summary(), "leases": "unknown"}
+                 "sessions": "unknown", "leases": "unknown"}
         return _peer_problem(alias, entry, nonce, t0, code, quality="unknown", reach="reachable",
                              as_of=ch["as_of"], ttl=raw_ttl, eff=eff, shown=shown)
     row = _row(alias, ch["host_id"], ch["root_id"], ch["ssh_login"], "reachable", ch["as_of"], raw_ttl, eff, nonce,
@@ -2373,7 +2388,7 @@ def compute_totals(pairs: list) -> dict:
     if non_live > 0 or live == 0:
         leases = "unknown"
     return {"live_hosts": live, "non_live_hosts": non_live, "scope": "live_only",
-            "sessions_summary": {k: min(v, 10000) for k, v in sessions.items()},
+            "sessions_summary": {k: min(v, 10000) for k, v in sessions.items()} if live else "unknown",
             "leases_active": leases if leases == "unknown" else min(leases, 10000)}
 
 
@@ -2461,16 +2476,23 @@ def _emit_status(pairs: list, snapshot_id: str, config_hash: str, errors: list, 
                  ok_allowed: bool = True) -> int:
     pairs = sorted(pairs, key=lambda p: p[0]["name"])
     totals = compute_totals(pairs)
-    ok = ok_allowed and totals["non_live_hosts"] == 0 and totals["live_hosts"] > 0 and not errors \
-        and totals["leases_active"] != "unknown"
+    # Uncounted leases do not fail the command; a dispatch nobody could observe does.
+    ok = (ok_allowed and totals["non_live_hosts"] == 0 and totals["live_hosts"] > 0 and not errors
+          and all(row["services"]["dispatch"] != "unknown" for row, _ in pairs))
     data = {"snapshot_id": snapshot_id, "config_hash": config_hash, "totals": totals, "hosts": [p[0] for p in pairs]}
     if as_json:
         emit(make_envelope(["status"], ok, data, [p[1] for p in pairs], errors, "status", as_of=now_iso), "status")
     else:
-        print("ygg status: live=%d non_live=%d leases=%s" % (totals["live_hosts"], totals["non_live_hosts"], totals["leases_active"]))
+        def counted(s):
+            return s if s == "unknown" else ",".join("%s:%d" % (k, s[k]) for k in SESSION_STATES if s[k]) or "none"
+
+        print("ygg status: live=%d non_live=%d sessions=%s leases=%s" % (
+            totals["live_hosts"], totals["non_live_hosts"], counted(totals["sessions_summary"]),
+            totals["leases_active"]))
         for row, cov in pairs:
-            print("  %s: %s (%s) dispatch=%s" % (row["name"], row["reachability"], cov["quality"],
-                                               row["services"]["dispatch"]))
+            print("  %s: %s (%s) dispatch=%s sessions=%s" % (
+                row["name"], row["reachability"], cov["quality"], row["services"]["dispatch"],
+                counted(row["sessions_summary"])))
     return 0 if ok else 3
 
 
@@ -2521,10 +2543,11 @@ def cmd_status(args: dict) -> int:
 
     if not refresh:
         cached = _fresh_snapshot(root, config_hash, host_filter, now)
-        # A peer's `live` is never replayed from cache: its timer may have been
-        # stopped since, and only asking it again can tell.
-        if cached is not None and not any(h["name"] != self_n and h["services"]["dispatch"] == "live"
-                                          for h in cached["hosts"]):
+        # A healthy answer is always asked again: a cached one cannot claim
+        # `live`, so replaying it would fail a healthy fleet. The same goes for
+        # a peer's live dispatch, whose timer may have been stopped since.
+        if (cached is not None and any(c["quality"] != "live" for c in cached["coverage"])
+                and not any(h["name"] != self_n and h["services"]["dispatch"] == "live" for h in cached["hosts"])):
             pairs = _cached_pairs(cached, now)
             for row, _ in pairs:
                 if row["name"] == self_n:  # cheap enough to observe every time

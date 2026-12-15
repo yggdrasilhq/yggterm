@@ -67,6 +67,8 @@ class CleanHost:
             (path / name).symlink_to(found)
         (path / "ssh").write_text("#!/bin/sh\nexit 255\n")  # present, and reaches nothing
         (path / "ssh").chmod(0o755)
+        (path / "systemctl").write_text("#!/bin/sh\nexit 0\n")  # a user systemd with no units
+        (path / "systemctl").chmod(0o755)
         self.env = {"HOME": str(self.home), "PATH": str(path)}
 
     def run(self, *argv):
@@ -111,26 +113,24 @@ class BundleQualification(unittest.TestCase):
         version = json.loads(self.host.ygg("version", "--json").stdout)
         self.assertEqual(version["frontend"]["version"], VERSION)
 
-    def test_local_status_is_the_documented_degraded_answer(self):
-        """The v1 contract: nothing counts sessions or leases, so a healthy
-        host answers exit 3, `ledger_unavailable`, and is never called live.
-        Anything else about the answer is a failed install."""
+    def test_local_status_is_the_documented_healthy_answer(self):
+        """A fresh install scans its own (empty) session stores, so it is live
+        and exits 0; nothing counts leases. Anything else is a failed install."""
         who = json.loads(self.host.ygg("whoami", "--json").stdout)["data"]
         result = self.host.ygg("status", "--local", "--json")
         doc = json.loads(result.stdout)
         ygg_v1.validate_envelope(doc, "status")
-        self.assertEqual((result.returncode, doc["ok"]), (3, False), result.stderr)
-        self.assertEqual([e["error_code"] for e in doc["errors"]], ["ledger_unavailable"])
-        self.assertEqual([(c["quality"], c["reason"]) for c in doc["coverage"]], [("unknown", "ledger_unavailable")])
+        self.assertEqual((result.returncode, doc["ok"], doc["errors"]), (0, True, []), result.stderr)
+        self.assertEqual([(c["quality"], c["reason"]) for c in doc["coverage"]], [("live", "ok")])
         [row] = doc["data"]["hosts"]
         self.assertEqual({k: row[k] for k in ("host_id", "root_id", "ssh_login", "reachability", "ygg_version",
-                                              "leases_active", "services", "error_code")},
-                         {**who, "reachability": "reachable", "ygg_version": VERSION, "leases_active": "unknown",
-                          "services": {"daemon": "unknown", "dispatch": "unknown"},
-                          "error_code": "ledger_unavailable"})
-        self.assertEqual(doc["data"]["totals"]["live_hosts"], 0)
+                                              "sessions_summary", "leases_active", "services", "error_code")},
+                         {**who, "reachability": "reachable", "ygg_version": VERSION,
+                          "sessions_summary": ygg_v1.empty_sessions_summary(), "leases_active": "unknown",
+                          "services": {"daemon": "unknown", "dispatch": "off"}, "error_code": None})
+        self.assertEqual(doc["data"]["totals"]["live_hosts"], 1)
         documented = (REPO_ROOT / "docs" / "release-bundle.md").read_text()
-        self.assertIn("exits 3 with\n`ledger_unavailable`", documented)
+        self.assertIn("A healthy `ygg status --local --json` exits 0", documented)
 
     def test_the_bundle_carries_nothing_that_runs_before_the_pin_is_checked(self):
         arch = ygg_v1.local_arch()

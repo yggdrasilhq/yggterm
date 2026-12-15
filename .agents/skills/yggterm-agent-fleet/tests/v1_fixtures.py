@@ -296,10 +296,10 @@ class V1Base(unittest.TestCase):
         launcher.chmod(0o755)
 
     def set_session_authority(self):
-        """No shipped component counts sessions or leases, so no shipped row is
-        ever live. To exercise the fleet join over live rows, wrap the entry
-        point for this host and every test peer: a root holding the file that
-        `write_authority` writes reports those counts."""
+        """No shipped component counts leases, and session counts come from
+        real native stores. To exercise the fleet join over chosen numbers, wrap
+        the entry point for this host and every test peer: a root holding the
+        file that `write_authority` writes reports those counts."""
         (self.base / "ygg-authority.py").write_text(
             "import json, runpy, sys\n"
             f"sys.path.insert(0, {str(SKILL_DIR)!r})\n"
