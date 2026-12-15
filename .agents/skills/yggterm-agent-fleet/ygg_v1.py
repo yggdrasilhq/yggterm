@@ -2251,7 +2251,7 @@ def _local_row(root: Path, name: str, nonce: str, now: float) -> tuple[dict, dic
     sessions, code = "unknown", "fs_root_uninitialized"
     if doc is not None:
         try:
-            found, _ = ygg_agent.scan_host(name, doc["host_id"], ygg_agent.HARNESSES)
+            found, _ = ygg_agent.scan_host(root, name, doc["host_id"], ygg_agent.HARNESSES)
             sessions = {s: min(sum(r["attention"] == s for r in found), 10000) for s in SESSION_STATES}
             code = None
         except V1Error as exc:
