@@ -60,7 +60,7 @@ def reap(process):
 
 class DispatchTests(unittest.TestCase):
     def setUp(self):
-        base = Path.home() / '.yggterm/scratchpad/broker-join-tests'
+        base = (Path.home() / '.ygg/scratchpad/broker-join-tests').resolve()
         base.mkdir(parents=True, exist_ok=True)
         self.temp = tempfile.TemporaryDirectory(dir=base)
         self.addCleanup(self.temp.cleanup)
