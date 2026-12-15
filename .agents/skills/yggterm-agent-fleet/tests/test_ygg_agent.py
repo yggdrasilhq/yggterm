@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from v1_fixtures import V1Base, ygg_v1  # noqa: E402
@@ -300,6 +301,144 @@ class LocalEvidenceTests(AgentBase):
         doc = self.run_json("agent", "ls", code=3)
         self.assertEqual(self.codes(doc), ["store_unreadable"])
         self.assertNotEqual(doc["coverage"][0]["quality"], "live")
+
+
+class FactsCacheTests(AgentBase):
+    """What a transcript said is kept between scans; the file's identity decides
+    whether it is still true."""
+
+    def scan(self, harnesses=ygg_agent.HARNESSES, **kwargs) -> tuple[dict, int]:
+        """-> ({session id: row}, number of transcripts whose bytes were read)."""
+        with mock.patch.object(ygg_agent, "read_ends", wraps=ygg_agent.read_ends) as reads:
+            rows, _ = ygg_agent.scan_host(self.root, "host-a", "host-id-a", harnesses, **kwargs)
+        return {r["session_id"]: r for r in rows}, reads.call_count
+
+    def cached(self) -> dict:
+        return json.loads(ygg_agent.facts_path(self.root).read_text())["sessions"]
+
+    def test_an_unchanged_store_is_not_read_again(self):
+        self.claude(S1)
+        self.codex(S3, event("task_started"))
+        empty = self.claude(S2)
+        empty.write_text("")  # not a session; that answer is kept too
+        first, reads = self.scan()
+        self.assertEqual((sorted(first), reads), ([S1, S3], 3))
+        self.assertEqual(self.scan(), (first, 0))
+        path = ygg_agent.facts_path(self.root)
+        self.assertEqual((path.stat().st_mode & 0o777, path.parent.stat().st_mode & 0o777), (0o600, 0o700))
+
+    def test_each_part_of_the_validator_invalidates_the_entry(self):
+        self.claude(S1)
+        self.claude(S2)
+        self.scan()
+        for index, field in enumerate(("st_dev", "st_ino", "st_size", "st_mtime_ns")):
+            doc = json.loads(ygg_agent.facts_path(self.root).read_text())
+            doc["sessions"][f"claude-code:{S1}"][0][index] += 1
+            ygg_agent.facts_path(self.root).write_text(json.dumps(doc))
+            self.assertEqual(self.scan()[1], 1, field)
+            self.assertEqual(self.scan()[1], 0, field)
+
+    def test_a_grown_or_replaced_transcript_is_read_again(self):
+        path = self.claude(S1, user())
+        self.assertEqual(self.scan()[0][S1]["attention"], "exited")
+        self.process(101, ["claude"])
+        self.register(101, S1)
+        self.assertEqual(self.scan()[0][S1]["attention"], "running")
+        with open(path, "a") as fh:
+            fh.write(json.dumps(dict(said(), sessionId=S1, timestamp=stamp())) + "\n")
+        rows, reads = self.scan()
+        self.assertEqual((rows[S1]["attention"], reads), ("waiting_for_input", 1))
+        before = path.stat()
+        other = path.with_suffix(".new")
+        other.write_bytes(path.read_bytes())
+        os.utime(other, ns=(before.st_atime_ns, before.st_mtime_ns))
+        os.replace(other, path)  # same size and time, another file
+        self.assertEqual(self.scan()[1], 1)
+
+    def test_liveness_is_observed_on_every_scan(self):
+        self.claude(S1, user(), tool_use())
+        self.assertEqual(self.scan()[0][S1]["attention"], "exited")
+        self.process(101, ["claude"])
+        self.register(101, S1, status="busy")
+        rows, reads = self.scan()
+        self.assertEqual((rows[S1]["attention"], reads), ("running", 0))
+        (self.proc["local"] / "101" / "stat").unlink()
+        rows, reads = self.scan()
+        self.assertEqual((rows[S1]["attention"], rows[S1]["evidence"], reads), ("exited", ["process_dead"], 0))
+
+    def test_a_deleted_transcript_leaves_the_listing_and_the_cache(self):
+        path = self.claude(S1)
+        self.claude(S2)
+        self.scan()
+        path.unlink()
+        rows, reads = self.scan()
+        self.assertEqual((list(rows), reads), ([S2], 0))
+        self.assertEqual(list(self.cached()), [f"claude-code:{S2}"])
+
+    def test_a_narrower_scan_keeps_what_it_did_not_ask_for(self):
+        self.claude(S1)
+        self.claude(S2)
+        self.codex(S3)
+        self.scan()
+        self.assertEqual(self.scan(match=S1)[1], 0)
+        self.assertEqual(self.scan(harnesses=("codex",))[1], 0)
+        self.assertEqual(self.scan(limit=1, after=("claude-code", S1))[1], 0)
+        self.assertEqual(len(self.cached()), 3)
+
+    def test_a_cache_that_cannot_be_trusted_is_rebuilt(self):
+        self.claude(S1)
+        first, _ = self.scan()
+        path = ygg_agent.facts_path(self.root)
+        good = path.read_text()
+        key = f"claude-code:{S1}"
+        valid = json.loads(good)["sessions"][key][0]
+        for bad in ("", "{", "[]", "null", "\udcff", "[" * 100000, good[:-9],
+                    json.dumps({"schema": 0, "sessions": json.loads(good)["sessions"]}),
+                    json.dumps({"schema": ygg_agent.FACTS_SCHEMA, "sessions": []}),
+                    json.dumps({"schema": ygg_agent.FACTS_SCHEMA, "sessions": {key: [valid, {"cwd": 1}]}}),
+                    json.dumps({"schema": ygg_agent.FACTS_SCHEMA, "sessions": {key: valid}})):
+            path.write_bytes(bad.encode("utf-8", "surrogateescape"))
+            self.assertEqual(self.scan(), (first, 1), bad[:80])
+            self.assertEqual(path.read_text(), good, bad[:80])
+        with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
+            self.assertEqual(ygg_agent.load_facts(self.root), {})
+
+    def test_a_cache_that_cannot_be_written_does_not_fail_the_scan(self):
+        self.claude(S1)
+        ygg_agent.facts_path(self.root).mkdir(parents=True)
+        for _ in range(2):
+            rows, reads = self.scan()
+            self.assertEqual((list(rows), reads), ([S1], 1))
+
+    def test_a_scan_cut_short_keeps_what_it_had_read(self):
+        for session_id in (S1, S2, S3):
+            self.claude(session_id)
+        real = ygg_agent.read_ends
+
+        def cut_off(path):
+            if path.stem == S3:
+                raise KeyboardInterrupt
+            return real(path)
+
+        with mock.patch.object(ygg_agent, "CHECKPOINT_SECONDS", 0), \
+                mock.patch.object(ygg_agent, "read_ends", cut_off), self.assertRaises(KeyboardInterrupt):
+            ygg_agent.scan_host(self.root, "host-a", "host-id-a", ygg_agent.HARNESSES)
+        self.assertEqual(self.scan()[1], 1)
+
+    def test_listing_does_not_create_a_root(self):
+        self.claude(S1)
+        absent = self.base / "no-root"
+        rows, _ = ygg_agent.scan_host(absent, "host-a", "local", ygg_agent.HARNESSES)
+        self.assertEqual([r["session_id"] for r in rows], [S1])
+        self.assertFalse(absent.exists())
+
+    def test_thousands_of_quiet_transcripts_are_read_once(self):
+        ids = [f"0192cccc-0000-4000-8000-{n:012x}" for n in range(3000)]
+        for session_id in ids:
+            self.codex(session_id, event("task_started"), event("task_complete"))
+        first, reads = self.scan()
+        self.assertEqual((len(first), reads), (3000, 3000))
+        self.assertEqual(self.scan(), (first, 0))
 
 
 class LocalResumeTests(AgentBase):

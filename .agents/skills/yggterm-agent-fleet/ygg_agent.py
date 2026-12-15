@@ -6,8 +6,10 @@ transcript the harness writes, matched by session id) and the process table of
 the host that holds it. Screen text and prompt-looking strings are never read.
 Anything that cannot be observed reads `unknown`.
 
-Nothing is stored. A handle is a hash of (host, harness, session id), so the
-owning host recognises it again without keeping a table.
+A handle is a hash of (host, harness, session id), so the owning host recognises
+it again without keeping a table. The one thing written down is a private cache of
+what each transcript said, so a listing only reads the files that changed. It can
+be deleted at any time, and process liveness is never taken from it.
 """
 from __future__ import annotations
 
@@ -47,6 +49,10 @@ PAGE_ROWS = 800
 HEAD_BYTES = 512 * 1024
 TAIL_BYTES = 256 * 1024
 AGENT_SSH_TIMEOUT_SECONDS = 30
+# Raise when `read_session` changes what it derives from the same bytes.
+FACTS_SCHEMA = 1
+# A cold scan can outlast the caller waiting on it; what was read so far is kept.
+CHECKPOINT_SECONDS = 5
 
 _UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 RE_UUID = re.compile(_UUID)
@@ -65,7 +71,7 @@ ROW_KEYS = frozenset({
 # ---------------------------------------------------------------------------
 
 def store_files(home: Path, harness: str) -> dict:
-    """{session id: (path, mtime)} for the active store; the newest file wins
+    """{session id: (path, stat)} for the active store; the newest file wins
     when one id has several. A store that cannot be listed is not an empty one."""
     found: dict = {}
 
@@ -80,13 +86,13 @@ def store_files(home: Path, harness: str) -> dict:
 
     def add(entry, session_id):
         try:
-            mtime = entry.stat().st_mtime
+            info = entry.stat()
         except FileNotFoundError:
             return  # removed while we were looking
         except OSError as exc:
             raise V1Error("store_unreadable") from exc  # it may be the match
-        if session_id not in found or mtime > found[session_id][1]:
-            found[session_id] = (Path(entry.path), mtime)
+        if session_id not in found or info.st_mtime > found[session_id][1].st_mtime:
+            found[session_id] = (Path(entry.path), info)
 
     if harness == "claude-code":
         for project in entries(home / ".claude" / "projects"):
@@ -229,6 +235,58 @@ def read_session(harness: str, session_id: str, path: Path) -> dict | None:
     turn, pending = (claude_turn if harness == "claude-code" else codex_turn)(tail)
     return {"cwd": cwd if type(cwd) is str and cwd.startswith("/") else None,
             "started": started, "last": last, "turn": turn, "pending": pending}
+
+
+# ---------------------------------------------------------------------------
+# Facts cache
+# ---------------------------------------------------------------------------
+
+def facts_path(root: Path) -> Path:
+    return root / "run" / "cache" / "agent-facts.json"
+
+
+def _validator(info: os.stat_result) -> list:
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def _usable(entry) -> bool:
+    """A [validator, facts] pair the rest of the scan can take without checking."""
+    if type(entry) is not list or len(entry) != 2:
+        return False
+    facts = entry[1]
+    if facts is None:
+        return True
+    return (type(facts) is dict and set(facts) == {"cwd", "started", "last", "turn", "pending"}
+            and (facts["cwd"] is None or type(facts["cwd"]) is str)
+            and all(facts[k] is None or type(facts[k]) is float for k in ("started", "last"))
+            and facts["turn"] in (None, "open", "closed") and type(facts["pending"]) is bool)
+
+
+def load_facts(root: Path) -> dict:
+    """{"<harness>:<id>": [validator, facts or None]}. Anything that is not this
+    user's own well formed cache reads as empty, and the scan rebuilds it."""
+    try:
+        with open(facts_path(root), "rb") as fh:
+            if os.fstat(fh.fileno()).st_uid != os.getuid():
+                return {}
+            doc = json.loads(fh.read())
+        if doc["schema"] != FACTS_SCHEMA:
+            return {}
+        return {key: entry for key, entry in doc["sessions"].items() if _usable(entry)}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+        return {}
+
+
+def save_facts(root: Path, sessions: dict) -> None:
+    """Replaced whole and never locked: the last writer wins. A cache that
+    cannot be written only costs the next scan its reading."""
+    if not (root / "root.json").is_file():
+        return  # a listing must not bring a root into being
+    try:
+        data = json.dumps({"schema": FACTS_SCHEMA, "sessions": sessions}, separators=(",", ":"))
+        ygg_v1.atomic_write_bytes(facts_path(root), data.encode("ascii"), mode=0o600)
+    except OSError:
+        pass
 
 
 # ---------------------------------------------------------------------------
@@ -416,40 +474,60 @@ def _iso(ts: float | None) -> str | None:
         return None
 
 
-def scan_host(host: str, host_id: str, harnesses: tuple, match: str | None = None,
+def scan_host(root: Path, host: str, host_id: str, harnesses: tuple, match: str | None = None,
               after: tuple | None = None, limit: int | None = None) -> tuple[list, str | None]:
     """-> (rows newest first, cursor of the next page or None). Pages run in
     (harness, id) order, so activity between two pages cannot move a session
     past the cursor."""
     home = Path.home()
     seen = observe_processes(home)
-    candidates = []
+    cache = load_facts(root)
+    candidates, listed, dirty = [], set(), False
     for harness in harnesses:
-        for session_id, (path, mtime) in store_files(home, harness).items():
+        for session_id, (path, info) in store_files(home, harness).items():
+            listed.add(f"{harness}:{session_id}")
             handle = handle_for(host_id, harness, session_id)
             if matches(match, handle, session_id) and (after is None or (harness, session_id) > after):
-                candidates.append((harness, session_id, handle, path, mtime))
+                candidates.append((harness, session_id, handle, path, info))
     candidates.sort()
+    # Judged against everything listed, not the page or match asked for.
+    for key in [k for k in cache if k.partition(":")[0] in harnesses and k not in listed]:
+        del cache[key]
+        dirty = True
+    saved = time.monotonic()
     rows, cursor, done, now = [], None, None, time.time()
-    for harness, session_id, handle, path, mtime in candidates:
+    for harness, session_id, handle, path, info in candidates:
         if limit is not None and len(rows) >= limit:
             cursor = "session:%s:%s" % done
             break
         done = (harness, session_id)
-        try:
-            facts = read_session(harness, session_id, path)
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            raise V1Error("store_unreadable") from exc
+        key, valid = f"{harness}:{session_id}", _validator(info)
+        hit = cache.get(key)
+        if hit is not None and hit[0] == valid:
+            facts = hit[1]
+        else:
+            try:
+                facts = read_session(harness, session_id, path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                raise V1Error("store_unreadable") from exc
+            # Stamped with the stat taken before the read: a file that grew in
+            # between no longer matches it and is read again next time.
+            cache[key], dirty = [valid, facts], True
+            if time.monotonic() - saved >= CHECKPOINT_SECONDS:
+                save_facts(root, cache)
+                saved, dirty = time.monotonic(), False
         if facts is None:
             continue
         state, evidence = attention((harness, session_id), facts, seen, now)
         rows.append({
             "host": host, "harness": harness, "session_id": session_id, "handle": handle,
             "workspace": workspace_label(facts["cwd"], home), "started_at": _iso(facts["started"]),
-            "last_activity_at": _iso(facts["last"] or mtime), "attention": state, "evidence": evidence,
+            "last_activity_at": _iso(facts["last"] or info.st_mtime), "attention": state, "evidence": evidence,
         })
+    if dirty:
+        save_facts(root, cache)
     rows.sort(key=lambda r: r["last_activity_at"] or "", reverse=True)
     return rows, cursor
 
@@ -538,7 +616,7 @@ def gather(root: Path, host_filter: str, harness: str, match: str | None) -> dic
     if host_filter in ("all", self_n):
         harnesses = HARNESSES if harness == "all" else (harness,)
         try:
-            answered(self_n, scan_host(self_n, host_id, harnesses, match)[0])
+            answered(self_n, scan_host(root, self_n, host_id, harnesses, match)[0])
         except V1Error as exc:
             failed(self_n, exc.error_code)
     targets = {a: e for a, e in enrolled.items()
@@ -620,7 +698,7 @@ def cmd_ls(args: dict) -> int:
         after = args.get("after")
         if after not in (None, "start") and not after.startswith("session:"):
             raise UsageError("--after takes 'start' or a cursor")
-        rows, cursor = scan_host(self_n, host_id, harnesses, match,
+        rows, cursor = scan_host(root, self_n, host_id, harnesses, match,
                                  after=None if after in (None, "start") else parse_ref(after),
                                  limit=PAGE_ROWS if after else None)
         return _report(["agent", "ls"], args, True, rows, [ygg_v1.make_coverage(self_n, "live", "ok")], [],
