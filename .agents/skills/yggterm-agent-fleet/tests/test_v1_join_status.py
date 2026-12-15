@@ -1166,7 +1166,6 @@ class JoinInstallTests(V1Base):
         self.save()
         r = self.join("host-b", "--install", env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.ygg("status", "--json").returncode, 0)
         self.assertEqual(json.loads(self.ygg("status", "--json").stdout)["data"]["hosts"][1]["reachability"], "reachable")
 
     def test_install_bootstraps_a_peer_without_ygg_then_enrols_it(self):
@@ -1295,10 +1294,14 @@ class DispatchStateTests(V1Base):
         r = self.ygg("status", "--local", "--json")
         doc = json.loads(r.stdout)
         host = doc["data"]["hosts"][0]
-        # the session scan succeeded, so the row is live; nothing counts leases
-        self.assertEqual((r.returncode, doc["coverage"][0]["quality"], host["leases_active"], host["error_code"],
-                          doc["data"]["totals"]["live_hosts"]), (0, "live", "unknown", None, 1))
-        return host["services"]["dispatch"]
+        # the session scan succeeded, so the row is live; nothing counts leases,
+        # which alone never fails the command, but an unobserved dispatch does
+        dispatch = host["services"]["dispatch"]
+        self.assertEqual((r.returncode, doc["ok"], doc["coverage"][0]["quality"], host["leases_active"],
+                          host["error_code"], doc["data"]["totals"]["live_hosts"]),
+                         (3, False, "live", "unknown", None, 1) if dispatch == "unknown"
+                         else (0, True, "live", "unknown", None, 1))
+        return dispatch
 
     def test_nothing_installed_is_off(self):
         self.assertEqual(self.local_dispatch(), "off")
@@ -1366,6 +1369,19 @@ class DispatchStateTests(V1Base):
         self.enroll("host-c")
         self.peer_state("host-c")["down"] = True
         self.save()
+
+    def test_an_unobservable_dispatch_exits_3_though_every_scan_succeeded(self):
+        self.enroll("host-b")
+        for broken, home in (("local", self.home), ("host-b", self.peers["host-b"]["home"])):
+            self.systemd(home, {}, rc=1)
+            r = self.ygg("status", "--refresh", "--json")
+            doc = json.loads(r.stdout)
+            self.assertEqual((r.returncode, doc["ok"], doc["errors"]), (3, False, []), broken)
+            self.assertEqual({c["quality"] for c in doc["coverage"]}, {"live"}, broken)
+            self.assertEqual(sorted(h["services"]["dispatch"] for h in doc["data"]["hosts"]), ["off", "unknown"])
+            self.assertEqual(doc["data"]["totals"]["sessions_summary"], ygg_v1.empty_sessions_summary())
+            self.systemd(home, {})
+        self.assertEqual(self.ygg("status", "--refresh", "--json").returncode, 0)
 
     def test_a_cached_snapshot_does_not_replay_a_stopped_local_timer(self):
         self.one_host_down()

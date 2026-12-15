@@ -67,6 +67,8 @@ class CleanHost:
             (path / name).symlink_to(found)
         (path / "ssh").write_text("#!/bin/sh\nexit 255\n")  # present, and reaches nothing
         (path / "ssh").chmod(0o755)
+        (path / "systemctl").write_text("#!/bin/sh\nexit 0\n")  # a user systemd with no units
+        (path / "systemctl").chmod(0o755)
         self.env = {"HOME": str(self.home), "PATH": str(path)}
 
     def run(self, *argv):
@@ -125,7 +127,7 @@ class BundleQualification(unittest.TestCase):
                                               "sessions_summary", "leases_active", "services", "error_code")},
                          {**who, "reachability": "reachable", "ygg_version": VERSION,
                           "sessions_summary": ygg_v1.empty_sessions_summary(), "leases_active": "unknown",
-                          "services": {"daemon": "unknown", "dispatch": "unknown"}, "error_code": None})
+                          "services": {"daemon": "unknown", "dispatch": "off"}, "error_code": None})
         self.assertEqual(doc["data"]["totals"]["live_hosts"], 1)
         documented = (REPO_ROOT / "docs" / "release-bundle.md").read_text()
         self.assertIn("A healthy `ygg status --local --json` exits 0", documented)

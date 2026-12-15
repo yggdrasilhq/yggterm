@@ -43,7 +43,8 @@ when `ygg` still runs its own copy.
 the host is `live` once it has scanned its own agent sessions, and reports how many are in each
 attention state, with no session ids, paths or text. `leases_active` stays `unknown`, since nothing
 counts leases yet. If the scan cannot run, the counts read `unknown` with a reason and the command
-exits 3. Commands that drive terminal rows need a running yggterm daemon.
+exits 3. It also exits 3 when a host's `dispatch` reads `unknown`, for example because its user
+systemd could not be asked. Commands that drive terminal rows need a running yggterm daemon.
 
 ## Name your hosts and checkouts
 

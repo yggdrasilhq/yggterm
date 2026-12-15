@@ -2349,7 +2349,9 @@ def _probe_peer(root: Path, alias: str, entry: dict, nonce: str, local_host_id: 
         return _stale_row(alias, entry, nonce, latency, ch, raw_ttl, eff)
     # 5. the child's own envelope must also say live
     code = None
-    if not env["ok"] or env["errors"] or ch["error_code"] is not None:
+    # A peer that could not observe its dispatch answers not-ok for that alone:
+    # its counts still stand, and the unknown dispatch fails this command too.
+    if env["errors"] or ch["error_code"] is not None or not (env["ok"] or ch["services"]["dispatch"] == "unknown"):
         code = ch["error_code"] or (env["errors"][0]["error_code"] if env["errors"] else "ledger_unavailable")
     elif len(env["coverage"]) != 1 or env["coverage"][0]["quality"] != "live" or ch["sessions_summary"] == "unknown":
         code = "ledger_unavailable"
@@ -2474,7 +2476,9 @@ def _emit_status(pairs: list, snapshot_id: str, config_hash: str, errors: list, 
                  ok_allowed: bool = True) -> int:
     pairs = sorted(pairs, key=lambda p: p[0]["name"])
     totals = compute_totals(pairs)
-    ok = ok_allowed and totals["non_live_hosts"] == 0 and totals["live_hosts"] > 0 and not errors
+    # Uncounted leases do not fail the command; a dispatch nobody could observe does.
+    ok = (ok_allowed and totals["non_live_hosts"] == 0 and totals["live_hosts"] > 0 and not errors
+          and all(row["services"]["dispatch"] != "unknown" for row, _ in pairs))
     data = {"snapshot_id": snapshot_id, "config_hash": config_hash, "totals": totals, "hosts": [p[0] for p in pairs]}
     if as_json:
         emit(make_envelope(["status"], ok, data, [p[1] for p in pairs], errors, "status", as_of=now_iso), "status")
