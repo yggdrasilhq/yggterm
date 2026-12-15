@@ -125,6 +125,12 @@ ALLOWLIST = (
     ('review_snapshot.py', '_stage', "Hold('durability_uncertain' if visible else 'storage_failure')", 'conditional selects fixed durability_uncertain or storage_failure codes'),
     ('session_review.py', 'create', "ValueError(f'tier must be one of {TIERS}')", 'TIERS module constant is the fixed review-tier set'),
     ('session_review.py', '_read_rows', "ValueError(f'corrupt review at record {seq}')", 'enumerate seq is an integer record count'),
+    ('brain_route.py', 'codex_single_turn_id', "BrainHold('native_attestation_missing' if not turns else 'native_attestation_conflict', 'brain_route:detail_redacted')", 'conditional selects one of two fixed codes; the detail is a fixed redaction literal'),
+    ('composer_managed_assembly.py', '_app_server_runner', 'OSError(refusal)', 'refusal is one of the fixed ExecutableRefused code literals returned by executable_refusal'),
+    ('composer_review.py', '__post_init__', "ValueError(f'{name} must be a path')", 'name iterates the two fixed attribute names claude_projects_dir and codex_sessions_dir'),
+    ('composer_review.py', '__post_init__', "ValueError(f'{name} must be inside the evidence root')", 'name iterates the two fixed attribute names claude_projects_dir and codex_sessions_dir'),
+    ('native_codex_producer.py', '_exchange', 'SystemExit(exit_code)', 'exit_code is explicitly restricted to integers 0 through 255'),
+    ('native_codex_producer.py', 'acquire', "CodexProducerHold(f'account hold: {pre_state}/{post_state}')", '_parse_account returns only unknown, unavailable or valid as its state'),
     # constructions outside a raise (bypass shape 2), reviewed:
     ('auth_lease_authority.py', '_decode_hold', "Hold(HoldCause(data['cause']), data['detail'])", 'auth_run_lease.Hold is a frozen dataclass result value, not an exception (name collision with the broker Hold); cause is a HoldCause member and detail a bounded validated string'),
     ('auth_lease_authority.py', '_hold_for', 'Hold(AuthorityHoldCause.LEASE_AUTHORITY_UNAVAILABLE, detail)', 'auth_run_lease.Hold dataclass value (not an exception); detail is a TransportError kind or fixed transport code'),

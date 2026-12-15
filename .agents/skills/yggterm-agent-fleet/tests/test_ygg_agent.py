@@ -496,6 +496,15 @@ class LocalResumeTests(AgentBase):
                          ["session_liveness_unresolved"])
         self.assertEqual(self.ran(), [])
 
+    def test_an_unreadable_command_line_refuses_instead_of_opening_twice(self):
+        self.codex(S3, cwd=self.work("tool"))
+        self.process(103, ["codex"])
+        (self.proc["local"] / "103" / "cmdline").unlink()
+        (self.proc["local"] / "103" / "cmdline").mkdir()  # reading it fails with EISDIR, not absence
+        self.assertEqual(self.codes(self.run_json("agent", "resume", S3, code=3)),
+                         ["session_liveness_unresolved"])
+        self.assertEqual(self.ran(), [])
+
     def test_a_vanished_directory_refuses(self):
         self.claude(S1, cwd=self.home / "work" / "gone")
         self.assertEqual(self.codes(self.run_json("agent", "resume", S1, code=3)), ["session_cwd_missing"])

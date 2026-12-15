@@ -5447,7 +5447,7 @@ def reconcile_kept_batch(receipt_authority, batch, *, retry: bool = False) -> in
         attempt = binding["attempt_id"]
         job, bid = _binding_lease_job_id(binding), binding["lease_binding_id"]
         if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", attempt) is None:
-            raise ValueError(attempt)
+            raise ValueError("attempt_id")
     except (ValueError, UnicodeError, KeyError, TypeError):
         return refuse("binding unreadable")
     body = json.dumps({
