@@ -46,11 +46,14 @@ carries `turn_context` records whose payload names model, effort and
 turn_id — observed on a live app-server rollout (gpt-6.2-sol/high,
 2026-11-18) even though the app-server RPC JSON schema does not describe
 the field (absent in 0.169.0 and re-checked absent in 0.170.0; the two
-surfaces differ). The reader is not yet load-bearing: codex_turn_context
-stays out of PROVEN_NATIVE_SOURCES, and composer transport_argv keeps
-refusing the adapter, until a separately qualified HEADLESS dispatch reads
-back evidence bound to the broker's exact launched session, turn and
-intended workspace. Until that run, codex is unproven.
+surfaces differ). The direct (unmanaged) path never uses it:
+codex_turn_context stays out of PROVEN_NATIVE_SOURCES and composer
+transport_argv keeps refusing the adapter. The managed Codex adapter is the
+qualified HEADLESS reader (codex_attestation_for_exec): it binds the
+rollout to the dispatch's own fresh working directory, its session_meta id
+and its single turn, and the managed path admits codex_turn_context only
+for an enrollment whose adapter reads it back (resolve_brain_route
+proven_sources).
 """
 from dataclasses import dataclass
 from fractions import Fraction
@@ -308,15 +311,21 @@ def _pins_match(member, pins):
     return all(want[k] == v for k, v in pins.items())
 
 
-def resolve_brain_route(cfg, role, observations, *, now_epoch, ledger=None, pins=None):
+def resolve_brain_route(cfg, role, observations, *, now_epoch, ledger=None, pins=None,
+                        proven_sources=None):
     """Select one admitted, attestable brain route for `role`.
 
     Returns (selection, next_ledger). `ledger` is the dict from load_ledger;
     the caller persists next_ledger with save_ledger only after a dispatch
     decision is committed. `pins` is an optional {'model': .., 'effort': ..}
     from the environment: it narrows the attestable candidates and HOLDs
-    when nothing eligible matches.
+    when nothing eligible matches. `proven_sources` replaces
+    PROVEN_NATIVE_SOURCES for one call: the managed path passes the source its
+    enrolled adapter reads back (it may only name a known brain source).
     """
+    proven = PROVEN_NATIVE_SOURCES if proven_sources is None else frozenset(proven_sources)
+    if not proven <= frozenset(BRAIN_ADAPTER_NATIVE_SOURCE.values()):
+        raise BrainHold("untrusted_native_attestation", "native source unknown")
     if role not in BRAIN_ROLES:
         raise BrainHold("brain_role_required", 'brain_route:detail_redacted')
     if not isinstance(cfg, dict) or cfg.get("schema_version") != 3:
@@ -394,12 +403,12 @@ def resolve_brain_route(cfg, role, observations, *, now_epoch, ledger=None, pins
     # an unattestable brain is named whether or not it has capacity: a route
     # must never look as if codex were simply absent
     for m in members:
-        if m["native_source"] not in PROVEN_NATIVE_SOURCES:
+        if m["native_source"] not in proven:
             reasons.append(f"{m['profile_ref']}:attestation_unproven")
     eligible_members = [m for m in members if m["profile_ref"] in eligible]
-    attestable = [m for m in eligible_members if m["native_source"] in PROVEN_NATIVE_SOURCES]
+    attestable = [m for m in eligible_members if m["native_source"] in proven]
     unproven = [m["profile_ref"] for m in eligible_members
-                if m["native_source"] not in PROVEN_NATIVE_SOURCES]
+                if m["native_source"] not in proven]
     if not attestable:
         if unproven:
             raise BrainHold("attestation-unproven",
@@ -414,7 +423,7 @@ def resolve_brain_route(cfg, role, observations, *, now_epoch, ledger=None, pins
         matched = [m for m in candidates if _pins_match(m, pins)]
         if not matched:
             pinned_unproven = [m for m in members
-                               if m["native_source"] not in PROVEN_NATIVE_SOURCES
+                               if m["native_source"] not in proven
                                and _pins_match(m, pins)]
             if pinned_unproven:
                 raise BrainHold("attestation-unproven",
@@ -588,6 +597,13 @@ def codex_rollout_for_session(session_id, sessions_dir, *, workspace,
     except (OSError, UnicodeError) as e:
         raise BrainHold("untrusted_native_attestation",
                         'brain_route:detail_redacted') from None
+    return codex_rollout_text_bound(text, session_id, workspace)
+
+
+def codex_rollout_text_bound(text, session_id, workspace):
+    """``text`` when the rollout's first record is session_meta naming exactly
+    ``session_id`` and ``workspace`` and every later session_meta names the same;
+    a BrainHold otherwise (the checks ``codex_rollout_for_session`` applies)."""
     head = next((l for l in text.splitlines() if l.strip()), None)
     if head is None:
         raise BrainHold("native_attestation_missing", "empty rollout")
@@ -676,3 +692,119 @@ def codex_attestation_for_turn(session_id, turn_id, sessions_dir, *,
     return parse_native_attestation(codex_turn_context_from_rollout(
         codex_rollout_for_session(session_id, sessions_dir, workspace=workspace,
                                   rollout_path=rollout_path), turn_id))
+
+
+# Upper bound on the first line (session_meta) read while locating a rollout: the
+# record carries the CLI's base instructions, tens of KiB, never megabytes.
+_ROLLOUT_HEAD_CAP = 4 * 1024 * 1024
+
+
+def _rollout_head(path):
+    """The first line of one rollout, decoded, or None when it is not a bounded
+    JSON object. A read error RAISES (never "not ours")."""
+    with open(path, "rb") as handle:
+        head = handle.readline(_ROLLOUT_HEAD_CAP + 1)
+    if len(head) > _ROLLOUT_HEAD_CAP or not head.endswith(b"\n"):
+        return None
+    try:
+        rec = json.loads(head.decode("utf-8"))
+    except (UnicodeError, ValueError):
+        return None
+    return rec if isinstance(rec, dict) else None
+
+
+def codex_exec_rollout(sessions_dir, workspace, *, not_before_ns=0):
+    """``(session_id, path)`` of the ONE rollout a headless ``codex exec`` wrote for a
+    dispatch, found by its exact working directory. The caller gives every dispatch a
+    fresh private directory, so the session_meta ``cwd`` is the binding; the session
+    id is read from the same record, never chosen by the caller (``codex exec`` takes
+    none). Only rollouts modified at or after ``not_before_ns`` are opened: a rollout
+    is written while its session runs, so an older one cannot be this dispatch's and
+    the lookup stays cheap on a long-lived sessions directory.
+
+    Zero or two matches hold ``native_attestation_missing``. A lookup or read error
+    that is not absence RAISES ``OSError`` (errno kept): the caller decides whether
+    the evidence is unavailable (retry) or untrusted."""
+    import stat as _stat
+    if not _is_str(workspace) or not os.path.isabs(workspace):
+        raise BrainHold("untrusted_native_attestation",
+                        "workspace binding required (absolute path)")
+    if type(not_before_ns) is not int or not_before_ns < 0:
+        raise BrainHold("untrusted_native_attestation", "not_before_ns must be an int")
+    root = Path(sessions_dir)
+    if not _strict_is_dir(root):
+        raise BrainHold("native_attestation_missing", "sessions dir absent")
+    hits, stack = [], [root]
+    while stack:
+        directory = stack.pop()
+        for name in sorted(os.listdir(directory)):
+            path = directory / name
+            info = os.lstat(path)
+            if _stat.S_ISDIR(info.st_mode):
+                stack.append(path)
+                continue
+            if (not _stat.S_ISREG(info.st_mode) or not name.startswith("rollout-")
+                    or not name.endswith(".jsonl") or info.st_mtime_ns < not_before_ns):
+                continue
+            rec = _rollout_head(path)
+            payload = rec.get("payload") if rec is not None else None
+            if (rec is not None and rec.get("type") == "session_meta"
+                    and isinstance(payload, dict) and payload.get("cwd") == workspace):
+                hits.append((payload.get("id"), path))
+    if len(hits) != 1:
+        raise BrainHold("native_attestation_missing", 'brain_route:detail_redacted')
+    session_id, path = hits[0]
+    if type(session_id) is not str or not _UUID_RE.match(session_id):
+        raise BrainHold("untrusted_native_attestation",
+                        "session id must be a lowercase UUID")
+    return session_id, path
+
+
+def codex_single_turn_id(text):
+    """The one turn id a headless ``codex exec`` rollout records. An exec runs ONE
+    turn; a rollout naming none, or two, is not the surface this reader attests."""
+    turns = set()
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            raise BrainHold("untrusted_native_attestation",
+                            'brain_route:detail_redacted') from None
+        if isinstance(rec, dict) and rec.get("type") == "turn_context":
+            payload = rec.get("payload")
+            turn = payload.get("turn_id") if isinstance(payload, dict) else None
+            if not _is_str(turn):
+                raise BrainHold("untrusted_native_attestation",
+                                'brain_route:detail_redacted')
+            turns.add(turn)
+    if len(turns) != 1:
+        raise BrainHold("native_attestation_missing" if not turns
+                        else "native_attestation_conflict",
+                        'brain_route:detail_redacted')
+    return next(iter(turns))
+
+
+def codex_exec_attestation_from_text(text):
+    """Attestation from the text of one bound exec rollout: the model and effort of
+    its single turn."""
+    return parse_native_attestation(
+        codex_turn_context_from_rollout(text, codex_single_turn_id(text)))
+
+
+def codex_attestation_for_exec(sessions_dir, workspace, *, not_before_ns=0):
+    """``(session_id, Attestation)`` for one headless ``codex exec`` dispatch, read
+    back from the rollout the CLI itself wrote: located by the dispatch's own fresh
+    working directory, proven by EVERY session_meta naming the same id and cwd, and
+    attested by the turn_context of its single turn. Every failure is a BrainHold;
+    a lookup error is ``untrusted_native_attestation`` (the forward path never
+    retries; crash recovery uses ``codex_exec_rollout`` directly)."""
+    try:
+        session_id, path = codex_exec_rollout(sessions_dir, workspace,
+                                              not_before_ns=not_before_ns)
+    except OSError:
+        raise BrainHold("untrusted_native_attestation", "rollout lookup failed") from None
+    text = codex_rollout_for_session(session_id, sessions_dir, workspace=workspace,
+                                     rollout_path=path)
+    return session_id, codex_exec_attestation_from_text(text)

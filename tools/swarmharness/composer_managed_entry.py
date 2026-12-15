@@ -40,6 +40,10 @@ others; it is opened ``O_NOFOLLOW`` and read from the validated descriptor.
   artifacts, invocation storage, acquisition log), ``policy`` (``state_dir``, ``live_yaml``, ``host_ref`` of the
   activated swarm config) and ``gate`` (``harness``, ``namespace``, ``source``,
   ``source_sha256`` of the memory gate). The config directory and the state root are distinct, not nested, and neither is under the evidence root's own ``ops`` or ``reviews`` subtrees.
+  A ``codex_native`` route names ``codex_executable`` and ``codex_home`` (private
+  directory INSIDE ``dispatch_root``, pinned as ``CODEX_HOME``: the operator's Codex
+  sign-in and the CLI's rollouts live there) in place of the Claude pair; every
+  other key and rule is the same.
 - ``authorizer_policy`` (object): ``mode`` (``"strict"``), ``require_plan_binding``
   (``true``) and REQUIRED ``allowed_executables`` (non-empty, absolute paths, at most 16).
   The launched ``argv[0]`` must resolve (realpath, device, inode) to one of them, and the
@@ -93,6 +97,7 @@ from .native_auth_observation import (
     PRODUCER_CONTRACTS, executable_refusal, resolve_executable_identity)
 from .worker_entry import Gate as MemoryGate
 from .native_claude_producer import CLAUDE_PRODUCER_CODE, NativeClaudeProducer
+from .native_codex_producer import CODEX_PRODUCER_CODE, NativeCodexProducer
 
 ENROLLMENT_SCHEMA_VERSION = 1
 _MAX_ENROLLMENT_BYTES = 64 * 1024
@@ -103,6 +108,11 @@ _ENROLLMENT_KEYS = frozenset({
 })
 _ASSEMBLY_KEYS = frozenset({
     "claude_executable", "claude_config_dir", "account_fingerprints", "state_root",
+    "policy", "gate",
+})
+# The Codex route names its CLI and its pinned CODEX_HOME instead of Claude's pair.
+_CODEX_ASSEMBLY_KEYS = frozenset({
+    "codex_executable", "codex_home", "account_fingerprints", "state_root",
     "policy", "gate",
 })
 _ASSEMBLY_POLICY_KEYS = frozenset({"state_dir", "live_yaml", "host_ref"})
@@ -133,6 +143,13 @@ _LOCAL_FS_MAGICS = frozenset({
     0x52654973,  # ReiserFS
 })
 HOLD_DISPATCH_UNAVAILABLE = "managed_dispatch_unavailable"
+
+# The routes the production assembly builds, by enrolled producer code: the stack
+# builder, the native producer class the registration requires, the preparation.
+_ASSEMBLED_ROUTES = {
+    CLAUDE_PRODUCER_CODE: (cma.build_claude_stack, NativeClaudeProducer, cma.ClaudePreparation),
+    CODEX_PRODUCER_CODE: (cma.build_codex_stack, NativeCodexProducer, cma.CodexPreparation),
+}
 
 
 # Typed callable runner that holds fail-closed before any dispatch. It is the very
@@ -240,6 +257,7 @@ def _open_trusted_file(path: Any, *, private_parent: bool, prefix: str,
     a directory). Returns ``(fd, fstat)``."""
     if prefix not in {"lease_authority", "dispatch_root", "enrollment",
                        "assembly_state_root", "assembly_claude_config_dir",
+                       "assembly_codex_home",
                        "authority_config", "routing"}:
         raise _Untrusted("composer_managed_entry:invalid_prefix")
     if type(path) is not str or not path.startswith("/"):
@@ -429,12 +447,15 @@ def _roots_overlap(paths: list[str]) -> bool:
     return False
 
 
-def _parse_assembly_spec(raw: Any, policy: Mapping[str, Any], dispatch_root: str) -> cma.AssemblySpec:
+def _parse_assembly_spec(raw: Any, policy: Mapping[str, Any], dispatch_root: str,
+                         producer_code: str = CLAUDE_PRODUCER_CODE) -> Any:
     """Validate the ``dispatch_assembly`` object (strict schema, trusted directories)
-    and bind it to the enrolled authorizer policy and evidence root."""
-    if type(raw) is not dict or set(raw) != _ASSEMBLY_KEYS:
+    and bind it to the enrolled authorizer policy and evidence root. The enrolled
+    producer decides which route's schema applies (Claude or Codex)."""
+    codex = producer_code == CODEX_PRODUCER_CODE
+    if type(raw) is not dict or set(raw) != (_CODEX_ASSEMBLY_KEYS if codex else _ASSEMBLY_KEYS):
         raise _Untrusted("dispatch_assembly_schema")
-    exe = raw["claude_executable"]
+    exe = raw["codex_executable" if codex else "claude_executable"]
     prints = raw["account_fingerprints"]
     refs = raw["policy"]
     gate = raw["gate"]
@@ -458,8 +479,12 @@ def _parse_assembly_spec(raw: Any, policy: Mapping[str, Any], dispatch_root: str
     # CLAUDE_CONFIG_DIR, and the native attestation is read from it. That directory
     # must therefore be inside the enrolled private evidence root (0700 chain), not
     # a separate sink; it may not be the dispatcher's own ``ops`` tree.
-    config_dir = _assembly_dir(raw["claude_config_dir"], "assembly_claude_config_dir",
-                               private_parent=True)
+    # The Codex CLI likewise writes its rollouts (the whole conversation) and keeps its
+    # sign-in under CODEX_HOME: the same placement rule binds it.
+    config_dir = (_assembly_dir(raw["codex_home"], "assembly_codex_home", private_parent=True)
+                  if codex else
+                  _assembly_dir(raw["claude_config_dir"], "assembly_claude_config_dir",
+                                private_parent=True))
     # Everything that ever holds proposal text lives INSIDE the enrolled private
     # evidence root, each in its own subtree: the dispatcher's ``ops``, the
     # reviewers' ``reviews``, the CLI config directory and the managed state.
@@ -482,12 +507,17 @@ def _parse_assembly_spec(raw: Any, policy: Mapping[str, Any], dispatch_root: str
         raise _Untrusted("dispatch_assembly_executable_unresolved")
     if identity not in allowed:
         raise _Untrusted("dispatch_assembly_executable_unallowed")
+    memory_gate = MemoryGate(gate["harness"], gate["namespace"], gate["source"],
+                             gate["source_sha256"])
+    if codex:
+        return cma.CodexAssemblySpec(
+            codex_executable=exe, codex_home=config_dir,
+            account_fingerprints=dict(prints), state_root=state_root,
+            policy_refs=dict(refs), gate=memory_gate)
     return cma.AssemblySpec(
         claude_executable=exe, claude_config_dir=config_dir,
         account_fingerprints=dict(prints), state_root=state_root,
-        policy_refs=dict(refs),
-        gate=MemoryGate(gate["harness"], gate["namespace"], gate["source"],
-                            gate["source_sha256"]))
+        policy_refs=dict(refs), gate=memory_gate)
 
 
 # --------------------------------------------------------------------------
@@ -713,13 +743,15 @@ def build_managed_dispatch(
         receipt_authority = cr.ManagedReceiptAuthority(
             dispatch_root=dispatch_root, lease_store=lease_store,
             claude_projects_dir=cr.enrolled_claude_projects_dir(
+                enrollment.get("dispatch_assembly"), dispatch_root),
+            codex_sessions_dir=cr.enrolled_codex_sessions_dir(
                 enrollment.get("dispatch_assembly"), dispatch_root))
     except _Untrusted as refused:
         return _hold("managed_not_enrolled", refused.reason)
     except (ValueError, TypeError, OSError, LeaseSchemaError, LeaseIdentityError, sqlite3.Error):
         return _hold("managed_not_enrolled", "receipt_authority_unavailable")
 
-    spec: cma.AssemblySpec | None = None
+    spec: Any = None
     if not injected:
         # Whatever the seam does not supply is built from the enrollment. Without the
         # operator inputs there is nothing to build from: one typed hold, no marker.
@@ -728,7 +760,7 @@ def build_managed_dispatch(
             return _hold(HOLD_DISPATCH_UNAVAILABLE, "dispatch_assembly_unavailable",
                          receipt_authority=receipt_authority)
         try:
-            spec = _parse_assembly_spec(raw_assembly, policy, dispatch_root)
+            spec = _parse_assembly_spec(raw_assembly, policy, dispatch_root, producer_code)
         except _Untrusted as refused:
             return _hold("managed_not_enrolled", refused.reason,
                          receipt_authority=receipt_authority)
@@ -738,7 +770,7 @@ def build_managed_dispatch(
         if remote_route is None:
             return _hold(HOLD_DISPATCH_UNAVAILABLE, "dispatch_assembly_requires_remote_authority",
                          receipt_authority=receipt_authority)
-        if producer_code != CLAUDE_PRODUCER_CODE:
+        if producer_code not in _ASSEMBLED_ROUTES:
             return _hold(HOLD_DISPATCH_UNAVAILABLE, "dispatch_assembly_producer_unsupported",
                          receipt_authority=receipt_authority)
 
@@ -750,7 +782,7 @@ def build_managed_dispatch(
     if producer is None:
         assert spec is not None
         try:
-            producer, verifier = cma.build_claude_stack(spec)
+            producer, verifier = _ASSEMBLED_ROUTES[producer_code][0](spec)
         except cma.AssemblyHold as refused:
             return _hold(HOLD_DISPATCH_UNAVAILABLE, refused.reason,
                          receipt_authority=receipt_authority)
@@ -758,8 +790,9 @@ def build_managed_dispatch(
     # The instance-bound registration is CONSTRUCTED from the enrolled
     # (harness, producer) pair and the registered objects; a label never qualifies.
     try:
-        if producer_code == CLAUDE_PRODUCER_CODE and not isinstance(producer, NativeClaudeProducer):
-            raise ValueError("claude route needs the native Claude producer")
+        if (producer_code in _ASSEMBLED_ROUTES
+                and not isinstance(producer, _ASSEMBLED_ROUTES[producer_code][1])):
+            raise ValueError("an assembled route needs its native producer")
         registration = QualifiedProducerRegistration(producer_code, producer, verifier)
     except (ValueError, TypeError, AttributeError):
         return _hold(
@@ -775,7 +808,7 @@ def build_managed_dispatch(
         if prepare is None:
             assert spec is not None and remote_route is not None
             remote = enrollment["lease_authority_remote"]
-            prepare = cma.ClaudePreparation(
+            prepare = _ASSEMBLED_ROUTES[producer_code][2](
                 spec, registration=registration, lease_store=lease_store,
                 remote=(remote["pool_id"], remote["host_id"], remote["slot_id"]),
                 dispatch_root=dispatch_root, route_harness=route_harness,

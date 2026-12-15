@@ -106,7 +106,7 @@ LEGACY_MINER_INSTALL = ".local/bin/composer-tick.py"
 CONFIG_SCHEMA = "composer-managed-callsite-config-v1"
 _CONFIG_KEYS = frozenset({"config_schema", "generation_dir", "expected_digest", "enrollment_path"})
 
-# Embedded copy of the stager's CLOSED_MODULE_SET (25 modules). A drift test
+# Embedded copy of the stager's CLOSED_MODULE_SET (26 modules). A drift test
 # compares this against stage_managed_composer.CLOSED_MODULE_SET.
 CLOSED_MODULE_SET = frozenset({
     "auth_lease_authority.py",
@@ -125,6 +125,7 @@ CLOSED_MODULE_SET = frozenset({
     "durable_fs.py",
     "native_auth_observation.py",
     "native_claude_producer.py",
+    "native_codex_producer.py",
     "review_completion.py",
     "review_invocation.py",
     "review_jobs.py",

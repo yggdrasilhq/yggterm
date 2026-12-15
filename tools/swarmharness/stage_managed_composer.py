@@ -71,6 +71,7 @@ TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
         "composer_review.py",
         "native_auth_observation.py",
         "native_claude_producer.py",
+        "native_codex_producer.py",
         "worker_entry.py",
     ),
     "composer_managed_assembly.py": (
@@ -83,6 +84,7 @@ TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
         "durable_fs.py",
         "native_auth_observation.py",
         "native_claude_producer.py",
+        "native_codex_producer.py",
         "review_completion.py",
         "review_invocation.py",
         "review_jobs.py",
@@ -91,6 +93,7 @@ TRANSITIVE_DEPS: dict[str, tuple[str, ...]] = {
         "worker_entry.py",
     ),
     "native_claude_producer.py": ("native_auth_observation.py",),
+    "native_codex_producer.py": ("native_auth_observation.py",),
     "broker_worker_adapter.py": (
         "durable_fs.py",
         "review_invocation.py",

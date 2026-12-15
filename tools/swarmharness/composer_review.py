@@ -967,8 +967,17 @@ def select_route(host, now_epoch):
             pins[key] = value
     selection, next_ledger = br.resolve_brain_route(
         cfg, "reviewer", observations, now_epoch=now_epoch, ledger=ledger,
-        pins=pins or None)
+        pins=pins or None, proven_sources=_managed_proven_sources())
     return selection, next_ledger, loaded.get("revision")
+
+
+def _managed_proven_sources():
+    """The native sources a managed run may select: exactly the one its enrolled
+    preparation reads back (the quota source is that preparation's bound method).
+    None (the direct path's proven set) when no managed preparation names one."""
+    owner = getattr(_QUOTA_SOURCE_FACTORY, "__self__", None)
+    source = getattr(owner, "attested_native_source", None)
+    return frozenset({source}) if type(source) is str and source else None
 
 
 def transport_argv(selection, transport, prompt, session_id):
@@ -1572,7 +1581,8 @@ _FIXED_HOLD_REASONS = frozenset(
      "authority_unenrolled", "authority_uninitialized"}
     | {f"{prefix}_{suffix}"
        for prefix in ("enrollment", "lease_authority", "dispatch_root",
-                      "assembly_state_root", "assembly_claude_config_dir")
+                      "assembly_state_root", "assembly_claude_config_dir",
+                      "assembly_codex_home")
        for suffix in ("not_absolute", "outside_home", "path_components",
                       "home_unavailable", "ancestor_untrusted",
                       "ancestor_unavailable", "parent_not_private", "absent",
@@ -2638,6 +2648,21 @@ def enrolled_claude_projects_dir(assembly, dispatch_root):
     return Path(os.path.normpath(config_dir)) / "projects"
 
 
+def enrolled_codex_sessions_dir(assembly, dispatch_root):
+    """The Codex rollout directory an enrollment's ``dispatch_assembly`` binds:
+    ``<codex_home>/sessions`` when the enrolled ``codex_home`` is an absolute path
+    inside the enrolled evidence root, else None (pure, like the Claude twin)."""
+    if not isinstance(assembly, dict) or not isinstance(dispatch_root, (str, os.PathLike)):
+        return None
+    home = assembly.get("codex_home")
+    if type(home) is not str or not os.path.isabs(home):
+        return None
+    root = Path(os.fspath(dispatch_root))
+    if not root.is_absolute() or not _path_within(Path(home), root):
+        return None
+    return Path(os.path.normpath(home)) / "sessions"
+
+
 @dataclass(frozen=True)
 class ManagedReceiptAuthority:
     """Journal and lease authorities for managed terminal receipts.
@@ -2654,20 +2679,25 @@ class ManagedReceiptAuthority:
     # inside the enrolled evidence root). Crash recovery of a Claude attempt reads the
     # native attestation from it, never from the home default.
     claude_projects_dir: Any = None
+    # The ENROLLED Codex rollout directory (``<codex_home>/sessions``, inside the
+    # enrolled evidence root): crash recovery of a Codex attempt reads it.
+    codex_sessions_dir: Any = None
 
     def __post_init__(self):
         root = self.dispatch_root
         if not isinstance(root, (str, os.PathLike)) or not str(os.fspath(root)):
             raise ValueError("dispatch_root must be a path")
         object.__setattr__(self, "dispatch_root", Path(os.fspath(root)))
-        projects = self.claude_projects_dir
-        if projects is not None:
-            if not isinstance(projects, (str, os.PathLike)):
-                raise ValueError("claude_projects_dir must be a path")
-            projects = Path(os.fspath(projects))
-            if not projects.is_absolute() or not _path_within(projects, self.dispatch_root):
-                raise ValueError("claude_projects_dir must be inside the evidence root")
-            object.__setattr__(self, "claude_projects_dir", projects)
+        for name in ("claude_projects_dir", "codex_sessions_dir"):
+            native = getattr(self, name)
+            if native is None:
+                continue
+            if not isinstance(native, (str, os.PathLike)):
+                raise ValueError(f"{name} must be a path")
+            native = Path(os.fspath(native))
+            if not native.is_absolute() or not _path_within(native, self.dispatch_root):
+                raise ValueError(f"{name} must be inside the evidence root")
+            object.__setattr__(self, name, native)
         if (not callable(getattr(self.lease_store, "get_lease", None))
                 or getattr(self.lease_store, "authority_path", None) is None):
             raise ValueError("lease_store must be a pinned lease authority")
@@ -4381,11 +4411,50 @@ def _read_recovery_transcript(session_id, projects_dir) -> str:
         raise br.BrainHold("native_attestation_missing", "brain_route:detail_redacted") from None
 
 
+# Slack under the binding's write time when locating a Codex rollout by mtime: the
+# binding is written before the launch, the rollout after; the slack only absorbs
+# filesystem timestamp granularity.
+CODEX_ROLLOUT_SLACK_NS = 1_000_000_000
+
+
+def _codex_recovery_attestation(sessions_dir, workspace, bound_at_ns):
+    """Attestation of a crashed Codex attempt, re-read from the rollout its CLI wrote:
+    located by the dispatch's working directory and the binding's write time (the
+    forward path's lookup). An UNAVAILABLE read re-raises ``OSError`` (retried);
+    anything else that does not attest raises ``ValueError`` (settled as a decoder
+    failure)."""
+    if (sessions_dir is None or type(workspace) is not str or not os.path.isabs(workspace)
+            or type(bound_at_ns) is not int or bound_at_ns <= 0):
+        raise ValueError("codex_session_unreconstructible")
+    try:
+        session_id, path = br.codex_exec_rollout(
+            sessions_dir, workspace,
+            not_before_ns=max(0, bound_at_ns - CODEX_ROLLOUT_SLACK_NS))
+        text = path.read_bytes().decode("utf-8")
+        return br.codex_exec_attestation_from_text(
+            br.codex_rollout_text_bound(text, session_id, workspace))
+    except OSError as exc:
+        if _transcript_unavailable(exc):
+            raise                  # UNAVAILABLE: retried, never settled
+        raise ValueError("codex_attestation_unreconstructible") from None
+    except (br.BrainHold, ValueError, TypeError, UnicodeError):
+        raise ValueError("codex_attestation_unreconstructible") from None
+
+
 def _recovery_dispatcher(f):
     from . import broker_worker_adapter as bwa
     binding = f["binding"]
     readback = None
-    if _is_claude_recovery(f):
+    if isinstance(binding, dict) and binding.get("provider") == "openai":
+        sessions_dir = getattr(f["authority"], "codex_sessions_dir", None)
+
+        def _codex_readback(_data: bytes) -> dict[str, str]:
+            att = _codex_recovery_attestation(sessions_dir, binding.get("workspace"),
+                                              binding.get("bound_at_ns"))
+            return {"model": att.model, "provider": "openai", "effort": att.effort}
+
+        readback = _codex_readback
+    elif _is_claude_recovery(f):
         session_id = binding.get("session_id") or binding.get("session")
         projects_dir = _recovery_projects_dir(f["authority"], binding)
 

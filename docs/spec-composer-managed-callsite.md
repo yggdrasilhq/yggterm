@@ -9,7 +9,7 @@ keeps working only until a managed enrollment exists for the same state.
 ## Trust model
 
 Everything the bootstrap trusts before verification is in the bootstrap file
-itself: the closed 25-module set (the lane's managed review modules, `composer_managed_entry.py`, `composer_managed_assembly.py` and `native_claude_producer.py`), the canonical initializer bytes and the
+itself: the closed 26-module set (the lane's managed review modules, `composer_managed_entry.py`, `composer_managed_assembly.py`, `native_claude_producer.py` and `native_codex_producer.py`), the canonical initializer bytes and the
 trusted-file rules. It runs as `python3 -I -B composer-managed-tick.py`
 (isolated: no user site, no `PYTHON*` environment, no working or script
 directory on `sys.path`, no bytecode). A unit that launches it without `-I -B`
@@ -153,7 +153,7 @@ The enrollment file follows the trusted file rule. Allowed keys only:
   instance-bound `QualifiedProducerRegistration` is built from the enrolled
   (`route_harness`, `producer_code`) pair and the registered producer, log and
   provenance-verifier objects (a label is never a registration; the Claude route
-  requires a `NativeClaudeProducer`); an unbindable registration holds
+  requires a `NativeClaudeProducer`, the Codex route a `NativeCodexProducer`); an unbindable registration holds
   `activation_route_unqualified` / `producer_registration_unbound`. The
   `ManagedReceiptAuthority` is built from the enrolled `dispatch_root` and a
   `LeaseStore` pinned to the enrolled `(dev, inode)`; the same authority is
@@ -170,7 +170,11 @@ The enrollment file follows the trusted file rule. Allowed keys only:
   pinned as `CLAUDE_CONFIG_DIR`), `account_fingerprints` (`{account_id: sha256}`),
   `state_root` (private directory INSIDE `dispatch_root`, its own subtree: acquisition log, stdin artifacts, job and broker stores; outside it or under `ops`/`reviews` holds `dispatch_assembly_state_outside_evidence`), `policy` (`state_dir`, `live_yaml`,
   `host_ref` of the activated swarm config) and `gate` (`harness`, `namespace`,
-  `source`, `source_sha256`). The config directory and `state_root` are distinct and not nested. There is no `workspace` key: the reviewers' working area is the evidence root's own `reviews` subtree.
+  `source`, `source_sha256`). The config directory and `state_root` are distinct and not nested.
+  A `codex_native` enrollment names `codex_executable` and `codex_home` in place of the
+  Claude pair and is built into `CodexPreparation`, the same preparation with the
+  Codex producer, launch argv and rollout attestation
+  (`spec-codex-activation-producer.md`); everything below applies to both routes. There is no `workspace` key: the reviewers' working area is the evidence root's own `reviews` subtree.
   One construction path serves production and tests: a piece the test seam
   (`ManagedDependencies`) supplies replaces the production piece, every other piece
   is built here. Built:
@@ -233,7 +237,7 @@ The enrollment file follows the trusted file rule. Allowed keys only:
   `dispatch_assembly_{config,state}_outside_evidence`;
   `dispatch_assembly_executable_{unresolved,unallowed}`;
   `dispatch_assembly_requires_remote_authority`;
-  `dispatch_assembly_producer_unsupported` (only `claude_native` is assemblable);
+  `dispatch_assembly_producer_unsupported` (only `claude_native` and `codex_native` are assemblable);
   `dispatch_assembly_{log,producer,policy,gate,reviews,broker,dispatcher}_unavailable`. A
   prepare-time defect raises a typed `managed_dispatch_unavailable` hold with
   `dispatch_assembly_{route_mismatch,account_unenrolled,batch_invalid,
@@ -496,7 +500,9 @@ status `2` (`RETIRED_INVOCATION_EXIT`) and does nothing.
 
 Crash recovery of a Claude attempt reads the session transcript from the ENROLLED
 `claude_config_dir/projects`, pinned on the controller's receipt authority, never
-from the home default.
+from the home default. A Codex attempt is recovered from the rollout under the
+enrolled `codex_home/sessions`, located by the `workspace` and `bound_at_ns` the
+binding records (`spec-codex-activation-producer.md` §4).
 
 ## Outbox fence (the miners' real outbox)
 
