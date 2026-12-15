@@ -112,6 +112,9 @@ else:
 class _AssemblyBase(_CallsiteBase):
     """A complete invented deployment: remote authority, claude CLI, policy, gate."""
 
+    # the reviewer lane the activated config routes to (a subclass may name another)
+    binding_ref, profile_ref = BINDING, PROFILE
+
     def setUp(self) -> None:
         super().setUp()
         # lease authority (what the fake ssh reaches)
@@ -132,9 +135,9 @@ class _AssemblyBase(_CallsiteBase):
         self.server_config_path = self.home / "lease-server.json"
         self._write_private(self.server_config_path, json.dumps(
             RoutingTable.from_mapping(routing).authority_config(
-                "auth-m", self.store_path, str(self.routing_path), bindings=(BINDING,))))
+                "auth-m", self.store_path, str(self.routing_path), bindings=(self.binding_ref,))))
         self.server_config = AuthorityConfig("auth-m", self.store_path, "ctl-m",
-                                             ((POOL, HOST, SLOT),), bindings=(BINDING,))
+                                             ((POOL, HOST, SLOT),), bindings=(self.binding_ref,))
         initialize_authority(self.server_config)      # a new authority is initialized explicitly
         self.transport = InProcessTransport(self.server_config)
         # the fake ssh: runs the real server entry locally (no network)
@@ -195,9 +198,9 @@ class _AssemblyBase(_CallsiteBase):
         for account in cfg["catalog"]["accounts"].values():
             account["permitted_hosts"] = [HOST]
         reviewer = cfg["roles"]["reviewer"]
-        reviewer.update(default_binding_ref=BINDING, binding_refs=[BINDING],
+        reviewer.update(default_binding_ref=self.binding_ref, binding_refs=[self.binding_ref],
                         fallback_binding_refs=[])
-        reviewer["routing"] = {"preferred_profile_ref": PROFILE, "fallback_profile_refs": [],
+        reviewer["routing"] = {"preferred_profile_ref": self.profile_ref, "fallback_profile_refs": [],
                                "max_concurrent_slots": 8, "parallel": {"strategy": "single"}}
         receipt = sc.accept(cfg, proposed_by="owner", state_dir=self.policy_state,
                             change_id=cfg["identity"]["change_id"])
@@ -587,7 +590,7 @@ class MissingPieceTests(_AssemblyBase):
         self.assertHeld(self._build(), "managed_dispatch_unavailable",
                         "dispatch_assembly_log_unavailable")
 
-    def test_only_the_claude_route_is_assemblable(self) -> None:
+    def test_only_the_native_claude_and_codex_routes_are_assemblable(self) -> None:
         self._enroll(route_harness="codex", producer_code="codex_ro",
                      qualified_producers={"codex": "codex_ro"})
         self.assertHeld(self._build(), "managed_dispatch_unavailable",

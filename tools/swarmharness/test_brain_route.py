@@ -686,6 +686,82 @@ class EverySessionMetaMustAgree(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "native_session_mismatch")
 
 
+
+class CodexExecRollout(unittest.TestCase):
+    """The headless ``codex exec`` reader the managed Codex adapter uses: the
+    rollout is found by the dispatch's own working directory (exec takes no
+    session id), its single turn attests, and the direct path stays unproven."""
+
+    WS = "/seed/review-0001"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.sessions = Path(self.tmp.name) / "sessions"
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_rollout_found_by_workspace_attests_its_single_turn(self):
+        sid = "019a3c5e-7b21-7d4f-9a86-2e41c0b7f3d9"   # exec ids are UUIDv7
+        fx.seed_codex_rollout(self.sessions, str(uuid.uuid4()), "t-other",
+                              workspace="/seed/review-0002")
+        fx.seed_codex_rollout(self.sessions, sid, "t-1", workspace=self.WS)
+        got, att = br.codex_attestation_for_exec(self.sessions, self.WS)
+        self.assertEqual(got, sid)
+        self.assertEqual((att.source, att.model, att.effort),
+                         ("codex_turn_context", "gpt-6.2-sol", "high"))
+
+    def test_zero_or_two_rollouts_for_one_workspace_hold(self):
+        with self.assertRaises(br.BrainHold) as ctx:
+            br.codex_attestation_for_exec(self.sessions, self.WS)
+        self.assertEqual(ctx.exception.code, "native_attestation_missing")
+        fx.seed_codex_rollout(self.sessions, str(uuid.uuid4()), "t-1", workspace=self.WS)
+        fx.seed_codex_rollout(self.sessions, str(uuid.uuid4()), "t-2", workspace=self.WS)
+        with self.assertRaises(br.BrainHold) as ctx:
+            br.codex_attestation_for_exec(self.sessions, self.WS)
+        self.assertEqual(ctx.exception.code, "native_attestation_missing")
+
+    def test_rollouts_older_than_the_dispatch_are_not_opened(self):
+        import os
+        f = fx.seed_codex_rollout(self.sessions, str(uuid.uuid4()), "t-1", workspace=self.WS)
+        os.utime(f, ns=(10**18, 10**18))
+        with self.assertRaises(br.BrainHold):
+            br.codex_attestation_for_exec(self.sessions, self.WS, not_before_ns=2 * 10**18)
+        self.assertEqual(
+            br.codex_attestation_for_exec(self.sessions, self.WS,
+                                          not_before_ns=10**18)[1].effort, "high")
+
+    def test_a_second_turn_or_a_foreign_session_meta_holds(self):
+        sid = str(uuid.uuid4())
+        fx.seed_codex_rollout(self.sessions, sid, "t-1", workspace=self.WS, extra_lines=(
+            json.dumps({"type": "turn_context",
+                        "payload": {"model": "gpt-6.2-sol", "effort": "low",
+                                    "turn_id": "t-2"}}),))
+        with self.assertRaises(br.BrainHold) as ctx:
+            br.codex_attestation_for_exec(self.sessions, self.WS)
+        self.assertEqual(ctx.exception.code, "native_attestation_conflict")
+        ws2 = "/seed/review-0003"
+        fx.seed_codex_rollout(self.sessions, str(uuid.uuid4()), "t-1", workspace=ws2,
+                              extra_lines=(json.dumps({"type": "session_meta", "payload": {
+                                  "id": str(uuid.uuid4()), "cwd": ws2}}),))
+        with self.assertRaises(br.BrainHold):
+            br.codex_attestation_for_exec(self.sessions, ws2)
+
+    def test_proven_sources_admit_codex_only_when_named(self):
+        sel, _ = br.resolve_brain_route(load_candidate(), "reviewer",
+                                        fresh_pair(opus_quota=0), now_epoch=NOW,
+                                        proven_sources={"codex_turn_context"})
+        self.assertEqual((sel["profile_ref"], sel["native_source"]),
+                         (SOL, "codex_turn_context"))
+        with self.assertRaises(br.BrainHold):
+            br.resolve_brain_route(load_candidate(), "reviewer", fresh_pair(opus_quota=0),
+                                   now_epoch=NOW)
+        with self.assertRaises(br.BrainHold) as ctx:
+            br.resolve_brain_route(load_candidate(), "reviewer", fresh_pair(),
+                                   now_epoch=NOW, proven_sources={"invented_source"})
+        self.assertEqual(ctx.exception.code, "untrusted_native_attestation")
+
+
 if __name__ == "__main__":
     # load from this namespace explicitly: runpy-style invocation leaves
     # sys.modules['__main__'] pointing at the launcher, not at these tests

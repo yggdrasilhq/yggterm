@@ -424,7 +424,7 @@ class BootstrapVerifyBeforeLoadTests(_CallsiteBase):
     def test_embedded_closed_set_and_initializers_match_the_stager(self) -> None:
         tick_mod = _load_managed_tick_module()
         self.assertEqual(tick_mod.CLOSED_MODULE_SET, smc.CLOSED_MODULE_SET)
-        self.assertEqual(len(tick_mod.CLOSED_MODULE_SET), 25)
+        self.assertEqual(len(tick_mod.CLOSED_MODULE_SET), 26)
         self.assertEqual(tick_mod._TOOLS_INIT_BYTES, smc._TOOLS_INIT_BYTES)
         self.assertEqual(tick_mod._SWARMHARNESS_INIT_BYTES, smc._SWARMHARNESS_INIT_BYTES)
 

@@ -10,6 +10,7 @@ import secrets
 import stat
 from types import MappingProxyType
 from typing import Any, Callable, Mapping
+import time
 
 from . import broker_worker_adapter as bwa
 from . import composer_review as cr
@@ -247,7 +248,9 @@ def _nonempty_str(value: Any) -> bool:
 
 
 
-_CREDENTIAL_PREFIXES = ("CLAUDE_", "ANTHROPIC_")
+# the credential-bearing environment keys of every adapter (Claude, Codex): a launch
+# may carry only what its producer observed, and never another harness's
+_CREDENTIAL_PREFIXES = ("CLAUDE_", "ANTHROPIC_", "CODEX_", "OPENAI_")
 
 
 def _credential_context_refusal(producer: Any, environment: Mapping[str, str]) -> str | None:
@@ -1147,6 +1150,10 @@ class ManagedComposerRunner:
                     "store_root": str(store.root),
                     "dispatch_root": str(evidence_root),
                     "broker_root": str(broker_root) if broker_root is not None else "",
+                    # where and from when the CLI's own record of this run is found
+                    # (a Codex rollout is located by its working directory)
+                    "workspace": os.path.realpath(dispatch_cwd),
+                    "bound_at_ns": time.time_ns(),
                 }
                 if isinstance(expected_identity, ExpectedNativeIdentity):
                     binding_payload["provider"] = expected_identity.provider

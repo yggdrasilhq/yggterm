@@ -75,7 +75,7 @@ _SQLITE_MAX_INT = (1 << 63) - 1
 _UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 _SLUG_RE = re.compile(r"[a-z][a-z0-9-]{0,63}")
-SUPPORTED_PRODUCER_CODES = frozenset({"codex_ro", "ag_native", "claude_native"})
+SUPPORTED_PRODUCER_CODES = frozenset({"codex_ro", "ag_native", "claude_native", "codex_native"})
 SUPPORTED_PROVIDERS = frozenset({"openai", "anthropic", "google", "zai", "opencode", "moonshot"})
 # The one supported schema (version 5). A database written by any other version is
 # refused (``LeaseSchemaError``); no migration is provided.
