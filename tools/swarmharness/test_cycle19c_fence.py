@@ -162,7 +162,8 @@ def _ungated_low_level_calls(source, module="composer_review.py"):
         visit_AsyncFunctionDef = visit_FunctionDef
         def visit_Call(self, node):
             name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
-            retry_cleanup = (name == "_clear_managed_intent" and self.function == "reconcile_kept_batch"
+            retry_cleanup = (module == "composer_review.py" and name == "_clear_managed_intent"
+                             and self.function == "reconcile_kept_batch"
                              and self.retry_branch)
             if (name in allowed and not retry_cleanup
                     and (module != "composer_review.py" or self.function not in allowed[name])):
