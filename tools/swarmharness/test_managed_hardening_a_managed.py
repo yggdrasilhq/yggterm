@@ -184,7 +184,7 @@ class TickBoundary(unittest.TestCase):
         "t = importlib.util.module_from_spec(spec); spec.loader.exec_module(t)\n"
         "t.load_config = lambda p: {}\n"
         "class Boom(BaseException):\n    pass\n"
-        "def boom(config):\n"
+        "def boom(config, reconcile=None):\n"
         "    kind = sys.argv[2]\n"
         "    if kind == 'boom':\n        raise Boom('PRIVATE-PAYLOAD-77')\n"
         "    raise SystemExit(eval(kind))\n"
@@ -305,10 +305,17 @@ class PrivateSessionAndFixedDiagnostics(callsite._ManagedRunBase):
                 self.assertIn(f"{prefix}_{suffix}", cr._FIXED_HOLD_REASONS)
 
 
+def _scratch_base(home: Path) -> Path:
+    """The disk-backed scratch root, created when a fresh home lacks it."""
+    base = home / ".yggterm/scratchpad"
+    base.mkdir(parents=True, exist_ok=True)
+    return base
+
+
 class StageSmokeImportsTheStagedGeneration(unittest.TestCase):
     def _staged(self, name):
         import tempfile
-        root = Path(tempfile.mkdtemp(dir=Path.home() / ".yggterm/scratchpad"))
+        root = Path(tempfile.mkdtemp(dir=_scratch_base(Path.home())))
         self.addCleanup(lambda: (callsite._make_tree_writable(root), shutil.rmtree(root, ignore_errors=True)))
         manifest = smc.build_manifest(callsite.REPO_ROOT, source_revision=name)
         staged = smc.stage_managed_composer(callsite.REPO_ROOT, root / "staging", manifest,
@@ -438,7 +445,7 @@ class ExecutableBoundToTheProducer(_BindingWorld):
 
     def _scratch(self):
         import tempfile
-        root = Path(tempfile.mkdtemp(dir=Path.home() / ".yggterm/scratchpad"))
+        root = Path(tempfile.mkdtemp(dir=_scratch_base(Path.home())))
         self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
         return root
 
@@ -562,8 +569,7 @@ class ExecutableAllowlistRequired(callsite._CallsiteBase):
         import pwd
         import tempfile
         # the fixture patches $HOME; scratch goes to the account's real disk-backed home
-        scratch = Path(pwd.getpwuid(os.getuid()).pw_dir) / ".yggterm/scratchpad"
-        root = Path(tempfile.mkdtemp(dir=scratch))
+        root = Path(tempfile.mkdtemp(dir=_scratch_base(Path(pwd.getpwuid(os.getuid()).pw_dir))))
         self.addCleanup(lambda: shutil.rmtree(root, ignore_errors=True))
         real = root / "tool"
         shutil.copyfile(sys.executable, real)

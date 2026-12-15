@@ -245,6 +245,10 @@ def _need(cond, msg: str):
         raise ValueError(msg)
 
 
+# Counts are exact; this bound only rejects a corrupt or hostile document.
+MAX_COUNT = 10**9
+
+
 def _is_int(v, lo: int, hi: int) -> bool:
     return type(v) is int and lo <= v <= hi
 
@@ -265,11 +269,11 @@ def validate_sessions_summary(s) -> None:
         return
     _need(type(s) is dict and set(s) == set(SESSION_STATES), "invalid sessions_summary keys")
     for k in SESSION_STATES:
-        _need(_is_int(s[k], 0, 10000), "invalid sessions_summary count")
+        _need(_is_int(s[k], 0, MAX_COUNT), "invalid sessions_summary count")
 
 
 def validate_leases(v) -> None:
-    _need(v == "unknown" and type(v) is str or _is_int(v, 0, 10000), "invalid leases_active")
+    _need(v == "unknown" and type(v) is str or _is_int(v, 0, MAX_COUNT), "invalid leases_active")
 
 
 def validate_error_item(err) -> None:
@@ -2252,7 +2256,7 @@ def _local_row(root: Path, name: str, nonce: str, now: float) -> tuple[dict, dic
     if doc is not None:
         try:
             found, _ = ygg_agent.scan_host(root, name, doc["host_id"], ygg_agent.HARNESSES)
-            sessions = {s: min(sum(r["attention"] == s for r in found), 10000) for s in SESSION_STATES}
+            sessions = {s: sum(r["attention"] == s for r in found) for s in SESSION_STATES}
             code = None
         except V1Error as exc:
             code = exc.error_code
@@ -2388,8 +2392,7 @@ def compute_totals(pairs: list) -> dict:
     if non_live > 0 or live == 0:
         leases = "unknown"
     return {"live_hosts": live, "non_live_hosts": non_live, "scope": "live_only",
-            "sessions_summary": {k: min(v, 10000) for k, v in sessions.items()} if live else "unknown",
-            "leases_active": leases if leases == "unknown" else min(leases, 10000)}
+            "sessions_summary": sessions if live else "unknown", "leases_active": leases}
 
 
 def snapshot_dir(root: Path) -> Path:

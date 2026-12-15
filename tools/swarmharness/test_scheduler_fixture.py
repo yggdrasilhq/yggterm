@@ -96,7 +96,35 @@ def _is_fixture_call(expr: ast.AST, fixture_names: set[str], module_names: set[s
     return False
 
 
-def _uses_scheduler_fixture(source: str) -> bool:
+def _delegated_fixture(tree: ast.Module, root: Path) -> bool:
+    """True when module setup and teardown are exactly ``alias.setUpModule()`` and
+    ``alias.tearDownModule()`` for one imported sibling test module that itself
+    owns the fixture (one level, so a cycle cannot loop)."""
+    aliases = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.level == 1 and not stmt.module:
+            for alias in stmt.names:
+                aliases[alias.asname or alias.name] = alias.name
+    calls = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.FunctionDef) and stmt.name in ("setUpModule", "tearDownModule"):
+            body = stmt.body
+            if (len(body) != 1 or not isinstance(body[0], ast.Expr) or not isinstance(body[0].value, ast.Call)):
+                return False
+            func = body[0].value.func
+            if not (isinstance(func, ast.Attribute) and func.attr == stmt.name
+                    and isinstance(func.value, ast.Name) and func.value.id in aliases
+                    and not body[0].value.args and not body[0].value.keywords):
+                return False
+            calls[stmt.name] = aliases[func.value.id]
+    if set(calls) != {"setUpModule", "tearDownModule"} or len(set(calls.values())) != 1:
+        return False
+    target = root / (next(iter(calls.values())) + ".py")
+    return target.name.startswith("test_") and target.is_file() and _uses_scheduler_fixture(
+        target.read_text(encoding="utf-8"), None)
+
+
+def _uses_scheduler_fixture(source: str, root: Path | None = _ROOT) -> bool:
     tree = ast.parse(source)
     fixture_names: set[str] = set()
     module_names: set[str] = set()
@@ -113,6 +141,8 @@ def _uses_scheduler_fixture(source: str) -> bool:
                 teardown_fn = stmt
     if setup_fn is None or teardown_fn is None:
         return False
+    if root is not None and _delegated_fixture(tree, root):
+        return True
 
     setup_globals: set[str] = set()
     bound_name: str | None = None

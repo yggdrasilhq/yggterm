@@ -367,7 +367,12 @@ def observe_processes(home: Path) -> dict:
             if directory.stat().st_uid != os.getuid():
                 continue
             argv = [a.decode("utf-8", "replace") for a in (directory / "cmdline").read_bytes().split(b"\0") if a]
+        except (FileNotFoundError, ProcessLookupError):
+            continue  # the process exited mid-scan
         except OSError:
+            # Our own process whose command line cannot be read may be a live
+            # CLI of either harness; resume must not launch a second one.
+            seen["unresolved"].update(("claude-code", "codex"))
             continue
         harness, args = _harness_of(argv)
         if harness is None or int(name) in accounted:

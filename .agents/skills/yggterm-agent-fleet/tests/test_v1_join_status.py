@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import unittest
@@ -66,15 +67,28 @@ class WireValidatorTests(unittest.TestCase):
             {"ygg_version": "../../etc/passwd"}, {"ygg_version": "1.0"}, {"sample_nonce": "a b"},
             {"sample_nonce": "x" * 65}, {"host_id": "a/b"}, {"ssh_login": "Root!"}, {"latency_ms": 60001},
             {"ttl_seconds": 86401}, {"as_of": "2026-13-01T10:00:00Z"}, {"as_of": "yesterday"},
-            {"leases_active": 10001}, {"leases_active": True}, {"reachability": "up"},
+            {"leases_active": ygg_v1.MAX_COUNT + 1}, {"leases_active": True}, {"reachability": "up"},
             {"services": {"daemon": "live", "dispatch": "live", "extra": "x"}},
-            {"sessions_summary": dict(ygg_v1.empty_sessions_summary(), running=10001)},
+            {"sessions_summary": dict(ygg_v1.empty_sessions_summary(), running=ygg_v1.MAX_COUNT + 1)},
             {"sessions_summary": dict(ygg_v1.empty_sessions_summary(), extra=1)},
             {"error_code": "not_in_catalogue"}, {"name": "UPPER"},
         ]
         for over in bad_rows:
             with self.assertRaises(ValueError, msg=str(over)):
                 ygg_v1.validate_envelope(self.status_env(**over), "status")
+
+    def test_counts_above_ten_thousand_are_exact_and_valid(self):
+        """A host with more exited sessions than the old clamp reports the exact count."""
+        import ygg_agent
+        rows = [{"attention": "exited"}] * 15348
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(ygg_v1, "read_root_json", return_value={"host_id": "id-a", "root_id": "root-a"}), \
+                mock.patch.object(ygg_agent, "scan_host", return_value=(rows, [])):
+            row, cov, _ = ygg_v1._local_row(Path(tmp), "host-a", "n-1", time.time())
+        self.assertEqual(row["sessions_summary"]["exited"], 15348)
+        ygg_v1.validate_envelope(self.status_env(sessions_summary=row["sessions_summary"]), "status")
+        pairs = [(dict(row), {"quality": "live"}), (dict(row), {"quality": "live"})]
+        self.assertEqual(ygg_v1.compute_totals(pairs)["sessions_summary"]["exited"], 30696)
 
     def test_finding8_envelope_level_rejections(self):
         base = self.status_env()

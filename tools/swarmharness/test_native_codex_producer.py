@@ -236,5 +236,15 @@ class NativeCodexProducerTests(unittest.TestCase):
             producer.acquire({**_binding(), "harness": "claude", "provider": "anthropic"})
 
 
+def setUpModule():
+    from tools.swarmharness.test_scheduler_fixture import SchedulerFixture
+    global _scheduler_fixture
+    _scheduler_fixture = SchedulerFixture()
+
+
+def tearDownModule():
+    _scheduler_fixture.close()
+
+
 if __name__ == "__main__":
     unittest.main()

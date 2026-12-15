@@ -142,6 +142,19 @@ def _ungated_low_level_calls(source, module="composer_review.py"):
     class Visitor(ast.NodeVisitor):
         def __init__(self):
             self.function = "<module>"
+            self.retry_branch = False
+        def visit_If(self, node):
+            # The reconcile verb's operator-retry cleanup: reached only when the
+            # operator named a retry, after the lease readback matched.
+            named = (self.function == "reconcile_kept_batch" and isinstance(node.test, ast.Name)
+                     and node.test.id == "retry")
+            self.visit(node.test)
+            old, self.retry_branch = self.retry_branch, self.retry_branch or named
+            for child in node.body:
+                self.visit(child)
+            self.retry_branch = old
+            for child in node.orelse:
+                self.visit(child)
         def visit_FunctionDef(self, node):
             old, self.function = self.function, node.name
             self.generic_visit(node)
@@ -149,7 +162,11 @@ def _ungated_low_level_calls(source, module="composer_review.py"):
         visit_AsyncFunctionDef = visit_FunctionDef
         def visit_Call(self, node):
             name = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, "id", "")
-            if name in allowed and (module != "composer_review.py" or self.function not in allowed[name]):
+            retry_cleanup = (module == "composer_review.py" and name == "_clear_managed_intent"
+                             and self.function == "reconcile_kept_batch"
+                             and self.retry_branch)
+            if (name in allowed and not retry_cleanup
+                    and (module != "composer_review.py" or self.function not in allowed[name])):
                 violations.append((self.function, name, node.lineno))
             if name == "_emit" and any(isinstance(n, ast.Constant) and n.value == "released_unaccepted" for n in ast.walk(node)) and self.function != "_mismatch_gate":
                 violations.append((self.function, name, node.lineno))
