@@ -274,14 +274,34 @@ class LocalEvidenceTests(AgentBase):
         os.environ["YGG_PROC_ROOT"] = str(self.base / "absent")
         self.assertEqual(self.states()[S1], ("unknown", ["process_table_unavailable"]))
 
-    def test_only_a_workspace_name_leaves_the_host(self):
-        self.claude(S1, cwd=self.work("client-site"))
+    def test_no_part_of_a_path_leaves_the_host(self):
+        secret = self.work("client-acme-merger")
+        self.claude(S1, cwd=secret)
         self.claude(S2, cwd=self.home)
+        self.codex(S3, cwd=str(secret) + "/")  # the same directory, spelled differently
         result = self.ygg("agent", "ls", "--json")
         rows = {r["session_id"]: r for r in json.loads(result.stdout)["data"]["sessions"]}
-        self.assertEqual(rows[S1]["workspace"], "client-site")
-        self.assertEqual(rows[S2]["workspace"], "~")
-        self.assertNotIn(str(self.base), result.stdout)
+        for row in rows.values():
+            self.assertRegex(row["workspace"], r"^ws-[0-9a-f]{12}$")
+        self.assertEqual(rows[S1]["workspace"], rows[S3]["workspace"])
+        self.assertNotEqual(rows[S1]["workspace"], rows[S2]["workspace"])
+        text = self.ygg("agent", "ls").stdout + self.ygg("agent", "inspect", S1).stdout
+        text += self.ygg("agent", "resume", S1, "--dry-run").stdout
+        cache = ygg_agent.facts_path(self.root).read_text()
+        for sink in (result.stdout, text, cache):
+            self.assertNotIn("client-acme", sink)
+            self.assertNotIn(str(self.base), sink)
+        self.assertIn(rows[S1]["workspace"], text)  # one representation, on the wire and on screen
+
+    def test_a_label_is_only_the_hash_form(self):
+        self.assertEqual(ygg_agent.workspace_label(None), "unknown")
+        self.assertEqual(ygg_agent.workspace_label("/home/user/a/../b"), ygg_agent.workspace_label("/home/user/b"))
+        row = {"host": "host-a", "harness": "codex", "session_id": S1, "handle": "ygg_" + "0" * 16,
+               "started_at": None, "last_activity_at": None, "attention": "exited", "evidence": []}
+        for bad in ("client-site", "~", "ws-0123", "ws-0123456789AB", "ws-0123456789abc"):
+            with self.assertRaises(ValueError, msg=bad):
+                ygg_agent.validate_data({"sessions": [dict(row, workspace=bad)]})
+        ygg_agent.validate_data({"sessions": [dict(row, workspace="ws-0123456789ab")]})
 
     def test_inspect_by_prefix_handle_and_typed_reference(self):
         self.claude(S1)
@@ -310,7 +330,7 @@ class FactsCacheTests(AgentBase):
     def scan(self, harnesses=ygg_agent.HARNESSES, **kwargs) -> tuple[dict, int]:
         """-> ({session id: row}, number of transcripts whose bytes were read)."""
         with mock.patch.object(ygg_agent, "read_ends", wraps=ygg_agent.read_ends) as reads:
-            rows, _ = ygg_agent.scan_host(self.root, "host-a", "host-id-a", harnesses, **kwargs)
+            rows, _, _ = ygg_agent.scan_host(self.root, "host-a", "host-id-a", harnesses, **kwargs)
         return {r["session_id"]: r for r in rows}, reads.call_count
 
     def cached(self) -> dict:
@@ -396,6 +416,8 @@ class FactsCacheTests(AgentBase):
                     json.dumps({"schema": 0, "sessions": json.loads(good)["sessions"]}),
                     json.dumps({"schema": ygg_agent.FACTS_SCHEMA, "sessions": []}),
                     json.dumps({"schema": ygg_agent.FACTS_SCHEMA, "sessions": {key: [valid, {"cwd": 1}]}}),
+                    json.dumps({"schema": ygg_agent.FACTS_SCHEMA, "sessions": {key: [valid, dict(
+                        json.loads(good)["sessions"][key][1], workspace="client-site")]}}),
                     json.dumps({"schema": ygg_agent.FACTS_SCHEMA, "sessions": {key: valid}})):
             path.write_bytes(bad.encode("utf-8", "surrogateescape"))
             self.assertEqual(self.scan(), (first, 1), bad[:80])
@@ -428,7 +450,7 @@ class FactsCacheTests(AgentBase):
     def test_listing_does_not_create_a_root(self):
         self.claude(S1)
         absent = self.base / "no-root"
-        rows, _ = ygg_agent.scan_host(absent, "host-a", "local", ygg_agent.HARNESSES)
+        rows, _, _ = ygg_agent.scan_host(absent, "host-a", "local", ygg_agent.HARNESSES)
         self.assertEqual([r["session_id"] for r in rows], [S1])
         self.assertFalse(absent.exists())
 
@@ -541,6 +563,145 @@ class LocalResumeTests(AgentBase):
         self.assertEqual(self.ran(), [])
 
 
+S4 = "0191bbbb-4444-4000-8000-000000000004"
+
+
+class LivenessCoverageTests(AgentBase):
+    """Every read the liveness scan makes, failed one at a time. A failure that
+    is not absence makes that harness's coverage unavailable: its sessions
+    read unknown, resume refuses, status reports the host unobserved. Absence
+    is skipped. Nothing latches into the next scan."""
+
+    BOTH = ("claude-code", "codex")
+    # site -> (path the fault hits, harnesses an I/O error must blind)
+    SITES = {
+        "proc_listing": ("proc", BOTH),
+        "registry_listing": ("home/.claude/sessions", ("claude-code",)),
+        "registry_file": ("home/.claude/sessions/101.json", ("claude-code",)),
+        "registry_pid_stat": ("proc/101/stat", ("claude-code",)),
+        "pid_status": ("proc/300", BOTH),
+        "cmdline": ("proc/300/cmdline", BOTH),
+        "codex_fd_listing": ("proc/300/fd", ("codex",)),
+        "codex_fd_link": ("proc/300/fd/9", ("codex",)),
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.claude(S1)                       # live, registered
+        self.claude(S2)                       # not running
+        held = self.codex(S3, event("task_started"))  # live, rollout held open
+        self.codex(S4)                        # not running
+        self.process(101, ["claude"])
+        self.register(101, S1, status="busy")
+        self.process(300, ["codex"], opens=held)
+        self.where = {"proc": self.proc["local"], "home": self.home}
+
+    def target(self, site) -> str:
+        head, _, rest = self.SITES[site][0].partition("/")
+        return str(self.where[head] / rest) if rest else str(self.where[head])
+
+    def inject(self, site, exc):
+        """Raise `exc` from whichever primitive the scan uses on that path."""
+        target, real = self.target(site), {}
+
+        def failing(name, original):
+            real[name] = original
+
+            def call(path, *args, **kwargs):
+                if str(path) == target:
+                    raise exc
+                return original(path, *args, **kwargs)
+            return call
+
+        return [mock.patch.object(os, "listdir", failing("listdir", os.listdir)),
+                mock.patch.object(os, "readlink", failing("readlink", os.readlink)),
+                mock.patch.object(os, "stat", failing("stat", os.stat)),
+                mock.patch.object(Path, "read_bytes", failing("read_bytes", Path.read_bytes)),
+                mock.patch.object(Path, "stat", failing("pstat", Path.stat))]
+
+    def observe(self, site, exc):
+        patches = self.inject(site, exc)
+        for patch in patches:
+            patch.start()
+        try:
+            seen = ygg_agent.observe_processes(self.home)
+            rows, _, blind = ygg_agent.scan_host(self.root, "host-a", "host-id-a", ygg_agent.HARNESSES)
+            status = ygg_v1._local_row(self.root, "host-a", "n-1", time.time())
+            resumed = {}
+            for harness, session_id in (("claude-code", S2), ("codex", S4)):
+                with mock.patch.object(ygg_agent, "_run_foreground", return_value=0) as run:
+                    try:
+                        ygg_agent._resume_here(self.root, {"ref": f"session:{harness}:{session_id}"})
+                        resumed[harness] = "launched" if run.called else "no-launch"
+                    except ygg_v1.V1Error as error:
+                        resumed[harness] = error.error_code
+        finally:
+            for patch in patches:
+                patch.stop()
+        return seen, {r["session_id"]: (r["attention"], r["evidence"]) for r in rows}, blind, status, resumed
+
+    def assert_complete_again(self):
+        seen = ygg_agent.observe_processes(self.home)
+        self.assertTrue(all(seen[h] is not None for h in ygg_agent.HARNESSES))
+        self.assertEqual(self.states()[S1][0], "running")
+        self.assertEqual(self.states()[S3][0], "running")
+
+    def test_an_io_error_at_any_read_makes_that_harness_unavailable(self):
+        owner = {S1: "claude-code", S2: "claude-code", S3: "codex", S4: "codex"}
+        for site, (_, harnesses) in self.SITES.items():
+            with self.subTest(site=site):
+                seen, states, blind, (row, cov, errors), resumed = self.observe(site, OSError(5, "I/O error"))
+                self.assertEqual(blind, harnesses)
+                for harness in ygg_agent.HARNESSES:
+                    self.assertEqual(seen[harness] is None, harness in harnesses)
+                    expected = "session_liveness_unresolved" if harness in harnesses else "launched"
+                    self.assertEqual(resumed[harness], expected)
+                for session_id, harness in owner.items():
+                    if harness in harnesses:
+                        self.assertEqual(states[session_id], ("unknown", ["process_table_unavailable"]))
+                    else:
+                        self.assertNotIn("process_table_unavailable", states[session_id][1])
+                self.assertEqual((row["error_code"], row["sessions_summary"], cov["quality"]),
+                                 ("session_liveness_unresolved", "unknown", "unknown"))
+                self.assertEqual([e["error_code"] for e in errors], ["session_liveness_unresolved"])
+                self.assert_complete_again()
+
+    def test_absence_at_any_read_is_skipped(self):
+        for site in self.SITES:
+            for exc in (FileNotFoundError(2, "gone"), ProcessLookupError(3, "gone")):
+                with self.subTest(site=site, exc=type(exc).__name__):
+                    seen, states, blind, (row, cov, errors), resumed = self.observe(site, exc)
+                    if site == "proc_listing":  # a missing process table is not an empty one
+                        self.assertEqual(blind, self.BOTH)
+                        continue
+                    self.assertEqual((blind, errors, cov["quality"]), ((), [], "live"))
+                    self.assertEqual(resumed, {"claude-code": "launched", "codex": "launched"})
+                    self.assertIsNone(row["error_code"])
+
+    def test_a_half_written_registry_entry_blinds_only_while_its_pid_lives(self):
+        (self.home / ".claude" / "sessions" / "101.json").write_text('{"pid": 101, "sessionId"')
+        seen = ygg_agent.observe_processes(self.home)
+        self.assertIsNone(seen["claude-code"])
+        self.assertIsNotNone(seen["codex"])
+        self.assertEqual(self.states()[S2], ("unknown", ["process_table_unavailable"]))
+        self.assertEqual(self.codes(self.run_json("agent", "resume", S2, code=3)), ["session_liveness_unresolved"])
+        self.assertEqual(self.run_json("status", code=3)["errors"][0]["error_code"], "session_liveness_unresolved")
+        self.assertEqual(self.ran(), [])
+        for path in (self.proc["local"] / "101").rglob("*"):
+            path.unlink() if not path.is_dir() else None
+        for path in sorted((self.proc["local"] / "101").rglob("*"), reverse=True):
+            path.rmdir()
+        (self.proc["local"] / "101").rmdir()  # its pid is gone: the leftover is passed over
+        self.assertIsNotNone(ygg_agent.observe_processes(self.home)["claude-code"])
+        self.assertEqual(self.ygg("agent", "resume", S2).returncode, 0)
+
+    def test_a_missing_process_table_refuses_resume(self):
+        os.environ["YGG_PROC_ROOT"] = str(self.base / "absent")
+        self.assertEqual(self.codes(self.run_json("agent", "resume", S2, code=3)), ["session_liveness_unresolved"])
+        self.assertEqual(self.codes(self.run_json("agent", "resume", S4, code=3)), ["session_liveness_unresolved"])
+        self.assertEqual(self.ran(), [])
+
+
 class FleetTests(AgentBase):
     PEERS = ("host-b", "host-c")
 
@@ -548,6 +709,22 @@ class FleetTests(AgentBase):
         super().setUp()
         for alias in self.PEERS:
             self.enroll(alias)
+
+    def test_a_peer_that_cannot_observe_liveness_is_not_counted(self):
+        self.codex(S2, host="host-b")
+        self.proc["host-b"].rmdir()  # the peer's process table cannot be listed
+        doc = self.run_json("status", code=3)
+        rows = {h["name"]: h for h in doc["data"]["hosts"]}
+        self.assertEqual((rows["host-b"]["error_code"], rows["host-b"]["sessions_summary"]),
+                         ("session_liveness_unresolved", "unknown"))
+        self.assertIn(("host-b", "session_liveness_unresolved"),
+                      {(e["source"], e["error_code"]) for e in doc["errors"]})
+        listed = {r["session_id"]: r for r in self.run_json("agent", "ls")["data"]["sessions"]}
+        self.assertEqual(listed[S2]["attention"], "unknown")
+        refused = self.ygg("agent", "resume", S2)  # the owning host's half refuses over the terminal
+        self.assertEqual(refused.returncode, 3, refused.stdout + refused.stderr)
+        self.assertIn(ygg_v1.ERROR_CATALOG["session_liveness_unresolved"], refused.stderr)
+        self.assertEqual(self.ran("host-b"), [])
 
     def test_ls_lists_every_host(self):
         self.claude(S1)

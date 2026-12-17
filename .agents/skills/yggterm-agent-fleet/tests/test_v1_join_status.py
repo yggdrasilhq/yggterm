@@ -83,7 +83,7 @@ class WireValidatorTests(unittest.TestCase):
         rows = [{"attention": "exited"}] * 15348
         with tempfile.TemporaryDirectory() as tmp, \
                 mock.patch.object(ygg_v1, "read_root_json", return_value={"host_id": "id-a", "root_id": "root-a"}), \
-                mock.patch.object(ygg_agent, "scan_host", return_value=(rows, [])):
+                mock.patch.object(ygg_agent, "scan_host", return_value=(rows, None, ())):
             row, cov, _ = ygg_v1._local_row(Path(tmp), "host-a", "n-1", time.time())
         self.assertEqual(row["sessions_summary"]["exited"], 15348)
         ygg_v1.validate_envelope(self.status_env(sessions_summary=row["sessions_summary"]), "status")
