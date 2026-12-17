@@ -2255,9 +2255,12 @@ def _local_row(root: Path, name: str, nonce: str, now: float) -> tuple[dict, dic
     sessions, code = "unknown", "fs_root_uninitialized"
     if doc is not None:
         try:
-            found, _ = ygg_agent.scan_host(root, name, doc["host_id"], ygg_agent.HARNESSES)
-            sessions = {s: sum(r["attention"] == s for r in found) for s in SESSION_STATES}
-            code = None
+            found, _, blind = ygg_agent.scan_host(root, name, doc["host_id"], ygg_agent.HARNESSES)
+            if blind:  # its sessions' liveness was not observed, so neither are the counts
+                code = "session_liveness_unresolved"
+            else:
+                sessions = {s: sum(r["attention"] == s for r in found) for s in SESSION_STATES}
+                code = None
         except V1Error as exc:
             code = exc.error_code
         except OSError:

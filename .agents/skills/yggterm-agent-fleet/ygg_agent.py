@@ -6,6 +6,16 @@ transcript the harness writes, matched by session id) and the process table of
 the host that holds it. Screen text and prompt-looking strings are never read.
 Anything that cannot be observed reads `unknown`.
 
+Liveness for a harness is COMPLETE or UNAVAILABLE, never partial. Only absence
+(a pid or file that vanished mid-scan, another user's process, a kernel thread)
+is skipped; any other failure of any read in `observe_processes` makes that
+harness unavailable for the whole scan. Then its sessions read `unknown`,
+`agent resume` refuses with `session_liveness_unresolved`, and `status`
+reports the host unobserved. The verdict is rebuilt on every scan.
+
+A workspace is shown only as `ws-` and 12 hex of the sha256 of its directory;
+no path or path component reaches the wire, the screen or the cache.
+
 A handle is a hash of (host, harness, session id), so the owning host recognises
 it again without keeping a table. The one thing written down is a private cache of
 what each transcript said, so a listing only reads the files that changed. It can
@@ -50,7 +60,7 @@ HEAD_BYTES = 512 * 1024
 TAIL_BYTES = 256 * 1024
 AGENT_SSH_TIMEOUT_SECONDS = 30
 # Raise when `read_session` changes what it derives from the same bytes.
-FACTS_SCHEMA = 1
+FACTS_SCHEMA = 2
 # A cold scan can outlast the caller waiting on it; what was read so far is kept.
 CHECKPOINT_SECONDS = 5
 
@@ -59,6 +69,7 @@ RE_UUID = re.compile(_UUID)
 RE_ROLLOUT = re.compile(r"rollout-.*-(" + _UUID + r")\.jsonl")
 RE_HANDLE = re.compile(r"ygg_[0-9a-f]{16}")
 RE_PREFIX = re.compile(r"[0-9a-fA-F-]{8,36}")
+RE_LABEL = re.compile(r"ws-[0-9a-f]{12}|unknown")
 
 ROW_KEYS = frozenset({
     "host", "harness", "session_id", "handle", "workspace",
@@ -256,8 +267,8 @@ def _usable(entry) -> bool:
     facts = entry[1]
     if facts is None:
         return True
-    return (type(facts) is dict and set(facts) == {"cwd", "started", "last", "turn", "pending"}
-            and (facts["cwd"] is None or type(facts["cwd"]) is str)
+    return (type(facts) is dict and set(facts) == {"workspace", "started", "last", "turn", "pending"}
+            and type(facts["workspace"]) is str and RE_LABEL.fullmatch(facts["workspace"]) is not None
             and all(facts[k] is None or type(facts[k]) is float for k in ("started", "last"))
             and facts["turn"] in (None, "open", "closed") and type(facts["pending"]) is bool)
 
@@ -297,15 +308,6 @@ def proc_root() -> Path:
     return Path(os.environ.get("YGG_PROC_ROOT") or "/proc")
 
 
-def process_start(root: Path, pid: int) -> str | None:
-    """Field 22 of /proc/<pid>/stat; with the pid it names one process."""
-    try:
-        stat = (root / str(pid) / "stat").read_bytes()
-        return stat.rsplit(b")", 1)[1].split()[19].decode("ascii")
-    except (OSError, IndexError, UnicodeDecodeError):
-        return None
-
-
 def _harness_of(argv: list) -> tuple[str | None, list]:
     """-> (harness this process can host a session for, its arguments)."""
     if not argv:
@@ -327,96 +329,131 @@ def _harness_of(argv: list) -> tuple[str | None, list]:
     return None, []
 
 
+class _Scan:
+    """The one place a liveness read may fail. `read` returns the value, or
+    ABSENT when the thing is not there; any failure other than absence blinds
+    the harnesses that read was for."""
+
+    def __init__(self):
+        self.blind: set = set()
+
+    def read(self, harnesses, fn, *args):
+        try:
+            return fn(*args)
+        except (FileNotFoundError, ProcessLookupError):
+            return ABSENT  # the pid or file went away mid-scan
+        except Exception:  # noqa: BLE001 - EIO, EACCES, garbage: never read as absence
+            self.blind.update(harnesses)
+            return ABSENT
+
+
+ABSENT = object()
+
+
+def _start_field(path: Path) -> str:
+    """Field 22 of /proc/<pid>/stat; with the pid it names one process."""
+    return path.read_bytes().rsplit(b")", 1)[1].split()[19].decode("ascii")
+
+
+def _registry_entry(root: Path, path: Path) -> tuple:
+    """-> (doc, session id, pid, start). Claude names the file after its pid, so
+    one that does not parse is passed over only when that pid is gone."""
+    try:
+        doc = json.loads(path.read_bytes())
+        return doc, str(doc["sessionId"]), int(doc["pid"]), str(doc["procStart"])
+    except (ValueError, KeyError, TypeError, RecursionError):
+        os.stat(root / path.stem)  # FileNotFoundError: its process is gone
+        raise
+
+
+def _argv(directory: Path) -> list:
+    if directory.stat().st_uid != os.getuid():
+        return []  # another user's process cannot host one of our sessions
+    return [a.decode("utf-8", "replace") for a in (directory / "cmdline").read_bytes().split(b"\0") if a]
+
+
 def observe_processes(home: Path) -> dict:
-    """{'available', 'live': {(harness, id): (evidence, registry doc)},
-    'gone': {(harness, id): evidence}, 'named': {(harness, id)},
-    'unbound': {harness}}.
+    """{harness: view or None}. A view is {'live': {id: (evidence, registry
+    doc)}, 'gone': {id: evidence}, 'named': {id}, 'unbound': bool}.
+
+    THE INVARIANT: a harness's view is COMPLETE or it is None (unavailable).
+    Only absence may be skipped: a pid or file that vanished mid-scan
+    (ENOENT/ESRCH), another user's process, a kernel thread with an empty
+    command line. Every other failure, anywhere (listing the process table,
+    a pid's status, command line or descriptors, the Claude registry, a Codex
+    descriptor), makes that harness None, and every consumer must handle None:
+    attention reads `unknown`, resume refuses, status reports the host
+    unobserved. Nothing is kept between scans.
 
     Claude Code registers each process (pid, start time, session, status) under
     its home; Codex does not, so a codex process is bound by the rollout it
     holds open. An id on a command line only says how a process started (it may
     have switched sessions since), so it proves neither life nor exit."""
-    root = proc_root()
-    seen = {"available": False, "live": {}, "gone": {}, "named": set(), "unbound": set(), "unresolved": set()}
-    try:
-        pids = [n for n in os.listdir(root) if n.isdigit()]
-    except OSError:
-        return seen
-    seen["available"] = True
+    root, scan = proc_root(), _Scan()
+    views = {h: {"live": {}, "gone": {}, "named": set(), "unbound": False} for h in HARNESSES}
+    pids = scan.read(HARNESSES, os.listdir, root)
+    if pids is ABSENT:
+        scan.blind.update(HARNESSES)  # a missing process table is not an empty one
+        pids = []
+    pids = [n for n in pids if n.isdigit()]
+    claude = ("claude-code",)
+    registry = scan.read(claude, os.listdir, home / ".claude" / "sessions")
     accounted = set()
-    try:
-        registry = list((home / ".claude" / "sessions").glob("[0-9]*.json"))
-    except OSError:
-        registry = []
-    for path in registry:
-        try:
-            doc = json.loads(path.read_bytes())
-            key, pid, born = ("claude-code", str(doc["sessionId"])), int(doc["pid"]), str(doc["procStart"])
-        except (OSError, ValueError, KeyError, TypeError):
+    for name in sorted(registry if registry is not ABSENT else ()):
+        if not (name[:1].isdigit() and name.endswith(".json")):
             continue
-        now_born = process_start(root, pid)
+        entry = scan.read(claude, _registry_entry, root, home / ".claude" / "sessions" / name)
+        if entry is ABSENT:
+            continue
+        doc, session_id, pid, born = entry
+        now_born = scan.read(claude, _start_field, root / str(pid) / "stat")
         if now_born == born:
-            seen["live"][key] = ("process_registry", doc)
+            views["claude-code"]["live"][session_id] = ("process_registry", doc)
             accounted.add(pid)
-        else:
-            seen["gone"][key] = "process_dead" if now_born is None else "pid_reused"
+        else:  # if the read was blinded, the whole view is dropped below
+            views["claude-code"]["gone"][session_id] = "process_dead" if now_born is ABSENT else "pid_reused"
     sessions_dir = str(home / ".codex" / "sessions") + os.sep
     for name in pids:
+        if int(name) in accounted:
+            continue
         directory = root / name
-        try:
-            if directory.stat().st_uid != os.getuid():
-                continue
-            argv = [a.decode("utf-8", "replace") for a in (directory / "cmdline").read_bytes().split(b"\0") if a]
-        except (FileNotFoundError, ProcessLookupError):
-            continue  # the process exited mid-scan
-        except OSError:
-            # Our own process whose command line cannot be read may be a live
-            # CLI of either harness; resume must not launch a second one.
-            seen["unresolved"].update(("claude-code", "codex"))
+        argv = scan.read(HARNESSES, _argv, directory)  # unknown which harness it is
+        harness, args = _harness_of(argv if argv is not ABSENT else [])
+        if harness is None:
             continue
-        harness, args = _harness_of(argv)
-        if harness is None or int(name) in accounted:
-            continue
-        flags = ("--resume", "-r", "--session-id") if harness == "claude-code" else ("resume",)
         held = set()
         if harness == "codex":
-            try:
-                fds = os.listdir(directory / "fd")
-            except FileNotFoundError:
-                continue  # the process exited between the two reads
-            except OSError:
-                fds = None
-                seen["unresolved"].add(harness)
-            for fd in fds or ():
-                try:
-                    target = os.readlink(directory / "fd" / fd)
-                except FileNotFoundError:
-                    continue  # that descriptor closed meanwhile
-                except OSError:
-                    seen["unresolved"].add(harness)
+            fds = scan.read((harness,), os.listdir, directory / "fd")
+            if fds is ABSENT:
+                continue  # exited between the two reads, or blinded codex
+            for fd in fds:
+                target = scan.read((harness,), os.readlink, directory / "fd" / fd)
+                if target is ABSENT:
                     continue
                 match = RE_ROLLOUT.fullmatch(os.path.basename(target))
                 if match and target.startswith(sessions_dir):
                     held.add(match.group(1))
+        view = views[harness]
         for session_id in held:
-            seen["live"].setdefault((harness, session_id), ("process_open_file", {}))
+            view["live"].setdefault(session_id, ("process_open_file", {}))
         if not held:
-            seen["unbound"].add(harness)
-            seen["named"].update((harness, a) for flag, a in zip(args, args[1:])
-                                 if flag in flags and RE_UUID.fullmatch(a))
-    return seen
+            flags = ("--resume", "-r", "--session-id") if harness == "claude-code" else ("resume",)
+            view["unbound"] = True
+            view["named"].update(a for flag, a in zip(args, args[1:]) if flag in flags and RE_UUID.fullmatch(a))
+    return {h: (None if h in scan.blind else views[h]) for h in HARNESSES}
 
 
 def attention(key: tuple, facts: dict, seen: dict, now: float) -> tuple[str, list]:
-    live = seen["live"].get(key)
+    view = seen[key[0]]
+    if view is None:
+        return "unknown", ["process_table_unavailable"]
+    live = view["live"].get(key[1])
     if live is None:
-        if not seen["available"]:
-            return "unknown", ["process_table_unavailable"]
-        if key in seen["named"]:
+        if key[1] in view["named"]:
             return "unknown", ["process_argv"]
-        if key in seen["gone"]:
-            return "exited", [seen["gone"][key]]
-        if key[0] in seen["unbound"]:
+        if key[1] in view["gone"]:
+            return "exited", [view["gone"][key[1]]]
+        if view["unbound"]:
             return "unknown", ["harness_process_unbound"]  # it may be this one
         return "exited", ["no_process"]
     evidence, doc = [live[0]], live[1]
@@ -454,14 +491,15 @@ def handle_for(host_id: str, harness: str, session_id: str) -> str:
     return "ygg_" + hashlib.sha256(f"{host_id}|{harness}|{session_id}".encode()).hexdigest()[:16]
 
 
-def workspace_label(cwd: str | None, home: Path) -> str:
-    """The last component only; a path never leaves the host."""
+def workspace_label(cwd: str | None) -> str:
+    """`ws-` and the first 12 hex of sha256 of the recorded directory, so
+    sessions in one directory share a label and no part of a path, not even
+    its last name, leaves the host or reaches the cache. Enrollment has no
+    per-directory alias to prefer, so this is the only form."""
     if not cwd:
         return "unknown"
-    if os.path.normpath(cwd) == os.path.normpath(home):
-        return "~"
-    name = os.path.basename(os.path.normpath(cwd)) or "root"
-    return "".join(c if c.isprintable() and c != "\\" else "?" for c in name)[:64]
+    canonical = os.path.normpath(cwd).encode("utf-8", "surrogateescape")
+    return "ws-" + hashlib.sha256(canonical).hexdigest()[:12]
 
 
 def matches(match: str | None, handle: str, session_id: str) -> bool:
@@ -480,10 +518,10 @@ def _iso(ts: float | None) -> str | None:
 
 
 def scan_host(root: Path, host: str, host_id: str, harnesses: tuple, match: str | None = None,
-              after: tuple | None = None, limit: int | None = None) -> tuple[list, str | None]:
-    """-> (rows newest first, cursor of the next page or None). Pages run in
-    (harness, id) order, so activity between two pages cannot move a session
-    past the cursor."""
+              after: tuple | None = None, limit: int | None = None) -> tuple[list, str | None, tuple]:
+    """-> (rows newest first, cursor of the next page or None, the harnesses
+    whose liveness could not be observed). Pages run in (harness, id) order,
+    so activity between two pages cannot move a session past the cursor."""
     home = Path.home()
     seen = observe_processes(home)
     cache = load_facts(root)
@@ -517,6 +555,8 @@ def scan_host(root: Path, host: str, host_id: str, harnesses: tuple, match: str 
                 continue
             except OSError as exc:
                 raise V1Error("store_unreadable") from exc
+            if facts is not None:  # the cache keeps the label, never the directory
+                facts = dict(facts, workspace=workspace_label(facts.pop("cwd")))
             # Stamped with the stat taken before the read: a file that grew in
             # between no longer matches it and is read again next time.
             cache[key], dirty = [valid, facts], True
@@ -528,13 +568,13 @@ def scan_host(root: Path, host: str, host_id: str, harnesses: tuple, match: str 
         state, evidence = attention((harness, session_id), facts, seen, now)
         rows.append({
             "host": host, "harness": harness, "session_id": session_id, "handle": handle,
-            "workspace": workspace_label(facts["cwd"], home), "started_at": _iso(facts["started"]),
+            "workspace": facts["workspace"], "started_at": _iso(facts["started"]),
             "last_activity_at": _iso(facts["last"] or info.st_mtime), "attention": state, "evidence": evidence,
         })
     if dirty:
         save_facts(root, cache)
     rows.sort(key=lambda r: r["last_activity_at"] or "", reverse=True)
-    return rows, cursor
+    return rows, cursor, tuple(h for h in harnesses if seen[h] is None)
 
 
 def validate_data(data: dict) -> None:
@@ -553,9 +593,7 @@ def validate_data(data: dict) -> None:
         need(row["harness"] in HARNESSES, "invalid harness")
         need(is_re(row["session_id"], RE_UUID, 36), "invalid session_id")
         need(is_re(row["handle"], RE_HANDLE, 20), "invalid handle")
-        label = row["workspace"]
-        need(type(label) is str and 0 < len(label) <= 64 and label.isprintable() and "/" not in label,
-             "invalid workspace")
+        need(type(row["workspace"]) is str and RE_LABEL.fullmatch(row["workspace"]), "invalid workspace")
         for key in ("started_at", "last_activity_at"):
             if row[key] is not None:
                 ygg_v1.validate_iso(row[key], key)
@@ -703,7 +741,7 @@ def cmd_ls(args: dict) -> int:
         after = args.get("after")
         if after not in (None, "start") and not after.startswith("session:"):
             raise UsageError("--after takes 'start' or a cursor")
-        rows, cursor = scan_host(root, self_n, host_id, harnesses, match,
+        rows, cursor, _ = scan_host(root, self_n, host_id, harnesses, match,
                                  after=None if after in (None, "start") else parse_ref(after),
                                  limit=PAGE_ROWS if after else None)
         return _report(["agent", "ls"], args, True, rows, [ygg_v1.make_coverage(self_n, "live", "ok")], [],
@@ -801,12 +839,12 @@ def _resume_here(root: Path, args: dict) -> int:
         facts = read_session(harness, session_id, entry[0]) if entry else None
         if facts is None:
             raise V1Error("not_found")
-        seen = observe_processes(home)
-        if (harness, session_id) in seen["live"]:
-            raise V1Error("session_already_live")
-        if harness in seen["unresolved"]:
-            # A descriptor we could not read may be this session's open rollout.
+        view = observe_processes(home)[harness]
+        if view is None:
+            # Something we could not read may be this session's own process.
             raise V1Error("session_liveness_unresolved")
+        if session_id in view["live"]:
+            raise V1Error("session_already_live")
         if not facts["cwd"] or not os.path.isdir(facts["cwd"]):
             raise V1Error("session_cwd_missing")
         argv = resume_argv(harness, session_id)
