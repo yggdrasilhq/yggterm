@@ -237,6 +237,15 @@ class LocalEvidenceTests(AgentBase):
         self.assertEqual(states[S2], ("exited", ["no_process"]))
         self.assertEqual(states[S3], ("running", ["process_open_file", "turn_open"]))
 
+    def test_a_codex_home_behind_a_symlink_still_binds_its_process(self):
+        elsewhere = self.base / "codex-store"
+        elsewhere.mkdir()
+        (self.home / ".codex").symlink_to(elsewhere)
+        rollout = self.codex(S1, event("task_started"))
+        self.process(300, ["codex"], opens=rollout.resolve())  # the kernel names the resolved path
+        self.assertEqual(self.states()[S1], ("running", ["process_open_file", "turn_open"]))
+        self.assertEqual(self.codes(self.run_json("agent", "resume", S1, code=3)), ["session_already_live"])
+
     def test_an_unbound_codex_process_makes_exit_unprovable(self):
         self.codex(S1, event("task_started"), event("task_complete"))
         self.process(300, ["codex"])

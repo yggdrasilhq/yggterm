@@ -412,7 +412,6 @@ def observe_processes(home: Path) -> dict:
             accounted.add(pid)
         else:  # if the read was blinded, the whole view is dropped below
             views["claude-code"]["gone"][session_id] = "process_dead" if now_born is ABSENT else "pid_reused"
-    sessions_dir = str(home / ".codex" / "sessions") + os.sep
     for name in pids:
         if int(name) in accounted:
             continue
@@ -431,7 +430,7 @@ def observe_processes(home: Path) -> dict:
                 if target is ABSENT:
                     continue
                 match = RE_ROLLOUT.fullmatch(os.path.basename(target))
-                if match and target.startswith(sessions_dir):
+                if match:  # by the id in its name, wherever the store lives (the kernel names it resolved)
                     held.add(match.group(1))
         view = views[harness]
         for session_id in held:
