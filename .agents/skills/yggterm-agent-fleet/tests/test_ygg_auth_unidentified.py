@@ -6,7 +6,8 @@
   • A live claude sign-in that nothing names is shown as unidentified, with what to do; `status`
     and `usage` still print every stored account.
   • `doctor` compares a reader copy with its writer by access token, not by whole record: a current
-    copy is fresh although it holds no refresh grant; an expired, outdated copy is STALE.
+    copy is fresh although it holds no refresh grant; an expired, outdated copy is STALE; an expired
+    token the writer has not renewed is `expired`.
 """
 import argparse, contextlib, importlib.util, io, json, os, sys, tempfile, time, types
 
@@ -125,6 +126,9 @@ def main():
         write(os.path.join(A.m.store_dir("claude"), slug + ".json"), full)
         A.m.stamp_provenance("claude", slug, record=full, writer="hosta")
 
+        def writer_token(access, exp_in_s):
+            write(os.path.join(A.m.store_dir("claude"), slug + ".json"), cred(access, "rt-x", exp_in_s, "u-x"))
+
         def reader(access, exp_in_s):
             rec = cred(access, B.m.READER_RT_PREFIX + "hosta", exp_in_s, "u-x")
             write(os.path.join(B.m.store_dir("claude"), slug + ".json"), rec)
@@ -145,6 +149,17 @@ def main():
         reader("at-old", -60)
         got = doctor()
         check("an expired, outdated copy is STALE", got["state"] == "STALE", got)
+        writer_token("at-x", -60)
+        reader("at-x", -60)
+        got = doctor()
+        check("a matching but expired token is expired, not fresh",
+              got["state"] == "expired" and "hosta" in got["note"], got)
+        rc, out = run(B, "--harness", "claude", "doctor")
+        check("doctor flags the expired copy", any("⛔" in ln and "expired" in ln for ln in out.splitlines()), out)
+        reader("at-old", -120)
+        got = doctor()
+        check("an expired copy behind an expired writer points at the writer", got["state"] == "expired", got)
+        writer_token("at-x", 7200)
         os.remove(os.path.join(A.m.store_dir("claude"), slug + ".json"))
         got = doctor()
         check("a writer without a copy is not called fresh", got["state"] == "writer-unverified", got)

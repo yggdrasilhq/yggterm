@@ -131,7 +131,8 @@ VERBS:
   doctor  [--harness H] [--json]   flag stale replicas against each lineage's
                                    recorded writer; re-fetch where it says STALE.
                                    A reader copy is compared by access token only
-                                   (`behind` = older but not yet expired)
+                                   (`behind` = older but not yet expired; `expired`
+                                   = no newer token to pull, check the writer)
   provenance [--harness H] [--json]
                                    the raw lineage sidecar (writer, stamps)
   adopt   [--harness H] [--name S] [--json]
@@ -6246,12 +6247,19 @@ def access_view(harness, slug):
 
 def _reader_finding(mine, theirs, writer):
     """A reader copy never equals the writer's record (it has no refresh grant), so only the access
-    token is compared. An older token that has not expired still works and is not stale."""
+    token is compared. An older token that has not expired still works and is not stale. An expired
+    token is never fresh: when the writer has nothing newer, renewal is stuck on the writer."""
+    def expired(view):
+        expiry = view.get("access_expires_at")
+        return expiry is not None and expiry <= time.time()
     if theirs.get("holds") == "reader":
         return {"state": "STALE", "note": f"{writer} no longer holds the grant — run `sync --now`"}
     if not theirs.get("access_digest"):
         return {"state": "writer-unverified", "note": f"{writer} has no readable copy of this account"}
-    if theirs["access_digest"] == mine["access_digest"]:
+    same = theirs["access_digest"] == mine["access_digest"]
+    if expired(mine) and (same or expired(theirs)):
+        return {"state": "expired", "note": f"token expired; check renewal on {writer}, then run `sync`"}
+    if same:
         return {"state": "fresh", "note": "reader copy has the writer's current access token"}
     if (mine.get("access_expires_at") or 0) > time.time():
         return {"state": "behind", "note": "writer has a newer token; this one still works until expiry"}
@@ -8384,8 +8392,8 @@ def main(argv=None):
         elif args.verb == "doctor":
             bad = 0
             for f in out["findings"]:
-                mark = "⛔" if f["state"] in ("STALE",) else "·"
-                if f["state"] in ("STALE", "writer-unreachable"):
+                mark = "⛔" if f["state"] in ("STALE", "expired") else "·"
+                if f["state"] in ("STALE", "expired", "writer-unreachable"):
                     bad += 1
                 print(f"  {mark} {f['slug']:<38} {f['state']:<20} {f.get('note', '')[:70]}")
             if not out["findings"]:
