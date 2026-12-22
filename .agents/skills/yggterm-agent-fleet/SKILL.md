@@ -358,14 +358,20 @@ round trip, can stall your own loop, and must be **remembered**.
 fires on EVERY prompt** — including the booter's, the caller with no judgement of
 its own. Silent under 55%; **NOTICE 55%** (open no new plane of work), **LAND 70%**
 (commit → update door + queue → spawn successor → unsubscribe → retire),
-**CRITICAL 85%**. Those relay steps apply where native compaction is OFF. Where it is
-ON, the same bands ask for something cheaper: **NOTICE = write the handover notes
-now**, **LAND = compact now** (ask the operator for `/compact`), and the published
-JSON carries `compact_recommended` and `autocompact_pct`. Set
-`CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` (for example `60`) in the settings `env` so the CLI
-compacts on its own before the window is nearly full: left at its default it fires
-only near the end, and the turn after it re-reads hundreds of thousands of tokens
-uncached. On demand: `python3 ~/.local/bin/context-relay-gauge.py --report`.
+**CRITICAL 85%**. Those relay steps apply where native compaction is OFF.
+
+**Where compaction is ON and a window is configured** (`autoCompactWindow`, for
+example 500000, at the top level and per model in `settings.json`), Claude Code
+compacts by itself at that window minus 33k. The gauge measures against that point
+instead of the percentages: notes are asked for at 80% of it, and no relay is ever
+asked for. The published JSON carries `compact_at` and `compact_recommended`.
+Without a configured window the CLI compacts only near the end of the model's
+window, and the turn after it re-reads everything uncached.
+On demand: `python3 ~/.local/bin/context-relay-gauge.py --report`.
+⛔ A **running** session does not re-read `autoCompactWindow`. It does take up
+`env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` when `settings.json` changes, which is how
+the work queue makes large sessions compact before an account's quota runs out
+(`tools/work/ygg_window.py`).
 ⭐ It publishes `~/.claude/context-gauge/<session_id>.json`
 (`pct`/`used`/`window`/`verdict`/`dead`) — **a watchdog cannot see a token count**,
 which is why `ygg-babysit` used to infer liveness from file mtimes, and why a corpse

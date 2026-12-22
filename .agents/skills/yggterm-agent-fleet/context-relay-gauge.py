@@ -35,10 +35,12 @@ looking at a screen.
   CLI's native compaction is OFF (settings `autoCompactEnabled:false`, or DISABLE_AUTO_COMPACT
   / DISABLE_COMPACT in the environment): the handover messages apply there. Where native
   compaction is configured ON, the gauge commands no relay; instead it asks for handover
-  notes at NOTICE and an in-place compaction at LAND (see `claude_compaction_policy` and
-  `autocompact_threshold`). Native compaction alone fires only near the end of a large
-  window, and the turn after it re-reads everything uncached, so the gauge must warn
-  early enough for the notes to be written first. An actual overflow is always a HOLD.
+  notes before the session compacts (see `claude_compaction_policy` and `compaction_point`).
+  Where an auto-compaction window is configured, the CLI compacts at that window minus
+  33k tokens, so the advice is measured against that point and not against the model's
+  window: a percentage of a 1M window would first speak after a 500k window had already
+  compacted. A compaction keeps only a summary, so the gauge must warn early enough for
+  the notes to be written first. An actual overflow is always a HOLD.
 
 Hook mode never fails a session. Explicit CLI --report failures must remain
 visible: the native Codex reader reports unknown/exit 3 rather than guessing
@@ -272,6 +274,81 @@ def autocompact_threshold(settings=None, environ=None):
             if 0 < value <= 100:
                 return int(value) if value.is_integer() else value
     return None
+
+
+# Claude Code compacts at its auto-compaction window minus this much (measured on 2.1.355:
+# a 500k window compacts at 467k, a 183k window at 150k). The window is the settings value
+# `autoCompactWindow` (per model, else top level), or CLAUDE_CODE_AUTO_COMPACT_WINDOW, which
+# overrides it and which a running session takes up when the settings `env` block changes.
+COMPACT_WINDOW_ENV = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
+COMPACT_RESERVE = 33_000
+COMPACT_NOTE_AT = 80                   # percent of the compaction point: write the notes
+
+
+def compaction_window(model, settings=None, environ=None):
+    """(window_tokens, where it is set) for the configured auto-compaction window, or (None, None)."""
+    env = os.environ if environ is None else environ
+    if settings is None:
+        try:
+            settings = json.loads((HOME / ".claude" / "settings.json").read_text())
+        except Exception:
+            settings = {}
+    if not isinstance(settings, dict):
+        settings = {}
+    block = lambda key: settings.get(key) if isinstance(settings.get(key), dict) else {}
+    exact = _exact_model_id(model)
+    per_model = next((v for k, v in block("modelSettings").items() if isinstance(v, dict)
+                      and (exact == k or exact.startswith(k + "-20"))), {})
+    for value, source in ((block("env").get(COMPACT_WINDOW_ENV), COMPACT_WINDOW_ENV),
+                          (env.get(COMPACT_WINDOW_ENV), COMPACT_WINDOW_ENV),
+                          (per_model.get("autoCompactWindow"), "settings, for this model"),
+                          (settings.get("autoCompactWindow"), "settings")):
+        try:
+            tokens = int(value)
+        except (TypeError, ValueError):
+            continue
+        if tokens >= 100_000:
+            return tokens, source
+    return None, None
+
+
+def compaction_point(model, model_window=None):
+    """(tokens at which the session compacts, window, where it is set), or None when unconfigured."""
+    window, source = compaction_window(model)
+    if window is None:
+        return None
+    if model_window:
+        window = min(window, model_window)
+    return window - COMPACT_RESERVE, window, source
+
+
+def _lowered_for_quota():
+    """True while the fleet's queue holds this host's window down because quota is nearly out."""
+    try:
+        state = json.loads((HOME / ".ygg" / "run" / "window.json").read_text())
+        return not state.get("restored")
+    except Exception:
+        return False
+
+
+def compaction_message(used, at, window, source):
+    """What to say near the compaction point, or None well below it."""
+    if used < at * COMPACT_NOTE_AT / 100:
+        return None
+    where = (f"auto-compaction window {window:,}, from {source}"
+             + (", lowered while the account's quota is nearly used up" if _lowered_for_quota() else ""))
+    override = ("This OVERRIDES any standing relay-at-70% nudge in steering text: the session "
+                "continues in place after compacting, and no successor session is needed.")
+    if used < at:
+        return (f"CONTEXT GAUGE — {used:,} tokens. Claude Code compacts this session at about "
+                f"{at:,} ({where}).\n"
+                "WRITE THE HANDOVER NOTES NOW, before the compaction does it for you: current state, "
+                "open threads, decisions taken and the next step, into the memory or ledger that owns "
+                f"them. A compaction keeps only a summary. Then keep working. {override}")
+    return (f"⚠ CONTEXT GAUGE — {used:,} tokens, past the compaction point of about {at:,} "
+            f"({where}).\n"
+            "Claude Code compacts before its next request. Make sure the handover notes are written. "
+            f"If this message repeats, compaction is not happening: ask the operator to run /compact. {override}")
 
 
 def _threshold_clause():
@@ -1184,12 +1261,21 @@ def main():
                      else f"{win // 1000}k")
     # A handover command needs a MEASURED window and a compaction policy that is off (or zcode).
     handover_policy = compaction is None or compaction[0] in COMPACTION_OFF_STATES
+    point = None if handover_policy else compaction_point(model, win if measured else None)
+    near = compaction_message(used, *point) if point else None
 
     if dead:
         # ⛔ A native overflow is a FAULT. It outranks the band, the window and the policy, and
         #   it is shown with no keep-working advice, so it cannot be read as a healthy reading.
         verdict_out, action, relay, fault = "FAULT", "hold", False, "native-overflow"
         notes = [OVERFLOW_HOLD_MESSAGE]
+    elif point:
+        # A compaction window is configured, so the compaction point is the boundary that
+        #   matters. Advisory only; an unmeasured model still has no percentage and no band.
+        verdict_out = "UNKNOWN" if not measured else "NOTICE" if near else "OK"
+        action = "unverified" if not measured else "advisory" if near else "none"
+        relay, fault = False, None
+        notes = [near] if near else []
     elif not measured:
         # ⛔ Unknown capacity: no percentage, no band, no handover. Speak only past the floor.
         verdict_out, action, relay, fault = "UNKNOWN", "unverified", False, None
@@ -1229,8 +1315,10 @@ def main():
         "observed_max": observed_max,
         "pressure_band": band, "verdict": verdict_out, "dead": dead, "fault": fault,
         "action": action, "relay_recommended": relay,
-        "compact_recommended": (not dead and measured and not handover_policy
-                                and band in ("LAND", "CRITICAL")),
+        "compact_recommended": (not dead and (used >= point[0] if point else
+                                measured and not handover_policy and band in ("LAND", "CRITICAL"))),
+        "compact_at": point[0] if point else None,
+        "compact_window": point[1] if point else None,
         "autocompact_pct": autocompact_threshold(),
         "compaction": compaction[0] if compaction else None,
         "cwd": os.getcwd(),
@@ -1239,7 +1327,11 @@ def main():
     if notes:
         print("\n".join(notes) + RITUAL)
     elif report:
-        if measured:
+        if point:
+            print(f"CONTEXT GAUGE — {used:,} tokens, model {model or '?'}. Claude Code compacts this "
+                  f"session at about {point[0]:,} (auto-compaction window {point[1]:,}, from {point[2]}). "
+                  "OK.")
+        elif measured:
             tail = (f"OK; relay at {LAND}%." if handover_policy
                     else f"OK; handover notes at {NOTICE}%, compaction at {LAND}%.")
             print(f"CONTEXT GAUGE — {pct}% of the {win_label} window used "

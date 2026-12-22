@@ -88,6 +88,31 @@ is named as what was measured, never as what the CLI is doing.
   the nudge is not applied, because nothing measured says compaction is off.
 - Unknown capacity never relays, under any compaction state.
 
+### 5.1 The compaction point
+
+Where compaction is not off and an auto-compaction window is configured, the window that matters is
+that one and not the model's. Claude Code compacts at **the window minus 33,000 tokens** (measured
+on 2.1.355: a 500,000 window at 467,000, a 183,000 window at 150,000). Percentage bands of a 1M
+window would first speak after such a session had already compacted.
+
+The window is read in this order: `CLAUDE_CODE_AUTO_COMPACT_WINDOW` in the settings `env` block, the
+same variable in the environment, `modelSettings.<model>.autoCompactWindow`, then
+`autoCompactWindow`. A measured model window caps it. The variable matters because a running
+session takes it up when the settings `env` block changes, while a changed `autoCompactWindow` is
+only read at the next start.
+
+With a configured window the section 5 bands give way to the point:
+
+| usage | said | `verdict` | `compact_recommended` |
+|---|---|---|---|
+| below 80% of the point | nothing | `OK` | false |
+| 80% up to the point | write the handover notes now | `NOTICE` | false |
+| at or past the point | compaction is due before the next request | `NOTICE` | true |
+
+It never relays. An unmeasured model gets the same text and keeps `verdict` `UNKNOWN`, with no
+percentage and no band. When the fleet's work queue has lowered the window because an account is
+nearly out of quota, the text says so.
+
 ## 6. Published record
 
 The hook writes one JSON object per session to the gauge's publication directory
@@ -108,6 +133,8 @@ The hook writes one JSON object per session to the gauge's publication directory
 - `action`: `none`, `advisory`, `relay`, `hold` or `unverified`.
 - `relay_recommended`: boolean.
 - `compaction`: `env-disabled`, `configured-off`, `configured-on`, `unknown`, or null (zcode).
+- `compact_window`, `compact_at`: the configured auto-compaction window and the token count at which
+  the session compacts, or null when none is configured (section 5.1).
 - `session`, `cwd`: as before.
 
 Consumers that only read `dead` keep their old behaviour. Consumers that read `verdict` must treat
@@ -115,7 +142,9 @@ Consumers that only read `dead` keep their old behaviour. Consumers that read `v
 
 ## 7. Limits this spec does not remove
 
-- The thresholds (55 / 70 / 85) are conventions. They are not measurements.
+- The thresholds (55 / 70 / 85) are conventions. They are not measurements. So is the 80% at which
+  the notes are asked for ahead of a compaction point.
+- The 33,000-token reserve was measured on one CLI version, on two 1M-window models.
 - The unverified-window note appears from 110k tokens. That number is a silence threshold only. It
   is not a percentage.
 - The truthy set for the disabling variables (`1`, `true`, `yes`, `on`) is an assumption about how

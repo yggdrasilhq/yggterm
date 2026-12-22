@@ -103,7 +103,7 @@ def quoted_report_row():
 
 
 def run_hook(rows, *, settings=None, env=None, report=False,
-             transcript_name="transcript.jsonl"):
+             transcript_name="transcript.jsonl", lowered=False):
     """Run the gauge the way the hook does: payload on stdin, fresh HOME, minimal env.
 
     Returns (completed_process, published_json_or_None). `settings=None` writes no
@@ -113,6 +113,9 @@ def run_hook(rows, *, settings=None, env=None, report=False,
         if settings is not None:
             (home_path / ".claude").mkdir()
             (home_path / ".claude" / "settings.json").write_text(json.dumps(settings))
+        if lowered:
+            (home_path / ".ygg" / "run").mkdir(parents=True)
+            (home_path / ".ygg" / "run" / "window.json").write_text(json.dumps({"until": 1}))
         transcript = home_path / transcript_name
         transcript.write_text("".join(json.dumps(r) + "\n" for r in rows))
         payload = {"session_id": SESSION, "transcript_path": str(transcript)}
@@ -704,6 +707,61 @@ class SelectorBinding(unittest.TestCase):
         self.assertFalse(pub["window_assumed"])
         self.assertEqual(pub["verdict"], "CRITICAL")
         self.assertTrue(pub["relay_recommended"])
+
+
+WINDOWED = {"autoCompactEnabled": True, "autoCompactWindow": 500_000}
+
+
+class CompactionPoint(unittest.TestCase):
+    """With a configured auto-compaction window, advice is measured against where the CLI compacts."""
+
+    def hook(self, tokens, model=HAIKU, settings=WINDOWED, **kw):
+        return run_hook([assistant_row(model, tokens)], settings=settings, **kw)
+
+    def test_silent_well_below_the_point(self):
+        proc, pub = self.hook(300_000)
+        self.assertEqual(proc.stdout, "")
+        self.assertEqual((pub["verdict"], pub["compact_at"], pub["compact_recommended"]), ("OK", 467_000, False))
+
+    def test_asks_for_notes_before_the_point_and_never_a_relay(self):
+        proc, pub = self.hook(400_000)
+        self.assertIn("WRITE THE HANDOVER NOTES NOW", proc.stdout)
+        self.assertIn("at about 467,000", proc.stdout)
+        self.assertIn(OVERRIDE_MARK, proc.stdout)
+        self.assertIn(RITUAL_MARK, proc.stdout)
+        self.assertEqual((pub["verdict"], pub["relay_recommended"], pub["pressure_band"]), ("NOTICE", False, "OK"))
+
+    def test_says_when_compaction_is_due(self):
+        proc, pub = self.hook(470_000)
+        self.assertIn("past the compaction point of about 467,000", proc.stdout)
+        self.assertTrue(pub["compact_recommended"])
+
+    def test_the_variable_overrides_the_setting_and_a_lowering_is_named(self):
+        settings = dict(WINDOWED, env={"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "183000"})
+        proc, pub = self.hook(160_000, settings=settings, lowered=True)
+        self.assertEqual(pub["compact_at"], 150_000)
+        self.assertIn("quota is nearly used up", proc.stdout)
+        self.assertNotIn("quota is nearly used up", self.hook(160_000, settings=settings)[0].stdout)
+
+    def test_the_window_for_this_model_beats_the_top_level_one(self):
+        settings = dict(WINDOWED, modelSettings={HAIKU: {"autoCompactWindow": 300_000}})
+        self.assertEqual(self.hook(10_000, settings=settings)[1]["compact_at"], 267_000)
+
+    def test_an_unmeasured_model_gets_the_point_but_no_percentage(self):
+        model = "claude-sonnet-9-9"
+        self.assertEqual(self.hook(200_000, model=model)[0].stdout, "")
+        proc, pub = self.hook(400_000, model=model)
+        self.assertIn("WRITE THE HANDOVER NOTES NOW", proc.stdout)
+        self.assertNotIn("% of", proc.stdout)
+        self.assertEqual((pub["pct"], pub["verdict"], pub["action"]), (None, "UNKNOWN", "unverified"))
+
+    def test_compaction_off_ignores_the_window(self):
+        proc, pub = self.hook(720_000, settings={"autoCompactEnabled": False, "autoCompactWindow": 500_000})
+        self.assertIn("LAND THIS SESSION", proc.stdout)
+        self.assertIsNone(pub["compact_at"])
+
+    def test_report_names_the_point(self):
+        self.assertIn("at about 467,000", self.hook(10_000, report=True)[0].stdout)
 
 
 if __name__ == "__main__":
