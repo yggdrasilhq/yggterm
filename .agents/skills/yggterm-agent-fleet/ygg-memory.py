@@ -299,6 +299,44 @@ def _native_version_lookup(root: Path, namespace: str):
     return lookup
 
 
+def _equivalent_causal_head_ids(
+    root: Path,
+    namespace: str,
+    filename: str,
+    base_version: str | None,
+) -> list[str]:
+    """Return un-superseded raw head ids semantically identical to base_version.
+
+    When multiple hosts independently import the same generated document, each
+    records its own event_id for the same content digest. Superseding only one
+    of those version ids leaves identical-digest siblings as live heads, so the
+    next sequential update surfaces as a false conflict.
+    """
+    if not base_version:
+        return []
+    records = [
+        record
+        for record in read_journal_entries(root, namespace=namespace)
+        if record.get("file") == filename and record.get("version_id")
+    ]
+    base_record = next((record for record in records if record.get("version_id") == base_version), None)
+    if base_record is None or not base_record.get("digest"):
+        return []
+    base_key = _event_semantic_key(base_record)
+    matching = [
+        head["version_id"]
+        for head in causal_heads_for(root, namespace, filename, records, coalesce=False)
+        if _event_semantic_key(head) == base_key
+    ]
+    if not matching or matching == [base_version]:
+        return []
+    ordered = [base_version]
+    for version_id in matching:
+        if version_id not in ordered:
+            ordered.append(version_id)
+    return ordered
+
+
 def _native_document_path(content: str) -> Path | None:
     match = re.search(r"^native_path:[ \t]*(.+)$", content, re.MULTILINE)
     return _safe_native_relative(match.group(1).strip()) if match else None
@@ -454,6 +492,11 @@ def _sync_native_document(
                 hub.unlink()
             action = "delete"
             deleted += 1
+        base_versions = (
+            _equivalent_causal_head_ids(root, namespace, filename, causal_base)
+            if action != "delete"
+            else []
+        )
         append_journal_entry(
             root,
             namespace,
@@ -464,6 +507,7 @@ def _sync_native_document(
             f"Native {harness} {label}",
             target_harness=target_harness,
             base_version=causal_base,
+            base_versions=base_versions or None,
         )
         _door_causal_forget(root, namespace, filename)
         materialize_store(root)
@@ -2978,6 +3022,7 @@ def materialize_store(root: Path, namespaces: set[str] | None = None, records=No
         groups.setdefault(key, []).append(record)
 
     written = deleted = conflicts = missing_objects = 0
+    conflict_doors: list[str] = []
     for (namespace, filename), records in groups.items():
         if namespaces is not None and namespace not in namespaces:
             continue
@@ -3014,6 +3059,7 @@ def materialize_store(root: Path, namespaces: set[str] | None = None, records=No
 
             if len(heads) > 1:
                 conflicts += 1
+                conflict_doors.append(f"{namespace}/{filename}")
                 conflict_fd = _walk_dir_chain_nofollow(conflict_parent_fd, (conflict_name,), create=True)
                 try:
                     for head in heads:
@@ -3060,6 +3106,7 @@ def materialize_store(root: Path, namespaces: set[str] | None = None, records=No
         "written": written,
         "deleted": deleted,
         "conflicts": conflicts,
+        "conflict_doors": sorted(conflict_doors),
         "missing_objects": missing_objects,
     }
 
@@ -3935,11 +3982,22 @@ def cmd_sync(args):
     result = _sync_harness_namespace(root, harness, ns, getattr(args, "local_dir", None))
     if result["conflicts"] or result["missing_objects"] or result.get("failed_removals"):
         extra = f", {result['failed_removals']} failed removal(s)" if result.get("failed_removals") else ""
-        print(
+        message = (
             f"ygg-memory: area sync did not converge for {ns}: "
-            f"{result['conflicts']} conflict(s), {result['missing_objects']} missing object(s){extra}",
-            file=sys.stderr,
+            f"{result['conflicts']} conflict(s), {result['missing_objects']} missing object(s){extra}"
         )
+        conflict_doors = result.get("conflict_doors") or []
+        if conflict_doors:
+            shown = ", ".join(conflict_doors[:8])
+            if len(conflict_doors) > 8:
+                shown += f", ... (+{len(conflict_doors) - 8} more)"
+            first_ns, first_file = conflict_doors[0].split("/", 1)
+            message += (
+                f"\n  conflicted door(s): {shown}"
+                f"\n  hint: inspect conflicts/{first_ns}/ and run: "
+                f"ygg-memory resolve --ns {first_ns} --file {first_file} --using <merged-file>"
+            )
+        print(message, file=sys.stderr)
         raise SystemExit(2)
     if fleet_report is not None:
         result["fleet"] = fleet_report
