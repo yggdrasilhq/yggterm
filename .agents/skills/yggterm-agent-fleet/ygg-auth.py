@@ -129,7 +129,9 @@ VERBS:
                                    accounts × hosts matrix over ssh — who is live
                                    on what, per host (dream ACK-68ce18afa6)
   doctor  [--harness H] [--json]   flag stale replicas against each lineage's
-                                   recorded writer; re-fetch where it says STALE
+                                   recorded writer; re-fetch where it says STALE.
+                                   A reader copy is compared by access token only
+                                   (`behind` = older but not yet expired)
   provenance [--harness H] [--json]
                                    the raw lineage sidecar (writer, stamps)
   adopt   [--harness H] [--name S] [--json]
@@ -1704,6 +1706,25 @@ def pick_rotate_target(harness, measure=True):
     return min(usable, key=lambda item: item[0])[1], True
 
 
+def unidentified_live_advice(harness):
+    """For a live sign-in that no stored profile or account record names: what to do about it.
+    None when there is no live sign-in, or it has a name."""
+    if harness not in ("claude", "codex"):
+        return None
+    record = live_record(harness)
+    if record is None or active_slug(harness, record) is not None:
+        return None
+    if harness == "codex" and identity_of(record, harness)["plan"] == "api-key":
+        return None      # an API key names no account; that is not a fault
+    if harness == "claude":
+        fix = ("run `claude` once so it refreshes and records the account, then run this again; if it stays "
+               "unnamed, sign in with `ygg auth login --harness claude`")
+    else:
+        fix = f"sign in again with `ygg auth login --harness {harness}`"
+    return (f"this host is signed in, but the account could not be identified: {fix}. "
+            "`switch` to a stored account keeps this sign-in as an unbound-* profile.")
+
+
 def require_token_harness(harness, verb, allow=("codex",)):
     if harness not in allow:
         raise AuthError(6, f"{verb} unsupported for {harness}; local capture/switch/rotate remain available",
@@ -1745,6 +1766,9 @@ def cmd_status(args):
         "live": ident,
         "profiles": [{k: v for k, v in p.items() if k != "path"} for p in profiles],
     }
+    advice = unidentified_live_advice(harness) if ident else None
+    if advice:
+        out["live_unidentified"] = advice
     if harness == 'codex' and ident:
         native = live_record(harness)
         match = next((p for p in profiles if p['slug'] == binding and not p.get('unreadable')), None)
@@ -5979,17 +6003,27 @@ def cmd_usage(args):
         _CLAUDE_NET_LEARN = True
         with fleet_lock():
             rows = claude_rows(allow_refresh=True, use_cache=False)
-        return {"harness": harness, "accounts": [
+        accounts = [
             {"slug": r["slug"], "live": r["live"], "access_expired": False, "usage": r["usage"],
              "auth_health": r["auth_health"], "cooling_until": r["cooling_until"]}
-            for r in rows if not args.slug or r["slug"] == slug_for(args.slug)]}
+            for r in rows if not args.slug or r["slug"] == slug_for(args.slug)]
+        return {"harness": harness, "accounts": accounts + _unidentified_usage_rows(harness, args.slug)}
     live_ident = identity_of(live_record(harness)) if os.path.exists(live_path) else None
     for p in targets:
         record = read_json(p["path"])
         snap = usage_snapshot(record)
         out.append({"slug": p["slug"], "live": bool(live_ident and p["slug"] == live_ident["slug"]),
                     "access_expired": p["expired"], "usage": {k: v for k, v in usage_view(snap, with_banked=True).items() if k != "plan_type"}})
-    return {"harness": harness, "accounts": out}
+    return {"harness": harness, "accounts": out + _unidentified_usage_rows(harness, args.slug)}
+
+
+def _unidentified_usage_rows(harness, asked_slug):
+    """The unnamed live sign-in as its own usage row, so it is not silently left out."""
+    advice = None if asked_slug else unidentified_live_advice(harness)
+    if not advice:
+        return []
+    return [{"slug": None, "live": True, "unidentified": True, "advice": advice,
+             "usage": {"ok": False, "measured": False, "error": advice}}]
 
 
 def refresh_grant(record):
@@ -6163,9 +6197,13 @@ def cmd_doctor(args):
                              "note": "imported without a known writer; treat as dormant"})
         else:
             remote = remote_prov.get(writer) or {}
+            mine_now = access_view(harness, slug)
             if "error" in remote:
                 findings.append({"slug": slug, "state": "writer-unreachable", "writer": writer,
                                  "note": f"could not reach {writer}: {remote['error']}"})
+            elif mine_now.get("holds") == "reader":
+                findings.append({"slug": slug, "writer": writer,
+                                 **_reader_finding(mine_now, remote.get(slug) or {}, writer)})
             else:
                 their_entry = remote.get(slug) or {}
                 their_hash = their_entry.get("content_hash")
@@ -6187,8 +6225,42 @@ def cmd_doctor(args):
     return {"harness": harness, "host": HOSTNAME, "findings": findings}
 
 
+def access_view(harness, slug):
+    """The part of an account's record that a writer and its readers have in common: a digest of the
+    access token (never the token), its expiry, and whether this copy also holds the refresh grant.
+    Empty when this host has no readable copy."""
+    try:
+        _src, record = local_lineage(harness, slug)
+        if record is None:
+            return {}
+        token = (_claude_oauth(record).get("accessToken") if "claudeAiOauth" in record
+                 else _tokens_of(record).get("access_token"))
+        if not isinstance(token, str) or not token:
+            return {}
+        return {"holds": "reader" if is_reader_record(record) else "grant",
+                "access_digest": hashlib.sha256(token.encode()).hexdigest()[:16],
+                "access_expires_at": access_expiry(record)}
+    except (AuthError, OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def _reader_finding(mine, theirs, writer):
+    """A reader copy never equals the writer's record (it has no refresh grant), so only the access
+    token is compared. An older token that has not expired still works and is not stale."""
+    if theirs.get("holds") == "reader":
+        return {"state": "STALE", "note": f"{writer} no longer holds the grant — run `sync --now`"}
+    if not theirs.get("access_digest"):
+        return {"state": "writer-unverified", "note": f"{writer} has no readable copy of this account"}
+    if theirs["access_digest"] == mine["access_digest"]:
+        return {"state": "fresh", "note": "reader copy has the writer's current access token"}
+    if (mine.get("access_expires_at") or 0) > time.time():
+        return {"state": "behind", "note": "writer has a newer token; this one still works until expiry"}
+    return {"state": "STALE", "note": f"expired and {writer} has a newer token — run `sync`"}
+
+
 def cmd_provenance(args):
-    return load_provenance(require_harness(args.harness))
+    harness = require_harness(args.harness)
+    return {slug: {**entry, **access_view(harness, slug)} for slug, entry in load_provenance(harness).items()}
 
 
 def _litellm_ssh(cmd_argv, stdin_bytes=None, timeout=30):
@@ -6446,7 +6518,12 @@ def render_table(status):
     if live:
         state = ("EXPIRED" if live["expired"] else
                  "clock current" if live.get("expires_at") else "expiry unknown")
-        lines.append(f"live: {live['email']} ({live['plan']}) account {live['account_id']} — {state}")
+        advice = status.get("live_unidentified")
+        if advice:
+            lines.append(f"live: ⚠ unidentified sign-in ({live['plan']}) account {live['account_id']} — {state}")
+            lines.append(f"  {advice}")
+        else:
+            lines.append(f"live: {live['email']} ({live['plan']}) account {live['account_id']} — {state}")
     else:
         lines.append("live: (no auth file — run `login` or `switch`)")
     lines.append(f"native auth health: {status.get('native_health', 'unknown')}; quota: unmeasured")
@@ -6464,7 +6541,7 @@ def render_table(status):
                 marks.append("expiry unknown")
             marks.append("health " + ((p.get("auth_health") or {}).get("state") or "unknown"))
             suffix = ("  " + " ".join(marks)) if marks else ""
-            lines.append(f"  {p['slug']:<40} {p.get('plan', 'unknown'):<10}{suffix}")
+            lines.append(f"  {p.get('slug') or '(unnamed)':<40} {p.get('plan') or 'unknown':<10}{suffix}")
     else:
         lines.append("profiles: (none stored — `capture` the current account or `login` a new one)")
     return "\n".join(lines)
@@ -8252,6 +8329,9 @@ def main(argv=None):
                 return f"{w['used_percent']:5.1f}% (resets {when})"
             for acct in out["accounts"]:
                 u = acct["usage"]
+                if acct.get("unidentified"):
+                    print(f"  {'(unidentified sign-in) ←live':<44} ⛔ {acct['advice']}")
+                    continue
                 name = acct["slug"] + (" ←live" if acct["live"] else "")
                 if not u.get("ok"):
                     print(f"  {name:<44} ⛔ {' '.join(str(u.get('error', 'unmeasured')).split())[:70]}")
@@ -8262,6 +8342,9 @@ def main(argv=None):
         elif args.verb == "usage":
             for acct in out["accounts"]:
                 u = acct["usage"]
+                if acct.get("unidentified"):
+                    print(f"  {'(unidentified sign-in) ←live':<44} ⛔ {acct['advice']}")
+                    continue
                 name = acct["slug"] + (" ←live" if acct["live"] else "")
                 if not u.get("measured"):
                     oneline = " ".join((u.get("error") or "unknown error").split())
@@ -8290,7 +8373,7 @@ def main(argv=None):
                 if row.get("error"):
                     print(f"  {host:<12} ⛔ {row['error'][:80]}")
                     continue
-                live = (row.get("live") or {}).get("slug") or "(none)"
+                live = (row.get("live") or {}).get("slug") or ("(unidentified)" if row.get("live") else "(none)")
                 marks = []
                 for p in row.get("profiles", []) or []:
                     s = p.get("slug") or "?"
