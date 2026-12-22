@@ -307,12 +307,12 @@ def _equivalent_causal_head_ids(
 ) -> list[str]:
     """Return un-superseded raw head ids that are duplicate revisions of base_version.
 
-    When multiple hosts independently import the same generated document from
-    the same parent revision, each records its own event_id for the same
-    content digest and canonical parent set. Superseding only one of those
-    version ids leaves duplicate sibling heads behind. A later revert
-    (A -> B -> A) has a different parent set and is never treated as a
-    duplicate of the earlier revision.
+    When multiple hosts independently import the same generated document, each
+    records its own event_id for the same content digest (possibly from a
+    different parent if one peer skipped a stamp or started fresh). Superseding
+    only one of those version ids leaves duplicate sibling heads behind. A
+    revision that descends from or precedes base_version is a revert, never a
+    duplicate of it.
     """
     if not base_version:
         return []
@@ -321,23 +321,28 @@ def _equivalent_causal_head_ids(
         for record in read_journal_entries(root, namespace=namespace)
         if record.get("file") == filename and record.get("version_id")
     ]
-    base_record = next((record for record in records if record.get("version_id") == base_version), None)
-    if base_record is None or not base_record.get("digest") or base_record.get("action") == "delete":
+    by_id = {record["version_id"]: record for record in records}
+    base_record = by_id.get(base_version)
+    base_key = _event_content_key(base_record) if base_record is not None else None
+    if base_key is None:
         return []
-    classes = _equivalent_revision_classes(records)
-    base_class = classes[base_version]
-    matching = [
+    raw_heads = causal_heads_for(root, namespace, filename, records, coalesce=False)
+    candidates = [
         head["version_id"]
-        for head in causal_heads_for(root, namespace, filename, records, coalesce=False)
-        if classes.get(head["version_id"]) == base_class
+        for head in raw_heads
+        if _event_content_key(head) == base_key and head["version_id"] != base_version
     ]
-    if not matching or matching == [base_version]:
+    if not candidates:
         return []
+    base_ancestors = _event_ancestors(by_id, base_version)
     ordered = [base_version]
-    for version_id in matching:
-        if version_id not in ordered:
-            ordered.append(version_id)
-    return ordered
+    for version_id in candidates:
+        if version_id in base_ancestors:
+            continue
+        if base_version in _event_ancestors(by_id, version_id):
+            continue
+        ordered.append(version_id)
+    return ordered if len(ordered) > 1 else []
 
 
 def _native_document_path(content: str) -> Path | None:
@@ -2949,39 +2954,29 @@ def _record_parent_ids(record: dict) -> list[str]:
     return parents
 
 
-def _equivalent_revision_classes(records: list[dict]) -> dict[str, str]:
-    """Map each version_id to a canonical representative for duplicate revisions.
+def _event_content_key(record: dict) -> tuple[str, str] | None:
+    digest = record.get("digest")
+    if not digest or record.get("action") == "delete":
+        return None
+    return (record.get("action") or "upsert", digest)
 
-    Two non-delete events with the same action, content digest, and canonical
-    parent set represent the same revision imported independently by multiple
-    hosts. A later revert (A -> B -> A) has a different parent set, so it keeps
-    its own class and never collapses with the earlier revision.
-    """
-    by_id = {record["version_id"]: record for record in records if record.get("version_id")}
-    classes = {vid: vid for vid in by_id}
-    while True:
-        sig_by_vid: dict[str, tuple[str, str, frozenset[str]]] = {}
-        min_rep: dict[tuple[str, str, frozenset[str]], str] = {}
-        for vid in sorted(by_id):
-            record = by_id[vid]
-            digest = record.get("digest")
-            if not digest or record.get("action") == "delete":
-                continue
-            parent_key = frozenset(classes.get(pid, pid) for pid in _record_parent_ids(record))
-            sig = (record.get("action") or "upsert", digest, parent_key)
-            sig_by_vid[vid] = sig
-            cand = classes[vid]
-            prev = min_rep.get(sig)
-            if prev is None or cand < prev:
-                min_rep[sig] = cand
-        changed = False
-        for vid, sig in sig_by_vid.items():
-            rep = min_rep[sig]
-            if classes[vid] != rep:
-                classes[vid] = rep
-                changed = True
-        if not changed:
-            return classes
+
+def _event_ancestors(by_id: dict[str, dict], start_id: str) -> set[str]:
+    """Return all strict ancestor version_ids of start_id via iterative DFS."""
+    ancestors: set[str] = set()
+    start_record = by_id.get(start_id)
+    if start_record is None:
+        return ancestors
+    stack = list(_record_parent_ids(start_record))
+    while stack:
+        pid = stack.pop()
+        if pid in ancestors:
+            continue
+        ancestors.add(pid)
+        parent = by_id.get(pid)
+        if parent is not None:
+            stack.extend(_record_parent_ids(parent))
+    return ancestors
 
 
 def _event_semantic_key(record: dict) -> str:
@@ -3009,17 +3004,34 @@ def causal_heads_for(
     heads = [record for record in records if record.get("version_id") not in superseded]
     if not coalesce:
         return heads
-    # Propagate supersession across exact duplicate revisions (same action,
-    # digest, and canonical parent set) so a late-arriving copy of an already
-    # superseded stamp cannot resurrect a false conflict, while a revert
-    # (A -> B -> A) stays distinct because its parent set differs.
-    classes = _equivalent_revision_classes(records)
-    superseded_classes = {classes.get(vid, vid) for vid in superseded}
-    heads = [
-        record
-        for record in heads
-        if classes.get(record["version_id"], record["version_id"]) not in superseded_classes
-    ]
+    # If a live head shares (action, digest) with an already-superseded event
+    # that is not its ancestor, it is an independent duplicate of that
+    # superseded revision (late stamp arrival, skipped intermediate stamp, or
+    # fresh peer import) and must not surface as a false conflict. When the
+    # superseded event IS an ancestor, the head is a revert (A -> B -> A) and
+    # stays live so genuine conflicts remain visible.
+    if len(heads) > 1:
+        superseded_by_key: dict[tuple[str, str], set[str]] = {}
+        for record in records:
+            vid = record["version_id"]
+            if vid not in superseded:
+                continue
+            key = _event_content_key(record)
+            if key is not None:
+                superseded_by_key.setdefault(key, set()).add(vid)
+        by_id: dict[str, dict] | None = None
+        kept: list[dict] = []
+        for head in heads:
+            key = _event_content_key(head)
+            sup_matches = superseded_by_key.get(key) if key is not None else None
+            if sup_matches:
+                if by_id is None:
+                    by_id = {record["version_id"]: record for record in records}
+                ancestors = _event_ancestors(by_id, head["version_id"])
+                if any(sid not in ancestors for sid in sup_matches):
+                    continue
+            kept.append(head)
+        heads = kept
     semantic = {}
     for record in heads:
         semantic.setdefault(_event_semantic_key(record), record)

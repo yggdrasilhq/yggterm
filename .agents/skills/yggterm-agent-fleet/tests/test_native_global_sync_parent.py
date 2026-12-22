@@ -284,7 +284,127 @@ def main() -> int:
         check("revert vs concurrent edit from original A keeps conflict", rrev_a["conflicts"] == 1 and rrev_b["conflicts"] == 1, str((rrev_a, rrev_b)))
         check("revert conflict keeps both heads", len(rev_heads) == 2, str(len(rev_heads)))
 
-        # 8. Resolution hint for dash-prefixed project namespace works when executed verbatim.
+        # 8. Peer that skips a stamp (v0 -> v1 -> v2 on A, v0 -> v2 on B) then A stamps v3.
+        sa, sb = tmp / "skip_a", tmp / "skip_b"
+        isa, isb = tmp / "skip_native_a" / "AGENTS.md", tmp / "skip_native_b" / "AGENTS.md"
+        isa.parent.mkdir()
+        isb.parent.mkdir()
+        for store in (sa, sb):
+            mod.get_namespace_dir(store, mod.GLOBAL_NAMESPACE)
+
+        isa.write_text("# skip v0\n", encoding="utf-8")
+        mod.sync_instruction_document(sa, "codex", isa)
+        sync_stores(mod, sa, sb)
+        mod.materialize_store(sb)
+        mod.sync_instruction_document(sb, "codex", isb)
+
+        isa.write_text("# skip v1\n", encoding="utf-8")
+        mod.sync_instruction_document(sa, "codex", isa)
+        isa.write_text("# skip v2\n", encoding="utf-8")
+        mod.sync_instruction_document(sa, "codex", isa)
+
+        isb.write_text("# skip v2\n", encoding="utf-8")
+        mod.sync_instruction_document(sb, "codex", isb)
+
+        sync_stores(mod, sa, sb)
+        rskip_m = mod.materialize_store(sa)
+        check("skipped-stamp peer merges cleanly at v2", rskip_m["conflicts"] == 0, str(rskip_m))
+
+        mod.sync_instruction_document(sa, "codex", isa)
+        isa.write_text("# skip v3\n", encoding="utf-8")
+        mod.sync_instruction_document(sa, "codex", isa)
+        sync_stores(mod, sa, sb)
+        rskip_a = mod.materialize_store(sa)
+        rskip_b = mod.materialize_store(sb)
+        skip_heads = mod.causal_heads_for(sa, mod.GLOBAL_NAMESPACE, door_name, coalesce=True)
+        check("skipped-stamp peer stays clean after next stamp v3", rskip_a["conflicts"] == 0 and rskip_b["conflicts"] == 0, str((rskip_a, rskip_b)))
+        check("skipped-stamp peer leaves one semantic head after v3", len(skip_heads) == 1, str(len(skip_heads)))
+
+        # 9. New peer whose first import is v1 while existing store has v0 -> v1, then v2.
+        na, nb = tmp / "new_a", tmp / "new_b"
+        ina, inb = tmp / "new_native_a" / "AGENTS.md", tmp / "new_native_b" / "AGENTS.md"
+        ina.parent.mkdir()
+        inb.parent.mkdir()
+        for store in (na, nb):
+            mod.get_namespace_dir(store, mod.GLOBAL_NAMESPACE)
+
+        ina.write_text("# new v0\n", encoding="utf-8")
+        mod.sync_instruction_document(na, "codex", ina)
+        ina.write_text("# new v1\n", encoding="utf-8")
+        mod.sync_instruction_document(na, "codex", ina)
+
+        inb.write_text("# new v1\n", encoding="utf-8")
+        mod.sync_instruction_document(nb, "codex", inb)
+
+        sync_stores(mod, na, nb)
+        mod.materialize_store(na)
+        mod.sync_instruction_document(na, "codex", ina)
+        ina.write_text("# new v2\n", encoding="utf-8")
+        mod.sync_instruction_document(na, "codex", ina)
+        sync_stores(mod, na, nb)
+        rnew_a = mod.materialize_store(na)
+        rnew_b = mod.materialize_store(nb)
+        check("fresh peer first-import v1 stays clean after v2", rnew_a["conflicts"] == 0 and rnew_b["conflicts"] == 0, str((rnew_a, rnew_b)))
+
+        # 10. Late arrival of skipped-ahead v2 (v0 -> v2) after A has reached v3.
+        ta, tb = tmp / "late_skip_a", tmp / "late_skip_b"
+        ita, itb = tmp / "late_skip_native_a" / "AGENTS.md", tmp / "late_skip_native_b" / "AGENTS.md"
+        ita.parent.mkdir()
+        itb.parent.mkdir()
+        for store in (ta, tb):
+            mod.get_namespace_dir(store, mod.GLOBAL_NAMESPACE)
+
+        ita.write_text("# late-skip v0\n", encoding="utf-8")
+        mod.sync_instruction_document(ta, "codex", ita)
+        sync_stores(mod, ta, tb)
+        mod.materialize_store(tb)
+        mod.sync_instruction_document(tb, "codex", itb)
+
+        ita.write_text("# late-skip v1\n", encoding="utf-8")
+        mod.sync_instruction_document(ta, "codex", ita)
+        ita.write_text("# late-skip v2\n", encoding="utf-8")
+        mod.sync_instruction_document(ta, "codex", ita)
+        ita.write_text("# late-skip v3\n", encoding="utf-8")
+        mod.sync_instruction_document(ta, "codex", ita)
+
+        # B jumps from v0 straight to v2 and arrives only after A reached v3.
+        itb.write_text("# late-skip v2\n", encoding="utf-8")
+        mod.sync_instruction_document(tb, "codex", itb)
+
+        sync_stores(mod, ta, tb)
+        rlskip_a = mod.materialize_store(ta)
+        rlskip_b = mod.materialize_store(tb)
+        lskip_heads = mod.causal_heads_for(ta, mod.GLOBAL_NAMESPACE, door_name, coalesce=True)
+        check("late skipped-ahead v2 after v3 converges cleanly", rlskip_a["conflicts"] == 0 and rlskip_b["conflicts"] == 0, str((rlskip_a, rlskip_b)))
+        check("late skipped-ahead v2 after v3 leaves only v3 head", len(lskip_heads) == 1, str(len(lskip_heads)))
+
+        # 11. Late copy of original content arriving after a revert (A -> B -> A vs independent A').
+        qa, qb = tmp / "rev_late_a", tmp / "rev_late_b"
+        iqa, iqb = tmp / "rev_late_native_a" / "AGENTS.md", tmp / "rev_late_native_b" / "AGENTS.md"
+        iqa.parent.mkdir()
+        iqb.parent.mkdir()
+        for store in (qa, qb):
+            mod.get_namespace_dir(store, mod.GLOBAL_NAMESPACE)
+
+        iqa.write_text("# orig A\n", encoding="utf-8")
+        mod.sync_instruction_document(qa, "codex", iqa)
+        iqa.write_text("# mid B\n", encoding="utf-8")
+        mod.sync_instruction_document(qa, "codex", iqa)
+        iqa.write_text("# orig A\n", encoding="utf-8")
+        mod.sync_instruction_document(qa, "codex", iqa)
+
+        # Independent copy of original A on B arrives after A has reverted back to A.
+        iqb.write_text("# orig A\n", encoding="utf-8")
+        mod.sync_instruction_document(qb, "codex", iqb)
+
+        sync_stores(mod, qa, qb)
+        rrl_a = mod.materialize_store(qa)
+        rrl_b = mod.materialize_store(qb)
+        rrl_heads = mod.causal_heads_for(qa, mod.GLOBAL_NAMESPACE, door_name, coalesce=True)
+        check("late copy of original content after revert converges cleanly", rrl_a["conflicts"] == 0 and rrl_b["conflicts"] == 0, str((rrl_a, rrl_b)))
+        check("late copy of original content after revert leaves one head", len(rrl_heads) == 1, str(len(rrl_heads)))
+
+        # 12. Resolution hint for dash-prefixed project namespace works when executed verbatim.
         pa = tmp / "proj_a"
         p_ns = "-other-project"
         p_file = "note.md"
