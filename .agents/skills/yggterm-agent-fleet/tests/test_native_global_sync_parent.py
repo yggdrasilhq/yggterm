@@ -175,9 +175,159 @@ def main() -> int:
         check("strict cmd_sync stderr names conflicted door", expected_door in err_text, err_text)
         check(
             "strict cmd_sync stderr includes resolve hint",
-            f"ygg-memory resolve --ns {mod.GLOBAL_NAMESPACE} --file {door_name} --using" in err_text,
+            f"ygg-memory resolve --ns={mod.GLOBAL_NAMESPACE} --file {door_name} --using" in err_text,
             err_text,
         )
+
+        # 5. Late-arriving duplicate copy of stamp 1 must not block unrelated work.
+        la, lb = tmp / "late_a", tmp / "late_b"
+        ila, ilb = tmp / "late_native_a" / "AGENTS.md", tmp / "late_native_b" / "AGENTS.md"
+        ila.parent.mkdir()
+        ilb.parent.mkdir()
+        for store in (la, lb):
+            mod.get_namespace_dir(store, mod.GLOBAL_NAMESPACE)
+
+        # Stamp 1 arrives on both stores independently (no journal sync yet).
+        ila.write_text("# steer v1\n", encoding="utf-8")
+        ilb.write_text("# steer v1\n", encoding="utf-8")
+        mod.sync_instruction_document(la, "codex", ila)
+        mod.sync_instruction_document(lb, "codex", ilb)
+
+        # Stamp 2 is published on A before B's v1 journal entry is ever imported.
+        ila.write_text("# steer v2\n", encoding="utf-8")
+        mod.sync_instruction_document(la, "codex", ila)
+
+        # Now B's late v1 journal arrives on A.
+        sync_stores(mod, la, lb)
+        rlate_a = mod.materialize_store(la)
+        rlate_b = mod.materialize_store(lb)
+        late_heads = mod.causal_heads_for(la, mod.GLOBAL_NAMESPACE, door_name, coalesce=True)
+        check("late duplicate stamp 1 converges with zero conflicts", rlate_a["conflicts"] == 0 and rlate_b["conflicts"] == 0, str((rlate_a, rlate_b)))
+        check("late duplicate stamp 1 leaves only stamp 2 head", len(late_heads) == 1, str(len(late_heads)))
+
+        # Unrelated strict project sync must exit 0.
+        late_args = argparse.Namespace(
+            root=str(la),
+            harness="claude",
+            ns="-unrelated-project",
+            local_dir=str(tmp / "late_local"),
+            fleet=False,
+            mesh=None,
+            quick=False,
+            json=False,
+        )
+        late_out = io.StringIO()
+        late_err = io.StringIO()
+        late_exit = 0
+        with contextlib.redirect_stdout(late_out), contextlib.redirect_stderr(late_err):
+            try:
+                mod.cmd_sync(late_args)
+            except SystemExit as exc:
+                late_exit = exc.code
+        check("strict cmd_sync for unrelated project succeeds after late stamp 1", late_exit == 0, f"exit={late_exit} stderr={late_err.getvalue()}")
+
+        # 6. Chained multi-stamp lag (v0 -> v1 -> v2 on A, independent v0 -> v1 arriving late from B).
+        ma, mb = tmp / "chain_a", tmp / "chain_b"
+        ima, imb = tmp / "chain_native_a" / "AGENTS.md", tmp / "chain_native_b" / "AGENTS.md"
+        ima.parent.mkdir()
+        imb.parent.mkdir()
+        for store in (ma, mb):
+            mod.get_namespace_dir(store, mod.GLOBAL_NAMESPACE)
+
+        ima.write_text("# chain v0\n", encoding="utf-8")
+        imb.write_text("# chain v0\n", encoding="utf-8")
+        mod.sync_instruction_document(ma, "codex", ima)
+        mod.sync_instruction_document(mb, "codex", imb)
+
+        ima.write_text("# chain v1\n", encoding="utf-8")
+        imb.write_text("# chain v1\n", encoding="utf-8")
+        mod.sync_instruction_document(ma, "codex", ima)
+        mod.sync_instruction_document(mb, "codex", imb)
+
+        ima.write_text("# chain v2\n", encoding="utf-8")
+        mod.sync_instruction_document(ma, "codex", ima)
+
+        sync_stores(mod, ma, mb)
+        rchain_a = mod.materialize_store(ma)
+        rchain_b = mod.materialize_store(mb)
+        check("chained late duplicate stamps converge cleanly", rchain_a["conflicts"] == 0 and rchain_b["conflicts"] == 0, str((rchain_a, rchain_b)))
+
+        # 7. A revert (A -> B -> A) must NOT collapse with an earlier A and hide a conflict.
+        ra, rb = tmp / "rev_a", tmp / "rev_b"
+        ira, irb = tmp / "rev_native_a" / "AGENTS.md", tmp / "rev_native_b" / "AGENTS.md"
+        ira.parent.mkdir()
+        irb.parent.mkdir()
+        for store in (ra, rb):
+            mod.get_namespace_dir(store, mod.GLOBAL_NAMESPACE)
+
+        ira.write_text("# state A\n", encoding="utf-8")
+        mod.sync_instruction_document(ra, "codex", ira)
+        sync_stores(mod, ra, rb)
+        mod.materialize_store(rb)
+        mod.sync_instruction_document(rb, "codex", irb)
+
+        # A publishes B, then reverts back to A.
+        ira.write_text("# state B\n", encoding="utf-8")
+        mod.sync_instruction_document(ra, "codex", ira)
+        ira.write_text("# state A\n", encoding="utf-8")
+        mod.sync_instruction_document(ra, "codex", ira)
+
+        # B imports the revert journal before publishing its pending edit from original A.
+        sync_stores(mod, ra, rb)
+        irb.write_text("# peer edit from original A\n", encoding="utf-8")
+        mod.sync_instruction_document(rb, "codex", irb)
+
+        sync_stores(mod, ra, rb)
+        rrev_a = mod.materialize_store(ra)
+        rrev_b = mod.materialize_store(rb)
+        rev_heads = mod.causal_heads_for(ra, mod.GLOBAL_NAMESPACE, door_name, coalesce=True)
+        check("revert vs concurrent edit from original A keeps conflict", rrev_a["conflicts"] == 1 and rrev_b["conflicts"] == 1, str((rrev_a, rrev_b)))
+        check("revert conflict keeps both heads", len(rev_heads) == 2, str(len(rev_heads)))
+
+        # 8. Resolution hint for dash-prefixed project namespace works when executed verbatim.
+        pa = tmp / "proj_a"
+        p_ns = "-other-project"
+        p_file = "note.md"
+        p_dir = mod.get_namespace_dir(pa, p_ns)
+        (p_dir / p_file).write_text("base\n", encoding="utf-8")
+        v_base = mod.append_journal_entry(pa, p_ns, p_file, "note", "upsert", "claude", "base", base_version=None)["version_id"]
+        (p_dir / p_file).write_text("head one\n", encoding="utf-8")
+        mod.append_journal_entry(pa, p_ns, p_file, "note", "upsert", "claude", "one", base_version=v_base)
+        (p_dir / p_file).write_text("head two\n", encoding="utf-8")
+        mod.append_journal_entry(pa, p_ns, p_file, "note", "upsert", "claude", "two", base_version=v_base)
+        mod.materialize_store(pa)
+
+        p_args = argparse.Namespace(
+            root=str(pa),
+            harness="claude",
+            ns=p_ns,
+            local_dir=str(tmp / "proj_local"),
+            fleet=False,
+            mesh=None,
+            quick=False,
+            json=False,
+        )
+        p_err = io.StringIO()
+        p_exit = None
+        with contextlib.redirect_stderr(p_err):
+            try:
+                mod.cmd_sync(p_args)
+            except SystemExit as exc:
+                p_exit = exc.code
+        p_err_text = p_err.getvalue()
+        expected_hint = f"ygg-memory resolve --ns={p_ns} --file {p_file} --using"
+        check("dash-prefixed project hint uses --ns=", p_exit == 2 and expected_hint in p_err_text, p_err_text)
+
+        merged = tmp / "merged.md"
+        merged.write_text("merged\n", encoding="utf-8")
+        import subprocess
+        res = subprocess.run(
+            [sys.executable, str(SCRIPT), "--root", str(pa), "resolve", f"--ns={p_ns}", "--file", p_file, "--using", str(merged)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        check("resolve hint command with --ns= exits 0", res.returncode == 0, f"rc={res.returncode} stderr={res.stderr}")
 
     if failures:
         print(f"\n{len(failures)} check(s) failed.")

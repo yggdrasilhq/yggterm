@@ -305,12 +305,14 @@ def _equivalent_causal_head_ids(
     filename: str,
     base_version: str | None,
 ) -> list[str]:
-    """Return un-superseded raw head ids semantically identical to base_version.
+    """Return un-superseded raw head ids that are duplicate revisions of base_version.
 
-    When multiple hosts independently import the same generated document, each
-    records its own event_id for the same content digest. Superseding only one
-    of those version ids leaves identical-digest siblings as live heads, so the
-    next sequential update surfaces as a false conflict.
+    When multiple hosts independently import the same generated document from
+    the same parent revision, each records its own event_id for the same
+    content digest and canonical parent set. Superseding only one of those
+    version ids leaves duplicate sibling heads behind. A later revert
+    (A -> B -> A) has a different parent set and is never treated as a
+    duplicate of the earlier revision.
     """
     if not base_version:
         return []
@@ -320,13 +322,14 @@ def _equivalent_causal_head_ids(
         if record.get("file") == filename and record.get("version_id")
     ]
     base_record = next((record for record in records if record.get("version_id") == base_version), None)
-    if base_record is None or not base_record.get("digest"):
+    if base_record is None or not base_record.get("digest") or base_record.get("action") == "delete":
         return []
-    base_key = _event_semantic_key(base_record)
+    classes = _equivalent_revision_classes(records)
+    base_class = classes[base_version]
     matching = [
         head["version_id"]
         for head in causal_heads_for(root, namespace, filename, records, coalesce=False)
-        if _event_semantic_key(head) == base_key
+        if classes.get(head["version_id"]) == base_class
     ]
     if not matching or matching == [base_version]:
         return []
@@ -2935,6 +2938,52 @@ def append_journal_entry(
     return record
 
 
+def _record_parent_ids(record: dict) -> list[str]:
+    parents: list[str] = []
+    base = record.get("base_version")
+    if base:
+        parents.append(base)
+    for parent in record.get("base_versions") or []:
+        if parent and parent not in parents:
+            parents.append(parent)
+    return parents
+
+
+def _equivalent_revision_classes(records: list[dict]) -> dict[str, str]:
+    """Map each version_id to a canonical representative for duplicate revisions.
+
+    Two non-delete events with the same action, content digest, and canonical
+    parent set represent the same revision imported independently by multiple
+    hosts. A later revert (A -> B -> A) has a different parent set, so it keeps
+    its own class and never collapses with the earlier revision.
+    """
+    by_id = {record["version_id"]: record for record in records if record.get("version_id")}
+    classes = {vid: vid for vid in by_id}
+    while True:
+        sig_by_vid: dict[str, tuple[str, str, frozenset[str]]] = {}
+        min_rep: dict[tuple[str, str, frozenset[str]], str] = {}
+        for vid in sorted(by_id):
+            record = by_id[vid]
+            digest = record.get("digest")
+            if not digest or record.get("action") == "delete":
+                continue
+            parent_key = frozenset(classes.get(pid, pid) for pid in _record_parent_ids(record))
+            sig = (record.get("action") or "upsert", digest, parent_key)
+            sig_by_vid[vid] = sig
+            cand = classes[vid]
+            prev = min_rep.get(sig)
+            if prev is None or cand < prev:
+                min_rep[sig] = cand
+        changed = False
+        for vid, sig in sig_by_vid.items():
+            rep = min_rep[sig]
+            if classes[vid] != rep:
+                classes[vid] = rep
+                changed = True
+        if not changed:
+            return classes
+
+
 def _event_semantic_key(record: dict) -> str:
     digest = record.get("digest")
     return f"object:{digest}" if digest else f"delete:{record_event_id(record)}"
@@ -2960,6 +3009,17 @@ def causal_heads_for(
     heads = [record for record in records if record.get("version_id") not in superseded]
     if not coalesce:
         return heads
+    # Propagate supersession across exact duplicate revisions (same action,
+    # digest, and canonical parent set) so a late-arriving copy of an already
+    # superseded stamp cannot resurrect a false conflict, while a revert
+    # (A -> B -> A) stays distinct because its parent set differs.
+    classes = _equivalent_revision_classes(records)
+    superseded_classes = {classes.get(vid, vid) for vid in superseded}
+    heads = [
+        record
+        for record in heads
+        if classes.get(record["version_id"], record["version_id"]) not in superseded_classes
+    ]
     semantic = {}
     for record in heads:
         semantic.setdefault(_event_semantic_key(record), record)
@@ -3995,7 +4055,7 @@ def cmd_sync(args):
             message += (
                 f"\n  conflicted door(s): {shown}"
                 f"\n  hint: inspect conflicts/{first_ns}/ and run: "
-                f"ygg-memory resolve --ns {first_ns} --file {first_file} --using <merged-file>"
+                f"ygg-memory resolve --ns={first_ns} --file {first_file} --using <merged-file>"
             )
         print(message, file=sys.stderr)
         raise SystemExit(2)
