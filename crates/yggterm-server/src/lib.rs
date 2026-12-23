@@ -22742,21 +22742,10 @@ pub(crate) fn run_remote_python_lines(
         None => inner,
     };
     cmd.arg(ssh_target).arg(remote);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to start ssh python for {ssh_target}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(script.as_bytes())
-            .with_context(|| format!("failed to send script to {ssh_target}"))?;
-        // stdin is dropped here, closing the pipe so python3 sees EOF and can finish.
-    }
-    let output = wait_remote_command_with_timeout(
-        child,
-        REMOTE_PYTHON_COMMAND_TIMEOUT_MS,
+    let (output, input_error) = run_remote_command_with_timeout(
+        &mut cmd,
+        script.as_bytes(),
+        Some(REMOTE_PYTHON_COMMAND_TIMEOUT_MS),
         &format!("{ssh_target} python remote helper"),
     )
     .with_context(|| format!("failed waiting for ssh python on {ssh_target}"))?;
@@ -22766,6 +22755,9 @@ pub(crate) fn run_remote_python_lines(
             ssh_target,
             String::from_utf8_lossy(&output.stderr).trim()
         );
+    }
+    if let Some(error) = input_error {
+        return Err(error).with_context(|| format!("failed to send script to {ssh_target}"));
     }
     Ok(String::from_utf8_lossy(&output.stdout)
         .lines()
@@ -22795,27 +22787,22 @@ fn run_remote_python(
         None => inner,
     };
     cmd.arg(ssh_target).arg(remote);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to start ssh python for {ssh_target}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(script.as_bytes())
-            .with_context(|| format!("failed to send script to {ssh_target}"))?;
-        // stdin is dropped here, closing the pipe so python3 sees EOF and can finish.
-    }
-    let output = child
-        .wait_with_output()
-        .with_context(|| format!("failed waiting for ssh python on {ssh_target}"))?;
+    let (output, input_error) = run_remote_command_with_timeout(
+        &mut cmd,
+        script.as_bytes(),
+        None,
+        &format!("{ssh_target} python"),
+    )
+    .with_context(|| format!("failed waiting for ssh python on {ssh_target}"))?;
     if !output.status.success() {
         anyhow::bail!(
             "remote command failed for {}: {}",
             ssh_target,
             String::from_utf8_lossy(&output.stderr).trim()
         );
+    }
+    if let Some(error) = input_error {
+        return Err(error).with_context(|| format!("failed to send script to {ssh_target}"));
     }
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
@@ -23053,69 +23040,36 @@ fn remote_command_resolve_lock(cache_key: &str) -> Arc<Mutex<()>> {
         .clone()
 }
 
-fn wait_remote_command_with_timeout(
-    mut child: std::process::Child,
-    timeout_ms: u64,
+/// Run one remote command with `input` on its stdin. `None` for no deadline.
+///
+/// Every ssh the server feeds over stdin goes through here, and so through
+/// [`child_reaper::run_fed_child`]: these calls sit on refresh loops
+/// that keep retrying for as long as a host is down, so a path that forgets the
+/// child on failure leaves one zombie per retry for the life of the daemon.
+///
+/// Returns the output beside any error from writing `input`. ⚠ Look at the exit
+/// status FIRST: an ssh that cannot connect breaks the input pipe as well, and
+/// "Broken pipe" says nothing about the host while its stderr names the cause.
+///
+/// [`child_reaper::run_fed_child`]: yggterm_platform::child_reaper::run_fed_child
+fn run_remote_command_with_timeout(
+    command: &mut Command,
+    input: &[u8],
+    timeout_ms: Option<u64>,
     context: &str,
-) -> anyhow::Result<std::process::Output> {
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let mut stdout_reader = stdout.map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            pipe.read_to_end(&mut bytes).map(|_| bytes)
-        })
-    });
-    let mut stderr_reader = stderr.map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            pipe.read_to_end(&mut bytes).map(|_| bytes)
-        })
-    });
-    let collect_pipe = |reader: &mut Option<std::thread::JoinHandle<std::io::Result<Vec<u8>>>>,
-                        stream_name: &str|
-     -> anyhow::Result<Vec<u8>> {
-        match reader.take() {
-            Some(reader) => reader
-                .join()
-                .map_err(|_| anyhow::anyhow!("remote command {stream_name} reader panicked"))?
-                .with_context(|| format!("failed reading remote command {stream_name}")),
-            None => Ok(Vec::new()),
-        }
-    };
-    let started = Instant::now();
-    let timeout = Duration::from_millis(timeout_ms);
-    loop {
-        if let Some(status) = child
-            .try_wait()
-            .with_context(|| format!("failed polling remote command for {context}"))?
-        {
-            return Ok(std::process::Output {
-                status,
-                stdout: collect_pipe(&mut stdout_reader, "stdout")?,
-                stderr: collect_pipe(&mut stderr_reader, "stderr")?,
-            });
-        }
-        if started.elapsed() >= timeout {
-            let _ = child.kill();
-            let status = child.wait().with_context(|| {
-                format!("failed waiting for timed-out remote command for {context}")
-            })?;
-            let stdout = collect_pipe(&mut stdout_reader, "stdout")?;
-            let stderr = collect_pipe(&mut stderr_reader, "stderr")?;
-            let output = std::process::Output {
-                status,
-                stdout,
-                stderr,
-            };
-            anyhow::bail!(
-                "remote yggterm command timed out after {}s for {}: {}",
-                timeout_ms / 1000,
-                context,
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(100));
+) -> anyhow::Result<(std::process::Output, Option<std::io::Error>)> {
+    use yggterm_platform::child_reaper::{FedChildOutcome, run_fed_child};
+    let timeout = timeout_ms.map(Duration::from_millis);
+    match run_fed_child(command, input.to_vec(), timeout)
+        .with_context(|| format!("failed to run remote command for {context}"))?
+    {
+        FedChildOutcome::Exited { output, input_error } => Ok((output, input_error)),
+        FedChildOutcome::TimedOut { stderr } => anyhow::bail!(
+            "remote yggterm command timed out after {}s for {}: {}",
+            timeout.unwrap_or_default().as_secs(),
+            context,
+            String::from_utf8_lossy(&stderr).trim()
+        ),
     }
 }
 
@@ -23159,22 +23113,10 @@ fn run_remote_binary_command_with_timeout(
     );
     let remote = remote_shell_command(exec_prefix, &inner);
     cmd.arg(ssh_target).arg(remote);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to start remote yggterm command for {ssh_target}"))?;
-    if let Some(mut stdin) = child.stdin.take()
-        && let Some(bytes) = stdin_bytes
-    {
-        stdin
-            .write_all(bytes)
-            .with_context(|| format!("failed to send remote yggterm payload to {ssh_target}"))?;
-    }
-    let output = wait_remote_command_with_timeout(
-        child,
-        timeout_ms,
+    let (output, input_error) = run_remote_command_with_timeout(
+        &mut cmd,
+        stdin_bytes.unwrap_or_default(),
+        Some(timeout_ms),
         &format!("{ssh_target} {binary_invocation}"),
     )
     .with_context(|| format!("failed waiting for remote yggterm command on {ssh_target}"))?;
@@ -23184,6 +23126,10 @@ fn run_remote_binary_command_with_timeout(
             ssh_target,
             String::from_utf8_lossy(&output.stderr).trim()
         );
+    }
+    if let Some(error) = input_error {
+        return Err(error)
+            .with_context(|| format!("failed to send remote yggterm payload to {ssh_target}"));
     }
     Ok(strip_remote_payload_noise(&output.stdout))
 }
@@ -23428,35 +23374,16 @@ pub fn yggterm_executable_reported_version_bounded(
     path: &Path,
     timeout_ms: u64,
 ) -> Option<String> {
-    let mut child = std::process::Command::new(path)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+    use yggterm_platform::child_reaper::{FedChildOutcome, run_fed_child};
+    let outcome = run_fed_child(
+        Command::new(path).arg("--version"),
+        Vec::new(),
+        Some(Duration::from_millis(timeout_ms)),
+    );
+    let Ok(FedChildOutcome::Exited { output, .. }) = outcome else {
+        return None;
     };
-    // Read after exit: a `--version` line cannot fill the pipe, and a chatty
-    // child that could is killed by the bound above instead of blocking us.
-    let _ = status;
-    let mut text = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        use std::io::Read as _;
-        let _ = stdout.read_to_string(&mut text);
-    }
+    let text = String::from_utf8_lossy(&output.stdout);
     let token = text.split_whitespace().find(|t| looks_like_version(t))?;
     Some(token.to_string())
 }
@@ -23626,98 +23553,35 @@ fn upload_remote_bootstrap_payload(
     cmd.arg("-o").arg("BatchMode=yes");
     let remote = remote_shell_command(exec_prefix, &install_cmd);
     cmd.arg(ssh_target).arg(remote);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to start remote bootstrap for {ssh_target}"))?;
-    // ⛔ THE UPLOAD IS BOUNDED. `stdin.write_all(&payload)` on a blocking pipe
-    // stalls forever once the remote stops draining (dead network behind an
-    // established session, throttled sshd, full remote disk) — `ConnectTimeout`
-    // only bounds the TCP connect, not the session. The write and both output
-    // drains run on their own threads so the calling thread can enforce the
-    // deadline; expiry kills the child, whose closing pipes unblock every
-    // thread with EOF/EPIPE. Bounded, named failure — never a wedged daemon.
-    let stdin = child.stdin.take();
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
-    let writer = std::thread::Builder::new()
-        .name(format!("remote-bootstrap-write-{ssh_target}"))
-        .spawn(move || {
-            let mut stdin = stdin;
-            match stdin.as_mut() {
-                Some(stream) => stream.write_all(&payload).and_then(|()| stream.flush()),
-                None => Ok(()),
-            }
-        })
-        .context("spawning remote bootstrap writer thread")?;
-    fn spawn_drain<R: std::io::Read + Send + 'static>(
-        pipe: Option<R>,
-    ) -> (Arc<Mutex<Vec<u8>>>, Arc<std::sync::atomic::AtomicBool>) {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        let buffer: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
-        let drained = Arc::new(AtomicBool::new(false));
-        let Some(mut pipe) = pipe else {
-            drained.store(true, Ordering::Relaxed);
-            return (buffer, drained);
-        };
-        let sink = Arc::clone(&buffer);
-        let done = Arc::clone(&drained);
-        std::thread::spawn(move || {
-            let mut collected = Vec::new();
-            if pipe.read_to_end(&mut collected).is_ok()
-                && let Ok(mut guard) = sink.lock()
-            {
-                *guard = collected;
-            }
-            done.store(true, Ordering::Relaxed);
+    // ⛔ THE UPLOAD IS BOUNDED. Writing the payload stalls forever once the
+    // remote stops draining (dead network behind an established session,
+    // throttled sshd, full remote disk), and `ConnectTimeout` only bounds the
+    // TCP connect, not the session. `run_fed_child` writes on its own thread
+    // and its deadline covers the write, so expiry is a named failure, never a
+    // wedged daemon.
+    use yggterm_platform::child_reaper::{FedChildOutcome, run_fed_child};
+    let outcome = run_fed_child(&mut cmd, payload, Some(REMOTE_BOOTSTRAP_UPLOAD_TIMEOUT))
+        .with_context(|| format!("failed to run remote bootstrap for {ssh_target}"))?;
+    let (output, input_error) = match outcome {
+        FedChildOutcome::Exited { output, input_error } => (output, input_error),
+        FedChildOutcome::TimedOut { .. } => anyhow::bail!(
+            "remote bootstrap upload to {ssh_target} stalled past {}s (network or remote stopped draining; child killed)",
+            REMOTE_BOOTSTRAP_UPLOAD_TIMEOUT.as_secs()
+        ),
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // The payload is far larger than a pipe, so a remote that refuses it nearly
+    // always breaks the write too. `should_fallback_to_python` keys on this
+    // wording; the remote's own reason goes in beside it.
+    if let Some(error) = input_error {
+        return Err(error).with_context(|| {
+            format!("failed to upload yggterm binary to {ssh_target}: {}", stderr.trim())
         });
-        (buffer, drained)
     }
-    let (stdout_buffer, stdout_drained) = spawn_drain(stdout);
-    let (stderr_buffer, stderr_drained) = spawn_drain(stderr);
-    let expiry = Instant::now() + REMOTE_BOOTSTRAP_UPLOAD_TIMEOUT;
-    loop {
-        let stdout_done = stdout_drained.load(std::sync::atomic::Ordering::Relaxed);
-        let stderr_done = stderr_drained.load(std::sync::atomic::Ordering::Relaxed);
-        if writer.is_finished() && stdout_done && stderr_done {
-            break;
-        }
-        if Instant::now() >= expiry {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = writer.join();
-            anyhow::bail!(
-                "remote bootstrap upload to {ssh_target} stalled past {}s (network or remote stopped draining; child killed)",
-                REMOTE_BOOTSTRAP_UPLOAD_TIMEOUT.as_secs()
-            );
-        }
-        std::thread::sleep(Duration::from_millis(100));
+    if !output.status.success() {
+        anyhow::bail!("remote bootstrap failed for {}: {}", ssh_target, stderr.trim());
     }
-    writer
-        .join()
-        .unwrap_or_else(|_| Err(std::io::Error::other("remote bootstrap writer panicked")))
-        .with_context(|| format!("failed to upload yggterm binary to {ssh_target}"))?;
-    let output_status = child
-        .wait()
-        .with_context(|| format!("failed waiting for remote bootstrap on {ssh_target}"))?;
-    let output_stdout = stdout_buffer
-        .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_default();
-    let output_stderr = stderr_buffer
-        .lock()
-        .map(|guard| guard.clone())
-        .unwrap_or_default();
-    if !output_status.success() {
-        anyhow::bail!(
-            "remote bootstrap failed for {}: {}",
-            ssh_target,
-            String::from_utf8_lossy(&output_stderr).trim()
-        );
-    }
-    Ok(String::from_utf8_lossy(&output_stdout).trim().to_string())
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 fn bootstrap_remote_yggterm(ssh_target: &str, exec_prefix: Option<&str>) -> anyhow::Result<String> {
@@ -24132,26 +23996,23 @@ print(path)
         None => inner,
     };
     cmd.arg(ssh_target).arg(remote);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to start remote clipboard upload for {ssh_target}"))?;
-    if let Some(stdin) = child.stdin.as_mut() {
-        stdin
-            .write_all(png_bytes)
-            .with_context(|| format!("failed to send clipboard image to {ssh_target}"))?;
-    }
-    let output = child
-        .wait_with_output()
-        .with_context(|| format!("failed waiting for remote clipboard upload on {ssh_target}"))?;
+    let (output, input_error) = run_remote_command_with_timeout(
+        &mut cmd,
+        png_bytes,
+        None,
+        &format!("{ssh_target} clipboard upload"),
+    )
+    .with_context(|| format!("failed waiting for remote clipboard upload on {ssh_target}"))?;
     if !output.status.success() {
         anyhow::bail!(
             "remote clipboard upload failed for {}: {}",
             ssh_target,
             String::from_utf8_lossy(&output.stderr).trim()
         );
+    }
+    if let Some(error) = input_error {
+        return Err(error)
+            .with_context(|| format!("failed to send clipboard image to {ssh_target}"));
     }
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
@@ -31154,21 +31015,14 @@ pub fn run_rows_live(mismatches_only: bool) -> anyhow::Result<()> {
                 }
             }
             None => {
-                use std::io::Write as _;
-                let mut child = match std::process::Command::new("python3")
-                    .arg("-")
-                    .stdin(std::process::Stdio::piped())
-                    .stdout(std::process::Stdio::piped())
-                    .spawn()
-                {
-                    Ok(child) => child,
-                    Err(_) => return,
-                };
-                if let Some(stdin) = child.stdin.as_mut() {
-                    let _ = stdin.write_all(yggterm_core::agent_cli::ROW_HOLDER_PROBE_SCRIPT.as_bytes());
-                }
-                match child.wait_with_output() {
-                    Ok(output) => String::from_utf8_lossy(&output.stdout)
+                let outcome = run_remote_command_with_timeout(
+                    Command::new("python3").arg("-"),
+                    yggterm_core::agent_cli::ROW_HOLDER_PROBE_SCRIPT.as_bytes(),
+                    None,
+                    "the local row holder probe",
+                );
+                match outcome {
+                    Ok((output, _)) => String::from_utf8_lossy(&output.stdout)
                         .lines()
                         .map(ToOwned::to_owned)
                         .collect(),
@@ -42298,7 +42152,7 @@ mod tests {
         stored_session_launch_command, stored_session_launch_command_for_locality,
         strip_remote_payload_noise, synthesize_remote_scanned_session_view,
         try_acquire_remote_scan_lock, upsert_session_metadata, validate_server_ui_snapshot,
-        wait_remote_command_with_timeout, windows_local_interactive_shell_launch_command,
+        run_remote_command_with_timeout, windows_local_interactive_shell_launch_command,
     };
     use crate::SessionRenderedSection;
     #[cfg(unix)]
@@ -43418,16 +43272,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn remote_command_wait_times_out_hung_child() {
-        let child = Command::new("sh")
-            .arg("-c")
-            .arg("exec sleep 5")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn test child");
         let started = Instant::now();
-        let error = wait_remote_command_with_timeout(child, 50, "timeout-test")
+        let error = run_remote_command_with_timeout(
+            Command::new("sh").args(["-c", "exec sleep 5"]),
+            b"",
+            Some(50),
+            "timeout-test",
+        )
             .expect_err("hung child should time out");
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(error.to_string().contains("timed out"));
@@ -43436,19 +43287,104 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn remote_command_wait_drains_large_stdout_while_child_runs() {
-        let child = Command::new("sh")
-            .arg("-c")
-            .arg("head -c 262144 /dev/zero")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn test child");
-        let output = wait_remote_command_with_timeout(child, 2_000, "large-output-test")
-            .expect("large stdout should not deadlock the remote command waiter");
+        let (output, input_error) = run_remote_command_with_timeout(
+            Command::new("sh").args(["-c", "head -c 262144 /dev/zero"]),
+            b"",
+            Some(10_000),
+            "large-output-test",
+        )
+        .expect("large stdout should not deadlock the remote command waiter");
+        assert!(input_error.is_none());
         assert!(output.status.success());
         assert_eq!(output.stdout.len(), 262144);
         assert!(output.stderr.is_empty());
+    }
+
+    /// An unreachable host makes ssh exit without reading the script it was
+    /// sent, and every such call used to leave a zombie behind. This drives the
+    /// same call with a stand-in for that ssh and asks about its pid.
+    ///
+    /// The reason has to survive as well: the broken input pipe used to be the
+    /// whole error, which hid what ssh had said about the host.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_remote_command_that_refuses_its_input_is_collected_and_says_why() {
+        let input = vec![b'x'; 2 * 1024 * 1024];
+        let (output, input_error) = run_remote_command_with_timeout(
+            Command::new("sh").args(["-c", "echo $$; echo 'host unreachable' >&2; exit 255"]),
+            &input,
+            Some(30_000),
+            "refused-input-test",
+        )
+        .expect("a refusing child has still run");
+        assert_eq!(output.status.code(), Some(255));
+        assert!(input_error.is_some(), "the control: the input really was refused");
+        assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), "host unreachable");
+        let pid = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        assert!(stat.is_err(), "pid {pid} was left behind: {stat:?}");
+    }
+
+    /// ⛔ THIS CRATE DOES NOT START A CHILD IT COULD FORGET TO WAIT FOR.
+    ///
+    /// The daemon leaked tens of thousands of ssh corpses from functions that
+    /// all had a `wait` in them: an early `?` returned first. No behavioural
+    /// test sees the NEXT function written that way, so the rule is structural.
+    /// Outside tests, processes start through `child_reaper` (or through
+    /// `Command::output` and `status`, which cannot forget), and the exceptions
+    /// are named here.
+    ///
+    /// ⇒ If this fails, use `run_fed_child` for a child you wait for,
+    /// `spawn_and_reap` for one you do not, or `ReapedChild` for your own loop.
+    #[test]
+    fn production_code_spawns_only_through_the_child_reaper() {
+        // Handed straight to the background reaper on the next statement, and
+        // the agent whose owner kills and waits for it in its own `Drop`.
+        const REVIEWED: [(&str, usize); 2] = [("lib.rs", 1), ("wpe_agent.rs", 1)];
+        fn sources(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).expect("read the crate source").flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    sources(&path, found);
+                } else if path.extension().is_some_and(|extension| extension == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        files.sort();
+        // Assembled, so that this line is not one of its own findings.
+        let needle = concat!(".spawn", "()");
+        let mut found = Vec::new();
+        let mut unexpected = Vec::new();
+        for file in files {
+            let source = std::fs::read_to_string(&file).expect("read a source file");
+            let production = source.split("\nmod tests {").next().unwrap_or_default();
+            let name = file.strip_prefix(&root).expect("inside src").display().to_string();
+            let sites: Vec<_> = production
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| !line.trim_start().starts_with("//") && line.contains(needle))
+                .map(|(index, line)| format!("{name}:{}: {}", index + 1, line.trim()))
+                .collect();
+            if sites.is_empty() {
+                continue;
+            }
+            if !REVIEWED.contains(&(name.as_str(), sites.len())) {
+                unexpected.extend(sites);
+            } else {
+                found.push(name);
+            }
+        }
+        assert!(
+            unexpected.is_empty(),
+            "start these through yggterm_platform::child_reaper:\n{}",
+            unexpected.join("\n")
+        );
+        // The control: a scan that reads nothing would pass as well.
+        assert_eq!(found.len(), REVIEWED.len(), "the reviewed sites moved: {found:?}");
     }
 
     #[cfg(target_os = "linux")]

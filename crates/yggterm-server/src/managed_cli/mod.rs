@@ -29,6 +29,7 @@ use yggterm_core::cli_plane::CliInvocationShape;
 use yggterm_core::{
     AgentLaunchOptions, ENV_YGGTERM_HOME, PerfSpan, append_trace_event, resolve_yggterm_home,
 };
+use yggterm_platform::child_reaper::ReapedChild;
 use yggui_contract::UiTheme;
 
 /// The only yggterm-owned package plane. `ynpm` stores both human-facing app
@@ -3898,15 +3899,16 @@ enum BoundedCommandOutput {
     Failed,
 }
 
-/// Spawn a metadata probe with a hard wall-clock ceiling. On timeout the child
-/// is killed and handed to a detached reaper: `wait` itself may block forever
-/// for a task in Linux D state, so the daemon chore must never wait there.
+/// Spawn a metadata probe with a hard wall-clock ceiling. On timeout the
+/// [`ReapedChild`] guard kills the child and collects it on a detached thread:
+/// `wait` itself may block forever for a task in Linux D state, so the daemon
+/// chore must never wait there.
 fn bounded_command_output(command: &mut Command, timeout: Duration) -> BoundedCommandOutput {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let Ok(mut child) = command.spawn() else {
+    let Ok(mut child) = ReapedChild::spawn(command) else {
         return BoundedCommandOutput::Failed;
     };
     let deadline = Instant::now() + timeout;
@@ -3935,15 +3937,7 @@ fn bounded_command_output(command: &mut Command, timeout: Duration) -> BoundedCo
             Ok(None) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(25));
             }
-            Ok(None) => {
-                let _ = child.kill();
-                let _ = std::thread::Builder::new()
-                    .name("yggterm-version-probe-reaper".to_string())
-                    .spawn(move || {
-                        let _ = child.wait();
-                    });
-                return BoundedCommandOutput::TimedOut;
-            }
+            Ok(None) => return BoundedCommandOutput::TimedOut,
             Err(_) => return BoundedCommandOutput::Failed,
         }
     }
@@ -4478,7 +4472,8 @@ fn run_provision_command_with_deadline(
     // node/go grandchildren a stuck installer leaves behind, which a bare
     // child-kill orphans mid-write.
     let _ = command.process_group(0);
-    let mut child = command.spawn().with_context(|| format!("running {what}"))?;
+    let mut child =
+        ReapedChild::spawn(&mut command).with_context(|| format!("running {what}"))?;
     // The stderr pipe MUST be drained while the child runs (a reader thread,
     // the same shape `.output()` used) — a piped-and-unread child fills the
     // 64 KB pipe and wedges itself in `anon_pipe_write`, LISTENING but never

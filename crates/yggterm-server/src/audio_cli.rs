@@ -20,13 +20,13 @@
 //! it, and the GUI's webview script reads the same constants, so the two
 //! players cannot drift into two different chimes.
 
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::{Context, Result, anyhow, bail};
 use yggterm_core::notification_audio::{
     self, ChimeTone, FLUSH_TAIL_SECONDS, PREROLL_SECONDS, SAMPLE_RATE_HZ,
 };
+use yggterm_platform::child_reaper::{FedChildOutcome, run_fed_child};
 
 /// The subcommands `audio` answers, in the order the help prints them.
 const AUDIO_SUBCOMMANDS: &[&str] = &["play", "tune"];
@@ -281,24 +281,16 @@ pub fn parse_play_request(args: &[String]) -> Result<AudioPlayRequest> {
 
 /// Play one rendered WAV by piping it to the resolved player.
 fn play_once(player: &AudioPlayer, wav: &[u8]) -> Result<()> {
-    let mut child = Command::new(player.binary)
-        .args(player.args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .with_context(|| format!("failed to start {}", player.binary))?;
-    child
-        .stdin
-        .as_mut()
-        .ok_or_else(|| anyhow!("{} took no stdin", player.binary))?
-        .write_all(wav)
-        .with_context(|| format!("failed to pipe audio to {}", player.binary))?;
-    // Dropping stdin signals end-of-stream; without it the player waits forever.
-    drop(child.stdin.take());
-    let output = child
-        .wait_with_output()
-        .with_context(|| format!("{} did not exit cleanly", player.binary))?;
+    // No deadline: playing takes as long as the sound does.
+    let outcome = run_fed_child(
+        Command::new(player.binary).args(player.args),
+        wav.to_vec(),
+        None,
+    )
+    .with_context(|| format!("failed to run {}", player.binary))?;
+    let FedChildOutcome::Exited { output, input_error } = outcome else {
+        bail!("{} did not exit cleanly", player.binary);
+    };
     if !output.status.success() {
         bail!(
             "{} exited with {}: {}",
@@ -306,6 +298,10 @@ fn play_once(player: &AudioPlayer, wav: &[u8]) -> Result<()> {
             output.status,
             String::from_utf8_lossy(&output.stderr).trim(),
         );
+    }
+    if let Some(error) = input_error {
+        return Err(error)
+            .with_context(|| format!("failed to pipe audio to {}", player.binary));
     }
     Ok(())
 }
