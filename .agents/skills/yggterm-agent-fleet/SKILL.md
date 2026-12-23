@@ -1835,7 +1835,9 @@ piecemeal edit of harness state. Everything else in that law stands.
   (`_refresh_gate`); a grant the provider refused is not presented again.
   While a native CLI holds the writer's live file, renewal waits and the current
   access token is served as long as more than an hour is left on it
-  (`renewal_deferred`; `sync` reports `writer_deferred`). `capture` of a codex
+  (`renewal_deferred`; `sync` reports `writer_deferred`). A reader whose own CLI
+  holds the live file cannot install a pulled copy; `sync` reports
+  `local_deferred` and writes nothing. `capture` of a codex
   login is refused when a peer already writes that account with a newer grant, or
   is its writer of record for the same one. The refusal records that peer as the
   writer, and `sync` follows the same rule, so it holds a reader copy instead of
@@ -1846,9 +1848,10 @@ piecemeal edit of harness state. Everything else in that law stands.
   `login` is refused while any host refreshed the account within 30 days.
 - **A unit that needs a token while renewal waits must skip, not fail.**
   `tools/swarmharness/composer_reader_feed.py -- TICK ...` places a reader copy
-  and runs the tick. When the writer's CLI is busy, or the writer or a peer is
-  asleep, and no token has more than an hour left, it exits 0 without the tick
-  and says why. A writer that refuses, or rejects the ssh key, still fails it.
+  and runs the tick. While a CLI is busy (here or on the writer), or the writer
+  or a peer is asleep, it uses a token with more than an hour left, and without
+  one it exits 0 without the tick and says why. A writer that refuses, or rejects
+  the ssh key, fails the unit and the tick does not run, cached copy or not.
 
 - **Provenance makes single-writer enforceable** (dream ACK-68ce18afa6, built
   2026-09-20): every mutating verb stamps `~/.yggterm/auth/<harness>/.provenance.json`

@@ -3170,6 +3170,18 @@ def _reauth_refused(slug, rows, failure):
     return AuthError(5, msg, {"reason": reason, "failure": str(failure)[:200]})
 
 
+# Reasons a pulled copy cannot be installed that lie with THIS host's live file, not with the grant.
+LOCAL_HOLDS = ("native_cli_running", "native_cli_unverifiable")
+
+
+def _held_here(slug, writer, exc):
+    """The `sync` row for a local hold. A running CLI is a wait; a process table that cannot be
+    read is a fault and is raised as it is."""
+    if exc.details.get("reason") != "native_cli_running":
+        raise exc
+    return {"slug": slug, "state": "local_deferred", "writer": writer, "note": str(exc)[:200]}
+
+
 def recover_lineage(harness, slug, script_bytes, failure, lock_held=False):
     """This host's grant for the lineage is dead. Only a copy NEWER than the dead one can
     be live: any older copy was rotated out before it, and presenting it can make the
@@ -3187,6 +3199,8 @@ def recover_lineage(harness, slug, script_bytes, failure, lock_held=False):
         bundle = pull_access(harness, slug, best["host"], script_bytes)
         apply_reader_bundle(harness, slug, bundle, best["host"], lock_held=lock_held, supersede=True)
     except AuthError as exc:
+        if exc.details.get("reason") in LOCAL_HOLDS:
+            raise          # a newer copy is there; only this host's live file is in the way
         raise _reauth_refused(slug, rows, f"{failure}; {best['host']}: {exc}")
     return {"slug": slug, "state": "lineage_moved", "writer": best["host"]}
 
@@ -3465,6 +3479,8 @@ def sync_lineage(harness, slug, script_bytes, force=False):
                 _pull_from(harness, slug, writer, script_bytes, _native_epoch(rec) or 0)
             return {"slug": slug, "state": "reader_pulled", "writer": writer}
         except AuthError as exc:
+            if exc.details.get("reason") in LOCAL_HOLDS:
+                return _held_here(slug, writer, exc)
             deferred = {"slug": slug, "state": "writer_deferred", "writer": writer, "note": str(exc)[:200]}
             if exc.details.get("writer_reason") == "native_cli_running" or exc.details.get("waiting_on_peer"):
                 # The writer is alive and holding its own renewal: nothing to recover.
@@ -3475,7 +3491,9 @@ def sync_lineage(harness, slug, script_bytes, force=False):
                         "note": str(exc)[:160], "writer_unreachable": unreachable}
             try:
                 return recover_lineage(harness, slug, script_bytes, exc)
-            except AuthError:
+            except AuthError as failed:
+                if failed.details.get("reason") in LOCAL_HOLDS:
+                    return _held_here(slug, writer, failed)
                 # A writer that does not answer proves nothing about its grant.
                 if not unreachable:
                     raise

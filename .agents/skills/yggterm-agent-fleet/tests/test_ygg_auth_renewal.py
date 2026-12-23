@@ -452,6 +452,37 @@ class CaptureElectionTests(Base):
         self.assertEqual((row["state"], row["writer"]), ("reader_pulled", "host-third"), row)
         self.assertEqual(self.stored_refresh(), "ygg-reader:host-third")
 
+    def test_a_held_live_file_is_not_reported_as_a_refused_grant(self):
+        """The pull fails, recovery finds another writer, and only the local CLI is in the way."""
+        rec = record("ygg-reader:host-there", 30 * 60)
+        write_json(self.store, rec)
+        write_json(self.live, rec)
+        self.m.stamp_provenance("codex", SLUG, record=rec, writer="host-there")
+        self.peer = {"kind": "writer", "of_record": "host-third", "host": "host-third",
+                     "last_refresh_epoch": time.time() - 60}
+        fresh = record("grant-third", 5 * 86400, refreshed_ago=60)
+
+        def pull(_h, _s, writer, _b):
+            if writer == "host-there":
+                raise self.m.AuthError(5, "could not pull",
+                                       {"reason": "pull_failed", "writer_reason": "refresh_invalid"})
+            return self.m.access_bundle(fresh)
+
+        def held(reason):
+            def hold(_harness):
+                raise self.m.AuthError(5, "live auth not replaced", {"reason": reason})
+            return hold
+
+        self.m.pull_access = pull
+        self.m.fleet_evidence = lambda *_a: [dict(self.peer)]
+        self.m.native_writer_hold = held("native_cli_running")
+        self.assertEqual(self.sync()["state"], "local_deferred")
+        self.m.native_writer_hold = held("native_cli_unverifiable")
+        with self.assertRaises(self.m.AuthError) as ctx:
+            self.sync()
+        self.assertEqual(ctx.exception.details["reason"], "native_cli_unverifiable")
+        self.assertEqual(self.stored_refresh(), "ygg-reader:host-there")
+
     def test_a_busy_writer_is_not_reported_as_a_refused_grant(self):
         rec = record("ygg-reader:host-there", 5 * 86400)
         write_json(self.store, rec)
@@ -488,6 +519,9 @@ def no_provider(_record):
 m.refresh_grant = no_provider
 answer = scene["answer"]                                  # no ssh leaves the test
 def peer(*_a, **_k):
+    if answer == "renewed":
+        with open(os.path.join(os.environ["HOME"], "bundle.json"), "rb") as f:
+            return subprocess.CompletedProcess([], 0, f.read(), b"")
     if answer == "asleep":
         return None
     if answer in ("off", "rejected"):
@@ -617,6 +651,58 @@ class ComposerFeedTests(unittest.TestCase):
                 out = self.run_feed()
                 self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
                 self.assertFalse(self.ran.exists())
+
+    def reader_with_busy_cli(self, seconds_left):
+        """A reader whose own CLI holds the live file while the writer has a fresh bundle."""
+        self.reader(seconds_left)
+        pool = self.home / ".ygg/auth/codex" / f"{SLUG}.json"
+        write_json(self.home / ".codex/auth.json", json.loads(pool.read_text()))
+        fresh = record("grant-one", 5 * 86400, refreshed_ago=60)
+        tok = fresh["tokens"]
+        write_json(self.home / "bundle.json", {
+            "access_token": tok["access_token"], "id_token": tok["id_token"],
+            "account_id": ACCOUNT, "last_refresh": fresh["last_refresh"]})
+        self.scene(busy=True, answer="renewed")
+        return pool.read_bytes(), (self.home / ".codex/auth.json").read_bytes()
+
+    def assert_not_written(self, before):
+        pool = self.home / ".ygg/auth/codex" / f"{SLUG}.json"
+        self.assertEqual((pool.read_bytes(), (self.home / ".codex/auth.json").read_bytes()), before)
+
+    def test_a_reader_with_a_busy_cli_skips_when_nothing_good_is_placed(self):
+        before = self.reader_with_busy_cli(30 * 60)
+        self.assert_tick(False, "tick skipped", "a native codex CLI is running")
+        self.assertFalse(self.placed.exists())
+        self.assert_not_written(before)
+
+    def test_a_reader_with_a_busy_cli_reuses_the_copy_already_placed(self):
+        before = self.reader_with_busy_cli(30 * 60)
+        good = record("ygg-reader:host-there", 90 * 60)
+        write_json(self.placed, good)
+        self.assert_tick(True, "running on the copy already placed", "a native codex CLI is running")
+        self.assertEqual(json.loads(self.placed.read_text()), good)
+        self.assert_not_written(before)
+
+    def test_a_reader_with_a_busy_cli_and_a_good_pool_copy_runs_the_tick(self):
+        before = self.reader_with_busy_cli(90 * 60)
+        self.assert_tick(True, "placed reader copy")
+        self.assert_not_written(before)
+
+    def test_a_hard_writer_failure_fails_the_unit_while_the_cached_copy_is_good(self):
+        self.reader(90 * 60)
+        write_json(self.placed, record("ygg-reader:host-there", 90 * 60))
+        for answer in ("refused", "rejected"):
+            with self.subTest(answer):
+                self.scene(busy=False, answer=answer)
+                out = self.run_feed()
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertIn("feed refused: pull from the writer failed", out.stderr)
+                self.assertFalse(self.ran.exists())
+
+    def test_a_sleeping_writer_with_a_good_cached_copy_still_runs_the_tick(self):
+        self.reader(90 * 60)
+        self.scene(busy=False, answer="off")
+        self.assert_tick(True, "placed reader copy")
 
     def test_a_host_the_election_refused_feeds_the_tick_from_the_writer(self):
         self.writer(30 * 60)

@@ -10,9 +10,10 @@ comes from the auth pool's own verbs: `access --for-reader` where this host is t
 `sync` (a pull from the writer) otherwise. It never writes the pool, never holds or presents a
 refresh grant and never runs the Codex CLI.
 
-A renewal can be due while it has to wait: a native CLI holds the writer's sign-in, or the writer
-or one of its peers is asleep. That is not a fault. The tick then runs on the copy already placed if it has more than an
-hour left, and is otherwise skipped with exit 0 and the reason. Every other refusal exits 1.
+A renewal can be due while it has to wait: a native CLI holds the sign-in here or on the writer,
+or the writer or one of its peers is asleep. That is not a fault. The tick then runs on the copy
+already placed if it has more than an hour left, and is otherwise skipped with exit 0 and the
+reason. Every other refusal exits 1 without running the tick, however good the cached copy still is.
 
 It wraps the tick, instead of running before it, because only a wrapper can skip the tick without
 failing the unit.
@@ -30,6 +31,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PLACE = os.path.join(HERE, "codex-account")
 DEST = os.path.join(os.path.dirname(HERE), "dispatch", "codex-home", "auth.json")
 SENTINEL = "ygg-reader:"
+PULLED = ("reader_pulled", "superseded_moved", "lineage_moved", "writer_fresh", "writer_refreshed")
 FLOOR_S = 3600      # a tick is not started on a token with less left than this
 
 
@@ -86,16 +88,22 @@ def run(tick):
 
 
 def pull(home, slug):
-    """`sync` pulls from the writer. Returns why it has to wait, or None."""
+    """`sync` pulls from the writer. Returns why it has to wait, or None once the pull went
+    through. Anything else is a fault and fails the unit."""
     out = auth(home, "sync", "--slug", slug)
-    for row in first_json(out.stdout).get("lineages") or []:
-        if row.get("slug") != slug:
-            continue
-        if row.get("state") == "writer_deferred":
-            return "the writer is holding its renewal or cannot be reached"
-        if row.get("writer_unreachable"):
-            return "the writer cannot be reached"
-    return None
+    doc = first_json(out.stdout)
+    row = next((r for r in doc.get("lineages") or [] if r.get("slug") == slug), {})
+    state = row.get("state")
+    if state == "local_deferred":
+        return "a native codex CLI is running for this auth home"
+    if state == "writer_deferred":
+        return "the writer is holding its renewal or cannot be reached"
+    if row.get("writer_unreachable"):
+        return "the writer cannot be reached"
+    if out.returncode == 0 and state in PULLED:
+        return None
+    why = row.get("message") or row.get("note") or (doc.get("error") or {}).get("message") or out.stderr or state
+    refuse(f"pull from the writer failed ({str(why).strip()[-200:]})")
 
 
 def held(why, account_id, tick):
