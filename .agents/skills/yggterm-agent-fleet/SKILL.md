@@ -1833,6 +1833,11 @@ piecemeal edit of harness state. Everything else in that law stands.
   the writer, and a reader never refreshes. A grant is presented only when the
   roster is known, every peer answered, and no peer holds a newer grant
   (`_refresh_gate`); a grant the provider refused is not presented again.
+  While a native CLI holds the writer's live file, renewal waits and the current
+  access token is served as long as more than an hour is left on it
+  (`renewal_deferred`; `sync` reports `writer_deferred`). `capture` of a codex
+  login is refused when a peer already writes that account with the same or a
+  newer grant.
   `login` is refused while any host refreshed the account within 30 days.
 
 - **Provenance makes single-writer enforceable** (dream ACK-68ce18afa6, built
