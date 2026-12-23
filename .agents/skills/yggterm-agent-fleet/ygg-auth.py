@@ -849,6 +849,13 @@ def _capture_locked(harness, record, slug, path, ident):
         claim = {"writer": rt[len(READER_RT_PREFIX):], "role": "reader"}
     else:
         claim = {"writer": HOSTNAME, "role": "writer"}
+        entry = load_provenance(harness).get(slug) or {}
+        declined = entry.get("declined_epoch")
+        if (entry.get("writer") not in (None, HOSTNAME) and declined is not None
+                and (_native_epoch(record) or 0) <= declined):
+            # The grant the election declined, captured again by `switch` or `reconcile`:
+            # the copy is kept and the writer stays the other host. A newer login claims.
+            claim = {}
     stamp_provenance(harness, slug, record=record, source="capture",
                      writer_updated_at=time.time(), **claim)
     return {**ident, "slug": slug, "path": path}
@@ -1833,7 +1840,7 @@ def _capture_election(harness, name):
             stored = local_lineage(harness, slug)[1]
             if stored is None or _outranks(row, harness, _native_epoch(stored) or 0, of_record):
                 stamp_provenance(harness, slug, writer=row["host"], role="reader", source="election",
-                                 writer_updated_at=time.time())
+                                 declined_epoch=mine, writer_updated_at=time.time())
         newer = (row.get("last_refresh_epoch") or 0) > mine
         raise AuthError(5, f"{slug}: {row['host']} already writes this account with "
                            f"{'a newer' if newer else 'this same'} grant; not captured here. "
@@ -2697,8 +2704,10 @@ def fetch_remote(host, harness, slug, activate=False):
     script_bytes = _self_bytes()
     writer = host
     ev = _remote_evidence(host, harness, slug, script_bytes)
-    if ev.get("kind") == "reader" and ev.get("writer") and ev["writer"] != host:
-        writer = ev["writer"]
+    # A reader names its writer; so does a host whose own copy is not the writer's (`orphan`).
+    named = ev.get({"reader": "writer", "orphan": "of_record"}.get(ev.get("kind")))
+    if named and named != host:
+        writer = named
     bundle = pull_access(harness, slug, writer, script_bytes)
     with fleet_lock():
         apply_reader_bundle(harness, slug, bundle, writer, lock_held=True)
@@ -2925,6 +2934,12 @@ def _writer_access(harness, slug):
             writer = get_writer(harness, slug)
             raise AuthError(6, f"{slug} is a reader copy here; its writer is {writer}",
                             {"reason": "not_writer", "writer": writer})
+        of_record = get_writer(harness, slug)
+        if harness != "claude" and of_record not in (None, HOSTNAME):
+            # A full grant, but the election gave the lineage to another host. Serving it
+            # would stamp this host as the writer again. (claude follows the newest login.)
+            raise AuthError(6, f"{slug}: the writer of record is {of_record}, not this host",
+                            {"reason": "not_writer", "writer": of_record})
         exp = access_expiry(rec)
         ahead = CLAUDE_REFRESH_AHEAD_S if harness == "claude" else ACCESS_REFRESH_AHEAD_S
         if exp is not None and exp - time.time() > ahead:
@@ -3037,11 +3052,14 @@ def apply_reader_bundle(harness, slug, bundle, writer, lock_held=False, supersed
     return {"slug": slug, "writer": writer, "access_expires_at": bundle.get("access_expires_at")}
 
 
+SSH_REJECTIONS = ("Permission denied", "Host key verification failed")
+
+
 def pull_access(harness, slug, writer, script_bytes):
     """Ask the writer for its current access bundle over ssh. The writer runs THIS
     revision from stdin, so no remote install is needed. The bundle is parsed here
     and never printed; the refresh grant is never requested."""
-    last, writer_reason = "no destination tried", None
+    last, refusal, unreachable = "no destination tried", {}, True
     for dest in ssh_dest_candidates(writer):
         proc = peer_script(dest, ["access", "--harness", harness, "--slug", slug, "--for-reader", "--json"],
                            script_bytes, timeout=60)
@@ -3051,20 +3069,27 @@ def pull_access(harness, slug, writer, script_bytes):
         if proc.returncode != 0:
             try:     # the writer's own refusal, with its reason; anything else is ssh's stderr
                 error = json.loads(proc.stdout.decode("utf-8"))["error"]
-                writer_reason = error.get("reason")
                 last = f"ssh {dest}: {str(error['message'])[:200]}"
+                refusal = {"writer_reason": error.get("reason"), "named_writer": error.get("writer"),
+                           "waiting_on_peer": bool(error.get("waiting_on_peer"))}
+                unreachable = False
             except (ValueError, KeyError, TypeError, AttributeError):
-                last = f"ssh {dest}: {proc.stderr.decode('utf-8', 'replace').strip()[-200:] or proc.returncode}"
+                said = proc.stderr.decode("utf-8", "replace")
+                last = f"ssh {dest}: {said.strip()[-200:] or proc.returncode}"
+                # 255 is ssh itself failing. A rejected key is a fault to fix, not a sleeping host.
+                if proc.returncode != 255 or any(s in said for s in SSH_REJECTIONS):
+                    unreachable = False
             continue
         try:
             bundle = json.loads(proc.stdout.decode("utf-8"))
         except ValueError:
-            last = f"{dest}: unparseable access bundle"
+            last, unreachable = f"{dest}: unparseable access bundle", False
             continue
         remember_ssh_dest(dest)
         return bundle
     raise AuthError(5, f"could not pull {slug} access from {writer}: {last}",
-                    {"reason": "pull_failed", "writer_reason": writer_reason})
+                    {"reason": "pull_failed", "writer_reason": None, **refusal,
+                     "writer_unreachable": unreachable})
 
 
 def _pull_from(harness, slug, writer, script_bytes, local_epoch):
@@ -3430,16 +3455,31 @@ def sync_lineage(harness, slug, script_bytes, force=False):
         # from its own copy unless its access token is close to expiry, and the reader's
         # copy of last_refresh then tracks the writer's latest refresh (never stale).
         try:
-            _pull_from(harness, slug, writer, script_bytes, _native_epoch(rec) or 0)
+            try:
+                _pull_from(harness, slug, writer, script_bytes, _native_epoch(rec) or 0)
+            except AuthError as exc:
+                named = exc.details.get("named_writer")
+                if exc.details.get("writer_reason") != "not_writer" or named in (None, writer, HOSTNAME):
+                    raise
+                writer = named          # the host asked has handed the lineage on: follow it once
+                _pull_from(harness, slug, writer, script_bytes, _native_epoch(rec) or 0)
             return {"slug": slug, "state": "reader_pulled", "writer": writer}
         except AuthError as exc:
-            if exc.details.get("writer_reason") == "native_cli_running":
+            deferred = {"slug": slug, "state": "writer_deferred", "writer": writer, "note": str(exc)[:200]}
+            if exc.details.get("writer_reason") == "native_cli_running" or exc.details.get("waiting_on_peer"):
                 # The writer is alive and holding its own renewal: nothing to recover.
-                return {"slug": slug, "state": "writer_deferred", "writer": writer, "note": str(exc)[:200]}
+                return deferred
+            unreachable = bool(exc.details.get("writer_unreachable"))
             if not is_reader_record(rec):
                 return {"slug": slug, "state": "orphan_unresolved", "writer": writer,
-                        "note": str(exc)[:160]}
-            return recover_lineage(harness, slug, script_bytes, exc)
+                        "note": str(exc)[:160], "writer_unreachable": unreachable}
+            try:
+                return recover_lineage(harness, slug, script_bytes, exc)
+            except AuthError:
+                # A writer that does not answer proves nothing about its grant.
+                if not unreachable:
+                    raise
+                return deferred
     # A writer-capable copy that another host holds a NEWER grant for is a rotated-out
     # member of the family. Presenting it can make the provider revoke the whole family,
     # so it is never refreshed here: it is demoted by pulling from the newest writer.

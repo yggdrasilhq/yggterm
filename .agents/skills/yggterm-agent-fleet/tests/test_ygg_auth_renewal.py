@@ -151,6 +151,40 @@ class PipedRenewalTests(unittest.TestCase):
         error = json.loads(out.stdout)["error"]
         self.assertEqual(error["writer_reason"], "no_lineage", out.stdout + out.stderr)
 
+    def test_a_fetch_from_a_host_the_election_refused_does_not_make_a_second_writer(self):
+        # writer-host and reader-host hold the same grant; reader-host's capture was refused,
+        # which leaves it a full copy that names writer-host. A third host then fetches from it.
+        hosts = json.loads((self.root / "hosts.json").read_text())
+        home = self.root / "third-host"
+        (home / "store").mkdir(parents=True)
+        (home / "codex").mkdir()
+        (home / "store/.host-alias").write_text("third-host")
+        self.env["third-host"] = hosts["third-host"] = {
+            **hosts["reader-host"], "HOME": str(home), "YGG_AUTH_HOME": str(home / "store"),
+            "CODEX_HOME": str(home / "codex")}
+        write_json(self.root / "hosts.json", hosts)
+        for name in hosts:
+            (self.root / name / "store/.fleet-hosts").write_text("writer-host,reader-host,third-host")
+        shared = record("grant-one", 5 * 86400)          # one grant: the same refresh stamp on both
+        write_json(self.root / "writer-host/store/codex" / f"{SLUG}.json", shared)
+        refused = self.root / "reader-host/store/codex"
+        write_json(refused / f"{SLUG}.json", shared)
+        write_json(refused / ".provenance.json", {SLUG: {"writer": "writer-host"}})
+
+        out = self.run_on("third-host", "fetch", "reader-host", SLUG, "--json")
+        self.assertEqual(out.returncode, 0, out.stdout + out.stderr)
+        self.assertEqual(self.stored("third-host")["refresh_token"], "ygg-reader:writer-host")
+        for name, writer in (("reader-host", "writer-host"), ("third-host", "writer-host")):
+            prov = json.loads((self.root / name / "store/codex/.provenance.json").read_text())
+            self.assertEqual(prov[SLUG]["writer"], writer, name)
+
+        asked = self.run_on("reader-host", "access", "--slug", SLUG, "--for-reader", "--json")
+        self.assertEqual(json.loads(asked.stdout)["error"]["reason"], "not_writer", asked.stdout)
+        synced = self.run_on("reader-host", "sync", "--json")
+        self.assertIn('"reader_pulled"', synced.stdout)
+        self.assertNotIn("writer_fresh", synced.stdout)
+        self.assertFalse(self.log.exists(), "nothing was due, so nobody renews")
+
     def test_a_piped_sync_can_send_itself_on(self):
         # what a fleet push does: the script arrives on the writer's stdin and runs `sync` there,
         # which has to ask the other hosts before it renews
@@ -372,6 +406,52 @@ class CaptureElectionTests(Base):
         self.assertEqual(self.m.get_writer("codex", SLUG), "host-there")
         self.assertEqual(self.m.local_evidence("codex", SLUG)["kind"], "reader")
 
+    def refused(self):
+        rec = self.native_login()
+        self.peer_claims(rec)
+        self.assert_refused()
+        return rec
+
+    def test_access_does_not_serve_or_reclaim_a_declined_grant(self):
+        rec = self.refused()
+        write_json(self.store, rec)
+        with self.assertRaises(self.m.AuthError) as ctx:
+            self.m._writer_access("codex", SLUG)
+        self.assertEqual(ctx.exception.details, {"reason": "not_writer", "writer": "host-there"})
+        self.assertEqual(self.m.get_writer("codex", SLUG), "host-there")
+
+    def test_capture_on_leave_does_not_reclaim_a_declined_grant(self):
+        rec = self.refused()
+        ident = self.m.identity_of(rec)
+        with self.m.fleet_lock():
+            self.m._capture_locked("codex", rec, SLUG, str(self.store), ident)
+        self.assertEqual(self.m.get_writer("codex", SLUG), "host-there")
+        self.assertEqual(self.stored_refresh(), "grant-here")
+
+    def test_capture_of_a_newer_login_than_the_declined_one_claims(self):
+        self.refused()
+        rec = self.native_login(refreshed_ago=60)
+        with self.m.fleet_lock():
+            self.m._capture_locked("codex", rec, SLUG, str(self.store), self.m.identity_of(rec))
+        self.assertEqual(self.m.get_writer("codex", SLUG), "host-here")
+
+    def test_a_reader_follows_a_writer_that_handed_the_account_on(self):
+        rec = record("ygg-reader:host-there", 30 * 60)
+        write_json(self.store, rec)
+        self.m.stamp_provenance("codex", SLUG, record=rec, writer="host-there")
+        fresh = record("grant-third", 5 * 86400, refreshed_ago=60)
+
+        def pull(_h, _s, writer, _b):
+            if writer == "host-there":
+                raise self.m.AuthError(5, "could not pull", {
+                    "reason": "pull_failed", "writer_reason": "not_writer", "named_writer": "host-third"})
+            return self.m.access_bundle(fresh)
+
+        self.m.pull_access = pull
+        row = self.sync()
+        self.assertEqual((row["state"], row["writer"]), ("reader_pulled", "host-third"), row)
+        self.assertEqual(self.stored_refresh(), "ygg-reader:host-third")
+
     def test_a_busy_writer_is_not_reported_as_a_refused_grant(self):
         rec = record("ygg-reader:host-there", 5 * 86400)
         write_json(self.store, rec)
@@ -388,7 +468,7 @@ class CaptureElectionTests(Base):
 # The installed auth script, with the machine around it replaced: who holds the sign-in file,
 # which peers answer, and no provider.
 SCENE_AUTH = """
-import importlib.util, json, os, sys
+import importlib.util, json, os, subprocess, sys
 spec = importlib.util.spec_from_file_location("ygg_auth_scene", {script!r})
 m = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(m)
@@ -406,10 +486,19 @@ m.fleet_evidence = lambda h, s, _b: [{{**m.local_evidence(h, s), "host": "host-h
 def no_provider(_record):
     raise AssertionError("the refresh grant was presented")
 m.refresh_grant = no_provider
-m.peer_script = lambda *a, **k: None                      # no ssh leaves the test
-def busy_writer(*_a):
-    raise m.AuthError(5, "could not pull", {{"reason": "pull_failed", "writer_reason": "native_cli_running"}})
-m.pull_access = busy_writer
+answer = scene["answer"]                                  # no ssh leaves the test
+def peer(*_a, **_k):
+    if answer == "asleep":
+        return None
+    if answer in ("off", "rejected"):
+        said = b"ssh: connect to host: No route" if answer == "off" else b"Permission denied (publickey)."
+        return subprocess.CompletedProcess([], 255, b"", said)
+    reason = {{"busy": {{"reason": "native_cli_running"}},
+              "waiting": {{"reason": "held_unproven", "waiting_on_peer": True}},
+              "refused": {{"reason": "refresh_invalid"}}}}[answer]
+    error = {{"error": {{"code": 5, "message": answer, **reason}}}}
+    return subprocess.CompletedProcess([], 5, json.dumps(error).encode(), b"")
+m.peer_script = peer
 sys.exit(m.main())
 """
 
@@ -438,8 +527,12 @@ class ComposerFeedTests(unittest.TestCase):
         (self.home / ".ygg/auth/.host-alias").write_text("host-here")
         self.scene(busy=True)
 
-    def scene(self, busy, peer="absent"):
-        write_json(self.home / "scene.json", {"busy": busy, "peer": peer})
+    def scene(self, busy, peer="absent", answer="busy"):
+        write_json(self.home / "scene.json", {"busy": busy, "peer": peer, "answer": answer})
+
+    def reader(self, seconds_left):
+        write_json(self.home / ".ygg/auth/codex" / f"{SLUG}.json", record("ygg-reader:host-there", seconds_left))
+        write_json(self.home / ".ygg/auth/codex/.provenance.json", {SLUG: {"writer": "host-there"}})
 
     def writer(self, seconds_left):
         rec = record("grant-one", seconds_left)
@@ -501,9 +594,36 @@ class ComposerFeedTests(unittest.TestCase):
         self.assertFalse(self.ran.exists())
 
     def test_a_reader_host_skips_while_its_writer_holds_the_renewal(self):
-        write_json(self.home / ".ygg/auth/codex" / f"{SLUG}.json", record("ygg-reader:host-there", 30 * 60))
-        write_json(self.home / ".ygg/auth/codex/.provenance.json", {SLUG: {"writer": "host-there"}})
+        self.reader(30 * 60)
         self.assert_tick(False, "tick skipped", "the writer is holding its renewal")
+
+    def test_a_reader_host_skips_while_its_writer_waits_on_a_peer(self):
+        self.reader(30 * 60)
+        self.scene(busy=False, answer="waiting")
+        self.assert_tick(False, "tick skipped", "the writer is holding its renewal")
+
+    def test_a_reader_host_skips_while_its_writer_cannot_be_reached(self):
+        self.reader(30 * 60)
+        for answer in ("asleep", "off"):
+            with self.subTest(answer):
+                self.scene(busy=False, answer=answer)
+                self.assert_tick(False, "tick skipped", "cannot be reached")
+
+    def test_a_reader_host_still_fails_on_a_refusal_or_a_rejected_key(self):
+        self.reader(30 * 60)
+        for answer in ("refused", "rejected"):
+            with self.subTest(answer):
+                self.scene(busy=False, answer=answer)
+                out = self.run_feed()
+                self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+                self.assertFalse(self.ran.exists())
+
+    def test_a_host_the_election_refused_feeds_the_tick_from_the_writer(self):
+        self.writer(30 * 60)
+        write_json(self.home / ".ygg/auth/codex/.provenance.json", {SLUG: {"writer": "host-there"}})
+        self.scene(busy=False, answer="asleep")
+        self.assert_tick(False, "tick skipped", "cannot be reached")
+        self.assertFalse(self.placed.exists())
 
     def test_it_refuses_to_run_without_the_tick_it_has_to_gate(self):
         out = subprocess.run([sys.executable, "-I", "-B", str(self.feed)], capture_output=True, text=True)

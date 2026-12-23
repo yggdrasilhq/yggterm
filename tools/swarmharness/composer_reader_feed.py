@@ -10,8 +10,8 @@ comes from the auth pool's own verbs: `access --for-reader` where this host is t
 `sync` (a pull from the writer) otherwise. It never writes the pool, never holds or presents a
 refresh grant and never runs the Codex CLI.
 
-A renewal can be due while it has to wait: a native CLI holds the writer's sign-in, or a peer is
-asleep. That is not a fault. The tick then runs on the copy already placed if it has more than an
+A renewal can be due while it has to wait: a native CLI holds the writer's sign-in, or the writer
+or one of its peers is asleep. That is not a fault. The tick then runs on the copy already placed if it has more than an
 hour left, and is otherwise skipped with exit 0 and the reason. Every other refusal exits 1.
 
 It wraps the tick, instead of running before it, because only a wrapper can skip the tick without
@@ -85,6 +85,19 @@ def run(tick):
     os.execvp(tick[0], tick)
 
 
+def pull(home, slug):
+    """`sync` pulls from the writer. Returns why it has to wait, or None."""
+    out = auth(home, "sync", "--slug", slug)
+    for row in first_json(out.stdout).get("lineages") or []:
+        if row.get("slug") != slug:
+            continue
+        if row.get("state") == "writer_deferred":
+            return "the writer is holding its renewal or cannot be reached"
+        if row.get("writer_unreachable"):
+            return "the writer cannot be reached"
+    return None
+
+
 def held(why, account_id, tick):
     """A renewal is waiting. Run on the copy already placed while it is good, else skip."""
     placed = tokens(load(DEST))
@@ -115,36 +128,38 @@ def main(argv):
     if not store:
         refuse(f"no {slug} lineage in the pool")
     account_id = tokens(store).get("account_id")
-    waiting = None
-    if str(tokens(store).get("refresh_token", "")).startswith(SENTINEL):
-        out = auth(home, "sync", "--slug", slug)          # a pull from the writer, only when due
-        for row in first_json(out.stdout).get("lineages") or []:
-            if row.get("slug") == slug and row.get("state") == "writer_deferred":
-                waiting = "the writer is holding its renewal"
-        rec = load(pool)
-    else:
+    waiting, rec = None, None
+    if not str(tokens(store).get("refresh_token", "")).startswith(SENTINEL):
         out = auth(home, "access", "--slug", slug, "--for-reader")
         doc = first_json(out.stdout)
-        if out.returncode != 0:
+        if out.returncode != 0 and (doc.get("error") or {}).get("reason") == "not_writer":
+            pass          # another host writes this account: pull from it, like any reader
+        elif out.returncode != 0:
             error = doc.get("error") or {}
             if error.get("reason") == "native_cli_running":
                 held("a native codex CLI is running for this auth home", account_id, tick)
             if error.get("reason") == "held_unproven" and error.get("waiting_on_peer"):
                 held("a peer that may hold a newer grant is unreachable", account_id, tick)
             refuse(f"writer access failed ({str(error.get('message') or out.stderr).strip()[-200:]})")
-        if doc.get("renewal_deferred"):
-            waiting = str(doc["renewal_deferred"])
-            print(out.stderr.strip())
-        rec = {"auth_mode": "chatgpt", "OPENAI_API_KEY": None,
-               "tokens": {"id_token": doc.get("id_token"), "access_token": doc.get("access_token"),
-                          "refresh_token": SENTINEL + host_name(home), "account_id": doc.get("account_id")},
-               "last_refresh": doc.get("last_refresh")}
+        if out.returncode == 0:
+            if doc.get("renewal_deferred"):
+                waiting = str(doc["renewal_deferred"])
+                print(out.stderr.strip())
+            rec = {"auth_mode": "chatgpt", "OPENAI_API_KEY": None,
+                   "tokens": {"id_token": doc.get("id_token"), "access_token": doc.get("access_token"),
+                              "refresh_token": SENTINEL + host_name(home), "account_id": doc.get("account_id")},
+                   "last_refresh": doc.get("last_refresh")}
+    if rec is None:
+        waiting = pull(home, slug)                        # a pull from the writer, only when due
+        rec = load(pool)
     tok = tokens(rec)
-    if not str(tok.get("refresh_token", "")).startswith(SENTINEL):
+    reader_copy = str(tok.get("refresh_token", "")).startswith(SENTINEL)
+    short = exp_of(tok.get("access_token")) < time.time() + FLOOR_S
+    if waiting and (short or not reader_copy):
+        held(waiting, account_id, tick)
+    if not reader_copy:
         refuse("would write a refresh grant")
-    if exp_of(tok.get("access_token")) < time.time() + FLOOR_S:
-        if waiting:
-            held(waiting, account_id, tick)
+    if short:
         refuse(f"{slug} access token expires within an hour")
     cur = tokens(load(DEST))
     if cur.get("access_token") == tok["access_token"] and str(cur.get("refresh_token", "")).startswith(SENTINEL):
