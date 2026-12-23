@@ -2954,11 +2954,11 @@ def _record_parent_ids(record: dict) -> list[str]:
     return parents
 
 
-def _event_content_key(record: dict) -> tuple[str, str] | None:
+def _event_content_key(record: dict) -> str | None:
     digest = record.get("digest")
     if not digest or record.get("action") == "delete":
         return None
-    return (record.get("action") or "upsert", digest)
+    return digest
 
 
 def _event_ancestors(by_id: dict[str, dict], start_id: str) -> set[str]:
@@ -2977,6 +2977,23 @@ def _event_ancestors(by_id: dict[str, dict], start_id: str) -> set[str]:
         if parent is not None:
             stack.extend(_record_parent_ids(parent))
     return ancestors
+
+
+def _history_digests(by_id: dict[str, dict], ancestors: set[str], start_id: str) -> set[str]:
+    """Return all non-delete content digests reachable from start_id (inclusive)."""
+    digests: set[str] = set()
+    start_record = by_id.get(start_id)
+    if start_record is not None:
+        key = _event_content_key(start_record)
+        if key is not None:
+            digests.add(key)
+    for aid in ancestors:
+        rec = by_id.get(aid)
+        if rec is not None:
+            key = _event_content_key(rec)
+            if key is not None:
+                digests.add(key)
+    return digests
 
 
 def _event_semantic_key(record: dict) -> str:
@@ -3004,14 +3021,15 @@ def causal_heads_for(
     heads = [record for record in records if record.get("version_id") not in superseded]
     if not coalesce:
         return heads
-    # If a live head shares (action, digest) with an already-superseded event
-    # that is not its ancestor, it is an independent duplicate of that
-    # superseded revision (late stamp arrival, skipped intermediate stamp, or
-    # fresh peer import) and must not surface as a false conflict. When the
-    # superseded event IS an ancestor, the head is a revert (A -> B -> A) and
-    # stays live so genuine conflicts remain visible.
+    # If a live head shares content digest with an already-superseded event
+    # that is not its ancestor, treat it as a duplicate only when the contents
+    # in the head's history are a subset of those behind the superseded event,
+    # and the superseded event was not replaced by a revert/rollback. This
+    # suppresses late stamp arrivals, skipped intermediate stamps, and fresh
+    # peer imports while preserving restores after local drafts, swaps, and
+    # rollbacks as genuine conflicts. Never let this filter drop every head.
     if len(heads) > 1:
-        superseded_by_key: dict[tuple[str, str], set[str]] = {}
+        superseded_by_key: dict[str, set[str]] = {}
         for record in records:
             vid = record["version_id"]
             if vid not in superseded:
@@ -3020,18 +3038,58 @@ def causal_heads_for(
             if key is not None:
                 superseded_by_key.setdefault(key, set()).add(vid)
         by_id: dict[str, dict] | None = None
+        anc_cache: dict[str, set[str]] = {}
+        digest_cache: dict[str, set[str]] = {}
+        revert_superseded: set[str] = set()
+        reverts_computed = False
+
+        def _get_anc(vid: str) -> set[str]:
+            if vid not in anc_cache:
+                assert by_id is not None
+                anc_cache[vid] = _event_ancestors(by_id, vid)
+            return anc_cache[vid]
+
+        def _get_digests(vid: str) -> set[str]:
+            if vid not in digest_cache:
+                assert by_id is not None
+                digest_cache[vid] = _history_digests(by_id, _get_anc(vid), vid)
+            return digest_cache[vid]
+
         kept: list[dict] = []
         for head in heads:
+            hvid = head["version_id"]
             key = _event_content_key(head)
             sup_matches = superseded_by_key.get(key) if key is not None else None
+            is_dup = False
             if sup_matches:
                 if by_id is None:
                     by_id = {record["version_id"]: record for record in records}
-                ancestors = _event_ancestors(by_id, head["version_id"])
-                if any(sid not in ancestors for sid in sup_matches):
-                    continue
-            kept.append(head)
-        heads = kept
+                if not reverts_computed:
+                    for live in heads:
+                        lvid = live["version_id"]
+                        lkey = _event_content_key(live)
+                        if lkey is None:
+                            continue
+                        lanc = _get_anc(lvid)
+                        if any(
+                            _event_content_key(by_id[aid]) == lkey
+                            for aid in lanc
+                            if aid in by_id
+                        ):
+                            revert_superseded.update(lanc)
+                    reverts_computed = True
+                h_anc = _get_anc(hvid)
+                h_digests = _get_digests(hvid)
+                for sid in sup_matches:
+                    if sid in h_anc or sid in revert_superseded:
+                        continue
+                    if h_digests <= _get_digests(sid):
+                        is_dup = True
+                        break
+            if not is_dup:
+                kept.append(head)
+        if kept:
+            heads = kept
     semantic = {}
     for record in heads:
         semantic.setdefault(_event_semantic_key(record), record)

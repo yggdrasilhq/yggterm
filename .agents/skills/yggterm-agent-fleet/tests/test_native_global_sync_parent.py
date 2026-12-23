@@ -449,6 +449,107 @@ def main() -> int:
         )
         check("resolve hint command with --ns= exits 0", res.returncode == 0, f"rc={res.returncode} stderr={res.stderr}")
 
+        # 13. Restored version after a local draft stays conflicted and keeps B's copy.
+        va, vb = tmp / "restore_a", tmp / "restore_b"
+        iva, ivb = tmp / "restore_native_a" / "AGENTS.md", tmp / "restore_native_b" / "AGENTS.md"
+        iva.parent.mkdir()
+        ivb.parent.mkdir()
+        for store in (va, vb):
+            mod.get_namespace_dir(store, mod.GLOBAL_NAMESPACE)
+
+        iva.write_text("# restore v1\n", encoding="utf-8")
+        ivb.write_text("# restore v1\n", encoding="utf-8")
+        mod.sync_instruction_document(va, "codex", iva)
+        mod.sync_instruction_document(vb, "codex", ivb)
+
+        # A moves to v2.
+        iva.write_text("# restore v2\n", encoding="utf-8")
+        mod.sync_instruction_document(va, "codex", iva)
+
+        # B edits a local draft, then restores v1.
+        ivb.write_text("# restore local draft\n", encoding="utf-8")
+        mod.sync_instruction_document(vb, "codex", ivb)
+        ivb.write_text("# restore v1\n", encoding="utf-8")
+        mod.sync_instruction_document(vb, "codex", ivb)
+
+        sync_stores(mod, va, vb)
+        rres_a = mod.materialize_store(va)
+        rres_b = mod.materialize_store(vb)
+        res_heads = mod.causal_heads_for(vb, mod.GLOBAL_NAMESPACE, door_name, coalesce=True)
+        check("restored version after draft keeps conflict", rres_a["conflicts"] == 1 and rres_b["conflicts"] == 1, str((rres_a, rres_b)))
+        check("restored version after draft keeps both heads", len(res_heads) == 2, str(len(res_heads)))
+        b_shared = mod.get_namespace_dir(vb, mod.GLOBAL_NAMESPACE) / door_name
+        check("restored version does not overwrite B's shared copy with v2", "# restore v1\n" in b_shared.read_text(encoding="utf-8"), b_shared.read_text(encoding="utf-8"))
+
+        # 14. Swap (A: X -> Y while B: Y -> X) keeps conflict and both heads.
+        wa, wb = tmp / "swap_a", tmp / "swap_b"
+        iwa, iwb = tmp / "swap_native_a" / "AGENTS.md", tmp / "swap_native_b" / "AGENTS.md"
+        iwa.parent.mkdir()
+        iwb.parent.mkdir()
+        for store in (wa, wb):
+            mod.get_namespace_dir(store, mod.GLOBAL_NAMESPACE)
+
+        iwa.write_text("# swap X\n", encoding="utf-8")
+        iwb.write_text("# swap Y\n", encoding="utf-8")
+        mod.sync_instruction_document(wa, "codex", iwa)
+        mod.sync_instruction_document(wb, "codex", iwb)
+
+        iwa.write_text("# swap Y\n", encoding="utf-8")
+        iwb.write_text("# swap X\n", encoding="utf-8")
+        mod.sync_instruction_document(wa, "codex", iwa)
+        mod.sync_instruction_document(wb, "codex", iwb)
+
+        sync_stores(mod, wa, wb)
+        rswap_a = mod.materialize_store(wa)
+        rswap_b = mod.materialize_store(wb)
+        swap_heads = mod.causal_heads_for(wa, mod.GLOBAL_NAMESPACE, door_name, coalesce=True)
+        check("swap X->Y vs Y->X keeps conflict", rswap_a["conflicts"] == 1 and rswap_b["conflicts"] == 1, str((rswap_a, rswap_b)))
+        check("swap X->Y vs Y->X keeps both heads", len(swap_heads) == 2, str(len(swap_heads)))
+
+        # 15. Both stamp v1 then v2, and B rolls back to v1 -> keeps conflict and both heads.
+        ba, bb = tmp / "rollback_a", tmp / "rollback_b"
+        iba, ibb = tmp / "rollback_native_a" / "AGENTS.md", tmp / "rollback_native_b" / "AGENTS.md"
+        iba.parent.mkdir()
+        ibb.parent.mkdir()
+        for store in (ba, bb):
+            mod.get_namespace_dir(store, mod.GLOBAL_NAMESPACE)
+
+        iba.write_text("# rb v1\n", encoding="utf-8")
+        ibb.write_text("# rb v1\n", encoding="utf-8")
+        mod.sync_instruction_document(ba, "codex", iba)
+        mod.sync_instruction_document(bb, "codex", ibb)
+
+        iba.write_text("# rb v2\n", encoding="utf-8")
+        ibb.write_text("# rb v2\n", encoding="utf-8")
+        mod.sync_instruction_document(ba, "codex", iba)
+        mod.sync_instruction_document(bb, "codex", ibb)
+
+        ibb.write_text("# rb v1\n", encoding="utf-8")
+        mod.sync_instruction_document(bb, "codex", ibb)
+
+        sync_stores(mod, ba, bb)
+        rrb_a = mod.materialize_store(ba)
+        rrb_b = mod.materialize_store(bb)
+        rb_heads = mod.causal_heads_for(ba, mod.GLOBAL_NAMESPACE, door_name, coalesce=True)
+        check("rollback to v1 after both stamped v2 keeps conflict", rrb_a["conflicts"] == 1 and rrb_b["conflicts"] == 1, str((rrb_a, rrb_b)))
+        check("rollback to v1 keeps both heads", len(rb_heads) == 2, str(len(rb_heads)))
+
+        # 16. Identical-content resolve and upsert events coalesce to one head (never drop both).
+        ea = tmp / "eq_action"
+        e_ns = mod.GLOBAL_NAMESPACE
+        e_file = "native-resolve-upsert.md"
+        e_dir = mod.get_namespace_dir(ea, e_ns)
+        (e_dir / e_file).write_text("same body\n", encoding="utf-8")
+        u_old = mod.append_journal_entry(ea, e_ns, e_file, "note", "upsert", "claude", "u1", base_version=None)["version_id"]
+        r_old = mod.append_journal_entry(ea, e_ns, e_file, "note", "resolve", "claude", "r1", base_version=None)["version_id"]
+        (e_dir / e_file).write_text("middle body\n", encoding="utf-8")
+        mid = mod.append_journal_entry(ea, e_ns, e_file, "note", "upsert", "claude", "mid", base_versions=[u_old, r_old])["version_id"]
+        (e_dir / e_file).write_text("same body\n", encoding="utf-8")
+        mod.append_journal_entry(ea, e_ns, e_file, "note", "resolve", "claude", "r2", base_version=mid)
+        mod.append_journal_entry(ea, e_ns, e_file, "note", "upsert", "claude", "u2", base_version=mid)
+        eq_heads = mod.causal_heads_for(ea, e_ns, e_file, coalesce=True)
+        check("resolve and upsert with identical content keep one head", len(eq_heads) == 1, str(len(eq_heads)))
+
     if failures:
         print(f"\n{len(failures)} check(s) failed.")
         return 1
