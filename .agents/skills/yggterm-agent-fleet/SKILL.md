@@ -1836,9 +1836,16 @@ piecemeal edit of harness state. Everything else in that law stands.
   While a native CLI holds the writer's live file, renewal waits and the current
   access token is served as long as more than an hour is left on it
   (`renewal_deferred`; `sync` reports `writer_deferred`). `capture` of a codex
-  login is refused when a peer already writes that account with the same or a
-  newer grant.
+  login is refused when a peer already writes that account with a newer grant, or
+  is its writer of record for the same one. The refusal records that peer as the
+  writer, and `sync` follows the same rule, so it holds a reader copy instead of
+  claiming the grant. `access` and `refresh` on a copy nobody has claimed do not
+  hold this election.
   `login` is refused while any host refreshed the account within 30 days.
+- **A unit that needs a token while renewal waits must skip, not fail.**
+  `tools/swarmharness/composer_reader_feed.py -- TICK ...` places a reader copy
+  and runs the tick. When the writer's CLI is busy, or a peer is asleep, and no
+  token has more than an hour left, it exits 0 without the tick and says why.
 
 - **Provenance makes single-writer enforceable** (dream ACK-68ce18afa6, built
   2026-09-20): every mutating verb stamps `~/.yggterm/auth/<harness>/.provenance.json`
