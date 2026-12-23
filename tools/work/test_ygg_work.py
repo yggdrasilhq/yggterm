@@ -1,4 +1,4 @@
-import json, os, sys, tempfile, time, unittest
+import json, os, socket, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -212,6 +212,7 @@ class Placement(Base):
         self.cfg["pools"] = {"opencode@b": pool("opencode", "b")}
         (w.ROOT / "COMMON.md").write_text("ZZ-SHARED-RULES")
         i = self.add(pools=["opencode"])
+        self.con.execute("update jobs set findings='ZZ-REVIEWER-WORDS' where id=?", (i,))
         self.con.execute("insert into attempts(job,pool,host,model,unit,state,started,result) "
                          "values(?,?,?,?,?,?,?,?)", (i, "claude@a", "a", "m", "earlier", "settled", time.time(),
                                                      "ZZ-EARLIER-REPORT\nRESULT: PARTIAL"))
@@ -221,15 +222,40 @@ class Placement(Base):
         self.assertIn("RESULT: DONE", sent)
         self.assertNotIn("ZZ-", sent)
 
-    def test_a_sealed_worker_never_sees_the_home_or_hidden_parts_of_it(self):
-        home = Path.home()
-        for hidden in (home, home.parent, "/", home / ".claude", home / ".config" / "x", None):
-            self.assertIsNone(w.shown(hidden and str(hidden)), hidden)
-        self.assertEqual(w.shown(str(home / "somewhere")), os.path.realpath(home / "somewhere"))
-        script = w.command(pool("opencode", "b"), "m", "high", None, cwd=str(home))
-        self.assertIn("--clearenv", script)
-        self.assertIn("--tmpfs /home/user", script)
-        self.assertNotIn(f"--bind {home} ", script)
+    def test_a_sealed_worker_gets_no_directory_and_no_network_of_the_host(self):
+        script = w.command(pool("opencode", "b"), "m", "high", None)
+        for wanted in ("--unshare-all", "--clearenv", "--tmpfs /home/user", "--chdir /home/user/work"):
+            self.assertIn(wanted, script)
+        self.assertNotIn("--share-net", script)
+        self.assertNotIn(str(Path.home()), script.replace(w.GATE, ""))
+        self.assertNotIn(" --bind ", script.replace(w.GATE, ""))
+
+    def test_the_gate_opens_only_to_what_the_pool_may_reach(self):
+        allowed, other = socket.create_server(("127.0.0.1", 0)), socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(allowed.close); self.addCleanup(other.close)
+
+        def answer():
+            client = allowed.accept()[0]
+            client.recv(65536)
+            client.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nyes")
+            client.close()
+        threading.Thread(target=answer, daemon=True).start()
+        # The command behind both ends of the gate asks for each server through the proxy it was handed.
+        ask = ("import os,socket,sys\n"
+               "host, port = os.environ['HTTP_PROXY'][7:].split(':')\n"
+               "for target in sys.argv[1:]:\n"
+               "    s = socket.create_connection((host, int(port)), 5)\n"
+               "    s.sendall(('GET http://%s/ HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n' % target).encode())\n"
+               "    got = b''\n"
+               "    while (data := s.recv(65536)): got += data\n"
+               "    print(got.split()[1].decode(), flush=True)\n")
+        targets = ["127.0.0.1:%d" % s.getsockname()[1] for s in (allowed, other)]
+        door = str(w.ROOT / "door")
+        gate = [sys.executable, "-I", "-c", w.GATE, door]
+        ran = subprocess.run(gate + [targets[0]] + gate + ["-", sys.executable, "-c", ask] + targets,
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(ran.stdout.split(), ["200", "403"], ran.stderr)
+        self.assertIn("gate: refused " + targets[1], ran.stderr)
 
     def test_briefs_never_reach_the_argument_list(self):
         for h in ("agy", "opencode"):
