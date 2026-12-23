@@ -138,6 +138,26 @@ class Meters(Base):
         self.assertEqual(w.metered(self.con, self.cfg, now + 9000, read=lambda c: {}), {})
 
 
+class UnusedWindow(Base):
+    """An account nobody used for five hours reports 0% and no reset time."""
+    def idle(self, week):
+        return usage(0, week, 3) | {"primary": {"used_percent": 0.0, "window_minutes": 300, "reset_at": None}}
+
+    def test_an_unused_window_has_room(self):
+        slots, floor, why = w.allowance(4, self.idle(10), time.time())
+        self.assertEqual((slots, floor), (4, 9), why)
+
+    def test_a_spent_week_behind_an_unused_window_is_spent_not_unread(self):
+        now = time.time()
+        spent = self.idle(100)
+        self.assertIn("spent", w.allowance(4, spent, now)[2])
+        self.assertIn("one", w.metered(self.con, self.cfg, now, read=lambda c: {"claude": {"one": spent}})["claude"])
+        self.assertIsNotNone(w.reset_wanted(self.con, "x", "one", {"claude": {"one": spent}}, now)[2])
+
+    def test_use_without_a_reset_time_stays_unread(self):
+        self.assertIsNone(w.window({"used_percent": 40.0, "window_minutes": 300, "reset_at": None}, time.time()))
+
+
 class Placement(Base):
     def test_spreads_over_accounts_and_harnesses(self):
         even = usage(10, 44.6, 3)

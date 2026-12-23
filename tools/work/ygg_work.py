@@ -232,8 +232,11 @@ def window(raw, now):
         return None
     reset = raw.get("reset_at") or raw.get("resets_at")
     length = (raw.get("window_minutes") or 0) * 60
-    if not reset or not length:
+    if not length:
         return None
+    if not reset:
+        # A window begins with its first request, so an unused one has no reset time yet: it is empty, not unread.
+        return (0.0, 0.0, now + length) if raw["used_percent"] == 0 else None
     if reset <= now:
         return None, 0.0, reset
     return float(raw["used_percent"]), max(0.0, min(100.0, 100 * (1 - (reset - now) / length))), reset

@@ -235,6 +235,12 @@ class Replies(unittest.TestCase):
                       "Weekly reset used · available again Sun 9am"):
             self.assertEqual(go(Screen("  ⎿  " + reply), "full"), "none", reply)
 
+    def test_an_answer_that_points_at_the_usage_page_is_none(self):
+        """The caller asks the usage page only after a plain 'none'."""
+        reply = "Claude Code can't reset your weekly limit · any resets you have are at https://claude.ai/settings/usage"
+        for wanted in ("full", "short"):
+            self.assertEqual(go(Screen("  ⎿  " + reply), wanted), "none")
+
     def test_five_hours_reset_on_the_command_alone_is_not_the_full_reset(self):
         reply = "  ⎿  5-hour limit reset · next reset available Sun · your weekly limit still applies"
         self.assertEqual(go(Screen(reply), "full"), "spent-short")

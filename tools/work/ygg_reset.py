@@ -8,7 +8,7 @@ it runs as, because the command alone can already act.
 """
 import re, shlex, subprocess, time
 
-NONE = re.compile(r"isn't available|No reset to use|no longer on offer|not at (?:a|one)|nothing was used|"
+NONE = re.compile(r"isn't available|\bcan['’]t reset your [\w\s-]*limits?\b|No reset to use|no longer on offer|not at (?:a|one)|nothing was used|"
                   r"can't be used|Couldn't check for a reset|reset used\s*·\s*available again", re.I)
 # The client's own success titles, in its own capitals. A success closes the offer for good, and the words
 # "limit reset" also stand in refusals and status lines ("your weekly limit resets Sun"), so they are not enough.
