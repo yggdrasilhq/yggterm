@@ -2196,6 +2196,9 @@ and never waits on. Three places count them, so do not write the `ps | awk` agai
   any, with its pid and full command line, biggest first.
 - **Over time:** the recorder's `zombie_children` column, printed by `status` beside CPU
   and memory. `?` means the rows predate the column, not that there were none.
+  `status` only reads, so it is safe beside a recorder of any version. Starting `run`
+  adds the column, which ends an older recorder still writing to the same store: stop
+  that one first, and do not start an older copy of the script on the store afterwards.
 - **Unasked:** the daemon's health watcher files `zombie_children_accumulating` on
   `daemon/heartbeat/panic` when one of our processes passes 64, and again each time that
   count doubles. It stays quiet in between, because the pile never shrinks.

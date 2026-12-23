@@ -94,6 +94,12 @@ CREATE TABLE IF NOT EXISTS system (
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
+# The columns are named so that a column added later does not stop a recorder
+# that is already running: a bare VALUES list has to match the table exactly.
+INSERT_SAMPLE = """INSERT INTO samples (
+  ts_ms, pid, comm, role, age_s, cpu_user_pct, cpu_kernel_pct, rss_kb, swap_kb,
+  threads, fds, webkit_datastore_threads, receive_queue_threads, zombie_children
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
 
 
 def classify(comm, cmdline):
@@ -271,14 +277,21 @@ def sysinfo():
     return load1, used, mem["MemTotal"] // 1024, swap_used, t, alarm
 
 
+def sample_columns(db):
+    return {row[1] for row in db.execute("PRAGMA table_info(samples)")}
+
+
 def open_db(path):
+    """The recorder's own handle: creates the store, or brings an older one up
+    to date. ⛔ Only `run` may call this. A recorder from before
+    `zombie_children` inserts without naming its columns, so adding one under
+    it ends it at its next sample, and its stderr usually goes nowhere."""
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(str(path))
     db.executescript(SCHEMA)
     # A store from before a column existed keeps its old shape through
     # CREATE TABLE IF NOT EXISTS, and its history is the point of keeping it.
-    columns = {row[1] for row in db.execute("PRAGMA table_info(samples)")}
-    if "zombie_children" not in columns:
+    if "zombie_children" not in sample_columns(db):
         db.execute("ALTER TABLE samples ADD COLUMN zombie_children INTEGER")
     # WAL so a reader (a successor asking "what is burning?") never blocks the
     # recorder, and the recorder never blocks the reader.
@@ -287,6 +300,12 @@ def open_db(path):
     db.execute("PRAGMA auto_vacuum=INCREMENTAL")
     db.commit()
     return db
+
+
+def open_db_to_read(path):
+    """A handle that cannot change the store, for looking at one that somebody
+    else, possibly an older version of this file, is still writing."""
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
 
 
 def prune(db, path, max_bytes):
@@ -355,9 +374,7 @@ def run(args):
                     )
             prev[key] = (utime, stime, now_ms)
         if rows:
-            db.executemany(
-                "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows
-            )
+            db.executemany(INSERT_SAMPLE, rows)
         l1, mu, mt, su, tc, al = sysinfo()
         db.execute(
             "INSERT OR REPLACE INTO system VALUES (?,?,?,?,?,?,?)",
@@ -372,7 +389,13 @@ def status(args):
     if not args.db.exists():
         print(f"no db at {args.db}")
         return 1
-    db = open_db(args.db)
+    db = open_db_to_read(args.db)
+    columns = sample_columns(db)
+    if not columns:
+        print(f"no samples recorded in {args.db}")
+        return 0
+    # An older recorder's store has no count to show, which is not a count of 0.
+    zombie_max = "MAX(zombie_children)" if "zombie_children" in columns else "NULL"
     size_mb = args.db.stat().st_size / 1024**2
     n, lo, hi = db.execute("SELECT COUNT(*), MIN(ts_ms), MAX(ts_ms) FROM samples").fetchone()
     print(f"db={args.db}  {size_mb:.1f} MB  samples={n}")
@@ -390,11 +413,11 @@ def status(args):
     ).fetchone()[0]
     print(f"\nlast 5 min ({rounds} rounds), by role — % of ONE core (mean over n samples):")
     for r in db.execute(
-        """SELECT role, ROUND(AVG(cpu_user_pct),1), ROUND(AVG(cpu_kernel_pct),1),
+        f"""SELECT role, ROUND(AVG(cpu_user_pct),1), ROUND(AVG(cpu_kernel_pct),1),
                   ROUND(AVG(cpu_user_pct+cpu_kernel_pct),1),
                   ROUND(AVG(rss_kb)/1024.0), MAX(threads),
                   MAX(webkit_datastore_threads), MAX(receive_queue_threads),
-                  COUNT(*), MAX(zombie_children)
+                  COUNT(*), {zombie_max}
            FROM samples WHERE ts_ms > ? GROUP BY role
            ORDER BY 4 DESC LIMIT 10""",
         (hi - 300000,),
@@ -425,6 +448,8 @@ def zombies(_args):
 def self_test(_args):
     """Offline checks, plus one real corpse so the field positions are the
     kernel's and not this file's opinion."""
+    import contextlib
+    import io
     import subprocess
     import tempfile
 
@@ -450,20 +475,48 @@ def self_test(_args):
     child.wait()
     assert os.getpid() not in zombie_census(process_table())
 
-    # A store from before the column keeps its rows and gains it.
+    # A store from before the column, with the recorder that made it still
+    # writing. Its insert names no columns, so the shape has to stay put.
     with tempfile.TemporaryDirectory() as scratch:
         path = Path(scratch) / "old.db"
+
+        def shown():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                assert status(argparse.Namespace(db=path)) == 0
+            return out.getvalue()
+
         old = sqlite3.connect(str(path))
+        assert "no samples" in shown()
         old.executescript(SCHEMA.replace(
             "receive_queue_threads INTEGER,", "receive_queue_threads INTEGER"
         ).replace("  zombie_children INTEGER   -- NULL in rows recorded before this was counted\n", ""))
-        old.execute("INSERT INTO samples(ts_ms,pid,comm,role) VALUES (1,2,'c','r')")
+        old.execute("PRAGMA journal_mode=WAL")
+        old_insert = "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        old_row = (1, 2, "c", "r", 0, 1.0, 1.0, 1, 0, 1, 1, 0, 0)
+        old.execute(old_insert, old_row)
+        old.commit()
+        assert "zombies=?" in shown()
+        old.execute(old_insert, old_row)  # looking at the store did not end it
         old.commit()
         old.close()
-        for _ in range(2):  # and opening it again is not a second migration
+
+        # Starting the replacement keeps the old rows and gains the column, and
+        # opening it again is not a second migration.
+        for _ in range(2):
             db = open_db(path)
-            assert db.execute("SELECT pid, zombie_children FROM samples").fetchall() == [(2, None)]
+            assert db.execute("SELECT pid, zombie_children FROM samples").fetchall() == [(2, None)] * 2
             db.close()
+        db = open_db(path)
+        db.execute(INSERT_SAMPLE, old_row + (7,))
+        db.commit()
+        assert "zombies=7" in shown()
+        # The next column somebody adds does not end this recorder either.
+        db.execute("ALTER TABLE samples ADD COLUMN later INTEGER")
+        db.execute(INSERT_SAMPLE, old_row + (8,))
+        db.commit()
+        db.close()
+        assert "zombies=8" in shown()
     print("resource-recorder self-test: ok")
     return 0
 
