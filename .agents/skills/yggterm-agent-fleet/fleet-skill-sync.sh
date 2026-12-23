@@ -1,31 +1,31 @@
 #!/usr/bin/env bash
-# SessionStart: converge this host's hand-authored Claude skills with the fleet.
+# SessionStart: copy hand-authored Claude skills that a fleet host is missing.
 #
-# Sibling of fleet-memory-sync.sh, same mesh and same algorithm: snapshot, pull
-# from every peer, then push to every peer, newest mtime wins per file, nothing
-# is ever auto-deleted on either side. Two passes means a skill that exists only
-# on one host reaches the others via this host in one run.
+# Sibling of fleet-memory-sync.sh, same mesh: snapshot, pull from every peer,
+# then push to every peer. Two passes means a skill that exists only on one
+# host reaches the others via this host in one run.
 #
 # WHY: skills are shared fleet knowledge exactly like memory (data-fabric,
 # an evidentiary-graph skill), and they were drifting silently — that skill
 # lived on two hosts but never reached the third, so a session there ran the
 # campaign without its own doctrine.
 #
-# WHAT IS NOT SYNCED: anything gstack owns. `gstack-upgrade` installs one dir
-# per skill out of the ~/.claude/skills/gstack checkout, so a skill is
-# gstack-owned iff a same-named dir exists inside that checkout — the exclusion
-# list is DERIVED, never hardcoded, so new hand-written skills propagate on
-# their own and new gstack skills stay out on their own. Two reasons to exclude:
-#   1. gstack/ itself is ~767M with node_modules and a .git; rsyncing a git
-#      checkout with newest-wins is both slow and destructive.
-#   2. skill text is versioned with the checkout. Pushing a newer host's skill
-#      text onto an older host's binaries yields a skill referencing flags that
-#      host does not have — silent breakage. gstack-upgrade is that path.
-# The exclusion list is the UNION of local and peer checkouts, so a host that
-# has no gstack installed cannot accidentally inherit 57 orphaned skill dirs.
+# IT ONLY ADDS. A file that already exists on the receiving host is never
+# replaced, and nothing is deleted. Files that differ between hosts are named in
+# the report for a person or an agent to reconcile. Newest-mtime-wins was
+# rejected: skill files are edited independently on several hosts (an
+# append-only log above all), and the copy with the latest mtime can be the one
+# missing the most lines.
 #
-# CAVEAT (same as memory): newest-wins is per FILE. Editing one SKILL.md on two
-# hosts inside the same window loses the older edit wholesale.
+# WHAT IS NOT SYNCED, on any host:
+#   - anything another installer owns: the gstack checkout and the skill dirs it
+#     names, and every entry that is a symlink (or has a symlinked SKILL.md) on
+#     any reachable host. `gstack-upgrade` and the package manager are those
+#     paths. Skill text is versioned with its install; copying it onto a host
+#     with other binaries yields a skill naming flags that host does not have.
+#   - dot entries (trash) and `synced/`, which the harness manages per account.
+# The list is DERIVED, never hardcoded, so new hand-written skills propagate on
+# their own. A peer whose list cannot be read is skipped.
 #
 # This hook must never fail a session: it always exits 0.
 
@@ -38,7 +38,9 @@ MESH=()
 if [ -n "${YGG_FLEET_MESH:-}" ]; then
   IFS=, read -r -a MESH <<< "$YGG_FLEET_MESH"
 elif [ -f "$HOME/.yggterm/auth/.fleet-hosts" ]; then
-  while IFS= read -r line; do
+  # `|| [ -n "$line" ]`: read fails on a last line with no newline, and a
+  # one-line roster written that way would otherwise read as empty.
+  while IFS= read -r line || [ -n "$line" ]; do
     line="${line%%#*}"; line="${line//,/ }"; line="$(echo $line)"
     [ -z "$line" ] && continue
     for entry in $line; do MESH+=("$entry"); done
@@ -59,9 +61,9 @@ STAMP=$(date +%Y%m%d-%H%M%S)
 
 report() { printf '%s\n' "$*"; }
 
-# SELF is derived, not mapped: every roster entry is a peer and rsync's
-# newest-wins is a natural no-op against this host's own alias, so an
-# alias/hostname mismatch can never silently exclude the local host.
+# SELF is derived, not mapped: every roster entry is a peer, and add-only copies
+# against this host's own alias are a natural no-op, so an alias/hostname
+# mismatch can never silently exclude the local host.
 SELF="$(hostname)"
 PEERS=("${MESH[@]}")
 
@@ -73,9 +75,24 @@ fi
 
 mkdir -p "$SKILLS"
 
+# Names another installer owns, as seen on one host.
+managed_names() {
+  cd "$HOME/.claude/skills" 2>/dev/null || return 0
+  ls -1 gstack 2>/dev/null
+  local d
+  for d in *; do
+    if [ -L "$d" ] || [ -L "$d/SKILL.md" ]; then printf '%s\n' "$d"; fi
+  done
+  return 0
+}
+
 LIVE=()
+owned="$(managed_names)"
 for peer in "${PEERS[@]}"; do
-  if $SSH_OPTS "$peer" true 2>/dev/null; then LIVE+=("$peer"); else
+  if names=$($SSH_OPTS "$peer" "$(declare -f managed_names); managed_names" 2>/dev/null); then
+    LIVE+=("$peer")
+    owned="$owned"$'\n'"$names"
+  else
     report "fleet-skill-sync: peer '$peer' unreachable — skipping it this run."
   fi
 done
@@ -85,63 +102,52 @@ if [ ${#LIVE[@]} -eq 0 ]; then
   exit 0
 fi
 
-# Derive the gstack-owned name list: union of every reachable checkout, so a
-# host missing gstack still learns what to leave alone.
-owned=$(
-  { ls -1 "$GSTACK" 2>/dev/null
-    for peer in "${LIVE[@]}"; do
-      $SSH_OPTS "$peer" 'ls -1 ~/.claude/skills/gstack 2>/dev/null' 2>/dev/null
-    done
-  } | sed 's#/$##' | grep -v '^$' | sort -u
-)
-
-EXCL=(--exclude=/gstack/)
+# No trailing slash: a symlink is not a directory to rsync's pattern matcher.
+EXCL=('--exclude=/.*' --exclude=/synced --exclude=/gstack
+      --exclude=.git --exclude=node_modules --exclude=__pycache__)
 while IFS= read -r name; do
   [ -n "$name" ] || continue
-  [ -d "$SKILLS/$name" ] && EXCL+=("--exclude=/$name/")
-done <<<"$owned"
-
-# A router skill can live outside the checkout yet symlink its SKILL.md back
-# into it (_gstack-command does). That is gstack's too — same derived test, one
-# level of indirection.
-for dir in "$SKILLS"/*/ "$SKILLS"/.[!.]*/; do
-  [ -d "$dir" ] || continue
-  name=$(basename "$dir")
-  [ "$name" = gstack ] && continue
-  [ -L "$dir/SKILL.md" ] || continue
-  target=$(readlink -f "$dir/SKILL.md" 2>/dev/null) || continue
-  case "$target" in
-    "$GSTACK"/*) EXCL+=("--exclude=/$name/"); owned="$owned"$'\n'"$name" ;;
-  esac
-done
-
-# A skill dir that exists only on a peer is still gstack-owned if the checkout
-# names it; exclude by name regardless of whether it exists here yet.
-while IFS= read -r name; do
-  [ -n "$name" ] || continue
-  [ -d "$SKILLS/$name" ] || EXCL+=("--exclude=/$name/")
-done <<<"$owned"
+  EXCL+=("--exclude=/$name")
+done < <(printf '%s\n' "$owned" | sed 's#/$##' | sort -u)
 
 backup="$BACKUP_ROOT/$STAMP"
 mkdir -p "$backup"
 rsync -a "${EXCL[@]}" "$SKILLS/" "$backup/" 2>/dev/null
 
-# Pass 1: collect the union from every peer.
-pulled=0
+# copy_missing SRC DST: add what DST lacks, never replace. Adds to $copied.
+copy_missing() {
+  local out rc
+  out=$(rsync -az -K --ignore-existing --itemize-changes "${EXCL[@]}" -e "$SSH_OPTS" \
+    "$1" "$2" 2>/dev/null)
+  rc=$?
+  [ "$rc" -eq 0 ] || report "fleet-skill-sync: copy $1 -> $2 FAILED (rsync exit $rc)."
+  copied=$((copied + $(printf '%s\n' "$out" | grep -c '^[<>]')))
+}
+
+# Pass 1: collect the union from every peer. The remote path is relative so it
+# resolves in the remote user's own home.
+copied=0
 for peer in "${LIVE[@]}"; do
   $SSH_OPTS "$peer" 'mkdir -p ~/.claude/skills' 2>/dev/null
-  n=$(rsync -az -u --itemize-changes "${EXCL[@]}" -e "$SSH_OPTS" \
-    "$peer:/home/user/.claude/skills/" "$SKILLS/" 2>/dev/null | grep -c '^[<>]')
-  pulled=$((pulled + n))
+  copy_missing "$peer:.claude/skills/" "$SKILLS/"
 done
+pulled=$copied
 
 # Pass 2: hand the union back out.
-pushed=0
+copied=0
 for peer in "${LIVE[@]}"; do
-  n=$(rsync -az -u --itemize-changes "${EXCL[@]}" -e "$SSH_OPTS" \
-    "$SKILLS/" "$peer:/home/user/.claude/skills/" 2>/dev/null | grep -c '^[<>]')
-  pushed=$((pushed + n))
+  copy_missing "$SKILLS/" "$peer:.claude/skills/"
 done
+pushed=$copied
+
+# What is left differing was edited on some host. Name it, do not choose.
+differing=$(
+  for peer in "${LIVE[@]}"; do
+    rsync -rl --dry-run --checksum --existing --out-format='%n' "${EXCL[@]}" -e "$SSH_OPTS" \
+      "$SKILLS/" "$peer:.claude/skills/" 2>/dev/null
+  done | grep -v '/$' | sort -u
+)
+ndiff=$(printf '%s' "$differing" | grep -c .)
 
 synced=$(find "$SKILLS" -maxdepth 2 -name SKILL.md 2>/dev/null | while read -r f; do
   d=$(basename "$(dirname "$f")")
@@ -149,7 +155,11 @@ synced=$(find "$SKILLS" -maxdepth 2 -name SKILL.md 2>/dev/null | while read -r f
 done | wc -l)
 
 report "fleet-skill-sync: ${pulled} in, ${pushed} out, ${synced} skills (peers: ${LIVE[*]})"
-[ $((pulled + pushed)) -eq 0 ] && report "fleet-skill-sync: already converged."
+if [ "$ndiff" -gt 0 ]; then
+  report "fleet-skill-sync: ${ndiff} file(s) differ between hosts and were left as they are: $(printf '%s\n' "$differing" | head -8 | tr '\n' ' ')"
+elif [ $((pulled + pushed)) -eq 0 ]; then
+  report "fleet-skill-sync: already converged."
+fi
 
 if [ -d "$BACKUP_ROOT" ]; then
   ls -1d "$BACKUP_ROOT"/*/ 2>/dev/null | sort -r | tail -n +$((KEEP_BACKUPS + 1)) \

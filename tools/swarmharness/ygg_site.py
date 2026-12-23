@@ -61,7 +61,8 @@ def fleet_hosts() -> list:
     listed = load().get("fleet_hosts")
     if not listed:
         try:  # the list the dispersal already reads
-            listed = [h.strip() for h in (Path.home() / ".yggterm/auth/.fleet-hosts").read_text().split(",")]
+            text = (Path.home() / ".yggterm/auth/.fleet-hosts").read_text()
+            listed = [h.strip() for line in text.splitlines() for h in line.split("#", 1)[0].split(",")]
         except OSError:
             listed = []
     return [h for h in listed if h] or [this_host()]

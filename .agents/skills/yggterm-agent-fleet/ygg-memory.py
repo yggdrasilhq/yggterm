@@ -7165,15 +7165,22 @@ def _asks_answer_receipt(root: Path, ask: dict, ruling: str, verified: bool) -> 
 
 
 def _asks_eligible(asks: list) -> list:
-    """Deterministic eligibility for surfacing: open/invited, not snoozed."""
-    today = datetime.date.today().isoformat()
+    """Deterministic eligibility for surfacing: open, invited, or snoozed with
+    the date reached. A snooze is a delay, never a close: a returned ask reads
+    as open. A date that does not parse (hand edit) surfaces the ask, because a
+    question shown early costs less than one that is never seen again."""
+    today = datetime.date.today()
     out = []
     for ask in asks:
-        if ask.get("status") not in ("open", "invited"):
+        if ask.get("status") not in ("open", "invited", "snoozed"):
             continue
-        snooze = ask.get("snooze_until") or ""
-        if snooze and snooze > today:
-            continue
+        try:
+            if datetime.date.fromisoformat(ask.get("snooze_until") or "") > today:
+                continue
+        except ValueError:
+            pass
+        if ask.get("status") == "snoozed":
+            ask = {**ask, "status": "open"}
         out.append(ask)
     return out
 
@@ -7247,6 +7254,10 @@ def cmd_asks(args):
     if action == "snooze":
         if not getattr(args, "until", None):
             raise SystemExit("asks: snooze needs --until YYYY-MM-DD")
+        try:
+            datetime.date.fromisoformat(args.until)
+        except ValueError:
+            raise SystemExit(f"asks: --until must be YYYY-MM-DD, got {args.until!r}")
         target["status"] = "snoozed"
         target["snooze_until"] = args.until
         _asks_save(root, asks)
