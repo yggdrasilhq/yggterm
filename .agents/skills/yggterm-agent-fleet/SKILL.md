@@ -1800,7 +1800,7 @@ Mechanics an agent must know before relying on it:
 - **Applies to NEW invocations.** A running codex/claude session keeps the
   tokens it loaded at start; check running sessions and place accounts between jobs.
 - **Refresh grants never leave their writer host; access tokens move only by
-  pull.** The store is `~/.yggterm/auth/<harness>/` — never in
+  pull.** The store is `~/.ygg/auth/<harness>/` — never in
   `~/.yggterm/memory`, never posted to a board, never synced. A reader receives
   the access + id token over ssh (`access --for-reader`, refuses a terminal) and
   stores it with a sentinel where the refresh token was. No verb prints a token.
