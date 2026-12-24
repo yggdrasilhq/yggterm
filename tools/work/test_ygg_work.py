@@ -82,15 +82,39 @@ class OddLogs(Base):
 
 
 class Allowance(unittest.TestCase):
-    def test_widens_behind_the_clock_and_narrows_ahead_of_it(self):
+    def test_width_follows_allowance_left_over_time_left(self):
         now = time.time()
-        self.assertEqual(w.allowance(4, usage(10, 20, 3), now)[:2], (4, 9))
-        self.assertEqual(w.allowance(4, usage(10, 65, 3), now)[:2], (2, 5))
-        self.assertEqual(w.allowance(4, usage(10, 90, 3), now)[:2], (1, 2))
+        for (used, days), want in {(0, 7): (4, 9), (50, 3.5): (4, 9), (0, .7): (8, 9), (92, .1): (8, 9),
+                                   (65, 3): (3, 5), (80, 3): (2, 2), (95, 5): (1, 2)}.items():
+            self.assertEqual(w.allowance(4, usage(10, used, days), now, burst=8)[:2], want, (used, days))
+        self.assertEqual(w.allowance(4, usage(10, 0, .7), now)[0], 4)       # no burst set: never past the cap
+
+    def test_the_last_percents_are_used_when_the_reset_is_near(self):
+        now = time.time()
+        self.assertEqual(w.allowance(4, usage(10, 98, .05), now)[0], 4)
+        self.assertEqual(w.allowance(4, usage(95, 10, .5), now)[0], 4)
+        self.assertEqual(w.allowance(4, usage(98, 10, .5), now)[0], 0)
+
+    def test_work_prefers_the_account_that_would_lose_more(self):
+        now = time.time()
+        rooms = [w.room(usage(10, *u), now) for u in ((0, .7), (30, 4), (50, 3.5), (90, 5))]
+        self.assertEqual(rooms, sorted(rooms, reverse=True))
+        self.assertEqual((rooms[0], rooms[-1], w.room({}, now), w.room(None, now)), (1.0, -1.0, 0.0, 0.5))
+
+    def test_health_says_where_work_should_go(self):
+        now = time.time()
+        cfg = {"pools": {"a": pool("claude", "h", "near"), "b": pool("claude", "h", "low"), "c": pool("claude", "h", "gone"),
+                         "d": pool("claude", "h", "unread"), "e": pool("codex", "h", "near", short_max=45), "f": pool("board", None)}}
+        got = w.health(None, cfg, {"claude": {"near": usage(0, 0, .7), "low": usage(0, 90, 5), "gone": usage(0, 100, 1)},
+                                   "codex": {"near": usage(0, 50, 3.5)}}, now)
+        self.assertEqual([got[k]["advice"].split(":")[0] for k in ("claude near", "claude low", "claude gone", "claude unread")],
+                         ["much more", "much less", "empty", "unread"])
+        self.assertIn("stop at 45%", got["codex near"]["advice"])
+        self.assertEqual(len(got), 5)
 
     def test_spent_or_unread_quota_takes_nothing(self):
         now = time.time()
-        for u in (None, {}, {"error": "HTTP 401"}, usage(95, 10, 3), usage(10, 98, 3)):
+        for u in (None, {}, {"error": "HTTP 401"}, usage(95, 60, 3), usage(10, 98, 3)):
             self.assertEqual(w.allowance(4, u, now)[0], 0, u)
 
     def test_a_reset_that_nobody_has_read_yet_opens_one_slot(self):
@@ -160,7 +184,7 @@ class UnusedWindow(Base):
 
 class Placement(Base):
     def test_spreads_over_accounts_and_harnesses(self):
-        even = usage(10, 44.6, 3)
+        even = usage(10, 39.4, 3)
         self.usage = {"claude": {"one": even, "two": even}, "codex": {"one": even}}
         for _ in range(4):
             self.add()

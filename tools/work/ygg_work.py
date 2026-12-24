@@ -21,7 +21,7 @@ prove who wrote it, so such a job stays held until it is released here, and then
 runs on a worker that can only read: it has no tool that runs commands, writes
 files or reaches the network.
 """
-import argparse, functools, hashlib, json, os, re, shlex, sqlite3, subprocess, sys, time
+import argparse, functools, hashlib, json, math, os, re, shlex, sqlite3, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
@@ -242,8 +242,18 @@ def window(raw, now):
     return float(raw["used_percent"]), max(0.0, min(100.0, 100 * (1 - (reset - now) / length))), reset
 
 
-def allowance(cap, usage, now, burn=False):
-    """How many jobs a metered pool may hold, the lowest priority it takes, and why."""
+def pace(week):
+    """The share of the week's allowance still left over the share of the week still ahead. 1 is even use to the
+    last hour. Above 1 allowance would be lost at the reset, below 1 it runs out before. None when unread."""
+    if not week or week[0] is None:
+        return None
+    return (100 - week[0]) / max(100 - week[1], 0.5)
+
+
+def allowance(cap, usage, now, burn=False, burst=None):
+    """How many jobs a metered pool may hold, the lowest priority it takes, and why. `cap` is the width at
+    an even pace. The width follows the pace, up to `burst`, so an account with much left and its reset near
+    works hardest and one with little left the least."""
     if usage is None:
         return 0, 0, "quota unread"
     if usage.get("error"):
@@ -254,22 +264,19 @@ def allowance(cap, usage, now, burn=False):
         return 0, 0, "quota unread"
     if usage.get("limit_reached") and short[0] is not None and week[0] is not None:
         return 0, 0, "limit reached"
-    top = 100 if burn else 97
-    if (week[0] or 0) >= top or (short[0] or 0) >= top:
+    speed = pace(week)
+    ahead = burn or (speed or 0) >= 1.5     # the week cannot all be used in time, so none of it needs saving
+    if (week[0] or 0) >= (100 if ahead else 97) or (short[0] or 0) >= (100 if burn else 97):
         return 0, 0, f"spent: 5h {short[0] or 0:.0f}%, week {week[0] or 0:.0f}%"
     if short[0] is None or week[0] is None:
         return 1, 5, "a window has reset since the last reading: one job until it is read again"
-    if short[0] >= 90 and not burn:
+    if short[0] >= 90 and not ahead:
         return 0, 0, f"nearly spent: 5h {short[0]:.0f}%, week {week[0]:.0f}%"
-    lag = week[1] - week[0]
-    why = f"5h {short[0]:.0f}%, week {week[0]:.0f}% used at {week[1]:.0f}% elapsed"
-    if burn:
-        return cap, 9, why + ": a reset expires soon, so use everything first"
-    if lag >= 0:
-        return cap, 9, why + ": behind the clock, full width"
-    if lag > -15:
-        return max(1, cap // 2), 5, why + ": slightly ahead, half width"
-    return 1, 2, why + ": well ahead, top priorities only"
+    wide = max(cap, burst or cap)
+    slots = wide if ahead else max(1, min(wide, round(cap * speed)))
+    why = (f"5h {short[0]:.0f}%, week {100 - week[0]:.0f}% left with {(week[2] - now) / 3600:.0f}h to go: "
+           f"{min(speed, 99):.1f}x the even pace")
+    return slots, 9 if ahead or speed >= 0.9 else 5 if speed >= 0.5 else 2, why
 
 
 def left_for_owner(limit, usage, now, fresh=1200):
@@ -362,9 +369,41 @@ def stored_usage(con, now, trust=5400):
 
 
 def room(usage, now):
-    """-1 (far ahead of the clock) to 1 (far behind it). An unmetered pool counts as fairly roomy: it is open until it says otherwise."""
-    week = window((usage or {}).get("secondary") or (usage or {}).get("seven_day"), now)
-    return 0.5 if usage is None else 0.0 if not week or week[0] is None else round(max(-1.0, min(1.0, (week[1] - week[0]) / 25)), 2)
+    """-1 (half the even pace or less) to 1 (twice it or more). An unmetered pool counts as fairly roomy: it is open until it says otherwise."""
+    if usage is None:
+        return 0.5
+    speed = pace(window(usage.get("secondary") or usage.get("seven_day"), now))
+    return 0.0 if speed is None else round(max(-1.0, min(1.0, math.log2(max(speed, 0.01)))), 2)
+
+
+def health(con, cfg, usage, now):
+    """One line per account for anyone choosing where to put work: what is left, for how long, and what to do."""
+    out = {}
+    for name, p in cfg["pools"].items():
+        if not p.get("account"):
+            continue
+        key = f"{p['harness']} {p['account']}"
+        u = usage.get(p["harness"], {}).get(p["account"]) or {}
+        week = window(u.get("secondary") or u.get("seven_day"), now)
+        short = window(u.get("primary") or u.get("five_hour"), now)
+        speed = pace(week)
+        if speed is None:
+            advice = "unread"
+        elif week[0] >= 100 or u.get("limit_reached"):
+            advice = "empty: wait for the reset"
+        else:
+            advice = ("much more: allowance will be lost at the reset" if speed >= 1.5 else "more" if speed >= 1.1 else
+                      "even" if speed >= 0.9 else "less" if speed >= 0.5 else "much less: keep it for what matters")
+        if "short_max" in p:
+            advice += f" (shared with its owner: stop at {p['short_max']}% of 5h)"
+        row = out.setdefault(key, {"pools": [], "week_left": None if speed is None else round(100 - week[0], 1),
+                                   "hours_to_reset": None if speed is None else round((week[2] - now) / 3600, 1),
+                                   "short_left": None if not short or short[0] is None else round(100 - short[0], 1),
+                                   "pace": None if speed is None else round(speed, 2), "advice": advice})
+        row["pools"].append(name + (" (off)" if p.get("off") else ""))
+        if "short_max" in p:
+            row["advice"] = advice
+    return out
 
 
 def capacity(con, cfg, usage, now, hosts=None):
@@ -381,7 +420,7 @@ def capacity(con, cfg, usage, now, hosts=None):
         elif p.get("account"):
             slots, floor, why = allowance(
                 p["cap"], usage.get(p["harness"], {}).get(p["account"]), now,
-                pending_reset(con, p["harness"], p["account"], now) is not None)
+                pending_reset(con, p["harness"], p["account"], now) is not None, p.get("burst"))
         else:
             slots, floor, why = p["cap"], 9, "no meter: fixed width until it reports a limit"
         keep = left_for_owner(p["short_max"], usage.get(p["harness"], {}).get(p["account"]), now) if slots and "short_max" in p else None
@@ -1697,6 +1736,8 @@ def main(argv=None):
     a.add_argument("--timeout-min", type=int, default=240)
     l = s.add_parser("ls", help="open jobs"); l.add_argument("--all", action="store_true")
     s.add_parser("capacity", help="what each account may take now, and why")
+    q = s.add_parser("health", help="each account: allowance left, time to its reset, and whether to give it more or less")
+    q.add_argument("--json", action="store_true")
     s.add_parser("tick", help="settle, measure, start")
     for v in ("show", "hold", "release", "cancel"):
         verb = s.add_parser(v)
@@ -1756,6 +1797,17 @@ def main(argv=None):
                 failed = 1
                 print(f"{host:<16} failed: {str(e)[:200]}")
         return failed
+    if args.verb == "health":
+        now = time.time()
+        rows = health(con, cfg, metered(con, cfg, now), now)
+        if args.json:
+            print(json.dumps(rows, indent=1))
+            return 0
+        n = lambda v, unit: "?" if v is None else f"{v:.0f}{unit}"
+        for key, x in sorted(rows.items(), key=lambda kv: -(kv[1]["pace"] or 0)):
+            print(f"{key:<34} week {n(x['week_left'], '%'):>4} left, resets in {n(x['hours_to_reset'], 'h'):>4}, "
+                  f"5h {n(x['short_left'], '%'):>4} left: {x['advice']}")
+        return 0
     if args.verb == "capacity":
         caps = capacity(con, cfg, metered(con, cfg, time.time()), time.time(), probe_hosts(cfg))
         for n, c in caps.items():
