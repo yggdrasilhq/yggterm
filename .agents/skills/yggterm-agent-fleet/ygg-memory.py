@@ -44,6 +44,7 @@ import tempfile
 import time
 import urllib.parse
 import uuid
+import weakref
 from pathlib import Path, PurePosixPath
 
 DEFAULT_MEMORY_ROOT = Path(os.environ.get("YGGTERM_MEMORY_ROOT", Path.home() / ".yggterm" / "memory"))
@@ -265,36 +266,179 @@ def _safe_native_relative(raw: str) -> Path | None:
     return relative
 
 
+def _replaced_unchanged(
+    records: list[dict], newer: str, older: str, digest: str
+) -> bool:
+    """True when ``newer`` descends from ``older`` with no other content between.
+
+    An identical-content resolve does this. A change that was later reverted
+    does not, although both ends carry the same digest.
+    """
+    by_id = {r["version_id"]: r for r in records if r.get("version_id")}
+    stack, seen = [newer], set()
+    while stack:
+        record = by_id.get(stack.pop(), {})
+        for parent in [record.get("base_version"), *record.get("base_versions", [])]:
+            if parent == older:
+                return True
+            if parent not in seen and by_id.get(parent, {}).get("digest") == digest:
+                seen.add(parent)
+                stack.append(parent)
+    return False
+
+
+def _carrying_version(
+    root: Path,
+    namespace: str,
+    filename: str,
+    records: list[dict],
+    digest: str,
+    preferred: str | None = None,
+    edited: bool = False,
+) -> str | None:
+    """The live head carrying ``digest``, keeping ``preferred`` while it is one.
+
+    A superseded version can share its digest with the head that replaced it (a
+    resolve to identical content), and a base taken from it forks the door on
+    the next edit. ``edited`` asks for the base of an edit made before this
+    content was delivered again: only a head that replaced ``preferred`` with
+    no other content between qualifies, so an edit that crossed a change and
+    its revert still conflicts. ``None`` means no head qualifies.
+    """
+    heads = causal_heads_for(root, namespace, filename, records, coalesce=False)
+    current = [head["version_id"] for head in heads if head.get("digest") == digest]
+    if preferred in current:
+        return preferred
+    if edited and preferred:
+        current = [v for v in current if _replaced_unchanged(records, v, preferred, digest)]
+    return current[-1] if current else None
+
+
+def _door_records(root: Path, namespace: str, filename: str) -> list[dict]:
+    """One door's journal history in physical order, read through its index."""
+    try:
+        conn = _ji_connect(root)
+        try:
+            # snapshot spans refresh + lookup (same invalidation gap as _ji_read)
+            conn.execute("BEGIN IMMEDIATE")
+            _ji_refresh(root, conn)
+            gen = int(_ji_meta_get(conn).get("gen", "0") or 0)
+            rows = conn.execute(
+                "SELECT payload FROM entries INDEXED BY ix_entries_nfd"
+                " WHERE gen = ? AND ns = ? AND file = ? AND seq > 0"
+                " ORDER BY off",
+                (gen, namespace, filename),
+            ).fetchall()
+            conn.commit()
+            return [json.loads(text) for (text,) in rows if text]
+        finally:
+            conn.close()
+    except Exception:
+        return [
+            record
+            for record in _read_journal_entries_naive(root, namespace=namespace)
+            if record.get("file") == filename
+        ]
+
+
+def _journal_token(root: Path):
+    """A stat identity that changes whenever the journal does."""
+    try:
+        st = get_journal_path(root).stat()
+    except FileNotFoundError:
+        return None
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _door_version_lookup(root: Path, namespace: str):
+    """``lookup(filename, digest, preferred, edited)``: a copy's causal base.
+
+    ``preferred`` stands while it is a live head carrying ``digest``; otherwise
+    the current head carrying it wins, under the ``edited`` limit of
+    ``_carrying_version``. When no head qualifies the answer is ``preferred``,
+    then the last physical occurrence of the digest.
+
+    Nearly every document of every pass is unchanged, so that case is one query
+    on a connection the whole pass shares: a version nobody supersedes occurs in
+    exactly one journal row, its own. Anything else, including a failed read,
+    takes the full head computation.
+    """
+    conn = None
+    indexed_token = object()
+
+    def still_live(filename, version_id, digest):
+        nonlocal conn, indexed_token
+        try:
+            if conn is None:
+                conn = _ji_connect(root)
+                weakref.finalize(lookup, conn.close)
+            token = _journal_token(root)
+            if token != indexed_token:
+                _ji_refresh(root, conn)
+                indexed_token = token
+            # One statement, so generation and rows come from one snapshot.
+            rows = conn.execute(
+                "SELECT digest FROM entries INDEXED BY ix_entries_nfd"
+                " WHERE gen = COALESCE((SELECT CAST(v AS INTEGER) FROM meta"
+                " WHERE k = 'gen'), 0) AND ns = ? AND file = ? AND seq > 0"
+                " AND instr(payload, ?) > 0 LIMIT 2",
+                (namespace, filename, json.dumps(version_id)),
+            ).fetchall()
+            return len(rows) == 1 and rows[0][0] == digest
+        except Exception:
+            return False
+
+    def lookup(filename, digest, preferred=None, edited=False):
+        if not digest:
+            return preferred
+        if preferred and still_live(filename, preferred, digest):
+            return preferred
+        records = _door_records(root, namespace, filename)
+        current = _carrying_version(
+            root, namespace, filename, records, digest, preferred, edited
+        )
+        if current or preferred:
+            return current or preferred
+        return next(
+            (r.get("version_id") for r in reversed(records) if r.get("digest") == digest),
+            None,
+        )
+
+    return lookup
+
+
 def _native_version_lookup(root: Path, namespace: str):
     """One tree's version map, refreshed whenever journal identity changes.
 
-    Preserve last-physical-occurrence semantics without opening/refreshing the
-    journal index per document. Never cache a scan that overlapped a writer.
+    ``lookup(filename, digest, preferred, edited)`` follows the same rule as
+    ``_door_version_lookup`` over one read of the whole namespace. Never cache a
+    scan that overlapped a writer.
     """
     cached_token = object()
     versions = {}
+    by_file = {}
 
-    def token():
-        try:
-            st = get_journal_path(root).stat()
-            return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
-        except FileNotFoundError:
-            return None
-
-    def lookup(filename, digest):
-        nonlocal cached_token, versions
+    def lookup(filename, digest, preferred=None, edited=False):
+        nonlocal cached_token, versions, by_file
         if not digest:
-            return None
-        before = token()
+            return preferred
+        before = _journal_token(root)
         if before != cached_token:
             records = read_journal_entries(root, namespace=namespace)
-            after = token()
+            after = _journal_token(root)
             if before != after:
                 return version_for_digest(root, namespace, filename, digest)
             versions = {(r.get("file"), r.get("digest")): r.get("version_id")
                         for r in records}
+            by_file = {}
+            for record in records:
+                by_file.setdefault(record.get("file"), []).append(record)
             cached_token = after
-        return versions.get((filename, digest))
+        current = _carrying_version(
+            root, namespace, filename, by_file.get(filename, []), digest, preferred,
+            edited,
+        )
+        return current or preferred or versions.get((filename, digest))
 
     return lookup
 
@@ -380,7 +524,7 @@ def _sync_native_document(
     saved before returning unless the locked tree supplies its completion
     checkpoint callback; unchanged state does not rewrite it.
     """
-    lookup_version = _version_lookup or (lambda name, digest: version_for_digest(root, namespace, name, digest))
+    lookup_version = _version_lookup or _door_version_lookup(root, namespace)
     hub = get_namespace_dir(root, namespace) / filename
     local_exists = path.is_file()
     raw_local = path.read_text(encoding="utf-8") if local_exists else ""
@@ -478,7 +622,12 @@ def _sync_native_document(
         local_changed = (local_digest != base_digest) if semantic_local_exists else True
         hub_changed = (hub_digest != base_digest) if hub_exists else True
         if local_changed and not hub_changed:
-            publish_local(base_version or lookup_version(filename, file_sha256(hub) if hub_exists else None))
+            # The hub still holds what was delivered. If a resolve has since
+            # replaced the delivered version with identical content, the edit
+            # descends from the replacement.
+            publish_local(lookup_version(
+                filename, file_sha256(hub) if hub_exists else None, base_version, edited=True
+            ))
         elif local_changed and hub_changed and local_digest != hub_digest:
             # Both descend from the delivered base. The event graph retains two
             # heads and materialize_store makes the conflict observable.
@@ -522,7 +671,12 @@ def _sync_native_document(
     else:
         state["delivered_payload_digest"] = final_digest
         state["delivered_hub_digest"] = file_sha256(hub)
-        state["delivered_version"] = lookup_version(filename, state["delivered_hub_digest"])
+        unchanged = previous_state.get("delivered_hub_digest") == state["delivered_hub_digest"]
+        state["delivered_version"] = lookup_version(
+            filename,
+            state["delivered_hub_digest"],
+            previous_state.get("delivered_version") if unchanged else None,
+        )
     if new_state or removed_legacy or state != previous_state:
         if _checkpoint is None:
             save_watermark(root, watermark)
@@ -1888,6 +2042,7 @@ class CloudHarnessAdapter(HarnessMemoryAdapter):
             sync_state = watermark.setdefault("sync_state", {}).setdefault(ns, {})
             version_state = watermark.setdefault("sync_versions", {}).setdefault(ns, {})
 
+            lookup_version = _door_version_lookup(root, ns)
             hub_names = _relative_md_names(ns_dir) if ns_dir_fd is not None else set()
             mirror_names = _list_mirror_md_names(mirror_fd)
             active_names: set[str] = set()
@@ -1917,8 +2072,14 @@ class CloudHarnessAdapter(HarnessMemoryAdapter):
                 active_names.add(fname)
                 if _write_mirror_file_nofollow(mirror_fd, fname, raw_bytes, hub_digest):
                     out_count += 1
-                if sync_state.get(fname) != hub_digest or not version_state.get(fname):
-                    version_state[fname] = (matching[-1].get("version_id") if matching else None) if records is not None else version_for_digest(root, ns, fname, hub_digest)
+                previous = version_state.get(fname) if sync_state.get(fname) == hub_digest else None
+                if records is None:
+                    version_state[fname] = lookup_version(fname, hub_digest, previous)
+                else:
+                    current = [r.get("version_id") for r in matching]
+                    if current and previous not in current:
+                        previous = current[-1]
+                    version_state[fname] = previous
                 sync_state[fname] = hub_digest
 
             failed_removals: list[str] = []
@@ -3597,6 +3758,7 @@ def _sync_project_memory_namespace(root: Path, harness: str, ns: str, local_dir:
     names = _relative_md_names(
         local_dir, exclude=_is_native_pinned_door
     ) | _relative_md_names(ns_dir) | set(sync_state)
+    lookup_version = _door_version_lookup(root, ns)
 
     for fname in sorted(names):
         local = local_dir / fname
@@ -3661,7 +3823,7 @@ def _sync_project_memory_namespace(root: Path, harness: str, ns: str, local_dir:
             local_changed = local_digest != base_digest
             hub_changed = hub_digest != base_digest
             if local_changed and not hub_changed:
-                publish_native(base_version or version_for_digest(root, ns, fname, hub_digest))
+                publish_native(lookup_version(fname, hub_digest, base_version, edited=True))
             elif local_changed and hub_changed and local_digest != hub_digest:
                 publish_native(base_version)
 
@@ -3679,8 +3841,13 @@ def _sync_project_memory_namespace(root: Path, harness: str, ns: str, local_dir:
                 shutil.copyfile(hub, temp)
                 temp.replace(local)
                 out_count += 1
-            if sync_state.get(fname) != hub_digest or not version_state.get(fname):
-                version_state[fname] = version_for_digest(root, ns, fname, hub_digest)
+            # Refreshed even when the digest is unchanged: a resolve can replace
+            # the head without changing the content.
+            version_state[fname] = lookup_version(
+                fname,
+                hub_digest,
+                version_state.get(fname) if sync_state.get(fname) == hub_digest else None,
+            )
             sync_state[fname] = hub_digest
         elif not hub_exists and fname in sync_state:
             if local.is_file():
