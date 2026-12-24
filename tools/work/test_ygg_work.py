@@ -111,6 +111,9 @@ class Allowance(unittest.TestCase):
                          ["much more", "much less", "empty", "unread"])
         self.assertIn("stop at 45%", got["codex near"]["advice"])
         self.assertEqual(len(got), 5)
+        cfg["pools"] = {"a": pool("claude", "h", "short")}
+        got = w.health(None, cfg, {"claude": {"short": usage(100, 8, 3) | {"limit_reached": True}}}, now)
+        self.assertEqual(got["claude short"]["advice"], "5h spent: back in 2.0h")
 
     def test_spent_or_unread_quota_takes_nothing(self):
         now = time.time()

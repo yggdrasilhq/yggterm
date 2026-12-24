@@ -389,7 +389,11 @@ def health(con, cfg, usage, now):
         speed = pace(week)
         if speed is None:
             advice = "unread"
-        elif week[0] >= 100 or u.get("limit_reached"):
+        elif week[0] >= 100:
+            advice = "empty: wait for the reset"
+        elif short and (short[0] or 0) >= 97:
+            advice = f"5h spent: back in {max(0, short[2] - now) / 3600:.1f}h"
+        elif u.get("limit_reached"):
             advice = "empty: wait for the reset"
         else:
             advice = ("much more: allowance will be lost at the reset" if speed >= 1.5 else "more" if speed >= 1.1 else
