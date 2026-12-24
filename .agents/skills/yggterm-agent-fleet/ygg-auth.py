@@ -611,7 +611,7 @@ def save_fleet_hosts(hosts):
         require_valid_host(h, "fleet host")
     os.makedirs(STORE_ROOT, exist_ok=True)
     with open(FLEET_HOSTS_FILE, "w") as f:
-        f.write(",".join(hosts))
+        f.write(",".join(hosts) + "\n")
 
 
 def remote_command(argv) -> str:

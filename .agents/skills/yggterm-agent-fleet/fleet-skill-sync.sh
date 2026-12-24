@@ -38,7 +38,8 @@ MESH=()
 if [ -n "${YGG_FLEET_MESH:-}" ]; then
   IFS=, read -r -a MESH <<< "$YGG_FLEET_MESH"
 elif [ -f "$HOME/.yggterm/auth/.fleet-hosts" ]; then
-  while IFS= read -r line; do
+  # `read` returns non-zero for a last line with no newline, having read it.
+  while IFS= read -r line || [ -n "$line" ]; do
     line="${line%%#*}"; line="${line//,/ }"; line="$(echo $line)"
     [ -z "$line" ] && continue
     for entry in $line; do MESH+=("$entry"); done

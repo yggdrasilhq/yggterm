@@ -24,7 +24,8 @@ MESH=()
 if [ -n "${YGG_FLEET_MESH:-}" ]; then
   IFS=, read -r -a MESH <<< "$YGG_FLEET_MESH"
 elif [ -f "$HOME/.yggterm/auth/.fleet-hosts" ]; then
-  while IFS= read -r line; do
+  # `read` returns non-zero for a last line with no newline, having read it.
+  while IFS= read -r line || [ -n "$line" ]; do
     line="${line%%#*}"; line="${line//,/ }"; line="$(echo $line)"
     [ -z "$line" ] && continue
     for entry in $line; do MESH+=("$entry"); done
@@ -32,6 +33,10 @@ elif [ -f "$HOME/.yggterm/auth/.fleet-hosts" ]; then
 fi
 SELF="$(hostname)"
 report() { printf '%s\n' "$*"; }
+if [ "${#MESH[@]}" -eq 0 ]; then
+  report "fleet-daemon-audit: no fleet roster (env or ~/.yggterm/auth/.fleet-hosts); skipped."
+  exit 0
+fi
 
 # ⛔ REPORT DISAGREEMENT, NOT A VERSION.
 #
