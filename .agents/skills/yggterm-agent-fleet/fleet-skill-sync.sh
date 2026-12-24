@@ -24,6 +24,11 @@
 # The exclusion list is the UNION of local and peer checkouts, so a host that
 # has no gstack installed cannot accidentally inherit 57 orphaned skill dirs.
 #
+# Also left alone: the CLI's own `synced/` and `.trash/` (per account, and
+# deleted skills must stay deleted), and any skill installed as a link on any
+# participating host. rsync -u does not protect either side of a link, so
+# carrying such a name would replace a link with a directory or the reverse.
+#
 # CAVEAT (same as memory): newest-wins is per FILE. Editing one SKILL.md on two
 # hosts inside the same window loses the older edit wholesale.
 #
@@ -74,9 +79,22 @@ fi
 
 mkdir -p "$SKILLS"
 
+# A skill that is a link, or whose SKILL.md is one, belongs to its installer.
+linked_skills() {
+  local e
+  for e in "$HOME/.claude/skills"/* "$HOME/.claude/skills"/.[!.]*; do
+    if [ -L "$e" ] || [ -L "$e/SKILL.md" ]; then printf '%s\n' "${e##*/}"; fi
+  done
+}
+
+# A peer that cannot say what it has linked is not synced with.
 LIVE=()
+linked=$(linked_skills)
 for peer in "${PEERS[@]}"; do
-  if $SSH_OPTS "$peer" true 2>/dev/null; then LIVE+=("$peer"); else
+  if theirs=$($SSH_OPTS "$peer" "$(declare -f linked_skills); linked_skills" 2>/dev/null); then
+    LIVE+=("$peer")
+    linked="$linked"$'\n'"$theirs"
+  else
     report "fleet-skill-sync: peer '$peer' unreachable — skipping it this run."
   fi
 done
@@ -96,7 +114,12 @@ owned=$(
   } | sed 's#/$##' | grep -v '^$' | sort -u
 )
 
-EXCL=(--exclude=/gstack/)
+EXCL=(--exclude=/gstack/ --exclude=/synced/ --exclude=/.trash/)
+# No trailing slash: a link to a directory does not match a directory pattern.
+while IFS= read -r name; do
+  [ -n "$name" ] || continue
+  EXCL+=("--exclude=/$name")
+done < <(printf '%s\n' "$linked" | sort -u)
 while IFS= read -r name; do
   [ -n "$name" ] || continue
   [ -d "$SKILLS/$name" ] && EXCL+=("--exclude=/$name/")
@@ -127,21 +150,34 @@ backup="$BACKUP_ROOT/$STAMP"
 mkdir -p "$backup"
 rsync -a "${EXCL[@]}" "$SKILLS/" "$backup/" 2>/dev/null
 
+# The peer's path is relative to its own home: hosts need not share a user.
+# A transfer that fails is named, so "0 in, 0 out" never stands in for it.
+failed=0
+moved=0
+transfer() { # <peer> <from> <to>; sets $moved
+  local out rc
+  out=$(rsync -az -u --itemize-changes "${EXCL[@]}" -e "$SSH_OPTS" "$2" "$3" 2>/dev/null)
+  rc=$?
+  moved=$(grep -c '^[<>]' <<<"$out")
+  if [ "$rc" -ne 0 ]; then
+    failed=$((failed + 1))
+    report "fleet-skill-sync: transfer with peer '$1' failed (rsync exit $rc)."
+  fi
+}
+
 # Pass 1: collect the union from every peer.
 pulled=0
 for peer in "${LIVE[@]}"; do
   $SSH_OPTS "$peer" 'mkdir -p ~/.claude/skills' 2>/dev/null
-  n=$(rsync -az -u --itemize-changes "${EXCL[@]}" -e "$SSH_OPTS" \
-    "$peer:/home/user/.claude/skills/" "$SKILLS/" 2>/dev/null | grep -c '^[<>]')
-  pulled=$((pulled + n))
+  transfer "$peer" "$peer:.claude/skills/" "$SKILLS/"
+  pulled=$((pulled + moved))
 done
 
 # Pass 2: hand the union back out.
 pushed=0
 for peer in "${LIVE[@]}"; do
-  n=$(rsync -az -u --itemize-changes "${EXCL[@]}" -e "$SSH_OPTS" \
-    "$SKILLS/" "$peer:/home/user/.claude/skills/" 2>/dev/null | grep -c '^[<>]')
-  pushed=$((pushed + n))
+  transfer "$peer" "$SKILLS/" "$peer:.claude/skills/"
+  pushed=$((pushed + moved))
 done
 
 synced=$(find "$SKILLS" -maxdepth 2 -name SKILL.md 2>/dev/null | while read -r f; do
@@ -150,7 +186,7 @@ synced=$(find "$SKILLS" -maxdepth 2 -name SKILL.md 2>/dev/null | while read -r f
 done | wc -l)
 
 report "fleet-skill-sync: ${pulled} in, ${pushed} out, ${synced} skills (peers: ${LIVE[*]})"
-[ $((pulled + pushed)) -eq 0 ] && report "fleet-skill-sync: already converged."
+[ $((pulled + pushed + failed)) -eq 0 ] && report "fleet-skill-sync: already converged."
 
 if [ -d "$BACKUP_ROOT" ]; then
   ls -1d "$BACKUP_ROOT"/*/ 2>/dev/null | sort -r | tail -n +$((KEEP_BACKUPS + 1)) \

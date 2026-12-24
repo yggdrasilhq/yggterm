@@ -19,6 +19,12 @@
 # daemon-aware and must stay deliberate (field guide §4), never a background
 # mtime race. Backup/rollback siblings are never synced either.
 #
+# A name that is a symlink on any participating host is left alone on all of
+# them, manifest included: an installer (a package manager, a release) owns it
+# there. rsync -u does not protect either side of a link, so syncing the name
+# would replace a working file with a link to a directory only one host has, or
+# replace the link itself with an older file.
+#
 # This hook must never fail a session: it always exits 0.
 
 set -uo pipefail
@@ -76,6 +82,15 @@ roster_here() {
     printf '%s\n' "$b"
   done
 }
+linked_here() {
+  local e
+  for e in "$HOME/.local/bin"/*; do
+    if [ -L "$e" ]; then printf '%s\n' "${e##*/}"; fi
+  done
+  for e in "$HOME/.yggterm/apps"/*.json; do
+    if [ -L "$e" ]; then e="${e##*/}"; printf '%s\n' "${e%.json}"; fi
+  done
+}
 BIN="$HOME/.local/bin"
 APP_DIR="$HOME/.yggterm/apps"
 LOCK="$HOME/.yggterm/fleet-binary-sync.lock"
@@ -104,15 +119,38 @@ for peer in "${PEERS[@]}"; do
 done
 
 # The roster is the UNION over this host and every live peer, so an app that
-# exists on exactly one machine still reaches the other two.
+# exists on exactly one machine still reaches the other two. The peer is asked
+# about the directories rsync will write, which are this host's paths.
 ROSTER=()
 seen=" "
+linked=" "
 add() { case "$seen" in *" $1 "*) ;; *) ROSTER+=("$1"); seen="$seen$1 " ;; esac; }
 while read -r b; do [ -n "$b" ] && add "$b"; done < <(roster_here)
+while read -r b; do [ -n "$b" ] && linked="$linked$b "; done < <(linked_here)
+answered=()
 for peer in "${LIVE[@]}"; do
-  while read -r b; do [ -n "$b" ] && add "$b"; done < <(
-    ssh "${SSH_OPTS[@]}" "$peer" "$(declare -f roster_here); DENY=(${DENY[*]}); roster_here" 2>/dev/null)
+  # A peer that cannot say what it has linked is not synced with.
+  listing=$(ssh "${SSH_OPTS[@]}" "$peer" "HOME=$(printf '%q' "$HOME"); $(declare -f roster_here linked_here); DENY=(${DENY[*]}); roster_here | sed 's/^/R /'; linked_here | sed 's/^/L /'" 2>/dev/null) || {
+    report "fleet-binary-sync: peer '$peer' did not list its binaries — skipping it this run."
+    continue
+  }
+  answered+=("$peer")
+  while read -r kind b; do
+    case "$kind" in
+      R) add "$b" ;;
+      L) linked="$linked$b " ;;
+    esac
+  done <<<"$listing"
 done
+LIVE=("${answered[@]}")
+
+kept=()
+left=()
+for b in "${ROSTER[@]}"; do
+  case "$linked" in *" $b "*) left+=("$b") ;; *) kept+=("$b") ;; esac
+done
+ROSTER=("${kept[@]}")
+[ "${#left[@]}" -eq 0 ] || report "fleet-binary-sync: left to their installers (a link on some host): ${left[*]}"
 report "fleet-binary-sync: roster (${#ROSTER[@]}): ${ROSTER[*]}"
 
 pulled=0
