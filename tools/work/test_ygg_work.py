@@ -109,7 +109,7 @@ class Allowance(unittest.TestCase):
                                    "codex": {"near": usage(0, 50, 3.5)}}, now)
         self.assertEqual([got[k]["advice"].split(":")[0] for k in ("claude near", "claude low", "claude gone", "claude unread")],
                          ["much more", "much less", "empty", "unread"])
-        self.assertIn("stop at 45%", got["codex near"]["advice"])
+        self.assertIn("stop at 45% of 5h", got["codex near"]["advice"])
         self.assertEqual(len(got), 5)
         cfg["pools"] = {"a": pool("claude", "h", "short")}
         got = w.health(None, cfg, {"claude": {"short": usage(100, 8, 3) | {"limit_reached": True}}}, now)
@@ -137,6 +137,23 @@ class SharedWithOwner(Base):
         got = self.slots(45, cap=1)
         self.assertEqual(got[0], 0)
         self.assertIn("work stops at 45%", got[1])
+
+    def test_the_last_part_of_the_week_is_kept(self):
+        self.cfg["pools"]["codex@a"]["week_keep"] = 20
+        now = time.time()
+        def got(used, days, age=0, short=5):
+            u = {"codex": {"one": usage(short, used, days) | {"read_at": now - age}}}
+            return w.capacity(self.con, self.cfg, u, now)["codex@a"], w.health(self.con, self.cfg, u, now)["codex one"]["advice"]
+        for used, days in ((80, 3), (81, 3), (80, .05), (99, .05)):      # a near reset does not free it
+            c, advice = got(used, days)
+            self.assertEqual(c["slots"], 0, (used, days))
+            self.assertIn("none: ", advice)
+        self.assertIn("the last 20% is kept", got(80, 3)[0]["why"])
+        self.assertGreater(got(79, .5)[0]["slots"], 0)
+        self.assertEqual(got(60, 3.5)[0]["slots"], 2)                    # a quarter of the usable 80% left at half time
+        self.assertEqual(got(5, 6, age=1300)[0]["slots"], 0)
+        self.cfg["pools"]["codex@a"]["short_max"] = 45                   # both rules hold together
+        self.assertEqual((got(10, 3, short=45)[0]["slots"], got(80, 3, short=5)[0]["slots"]), (0, 0))
 
     def test_no_start_on_an_old_or_missing_reading(self):
         self.assertEqual(self.slots(5, age=1300)[0], 0)

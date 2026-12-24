@@ -242,15 +242,16 @@ def window(raw, now):
     return float(raw["used_percent"]), max(0.0, min(100.0, 100 * (1 - (reset - now) / length))), reset
 
 
-def pace(week):
+def pace(week, keep=0):
     """The share of the week's allowance still left over the share of the week still ahead. 1 is even use to the
-    last hour. Above 1 allowance would be lost at the reset, below 1 it runs out before. None when unread."""
+    last hour. Above 1 allowance would be lost at the reset, below 1 it runs out before. None when unread.
+    `keep` percent of the week belongs to the account's owner and is never counted as left."""
     if not week or week[0] is None:
         return None
-    return (100 - week[0]) / max(100 - week[1], 0.5)
+    return 100 * max(0, 100 - keep - week[0]) / (100 - keep) / max(100 - week[1], 0.5)
 
 
-def allowance(cap, usage, now, burn=False, burst=None):
+def allowance(cap, usage, now, burn=False, burst=None, keep=0):
     """How many jobs a metered pool may hold, the lowest priority it takes, and why. `cap` is the width at
     an even pace. The width follows the pace, up to `burst`, so an account with much left and its reset near
     works hardest and one with little left the least."""
@@ -264,7 +265,7 @@ def allowance(cap, usage, now, burn=False, burst=None):
         return 0, 0, "quota unread"
     if usage.get("limit_reached") and short[0] is not None and week[0] is not None:
         return 0, 0, "limit reached"
-    speed = pace(week)
+    speed = pace(week, keep)
     ahead = burn or (speed or 0) >= 1.5     # the week cannot all be used in time, so none of it needs saving
     if (week[0] or 0) >= (100 if ahead else 97) or (short[0] or 0) >= (100 if burn else 97):
         return 0, 0, f"spent: 5h {short[0] or 0:.0f}%, week {week[0] or 0:.0f}%"
@@ -279,13 +280,21 @@ def allowance(cap, usage, now, burn=False, burst=None):
     return slots, 9 if ahead or speed >= 0.9 else 5 if speed >= 0.5 else 2, why
 
 
-def left_for_owner(limit, usage, now, fresh=1200):
-    """Why a pool whose account its owner also uses must wait, or None. Work stops once the 5-hour window
-    is `limit` percent used, whoever used it, and never starts on an old or missing reading."""
+def left_for_owner(p, usage, now, fresh=1200):
+    """Why a pool whose account its owner also uses must wait, or None. Work stops once the 5-hour window is
+    `short_max` percent used or only `week_keep` percent of the week is left, whoever used it and however
+    near the reset is, and never starts on an old or missing reading."""
     short = window((usage or {}).get("primary") or (usage or {}).get("five_hour"), now)
-    if not short or short[0] is None or now - (usage.get("read_at") or 0) > fresh:
+    week = window((usage or {}).get("secondary") or (usage or {}).get("seven_day"), now)
+    limit, keep = p.get("short_max"), p.get("week_keep")
+    needed = [w for w, rule in ((short, limit), (week, keep)) if rule is not None]
+    if not needed:
+        return None
+    if any(not w or w[0] is None for w in needed) or now - (usage.get("read_at") or 0) > fresh:
         return "shared with its owner: waiting for a fresh reading"
-    return f"shared with its owner: 5h {short[0]:.0f}%, work stops at {limit}%" if short[0] >= limit else None
+    if keep is not None and 100 - week[0] <= keep:
+        return f"shared with its owner: week {100 - week[0]:.0f}% left, the last {keep}% is kept"
+    return f"shared with its owner: 5h {short[0]:.0f}%, work stops at {limit}%" if limit is not None and short[0] >= limit else None
 
 
 def model_spent(usage, model, now):
@@ -368,11 +377,11 @@ def stored_usage(con, now, trust=5400):
     return out
 
 
-def room(usage, now):
+def room(usage, now, keep=0):
     """-1 (half the even pace or less) to 1 (twice it or more). An unmetered pool counts as fairly roomy: it is open until it says otherwise."""
     if usage is None:
         return 0.5
-    speed = pace(window(usage.get("secondary") or usage.get("seven_day"), now))
+    speed = pace(window(usage.get("secondary") or usage.get("seven_day"), now), keep)
     return 0.0 if speed is None else round(max(-1.0, min(1.0, math.log2(max(speed, 0.01)))), 2)
 
 
@@ -386,26 +395,32 @@ def health(con, cfg, usage, now):
         u = usage.get(p["harness"], {}).get(p["account"]) or {}
         week = window(u.get("secondary") or u.get("seven_day"), now)
         short = window(u.get("primary") or u.get("five_hour"), now)
-        speed = pace(week)
+        keep = p.get("week_keep", 0)
+        speed = pace(week, keep)
         if speed is None:
             advice = "unread"
         elif week[0] >= 100:
             advice = "empty: wait for the reset"
-        elif short and (short[0] or 0) >= 97:
+        elif keep and 100 - week[0] <= keep:
+            advice = "none: what is left is kept for its owner's own chats"
+        elif not short or short[0] is None:
+            advice = "wait: the 5h window has just reset and is not read yet"
+        elif short[0] >= 97:
             advice = f"5h spent: back in {max(0, short[2] - now) / 3600:.1f}h"
         elif u.get("limit_reached"):
             advice = "empty: wait for the reset"
         else:
             advice = ("much more: allowance will be lost at the reset" if speed >= 1.5 else "more" if speed >= 1.1 else
                       "even" if speed >= 0.9 else "less" if speed >= 0.5 else "much less: keep it for what matters")
-        if "short_max" in p:
-            advice += f" (shared with its owner: stop at {p['short_max']}% of 5h)"
+        rules = [t for t, on in ((f"at {p.get('short_max')}% of 5h used", "short_max" in p), (f"when {keep}% of the week is left", keep)) if on]
+        if rules:
+            advice += f" (shared with its owner: stop {' and '.join(rules)})"
         row = out.setdefault(key, {"pools": [], "week_left": None if speed is None else round(100 - week[0], 1),
                                    "hours_to_reset": None if speed is None else round((week[2] - now) / 3600, 1),
                                    "short_left": None if not short or short[0] is None else round(100 - short[0], 1),
                                    "pace": None if speed is None else round(speed, 2), "advice": advice})
         row["pools"].append(name + (" (off)" if p.get("off") else ""))
-        if "short_max" in p:
+        if rules:
             row["advice"] = advice
     return out
 
@@ -424,10 +439,10 @@ def capacity(con, cfg, usage, now, hosts=None):
         elif p.get("account"):
             slots, floor, why = allowance(
                 p["cap"], usage.get(p["harness"], {}).get(p["account"]), now,
-                pending_reset(con, p["harness"], p["account"], now) is not None, p.get("burst"))
+                pending_reset(con, p["harness"], p["account"], now) is not None, p.get("burst"), p.get("week_keep", 0))
         else:
             slots, floor, why = p["cap"], 9, "no meter: fixed width until it reports a limit"
-        keep = left_for_owner(p["short_max"], usage.get(p["harness"], {}).get(p["account"]), now) if slots and "short_max" in p else None
+        keep = left_for_owner(p, usage.get(p["harness"], {}).get(p["account"]), now) if slots and p.get("account") else None
         if keep:
             slots, floor, why = 0, 0, keep
         host = p.get("host")  # a board pool has none
@@ -445,7 +460,7 @@ def capacity(con, cfg, usage, now, hosts=None):
                 why += f"; {others} session(s) outside the queue"
         own = (usage.get(p["harness"], {}).get(p["account"]) or {}) if p.get("account") else None
         state = {m[0]: model_spent(own, m[0], now) for m in p.get("models", {}).values()}
-        out[name] = {"slots": slots, "floor": floor, "why": why, "others": others, "room": 0.0 if p["harness"] == "board" else room(own, now),
+        out[name] = {"slots": slots, "floor": floor, "why": why, "others": others, "room": 0.0 if p["harness"] == "board" else room(own, now, p.get("week_keep", 0)),
                      "spent": sorted(m for m, x in state.items() if x == "spent"),
                      "unread": sorted(m for m, x in state.items() if x == "unread")}
     return out
