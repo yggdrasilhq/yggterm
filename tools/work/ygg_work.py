@@ -35,6 +35,9 @@ CLASSES = ("hard", "code", "easy", "write", "review", "chore", "plan")
 REVIEWED = {"hard", "code", "easy"}
 MAX_ROUNDS, MAX_ATTEMPTS = 5, 10
 TIGHT_SHORT, TIGHT_WEEK = 88, 95        # past these, sessions on the account are made to compact early
+CUT_FREE = 3                            # runs lost with their machine that do not count against a job
+STALLED = 40                            # % of five minutes with every task waiting on disk: start nothing there
+OUTAGE = 900                            # seconds without a tick that count as an outage
 HANDOFF = 150_000                       # a stopped session holding more than this is replaced, not resumed
 NO_SUBJECT = ("The last report named no SUBJECT line, so nothing could be reviewed. Do not redo finished work: check it "
               "is saved, and give the report again with one `SUBJECT: <host> <absolute path> <commit or sha256>` line per result.")
@@ -449,6 +452,8 @@ def capacity(con, cfg, usage, now, hosts=None):
         others, facts = 0, hosts.get(host) if hosts is not None and host else None
         if hosts is not None and host and slots and facts is None:
             slots, why = 0, "host did not answer"
+        elif facts and slots and (facts.get("stall") or 0) >= STALLED:
+            slots, why = 0, f"host's disks are stalled {facts['stall']:.0f}% of the time: nothing new until they settle"
         elif facts and slots and p.get("account"):
             live = facts["accounts"].get(p["harness"])
             others = facts["others"].get(p["harness"], 0)
@@ -802,7 +807,9 @@ for d in glob.glob("/proc/[0-9]*"):
         if name in ("claude", "codex") and os.stat(d).st_uid == os.getuid() and "ygg-work-" not in open(d + "/cgroup").read():
             others[name] = others.get(name, 0) + 1
     except OSError: pass
-print(json.dumps({"units": units, "accounts": acc, "others": others}))
+try: stall = float(re.search(r"full .*avg300=([\d.]+)", open("/proc/pressure/io").read())[1])
+except (OSError, TypeError): stall = None
+print(json.dumps({"units": units, "accounts": acc, "others": others, "stall": stall}))
 """
 
 
@@ -826,9 +833,21 @@ def unit_gone(hosts, host, unit):
 
 
 def tries(con, job_id):
-    """Attempts that were really taken up. An offer nobody claimed is not one."""
-    return con.execute("select count(*) from attempts a left join offers o on o.attempt=a.id where a.job=? "
-                       "and (o.attempt is null or o.claimed_by is not null)", (job_id,)).fetchone()[0]
+    """Attempts that count against a job. An offer nobody claimed is not one, and neither are the first few
+    runs that vanished with their machine; more than that and the job itself may be what brings it down."""
+    ran, cut = con.execute(
+        "select count(*), coalesce(sum(o.attempt is null and a.state='settled' and a.rc is null),0) from attempts a "
+        "left join offers o on o.attempt=a.id where a.job=? and (o.attempt is null or o.claimed_by is not null)",
+        (job_id,)).fetchone()
+    return ran - min(cut, CUT_FREE)
+
+
+def last_written(a, now):
+    """When a run that vanished last wrote to its log: closer to its end than the time it was noticed."""
+    try:
+        return min(now, max(a["started"], (ROOT / "logs" / f"{a['unit']}.log").stat().st_mtime))
+    except OSError:
+        return now
 
 
 def prompt_for(job, cfg, attempt_no, past="", common=True, earlier=None, sealed=False):
@@ -861,7 +880,7 @@ def start(con, cfg, job, name, model, spawn):
     # Only an assistant's own words are passed on, not the queue's note about a silent offer.
     earlier = ((last["pool"], last["result"]) if last and last["attempt"]
                and reply_kind(last["result"] or "", last["pool"]) else None)
-    attempt_no = tries(con, job["id"]) + 1
+    attempt_no = 2 if last else 1       # a run lost with its machine left work behind too
     con.execute("begin immediate")
     try:
         got = con.execute("update jobs set state='running',updated=? where id=? and state='queued'",
@@ -1073,7 +1092,8 @@ def settle(con, cfg, a, now, hosts):
         if fresh["state"] in ("running", "unknown"):
             if now - a["started"] < 60 or not unit_gone(hosts, a["host"], a["unit"]):
                 return
-            con.execute("update attempts set state='exited',ended=coalesce(ended,?) where id=?", (now, a["id"]))
+            con.execute("update attempts set state='exited',ended=coalesce(ended,?) where id=?",
+                        (last_written(a, now), a["id"]))
         a = con.execute("select * from attempts where id=?", (a["id"],)).fetchone()
     job = con.execute("select * from jobs where id=?", (a["job"],)).fetchone()
     conclude(con, cfg, a, job, now, *digest(ROOT / "logs" / f"{a['unit']}.log"))
@@ -1087,9 +1107,18 @@ def conclude(con, cfg, a, job, now, final, session, tokens, cost, walled, live="
                     (session, final[-8000:], tokens, cost, a["id"]))
         n = tries(con, job["id"])
         said = closing(final)[0]
+        # No exit code: the runner vanished, as when its machine went down. An offer never has one.
+        cut = a["rc"] is None and a["host"] != "board" and said is None
         outcome = "?"
         if job["state"] != live:
             outcome = "job no longer running: " + job["state"]
+        elif cut and n < MAX_ATTEMPTS:
+            keep = cfg["pools"][a["pool"]]["harness"] == "claude" and session \
+                and 0 < held_context(con, job["id"], session) <= HANDOFF
+            if any(work_of(con, job["id"])):
+                con.execute("insert or replace into homes values(?,?)", (job["id"], a["host"]))
+            requeue(con, job, resume_pool=a["pool"] if keep else None, resume_session=session if keep else None)
+            outcome = "cut off with its machine: requeued" + (" to resume" if keep else "")
         elif walled:
             m = re.search(r"[Rr]esets? in (?:(\d+)h ?)?(?:(\d+)m)?", final)
             until = now + (max(120, 3600 * int(m[1] or 0) + 60 * int(m[2] or 0) + 60) if m and any(m.groups()) else 1800)
@@ -1132,7 +1161,8 @@ def conclude(con, cfg, a, job, now, final, session, tokens, cost, walled, live="
             requeue(con, job, "blocked")
             outcome = said or "too many attempts"
         else:
-            requeue(con, job, not_before=now + 120 * n)
+            # A resume that did nothing means the saved session is of no use; start fresh instead.
+            requeue(con, job, not_before=now + 120 * n, **({} if tokens else {"resume_pool": None, "resume_session": None}))
             outcome = f"incomplete (rc {a['rc']}): requeued"
         decide(con, "settle", job["id"], a["pool"], outcome=outcome, rc=a["rc"], tokens=tokens, cost=cost,
                minutes=round(((a["ended"] or now) - a["started"]) / 60, 1), model=a["model"])
@@ -1612,6 +1642,10 @@ def reserve(busy, name, model, spawn, aid, unit):
 def tick(con, cfg, usage=None, spawn=spawn_runner, hosts=None, resetter=launch_reset, sender=send_window):
     now = time.time()
     hosts = probe_hosts(cfg) if hosts is None else hosts
+    before = con.execute("select max(at) from decisions where kind='tick'").fetchone()[0]
+    if before and now - before > OUTAGE:
+        decide(con, "outage", since=before, minutes=round((now - before) / 60),
+               jobs=[j for j, in con.execute("select job from attempts where state='running' and started<=? order by job", (before,))])
     boards = {}
     def board(name):
         return boards.setdefault(name, Board(cfg, name))

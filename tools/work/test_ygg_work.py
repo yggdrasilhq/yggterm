@@ -326,6 +326,78 @@ class Placement(Base):
             self.assertNotIn("$(cat)", w.command(pool(h, "b"), "m", "high", None))
 
 
+class Crash(Base):
+    """What the queue does after the machine under it went down."""
+    TURN = {"type": "assistant", "session_id": "s9", "message": {"model": "m", "usage": {"input_tokens": 7},
+            "content": [{"type": "tool_use", "name": "Edit", "input": {"file_path": "/w/x.py"}}]}}
+
+    def cut(self, *lines, quiet=600):
+        """The machine goes down: both units vanish, the log stops and nothing records an exit."""
+        a = self.con.execute("select * from attempts where state='running'").fetchone()
+        log = w.ROOT / "logs" / (a["unit"] + ".log")
+        log.write_text("\n".join(map(json.dumps, lines)))
+        self.con.execute("update attempts set started=? where id=?", (time.time() - 9000, a["id"]))
+        os.utime(log, (time.time() - quiet,) * 2)
+        return a
+
+    def test_a_job_cut_off_with_its_machine_resumes_at_once_where_its_work_is(self):
+        self.cfg["pools"] = {"claude@b": self.cfg["pools"]["claude@b"]}
+        i = self.add(); self.tick(); a = self.cut(self.TURN, quiet=3600)
+        self.assertEqual([s[0] for s in self.tick()], [i])
+        self.assertEqual((self.job(i)["resume_session"], self.job(i)["resume_pool"]), ("s9", "claude@b"))
+        self.assertEqual(self.con.execute("select host from homes where job=?", (i,)).fetchone()[0], "b")
+        ended = self.con.execute("select ended from attempts where id=?", (a["id"],)).fetchone()[0]
+        self.assertAlmostEqual(time.time() - ended, 3600, delta=60)
+        self.assertIn("stopped before finishing", (w.ROOT / "logs" / f"ygg-work-{i}-2.prompt").read_text())
+
+    def test_a_large_session_is_replaced_not_resumed(self):
+        i = self.add(pools=["claude"]); self.tick()
+        big = json.loads(json.dumps(self.TURN)); big["message"]["usage"]["input_tokens"] = w.HANDOFF + 1
+        self.cut(big); self.tick()
+        self.assertIsNone(self.job(i)["resume_session"])
+
+    def test_crashes_do_not_use_up_a_job_but_one_that_always_vanishes_stops(self):
+        i = self.add(pools=["claude"])
+        for n in range(w.MAX_ATTEMPTS + w.CUT_FREE):
+            self.assertEqual(self.job(i)["state"], "queued" if not n else "running", n)
+            if not n:
+                self.tick()
+            self.cut(self.TURN)
+            self.assertEqual(w.tries(self.con, i), max(1, n + 1 - w.CUT_FREE) if n < w.CUT_FREE else n + 1 - w.CUT_FREE)
+            self.tick()
+        self.assertEqual(self.job(i)["state"], "blocked")
+
+    def test_a_report_finished_just_before_the_crash_still_counts(self):
+        i = self.add(); self.tick()
+        self.cut({"type": "result", "result": "RESULT: DONE", "session_id": "s"}); self.tick()
+        self.assertEqual(self.job(i)["state"], "done")
+
+    def test_a_resume_that_does_nothing_is_not_tried_again(self):
+        i = self.add(pools=["claude"]); self.tick(); self.cut(self.TURN); self.tick()
+        a = self.con.execute("select * from attempts where state='running'").fetchone()
+        (w.ROOT / "logs" / (a["unit"] + ".log")).write_text("No conversation found with session ID: s9")
+        self.con.execute("update attempts set state='exited',rc=1,ended=? where id=?", (time.time(), a["id"]))
+        self.tick()
+        self.assertEqual((self.job(i)["state"], self.job(i)["resume_session"]), ("queued", None))
+
+    def test_nothing_new_starts_on_a_host_whose_disks_are_stalled(self):
+        self.hosts["a"]["stall"], self.hosts["b"]["stall"] = 68.0, 3.0
+        self.add(hosts=["a"]); j = self.add(hosts=["b"])
+        self.assertEqual([s[0] for s in self.tick()], [j])
+        self.assertIn("disks are stalled", w.capacity(self.con, self.cfg, self.usage, time.time(), self.hosts)["claude@a"]["why"])
+        self.hosts["a"]["stall"] = None
+        self.assertEqual(len(self.tick()), 1)
+
+    def test_an_outage_is_recorded_once_with_the_jobs_it_cut(self):
+        i = self.add(); self.tick()
+        self.assertEqual(self.con.execute("select count(*) from decisions where kind='outage'").fetchone()[0], 0)
+        self.con.execute("update attempts set started=?", (time.time() - 9000,))
+        self.con.execute("update decisions set at=? where kind='tick'", (time.time() - 7200,))
+        self.tick(); self.tick()
+        rows = self.con.execute("select detail from decisions where kind='outage'").fetchall()
+        self.assertEqual([(json.loads(r[0])["minutes"], json.loads(r[0])["jobs"]) for r in rows], [(120, [i])])
+
+
 class Settling(Base):
     def test_simple_job_finishes(self):
         i = self.add(); self.tick(); self.finish("RESULT: DONE"); self.tick()
