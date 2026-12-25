@@ -1088,7 +1088,7 @@ fn spawn_versioned_socket_name_reclaim(
                         // our address was taken while we live; a rowless linger
                         // socket is inert (no owned keys to match) and the
                         // sweep reaps it a day after our pid dies.
-                        let linger_path = lingering_server_socket_name_for(&path);
+                        let linger_path = lingering_server_socket_name_for(&path, std::process::id());
                         match bind_lingering_listener(&linger_path) {
                             Ok(listener) => {
                                 append_trace_event(
@@ -1120,8 +1120,40 @@ fn spawn_versioned_socket_name_reclaim(
                         }
                     }
                 }
-                let served_primary = reclaimed.is_some();
-                let Some(listener) = reclaimed.as_ref().or_else(|| linger_listener.as_ref()) else {
+                // ⛔ EVERY NAME WE HOLD IS SERVED, NOT THE FIRST ONE FOUND. Both
+                //    can be bound at once, and it takes nothing unusual: a
+                //    same-version rebuild takes our name (so we linger), and the
+                //    next version bump turns that name into a link (so we take
+                //    it back). A bound socket nobody accepts on is worse than no
+                //    socket: the kernel completes the connection, and the client
+                //    waits out its whole timeout for an answer that never comes.
+                let mut served_one = false;
+                for slot in [&mut reclaimed, &mut linger_listener] {
+                    let Some(listener) = slot.as_ref() else {
+                        continue;
+                    };
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            served_one = true;
+                            spawn_unix_client_handler(
+                                stream,
+                                runtime.clone(),
+                                last_activity_ms.clone(),
+                                outcomes.clone(),
+                            );
+                        }
+                        Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                        // A listener that will not accept is worse than none:
+                        // drop it and let the next check re-bind.
+                        Err(_) => *slot = None,
+                    }
+                }
+                let held = [reclaimed.as_ref(), linger_listener.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .map(|listener| listener.as_raw_fd())
+                    .collect::<Vec<_>>();
+                if held.is_empty() {
                     // Nothing to serve yet: sleep until the next check is due
                     // rather than ticking, so an idle daemon pays one wake per
                     // interval instead of one per second forever.
@@ -1129,28 +1161,9 @@ fn spawn_versioned_socket_name_reclaim(
                         SOCKET_NAME_RECLAIM_CHECK_MS,
                     ));
                     continue;
-                };
-                match listener.accept() {
-                    Ok((stream, _)) => spawn_unix_client_handler(
-                        stream,
-                        runtime.clone(),
-                        last_activity_ms.clone(),
-                        outcomes.clone(),
-                    ),
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        let _ =
-                            wait_for_listener_ready(listener.as_raw_fd(), DAEMON_ACCEPT_POLL_MS);
-                    }
-                    Err(_) => {
-                        // A listener that will not accept is worse than none:
-                        // drop it and let the next check re-bind.
-                        drop(listener);
-                        if served_primary {
-                            reclaimed = None;
-                        } else {
-                            linger_listener = None;
-                        }
-                    }
+                }
+                if !served_one {
+                    let _ = wait_for_any_listener_ready(&held, DAEMON_ACCEPT_POLL_MS);
                 }
             }
         });
@@ -1165,13 +1178,13 @@ fn spawn_versioned_socket_name_reclaim(
 /// sweep classifies it by that alone, the same shape as the `retired-<pid>`
 /// bequest artifacts.
 #[cfg(unix)]
-fn lingering_server_socket_name_for(primary: &Path) -> PathBuf {
+fn lingering_server_socket_name_for(primary: &Path, pid: u32) -> PathBuf {
     let stem = primary
         .file_name()
         .and_then(|name| name.to_str())
         .and_then(|name| name.strip_suffix(".sock"))
         .unwrap_or("server-0-0-0");
-    primary.with_file_name(format!("{stem}-linger-{}.sock", std::process::id()))
+    primary.with_file_name(format!("{stem}-linger-{pid}.sock"))
 }
 
 /// The parser twin of [`lingering_server_socket_name_for`]: the ONE owner of
@@ -1195,6 +1208,10 @@ pub(crate) fn parse_lingering_server_socket_name(path: &Path) -> Option<((u64, u
 /// Bind a linger listener — nonblocking, like every daemon accept loop.
 #[cfg(unix)]
 fn bind_lingering_listener(path: &Path) -> std::io::Result<std::os::unix::net::UnixListener> {
+    // The name carries our own pid, so whatever stands there was left by us or
+    // by a dead process that once had this pid. Left in place it would make
+    // every bind fail for as long as we live.
+    let _ = fs::remove_file(path);
     let listener = std::os::unix::net::UnixListener::bind(path)?;
     listener.set_nonblocking(true)?;
     Ok(listener)
@@ -2434,6 +2451,61 @@ struct PreservedTerminalOwnerEntry {
     created_at_ms: u64,
 }
 
+/// Where a preserved owner can be reached right now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreservedOwnerAddress {
+    /// Dial this.
+    Reachable(ServerEndpoint),
+    /// The owner is alive and still holds its terminals, but no name on disk
+    /// leads to it at this moment. It takes its own name back within
+    /// [`SOCKET_NAME_RECLAIM_CHECK_MS`], so this is a wait and never a loss.
+    Displaced,
+}
+
+/// Is this entry's owner a live daemon other than this process?
+fn preserved_owner_is_another_live_daemon(entry: &PreservedTerminalOwnerEntry) -> bool {
+    entry.owner_server_pid != std::process::id()
+        && preserved_owner_holder_is_alive(entry.owner_server_pid)
+}
+
+/// Resolve an entry to an address that leads to the OWNER, not merely to
+/// whatever answers at the name the owner had when the entry was written.
+///
+/// ⛔ A NAME IS NOT A DAEMON. A roll can leave the recorded name missing, or
+/// make it a link to this very process, while the owner goes on running every
+/// terminal it holds. Dialling the name then asks the wrong daemon, which
+/// truthfully answers "not mine" — and that answer used to be read as the
+/// owner giving the session up.
+///
+/// The cheap question comes first (one `stat`, and it is almost always a plain
+/// "the name is fine"), because this sits on the per-read proxy path.
+fn preserved_owner_address(
+    home_dir: &Path,
+    entry: &PreservedTerminalOwnerEntry,
+) -> PreservedOwnerAddress {
+    let recorded = entry.endpoint.to_endpoint();
+    #[cfg(unix)]
+    if let ServerEndpoint::UnixSocket(path) = &recorded {
+        let name_leads_elsewhere =
+            !path.exists() || server_endpoints_same_target(&recorded, &default_endpoint(home_dir));
+        if name_leads_elsewhere && preserved_owner_is_another_live_daemon(entry) {
+            let pid = entry.owner_server_pid;
+            let mut other_names = vec![retired_daemon_socket_names(path, pid).0];
+            if parse_versioned_server_socket_name(path).is_some() {
+                other_names.push(lingering_server_socket_name_for(path, pid));
+            }
+            return other_names
+                .into_iter()
+                .find(|name| socket_file_identity(name).is_some())
+                .map(|name| PreservedOwnerAddress::Reachable(ServerEndpoint::UnixSocket(name)))
+                .unwrap_or(PreservedOwnerAddress::Displaced);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = home_dir;
+    PreservedOwnerAddress::Reachable(recorded)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct PreservedTerminalOwnerRegistry {
     #[serde(default = "preserved_terminal_owner_schema_version")]
@@ -3401,8 +3473,10 @@ fn daemon_pid_bound_names_in_home(
         let Some(path) = bind_names.get(inode) else {
             continue;
         };
-        if path.parent() == Some(home_dir) && !bound.contains(path) {
-            bound.push(path.clone());
+        if let Some(path) = crate::socket_sweep::socket_path_in_home(path, home_dir)
+            && !bound.contains(&path)
+        {
+            bound.push(path);
         }
     }
     bound
@@ -6642,7 +6716,9 @@ impl DaemonRuntime {
                         "runtime_key": runtime_key,
                     }),
                 );
-                self.remove_preserved_owner(&runtime_key, "owner_is_self_alias");
+                if self.live_owner_not_heard(&runtime_key, None).is_none() {
+                    self.remove_preserved_owner(&runtime_key, "owner_is_self_alias");
+                }
                 self.discovered_working_flag_owners.remove(path.as_str());
                 continue;
             }
@@ -6955,6 +7031,16 @@ impl DaemonRuntime {
             let _ = key;
             false
         }
+    }
+
+    /// Can this runtime be started again without losing anything, because its
+    /// CLI keeps the conversation on disk? A plain shell cannot, and neither can
+    /// a runtime whose kind nobody can name.
+    fn runtime_resumes_from_its_own_store(&self, runtime_key: &str) -> bool {
+        self.server
+            .live_session_kind(runtime_key)
+            .or_else(|| yggterm_core::agent_scheme::session_kind_for_path(runtime_key))
+            .is_some_and(|kind| kind.is_agent())
     }
 
     /// Idle gate for hot-update (#19): every owned session currently DEFERRING a
@@ -8238,33 +8324,89 @@ impl DaemonRuntime {
         Some(endpoint)
     }
 
-    /// The renamed `.retired-<pid>` socket of the live same-version predecessor
-    /// behind a SELF-RESOLVING preserved-owner entry, when there is one.
+    /// The other name of a live owner whose recorded name no longer leads to it:
+    /// the `.retired-<pid>` socket of a same-version predecessor, or the
+    /// `-linger-<pid>` one of a daemon whose name was taken for good.
     ///
     /// Pure read — the registry entry converges to the repointed name when a
     /// mutable pass (`preserved_owner_endpoint_for_request`'s purge site)
-    /// observes the same fact. `None` for entries that do not self-resolve,
-    /// name our own pid, name a dead pid, or whose retired socket is gone —
-    /// every "cannot say" keeps the caller's existing verdict.
+    /// observes the same fact. `None` whenever the recorded name is still the
+    /// right one, the owner is us or dead ([11.68]: a recycled pid is dead), or
+    /// no other name exists — every "cannot say" keeps the caller's verdict.
     fn retired_socket_for_live_owner(&self, runtime_key: &str) -> Option<PathBuf> {
         let entry = self.preserved_terminal_owners.owner_for_key(runtime_key)?;
-        let endpoint = entry.endpoint.to_endpoint();
-        let ServerEndpoint::UnixSocket(path) = &endpoint else {
-            return None;
-        };
-        if !server_endpoints_same_target(&endpoint, &default_endpoint(self.store.home_dir())) {
+        match preserved_owner_address(self.store.home_dir(), entry) {
+            PreservedOwnerAddress::Reachable(ServerEndpoint::UnixSocket(path))
+                if ServerEndpoint::UnixSocket(path.clone()) != entry.endpoint.to_endpoint() =>
+            {
+                Some(path)
+            }
+            _ => None,
+        }
+    }
+
+    /// The pid of the live daemon that holds this runtime, when nobody has yet
+    /// shown that it gave the runtime up. `answered_by` is the process that just
+    /// said "not mine", or `None` when the dial simply failed.
+    ///
+    /// ⛔⛔ ONLY THE OWNER CAN GIVE A SESSION UP. "The owner says it does not have
+    /// this" and "I could not reach the owner" are different facts, and reading
+    /// the second as the first is what killed live sessions: the record was
+    /// dropped, the next attach started a second CLI, and once the owner had its
+    /// name back it was told to discard the ORIGINAL as a duplicate.
+    ///
+    /// ⚖ Rows whose CLI runs on another machine are exempt. What this host holds
+    /// for them is a bridge; opening a second one loses nothing, while refusing
+    /// would put a reachable session out of reach.
+    fn live_owner_not_heard(&self, runtime_key: &str, answered_by: Option<u32>) -> Option<u32> {
+        if yggterm_core::is_remote_agent_session_path(runtime_key) {
             return None;
         }
-        let owner_pid = entry.owner_server_pid;
-        // [11.68] identity-aware: a recycled pid must not earn the repoint —
-        // the holder that registered the entry is gone, so the purge arm (a
-        // dead-or-ours pid earns the purge) is the correct verdict, not a
-        // repoint at a name a stranger now wears.
-        if owner_pid == std::process::id() || !preserved_owner_holder_is_alive(owner_pid) {
+        let entry = self.preserved_terminal_owners.owner_for_key(runtime_key)?;
+        (answered_by != Some(entry.owner_server_pid)
+            && preserved_owner_is_another_live_daemon(entry))
+        .then_some(entry.owner_server_pid)
+    }
+
+    /// A live owner that a recent failed dial put into the unreachable cache.
+    ///
+    /// The cache lasts minutes and is right for a dead owner. For a live one it
+    /// would keep a row shut long after a stall of a few seconds, so opening the
+    /// row is worth one more dial, on a short budget because the caller holds
+    /// the runtime lock.
+    fn silent_live_owner_endpoint(&self, runtime_key: &str) -> Option<ServerEndpoint> {
+        if self.terminals.has_session(runtime_key)
+            || !self.server.represents_terminal_runtime_key(runtime_key)
+        {
             return None;
         }
-        let (retired, _lock) = retired_daemon_socket_names(path, owner_pid);
-        retired.exists().then_some(retired)
+        self.live_owner_not_heard(runtime_key, None)?;
+        let entry = self.preserved_terminal_owners.owner_for_key(runtime_key)?;
+        match preserved_owner_address(self.store.home_dir(), entry) {
+            PreservedOwnerAddress::Reachable(endpoint)
+                if self
+                    .preserved_owner_unreachable_until_ms
+                    .contains_key(&owner_endpoint_label(&endpoint)) =>
+            {
+                Some(endpoint)
+            }
+            _ => None,
+        }
+    }
+
+    fn trace_owner_record_kept(&self, runtime_key: &str, owner_pid: u32, answered_by: Option<u32>) {
+        append_trace_event(
+            self.store.home_dir(),
+            "daemon",
+            "hot_update",
+            "preserved_owner_kept_unheard",
+            serde_json::json!({
+                "runtime_key": runtime_key,
+                "owner_pid": owner_pid,
+                "answered_by": answered_by,
+                "reason": "the owner is alive and did not itself give this runtime up",
+            }),
+        );
     }
 
     /// A sibling that answered for this row last time discovery ran, unless it
@@ -9706,9 +9848,22 @@ impl DaemonRuntime {
         &mut self,
         runtime_key: &str,
     ) -> Option<(ServerEndpoint, ServerRuntimeStatus)> {
-        let endpoint = self.preserved_owner_for_runtime_key(runtime_key)?;
-        match status(&endpoint) {
+        let (endpoint, answer) = match self.preserved_owner_for_runtime_key(runtime_key) {
+            Some(endpoint) => {
+                let answer = status(&endpoint);
+                (endpoint, answer)
+            }
+            None => {
+                let endpoint = self.silent_live_owner_endpoint(runtime_key)?;
+                let budget = std::time::Duration::from_millis(PEER_TRIAGE_PROBE_BUDGET_MS);
+                let answer = status_with_io_timeout(&endpoint, budget);
+                (endpoint, answer)
+            }
+        };
+        match answer {
             Ok(status) if preserved_owner_status_serves_runtime_key(&status, runtime_key) => {
+                self.preserved_owner_unreachable_until_ms
+                    .remove(&owner_endpoint_label(&endpoint));
                 Some((endpoint, status))
             }
             Ok(status) => {
@@ -9724,7 +9879,11 @@ impl DaemonRuntime {
                         "owner_pid": status.server_pid,
                     }),
                 );
-                self.remove_preserved_owner(runtime_key, "owner_missing_runtime");
+                let answered_by = Some(status.server_pid);
+                match self.live_owner_not_heard(runtime_key, answered_by) {
+                    Some(owner) => self.trace_owner_record_kept(runtime_key, owner, answered_by),
+                    None => self.remove_preserved_owner(runtime_key, "owner_missing_runtime"),
+                }
                 None
             }
             Err(error) => {
@@ -9739,7 +9898,13 @@ impl DaemonRuntime {
                         "error": error.to_string(),
                     }),
                 );
-                self.remove_preserved_owner(runtime_key, "owner_unreachable");
+                match self.live_owner_not_heard(runtime_key, None) {
+                    Some(owner) => {
+                        self.mark_preserved_owner_unreachable(&endpoint);
+                        self.trace_owner_record_kept(runtime_key, owner, None);
+                    }
+                    None => self.remove_preserved_owner(runtime_key, "owner_unreachable"),
+                }
                 None
             }
         }
@@ -10183,25 +10348,41 @@ impl DaemonRuntime {
             }),
         );
         if Self::preserved_owner_error_means_missing_runtime(runtime_key, error) {
+            // An error carries no sender. Ask who is at that address before
+            // taking "not found" as the owner's own word; whoever it is has just
+            // answered, so this costs one quick round trip.
+            if self.live_owner_not_heard(runtime_key, None).is_some() {
+                let answered_by = status(owner_endpoint).ok().map(|status| status.server_pid);
+                if let Some(owner) = self.live_owner_not_heard(runtime_key, answered_by) {
+                    self.trace_owner_record_kept(runtime_key, owner, answered_by);
+                    return;
+                }
+            }
             self.remove_preserved_owner(runtime_key, "owner_reported_missing_runtime");
             return;
         }
         // A timeout/connect-shaped failure means the owner socket is dead or
         // wedged: re-probing it with status() costs ANOTHER full request
         // timeout against the same dead socket (the post-swap 30s deaf
-        // window). Mark it unreachable and remove without the re-probe.
-        if preserved_owner_error_is_transport_shaped(error) {
+        // window). Mark it unreachable without the re-probe.
+        let (answered_by, reason) = if preserved_owner_error_is_transport_shaped(error) {
             self.mark_preserved_owner_unreachable(owner_endpoint);
-            self.remove_preserved_owner(runtime_key, "owner_unreachable_after_error");
-            return;
-        }
-        match status(owner_endpoint) {
-            Ok(status) if preserved_owner_status_serves_runtime_key(&status, runtime_key) => {}
-            Ok(_) => self.remove_preserved_owner(runtime_key, "owner_missing_runtime_after_error"),
-            Err(_) => {
-                self.mark_preserved_owner_unreachable(owner_endpoint);
-                self.remove_preserved_owner(runtime_key, "owner_unreachable_after_error")
+            (None, "owner_unreachable_after_error")
+        } else {
+            match status(owner_endpoint) {
+                Ok(status) if preserved_owner_status_serves_runtime_key(&status, runtime_key) => {
+                    return;
+                }
+                Ok(status) => (Some(status.server_pid), "owner_missing_runtime_after_error"),
+                Err(_) => {
+                    self.mark_preserved_owner_unreachable(owner_endpoint);
+                    (None, "owner_unreachable_after_error")
+                }
             }
+        };
+        match self.live_owner_not_heard(runtime_key, answered_by) {
+            Some(owner) => self.trace_owner_record_kept(runtime_key, owner, answered_by),
+            None => self.remove_preserved_owner(runtime_key, reason),
         }
     }
 
@@ -10994,6 +11175,32 @@ impl DaemonRuntime {
             return Ok(Some(format!(
                 "using hot-update preserved terminal owner for {runtime_path}"
             )));
+        }
+        // ⛔⛔ A SESSION THAT IS RUNNING SOMEWHERE IS NEVER STARTED HERE. Reaching
+        // this line with the owner's record intact means the owner is alive and
+        // could not be reached just now. Starting a second CLI is not a fallback:
+        // it splits the conversation, and the duplicate cleanup below would then
+        // end the original. The wait is short (the owner takes its name back by
+        // itself), and an explicit restart of the row still replaces it.
+        // ⚠ "connecting to" is what makes the desktop client try again.
+        if !self.terminals.has_session(&runtime_path)
+            && let Some(owner_pid) = self.live_owner_not_heard(&runtime_path, None)
+        {
+            append_trace_event(
+                self.store.home_dir(),
+                "daemon",
+                "terminal_ensure",
+                "ensure_waits_for_live_owner",
+                serde_json::json!({
+                    "path": path,
+                    "runtime_path": runtime_path,
+                    "owner_pid": owner_pid,
+                }),
+            );
+            bail!(
+                "this session is still running on another yggterm daemon (pid {owner_pid}); \
+                 connecting to it failed just now, so try again in a few seconds"
+            );
         }
         if let Ok(home) = crate::resolve_yggterm_home() {
             append_trace_event(
@@ -12811,7 +13018,20 @@ impl DaemonRuntime {
                     ) {
                     let blockers =
                         self.hot_update_idle_gate_blockers(&owned_terminal_session_keys);
-                    if blockers.is_empty() {
+                    // ⛔ QUIET IS NOT ENOUGH FOR A COLD SWAP. The gate counts a
+                    // plain shell as safe because a PRESERVING handoff moves
+                    // its terminal; this arm moves nothing, so the shell simply
+                    // dies. Anything that cannot be resumed from its own store
+                    // takes the preserving arm, quiet or not.
+                    let lost_if_cold = owned_terminal_session_keys
+                        .iter()
+                        .filter(|key| !self.runtime_resumes_from_its_own_store(key))
+                        .count();
+                    if lost_if_cold > 0 && blockers.is_empty() {
+                        Some(format!(
+                            "{lost_if_cold} terminal(s) would not survive a cold swap"
+                        ))
+                    } else if blockers.is_empty() {
                         append_trace_event(
                             self.store.home_dir(),
                             "daemon",
@@ -20077,15 +20297,30 @@ fn daemon_should_idle_shutdown(
 
 #[cfg(unix)]
 fn wait_for_listener_ready(fd: i32, timeout_ms: u64) -> Result<bool> {
-    let mut pollfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
+    wait_for_any_listener_ready(&[fd], timeout_ms)
+}
+
+/// Wait until any of these listeners has a client, or the timeout passes.
+#[cfg(unix)]
+fn wait_for_any_listener_ready(fds: &[i32], timeout_ms: u64) -> Result<bool> {
+    let mut pollfds = fds
+        .iter()
+        .map(|fd| libc::pollfd {
+            fd: *fd,
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect::<Vec<_>>();
     let timeout_ms = i32::try_from(timeout_ms).unwrap_or(i32::MAX);
     loop {
-        // SAFETY: `pollfd` points to valid memory for one file descriptor descriptor.
-        let rc = unsafe { libc::poll(&mut pollfd, 1, timeout_ms) };
+        // SAFETY: the pointer and length describe one live, exclusively borrowed Vec.
+        let rc = unsafe {
+            libc::poll(
+                pollfds.as_mut_ptr(),
+                pollfds.len() as libc::nfds_t,
+                timeout_ms,
+            )
+        };
         if rc > 0 {
             return Ok(true);
         }
@@ -21369,43 +21604,29 @@ fn preserved_owner_revalidation_verdict(
     }
 }
 
-/// Periodic preserved-owner registry revalidation (background chore thread).
-///
-/// Registry entries are otherwise checked only when a REQUEST touches them,
-/// so an idle hollow entry — owner alive but no longer OWNING the runtime,
-/// e.g. a predecessor that merely re-preserves the key toward an even older,
-/// dead daemon — survives indefinitely. Live-caught 2026-07-17: 8 such
-/// entries pinned `hot_update_handoff_active` true for four days, deferring
-/// hot updates the whole time. One status probe per distinct owner endpoint;
-/// removals are queued and applied on the request loop (registry owner).
-fn run_preserved_owner_revalidation_if_due(runtime: &Arc<Mutex<DaemonRuntime>>) {
-    let now_ms = current_millis_u64();
-    let last_ms = PRESERVED_OWNER_LAST_REVALIDATE_MS.load(Ordering::SeqCst);
-    if now_ms.saturating_sub(last_ms) < PRESERVED_OWNER_REVALIDATE_INTERVAL_MS {
-        return;
-    }
-    if PRESERVED_OWNER_LAST_REVALIDATE_MS
-        .compare_exchange(last_ms, now_ms, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        return;
-    }
-    let (home_dir, entries, pending_removals, mut miss_counts) = {
-        let runtime = lock_daemon_runtime(runtime, "preserved_owner_revalidation");
-        (
-            runtime.store.home_dir().to_path_buf(),
-            runtime.preserved_terminal_owners.entries.clone(),
-            Arc::clone(&runtime.pending_preserved_owner_removals),
-            runtime.preserved_owner_consecutive_misses.clone(),
-        )
-    };
-    if entries.is_empty() {
-        return;
-    }
+/// What one revalidation pass concluded about every entry.
+struct PreservedOwnerRevalidation {
+    dropped: Vec<(String, &'static str)>,
+    first_misses: Vec<String>,
+    miss_counts: HashMap<String, u32>,
+}
+
+/// The whole pass, with the socket dial handed in so it can be tested.
+fn judge_preserved_owner_entries(
+    home_dir: &Path,
+    entries: &[PreservedTerminalOwnerEntry],
+    now_ms: u64,
+    mut miss_counts: HashMap<String, u32>,
+    mut probe: impl FnMut(&ServerEndpoint) -> Option<ServerRuntimeStatus>,
+) -> PreservedOwnerRevalidation {
     let mut owner_statuses: HashMap<String, Option<ServerRuntimeStatus>> = HashMap::new();
     let mut dropped: Vec<(String, &'static str)> = Vec::new();
     let mut first_misses: Vec<String> = Vec::new();
-    for entry in &entries {
+    // ⛔ Counted per PASS, never per row. The rows of one owner share its count, so
+    // reading the running count made the second row see the first row's miss and
+    // drop on a single stalled probe.
+    let earlier_misses = miss_counts.clone();
+    for entry in entries {
         // ⛔ [11.68] The holder pid is judged BEFORE the probe, because a
         // self-resolving entry's endpoint is the canonical name the CURRENT
         // daemon itself serves — the probe answers OK from us and can never
@@ -21421,15 +21642,33 @@ fn run_preserved_owner_revalidation_if_due(runtime: &Arc<Mutex<DaemonRuntime>>) 
             dropped.push((entry.runtime_key.clone(), "revalidate_holder_dead"));
             continue;
         }
-        let endpoint = entry.endpoint.to_endpoint();
-        let label = owner_endpoint_label(&endpoint);
-        let owner_status = owner_statuses
-            .entry(label.clone())
-            .or_insert_with(|| status(&endpoint).ok());
-        let previous_misses = miss_counts.get(&label).copied().unwrap_or(0);
+        let (label, owner_status) = match preserved_owner_address(home_dir, entry) {
+            PreservedOwnerAddress::Reachable(endpoint) => {
+                let label = owner_endpoint_label(&endpoint);
+                let answer = owner_statuses
+                    .entry(label.clone())
+                    .or_insert_with(|| probe(&endpoint))
+                    .clone();
+                (label, answer)
+            }
+            PreservedOwnerAddress::Displaced => (entry.endpoint.label(), None),
+        };
+        let previous_misses = earlier_misses.get(&label).copied().unwrap_or(0);
+        // "Not mine" counts only from the owner itself. From anybody else it is
+        // the same as no answer: a miss, with a miss's grace.
         let serves = owner_status
-            .as_ref()
-            .map(|status| preserved_owner_status_serves_runtime_key(status, &entry.runtime_key));
+            .map(|status| {
+                (
+                    status.server_pid,
+                    preserved_owner_status_serves_runtime_key(&status, &entry.runtime_key),
+                )
+            })
+            .filter(|(answered_by, serves)| {
+                *serves
+                    || *answered_by == entry.owner_server_pid
+                    || !preserved_owner_is_another_live_daemon(entry)
+            })
+            .map(|(_, serves)| serves);
         match preserved_owner_revalidation_verdict(previous_misses, serves) {
             PreservedOwnerRevalidateVerdict::Keep => {
                 miss_counts.remove(&label);
@@ -21456,6 +21695,53 @@ fn run_preserved_owner_revalidation_if_due(runtime: &Arc<Mutex<DaemonRuntime>>) 
             }
         }
     }
+    PreservedOwnerRevalidation {
+        dropped,
+        first_misses,
+        miss_counts,
+    }
+}
+
+/// Periodic preserved-owner registry revalidation (background chore thread).
+///
+/// Registry entries are otherwise checked only when a REQUEST touches them,
+/// so an idle hollow entry — owner alive but no longer OWNING the runtime,
+/// e.g. a predecessor that merely re-preserves the key toward an even older,
+/// dead daemon — survives indefinitely. Live-caught 2026-07-17: 8 such
+/// entries pinned `hot_update_handoff_active` true for four days, deferring
+/// hot updates the whole time. One status probe per distinct owner endpoint;
+/// removals are queued and applied on the request loop (registry owner).
+fn run_preserved_owner_revalidation_if_due(runtime: &Arc<Mutex<DaemonRuntime>>) {
+    let now_ms = current_millis_u64();
+    let last_ms = PRESERVED_OWNER_LAST_REVALIDATE_MS.load(Ordering::SeqCst);
+    if now_ms.saturating_sub(last_ms) < PRESERVED_OWNER_REVALIDATE_INTERVAL_MS {
+        return;
+    }
+    if PRESERVED_OWNER_LAST_REVALIDATE_MS
+        .compare_exchange(last_ms, now_ms, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let (home_dir, entries, pending_removals, miss_counts) = {
+        let runtime = lock_daemon_runtime(runtime, "preserved_owner_revalidation");
+        (
+            runtime.store.home_dir().to_path_buf(),
+            runtime.preserved_terminal_owners.entries.clone(),
+            Arc::clone(&runtime.pending_preserved_owner_removals),
+            runtime.preserved_owner_consecutive_misses.clone(),
+        )
+    };
+    if entries.is_empty() {
+        return;
+    }
+    let PreservedOwnerRevalidation {
+        dropped,
+        first_misses,
+        miss_counts,
+    } = judge_preserved_owner_entries(&home_dir, &entries, now_ms, miss_counts, |endpoint| {
+        status(endpoint).ok()
+    });
     if !first_misses.is_empty() {
         append_trace_event(
             &home_dir,
@@ -39719,6 +40005,152 @@ mod tests {
         );
     }
 
+    /// A process the registry recognises as somebody else's live daemon.
+    #[cfg(target_os = "linux")]
+    struct StandInDaemon(std::process::Child);
+    #[cfg(target_os = "linux")]
+    impl StandInDaemon {
+        fn spawn() -> Self {
+            let child = std::process::Command::new("bash")
+                .args(["-c", "exec -a 'yggterm-stand-in server daemon' sleep 120"])
+                .spawn()
+                .expect("spawn the stand-in");
+            let stand_in = Self(child);
+            for _ in 0..200 {
+                if super::preserved_owner_holder_is_alive(stand_in.0.id()) {
+                    return stand_in;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the stand-in never looked like a daemon");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    impl Drop for StandInDaemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn owner_entry(key: &str, socket: &Path, pid: u32) -> super::PreservedTerminalOwnerEntry {
+        super::PreservedTerminalOwnerEntry {
+            runtime_key: key.to_string(),
+            endpoint: super::PreservedOwnerEndpoint::Unix {
+                path: socket.display().to_string(),
+            },
+            owner_server_version: "0.0.1".to_string(),
+            owner_server_build_id: 1,
+            owner_server_pid: pid,
+            created_at_ms: 1,
+        }
+    }
+
+    /// The name a live owner was recorded under now leads back to US. The owner
+    /// is somewhere else or nowhere, and the one wrong answer is "dial it".
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_owner_is_looked_for_and_never_mistaken_for_whoever_has_its_name() {
+        use super::PreservedOwnerAddress::{Displaced, Reachable};
+        let home = std::env::temp_dir().join(format!(
+            "ygg-owner-address-{}-{}",
+            std::process::id(),
+            super::current_millis_u64()
+        ));
+        fs::create_dir_all(&home).expect("temp home");
+        let super::ServerEndpoint::UnixSocket(ours) = super::default_endpoint(&home) else {
+            panic!("unix test");
+        };
+        let _ours = std::os::unix::net::UnixListener::bind(&ours).expect("bind our name");
+        let name = home.join("server-0-0-1.sock");
+        std::os::unix::fs::symlink(&ours, &name).expect("divert the owner's name");
+
+        let owner = StandInDaemon::spawn();
+        let pid = owner.0.id();
+        let entry = owner_entry("local://row", &name, pid);
+        let recorded = entry.endpoint.to_endpoint();
+        assert_eq!(super::preserved_owner_address(&home, &entry), Displaced);
+
+        fs::remove_file(&name).expect("empty the name");
+        assert_eq!(super::preserved_owner_address(&home, &entry), Displaced);
+
+        // Its fallback name is found as soon as it exists.
+        let linger = super::lingering_server_socket_name_for(&name, pid);
+        let _linger = super::bind_lingering_listener(&linger).expect("bind the fallback name");
+        assert_eq!(
+            super::preserved_owner_address(&home, &entry),
+            Reachable(super::ServerEndpoint::UnixSocket(linger))
+        );
+
+        // A name that leads to its owner is used as it stands.
+        let _own = std::os::unix::net::UnixListener::bind(&name).expect("the owner's own name");
+        assert_eq!(
+            super::preserved_owner_address(&home, &entry),
+            Reachable(recorded.clone())
+        );
+
+        // And a dead owner is nobody's to wait for.
+        fs::remove_file(&name).expect("empty the name again");
+        drop(owner);
+        assert_eq!(super::preserved_owner_address(&home, &entry), Reachable(recorded));
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// ⛔ ONLY THE OWNER CAN GIVE A SESSION UP, and one missed probe is one
+    /// missed probe however many rows stand behind it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_owner_loses_its_rows_on_its_own_word_and_on_nobody_elses() {
+        let home = std::env::temp_dir().join(format!(
+            "ygg-owner-word-{}-{}",
+            std::process::id(),
+            super::current_millis_u64()
+        ));
+        fs::create_dir_all(&home).expect("temp home");
+        let name = home.join("server-0-0-1.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&name).expect("the owner's name");
+        let owner = StandInDaemon::spawn();
+        let pid = owner.0.id();
+        let entries = [
+            owner_entry("local://one", &name, pid),
+            owner_entry("local://two", &name, pid),
+        ];
+        let answer_from = |server_pid: u32| {
+            let mut status = runtime_status_with_keys(&[], &[]);
+            status.server_pid = server_pid;
+            Some(status)
+        };
+        let now = super::current_millis_u64();
+        let judge = |misses, answer: Option<super::ServerRuntimeStatus>| {
+            super::judge_preserved_owner_entries(&home, &entries, now, misses, |_| answer.clone())
+        };
+
+        // Somebody else answers at the owner's name: a miss, for both rows.
+        let first = judge(HashMap::new(), answer_from(std::process::id()));
+        assert!(first.dropped.is_empty(), "dropped on a stranger's word: {:?}", first.dropped);
+        assert_eq!(first.first_misses.len(), 2);
+
+        // Silence is the same miss, and the second row must not inherit the first's.
+        let silent = judge(HashMap::new(), None);
+        assert!(silent.dropped.is_empty(), "one missed probe dropped {:?}", silent.dropped);
+        assert_eq!(silent.first_misses.len(), 2);
+
+        // Two passes in a row still end the wait, so nothing is refused for ever.
+        assert_eq!(judge(silent.miss_counts, None).dropped.len(), 2);
+
+        // The owner's own "not mine" is final at once.
+        let own_word = judge(HashMap::new(), answer_from(pid));
+        assert_eq!(own_word.dropped.len(), 2);
+        assert!(
+            own_word
+                .dropped
+                .iter()
+                .all(|(_, reason)| *reason == "revalidate_owner_does_not_own_runtime")
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
+
     /// ⭐⭐ AND THE CURE FOR THE DAEMONS ALREADY STRANDED: IT TAKES ITS NAME BACK.
     ///
     /// Prevention makes no new victims and rescues none of the existing ones —
@@ -43804,12 +44236,12 @@ mod tests {
     #[test]
     fn the_revalidation_checks_the_holder_before_the_probe_and_drops_it_dead() {
         let source = include_str!("daemon.rs");
-        let body = daemon_fn_body(source, "fn run_preserved_owner_revalidation_if_due(");
+        let body = daemon_fn_body(source, "fn judge_preserved_owner_entries(");
         let holder_check = body
             .find("!preserved_owner_holder_is_alive(entry.owner_server_pid)")
             .expect("the dead-holder check must exist");
         let probe = body
-            .find("status(&endpoint)")
+            .find("probe(&endpoint)")
             .expect("the owner probe must remain");
         assert!(
             holder_check < probe,
