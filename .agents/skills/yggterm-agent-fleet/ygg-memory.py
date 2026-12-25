@@ -299,6 +299,52 @@ def _native_version_lookup(root: Path, namespace: str):
     return lookup
 
 
+def _equivalent_causal_head_ids(
+    root: Path,
+    namespace: str,
+    filename: str,
+    base_version: str | None,
+) -> list[str]:
+    """Return un-superseded raw head ids that are duplicate revisions of base_version.
+
+    When multiple hosts independently import the same generated document, each
+    records its own event_id for the same content digest (possibly from a
+    different parent if one peer skipped a stamp or started fresh). Superseding
+    only one of those version ids leaves duplicate sibling heads behind. A
+    revision that descends from or precedes base_version is a revert, never a
+    duplicate of it.
+    """
+    if not base_version:
+        return []
+    records = [
+        record
+        for record in read_journal_entries(root, namespace=namespace)
+        if record.get("file") == filename and record.get("version_id")
+    ]
+    by_id = {record["version_id"]: record for record in records}
+    base_record = by_id.get(base_version)
+    base_key = _event_content_key(base_record) if base_record is not None else None
+    if base_key is None:
+        return []
+    raw_heads = causal_heads_for(root, namespace, filename, records, coalesce=False)
+    candidates = [
+        head["version_id"]
+        for head in raw_heads
+        if _event_content_key(head) == base_key and head["version_id"] != base_version
+    ]
+    if not candidates:
+        return []
+    base_ancestors = _event_ancestors(by_id, base_version)
+    ordered = [base_version]
+    for version_id in candidates:
+        if version_id in base_ancestors:
+            continue
+        if base_version in _event_ancestors(by_id, version_id):
+            continue
+        ordered.append(version_id)
+    return ordered if len(ordered) > 1 else []
+
+
 def _native_document_path(content: str) -> Path | None:
     match = re.search(r"^native_path:[ \t]*(.+)$", content, re.MULTILINE)
     return _safe_native_relative(match.group(1).strip()) if match else None
@@ -454,6 +500,11 @@ def _sync_native_document(
                 hub.unlink()
             action = "delete"
             deleted += 1
+        base_versions = (
+            _equivalent_causal_head_ids(root, namespace, filename, causal_base)
+            if action != "delete"
+            else []
+        )
         append_journal_entry(
             root,
             namespace,
@@ -464,6 +515,7 @@ def _sync_native_document(
             f"Native {harness} {label}",
             target_harness=target_harness,
             base_version=causal_base,
+            base_versions=base_versions or None,
         )
         _door_causal_forget(root, namespace, filename)
         materialize_store(root)
@@ -2891,6 +2943,59 @@ def append_journal_entry(
     return record
 
 
+def _record_parent_ids(record: dict) -> list[str]:
+    parents: list[str] = []
+    base = record.get("base_version")
+    if base:
+        parents.append(base)
+    for parent in record.get("base_versions") or []:
+        if parent and parent not in parents:
+            parents.append(parent)
+    return parents
+
+
+def _event_content_key(record: dict) -> str | None:
+    digest = record.get("digest")
+    if not digest or record.get("action") == "delete":
+        return None
+    return digest
+
+
+def _event_ancestors(by_id: dict[str, dict], start_id: str) -> set[str]:
+    """Return all strict ancestor version_ids of start_id via iterative DFS."""
+    ancestors: set[str] = set()
+    start_record = by_id.get(start_id)
+    if start_record is None:
+        return ancestors
+    stack = list(_record_parent_ids(start_record))
+    while stack:
+        pid = stack.pop()
+        if pid in ancestors:
+            continue
+        ancestors.add(pid)
+        parent = by_id.get(pid)
+        if parent is not None:
+            stack.extend(_record_parent_ids(parent))
+    return ancestors
+
+
+def _history_digests(by_id: dict[str, dict], ancestors: set[str], start_id: str) -> set[str]:
+    """Return all non-delete content digests reachable from start_id (inclusive)."""
+    digests: set[str] = set()
+    start_record = by_id.get(start_id)
+    if start_record is not None:
+        key = _event_content_key(start_record)
+        if key is not None:
+            digests.add(key)
+    for aid in ancestors:
+        rec = by_id.get(aid)
+        if rec is not None:
+            key = _event_content_key(rec)
+            if key is not None:
+                digests.add(key)
+    return digests
+
+
 def _event_semantic_key(record: dict) -> str:
     digest = record.get("digest")
     return f"object:{digest}" if digest else f"delete:{record_event_id(record)}"
@@ -2916,6 +3021,75 @@ def causal_heads_for(
     heads = [record for record in records if record.get("version_id") not in superseded]
     if not coalesce:
         return heads
+    # If a live head shares content digest with an already-superseded event
+    # that is not its ancestor, treat it as a duplicate only when the contents
+    # in the head's history are a subset of those behind the superseded event,
+    # and the superseded event was not replaced by a revert/rollback. This
+    # suppresses late stamp arrivals, skipped intermediate stamps, and fresh
+    # peer imports while preserving restores after local drafts, swaps, and
+    # rollbacks as genuine conflicts. Never let this filter drop every head.
+    if len(heads) > 1:
+        superseded_by_key: dict[str, set[str]] = {}
+        for record in records:
+            vid = record["version_id"]
+            if vid not in superseded:
+                continue
+            key = _event_content_key(record)
+            if key is not None:
+                superseded_by_key.setdefault(key, set()).add(vid)
+        by_id: dict[str, dict] | None = None
+        anc_cache: dict[str, set[str]] = {}
+        digest_cache: dict[str, set[str]] = {}
+        revert_superseded: set[str] = set()
+        reverts_computed = False
+
+        def _get_anc(vid: str) -> set[str]:
+            if vid not in anc_cache:
+                assert by_id is not None
+                anc_cache[vid] = _event_ancestors(by_id, vid)
+            return anc_cache[vid]
+
+        def _get_digests(vid: str) -> set[str]:
+            if vid not in digest_cache:
+                assert by_id is not None
+                digest_cache[vid] = _history_digests(by_id, _get_anc(vid), vid)
+            return digest_cache[vid]
+
+        kept: list[dict] = []
+        for head in heads:
+            hvid = head["version_id"]
+            key = _event_content_key(head)
+            sup_matches = superseded_by_key.get(key) if key is not None else None
+            is_dup = False
+            if sup_matches:
+                if by_id is None:
+                    by_id = {record["version_id"]: record for record in records}
+                if not reverts_computed:
+                    for live in heads:
+                        lvid = live["version_id"]
+                        lkey = _event_content_key(live)
+                        if lkey is None:
+                            continue
+                        lanc = _get_anc(lvid)
+                        if any(
+                            _event_content_key(by_id[aid]) == lkey
+                            for aid in lanc
+                            if aid in by_id
+                        ):
+                            revert_superseded.update(lanc)
+                    reverts_computed = True
+                h_anc = _get_anc(hvid)
+                h_digests = _get_digests(hvid)
+                for sid in sup_matches:
+                    if sid in h_anc or sid in revert_superseded:
+                        continue
+                    if h_digests <= _get_digests(sid):
+                        is_dup = True
+                        break
+            if not is_dup:
+                kept.append(head)
+        if kept:
+            heads = kept
     semantic = {}
     for record in heads:
         semantic.setdefault(_event_semantic_key(record), record)
@@ -2978,6 +3152,7 @@ def materialize_store(root: Path, namespaces: set[str] | None = None, records=No
         groups.setdefault(key, []).append(record)
 
     written = deleted = conflicts = missing_objects = 0
+    conflict_doors: list[str] = []
     for (namespace, filename), records in groups.items():
         if namespaces is not None and namespace not in namespaces:
             continue
@@ -3014,6 +3189,7 @@ def materialize_store(root: Path, namespaces: set[str] | None = None, records=No
 
             if len(heads) > 1:
                 conflicts += 1
+                conflict_doors.append(f"{namespace}/{filename}")
                 conflict_fd = _walk_dir_chain_nofollow(conflict_parent_fd, (conflict_name,), create=True)
                 try:
                     for head in heads:
@@ -3060,6 +3236,7 @@ def materialize_store(root: Path, namespaces: set[str] | None = None, records=No
         "written": written,
         "deleted": deleted,
         "conflicts": conflicts,
+        "conflict_doors": sorted(conflict_doors),
         "missing_objects": missing_objects,
     }
 
@@ -3935,11 +4112,22 @@ def cmd_sync(args):
     result = _sync_harness_namespace(root, harness, ns, getattr(args, "local_dir", None))
     if result["conflicts"] or result["missing_objects"] or result.get("failed_removals"):
         extra = f", {result['failed_removals']} failed removal(s)" if result.get("failed_removals") else ""
-        print(
+        message = (
             f"ygg-memory: area sync did not converge for {ns}: "
-            f"{result['conflicts']} conflict(s), {result['missing_objects']} missing object(s){extra}",
-            file=sys.stderr,
+            f"{result['conflicts']} conflict(s), {result['missing_objects']} missing object(s){extra}"
         )
+        conflict_doors = result.get("conflict_doors") or []
+        if conflict_doors:
+            shown = ", ".join(conflict_doors[:8])
+            if len(conflict_doors) > 8:
+                shown += f", ... (+{len(conflict_doors) - 8} more)"
+            first_ns, first_file = conflict_doors[0].split("/", 1)
+            message += (
+                f"\n  conflicted door(s): {shown}"
+                f"\n  hint: inspect conflicts/{first_ns}/ and run: "
+                f"ygg-memory resolve --ns={first_ns} --file {first_file} --using <merged-file>"
+            )
+        print(message, file=sys.stderr)
         raise SystemExit(2)
     if fleet_report is not None:
         result["fleet"] = fleet_report
