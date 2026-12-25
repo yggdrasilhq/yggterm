@@ -25,6 +25,10 @@ WHAT IT RECORDS, and why each column is here rather than an easier one:
   instance of that shape: 11 and 13 on an aged GUI, 1 and 2 on a fresh one. This
   is the growth counter the campaign is actually hunting, recorded by name so a
   successor does not have to rediscover it.
+- **`zombie_children`.** Dead children a process never waited for. They cost no
+  CPU and next to no memory, so every other column here stays flat while one
+  daemon collects tens of thousands of them and everything else that lists
+  processes slows down.
 - **Temperatures.** The owner's report is "the fan is running", and that is the
   symptom the whole mandate exists to answer. A CPU number that never touches
   heat cannot be checked against what he actually experiences.
@@ -37,6 +41,7 @@ incremental vacuum.
 USAGE
   resource-recorder.py run [--interval 10] [--db PATH] [--max-gb 10]
   resource-recorder.py status [--db PATH]
+  resource-recorder.py zombies          # who holds dead children, right now
 
 Run it detached; it is a plain process with no service dependency:
   setsid nohup scripts/resource-recorder.py run >/dev/null 2>&1 &
@@ -72,7 +77,8 @@ CREATE TABLE IF NOT EXISTS samples (
   threads INTEGER,
   fds INTEGER,
   webkit_datastore_threads INTEGER,
-  receive_queue_threads INTEGER
+  receive_queue_threads INTEGER,
+  zombie_children INTEGER   -- NULL in rows recorded before this was counted
 );
 CREATE INDEX IF NOT EXISTS samples_ts ON samples(ts_ms);
 CREATE INDEX IF NOT EXISTS samples_role_ts ON samples(role, ts_ms);
@@ -88,6 +94,12 @@ CREATE TABLE IF NOT EXISTS system (
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 """
+# The columns are named so that a column added later does not stop a recorder
+# that is already running: a bare VALUES list has to match the table exactly.
+INSERT_SAMPLE = """INSERT INTO samples (
+  ts_ms, pid, comm, role, age_s, cpu_user_pct, cpu_kernel_pct, rss_kb, swap_kb,
+  threads, fds, webkit_datastore_threads, receive_queue_threads, zombie_children
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"""
 
 
 def classify(comm, cmdline):
@@ -128,18 +140,54 @@ def classify(comm, cmdline):
     return comm.lower()
 
 
-def read_stat(pid):
-    try:
-        with open(f"/proc/{pid}/stat") as f:
-            data = f.read()
-        # comm can contain spaces and parens; everything after the LAST ')' is
-        # positional. Splitting on whitespace from the left gets this wrong for
-        # any process whose name has a space in it.
-        rparen = data.rindex(")")
-        fields = data[rparen + 2 :].split()
-        return int(fields[11]), int(fields[12]), int(fields[19])  # utime, stime, starttime
-    except Exception:
-        return None
+def parse_stat(line):
+    """(comm, the fields after it) from one /proc/<pid>/stat line.
+
+    comm can contain spaces and parens; everything after the LAST ')' is
+    positional. Splitting on whitespace from the left gets this wrong for any
+    process whose name has a space in it. Field N of proc(5) is index N-3 here.
+    """
+    rparen = line.rindex(")")
+    return line[line.index("(") + 1 : rparen], line[rparen + 2 :].split()
+
+
+def process_table(proc="/proc"):
+    """{pid: (comm, fields)} from ONE read per process.
+
+    Every question about the table is asked of the same walk. On a host with
+    tens of thousands of entries the walk is the cost, and that is exactly the
+    host this recorder has to keep running on.
+    """
+    table = {}
+    for entry in os.scandir(proc):
+        if not entry.name.isdigit():
+            continue
+        try:
+            with open(f"{proc}/{entry.name}/stat") as f:
+                table[int(entry.name)] = parse_stat(f.read())
+        except (OSError, ValueError):
+            continue  # it exited mid-walk
+    return table
+
+
+def is_uncollected_corpse(fields):
+    """Whether this is a dead process that nobody has waited for.
+
+    `Z` alone does not say so: a process whose first thread has exited while the
+    others run on reads `Z` too, and it is alive. Its thread count tells the two
+    apart.
+    """
+    return fields[0] == "Z" and int(fields[17]) <= 1
+
+
+def zombie_census(table):
+    """{parent pid: dead children it never waited for}. A parent that holds
+    none is absent."""
+    held = {}
+    for _comm, fields in table.values():
+        if is_uncollected_corpse(fields):
+            held[int(fields[1])] = held.get(int(fields[1]), 0) + 1
+    return held
 
 
 def read_mem(pid):
@@ -229,10 +277,22 @@ def sysinfo():
     return load1, used, mem["MemTotal"] // 1024, swap_used, t, alarm
 
 
+def sample_columns(db):
+    return {row[1] for row in db.execute("PRAGMA table_info(samples)")}
+
+
 def open_db(path):
+    """The recorder's own handle: creates the store, or brings an older one up
+    to date. ⛔ Only `run` may call this. A recorder from before
+    `zombie_children` inserts without naming its columns, so adding one under
+    it ends it at its next sample, and its stderr usually goes nowhere."""
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(str(path))
     db.executescript(SCHEMA)
+    # A store from before a column existed keeps its old shape through
+    # CREATE TABLE IF NOT EXISTS, and its history is the point of keeping it.
+    if "zombie_children" not in sample_columns(db):
+        db.execute("ALTER TABLE samples ADD COLUMN zombie_children INTEGER")
     # WAL so a reader (a successor asking "what is burning?") never blocks the
     # recorder, and the recorder never blocks the reader.
     db.execute("PRAGMA journal_mode=WAL")
@@ -240,6 +300,12 @@ def open_db(path):
     db.execute("PRAGMA auto_vacuum=INCREMENTAL")
     db.commit()
     return db
+
+
+def open_db_to_read(path):
+    """A handle that cannot change the store, for looking at one that somebody
+    else, possibly an older version of this file, is still writing."""
+    return sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
 
 
 def prune(db, path, max_bytes):
@@ -280,21 +346,15 @@ def run(args):
         # returns one row per process instead.
         now_ms = int(t0 * 1000)
         rows = []
-        for entry in os.scandir("/proc"):
-            if not entry.name.isdigit():
-                continue
-            pid = int(entry.name)
+        table = process_table()
+        held = zombie_census(table)
+        for pid, (comm, fields) in table.items():
+            if is_uncollected_corpse(fields):
+                continue  # it has no cost of its own; its parent carries the count
             cl = cmdline(pid)
-            try:
-                comm = open(f"/proc/{pid}/comm").read().strip()
-            except Exception:
-                continue
             if not TRACKED.search(cl + " " + comm):
                 continue
-            st = read_stat(pid)
-            if not st:
-                continue
-            utime, stime, starttime = st
+            utime, stime, starttime = int(fields[11]), int(fields[12]), int(fields[19])
             key = (pid, starttime)  # pid alone is reused; starttime disambiguates
             if key in prev:
                 pu, ps_, pt = prev[key]
@@ -310,13 +370,11 @@ def run(args):
                         age = None
                     rows.append(
                         (now_ms, pid, comm, classify(comm, cl), age, upct, kpct,
-                         rss, swap, threads, fd_count(pid), ds, rq)
+                         rss, swap, threads, fd_count(pid), ds, rq, held.get(pid, 0))
                     )
             prev[key] = (utime, stime, now_ms)
         if rows:
-            db.executemany(
-                "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows
-            )
+            db.executemany(INSERT_SAMPLE, rows)
         l1, mu, mt, su, tc, al = sysinfo()
         db.execute(
             "INSERT OR REPLACE INTO system VALUES (?,?,?,?,?,?,?)",
@@ -331,7 +389,13 @@ def status(args):
     if not args.db.exists():
         print(f"no db at {args.db}")
         return 1
-    db = open_db(args.db)
+    db = open_db_to_read(args.db)
+    columns = sample_columns(db)
+    if not columns:
+        print(f"no samples recorded in {args.db}")
+        return 0
+    # An older recorder's store has no count to show, which is not a count of 0.
+    zombie_max = "MAX(zombie_children)" if "zombie_children" in columns else "NULL"
     size_mb = args.db.stat().st_size / 1024**2
     n, lo, hi = db.execute("SELECT COUNT(*), MIN(ts_ms), MAX(ts_ms) FROM samples").fetchone()
     print(f"db={args.db}  {size_mb:.1f} MB  samples={n}")
@@ -349,18 +413,19 @@ def status(args):
     ).fetchone()[0]
     print(f"\nlast 5 min ({rounds} rounds), by role — % of ONE core (mean over n samples):")
     for r in db.execute(
-        """SELECT role, ROUND(AVG(cpu_user_pct),1), ROUND(AVG(cpu_kernel_pct),1),
+        f"""SELECT role, ROUND(AVG(cpu_user_pct),1), ROUND(AVG(cpu_kernel_pct),1),
                   ROUND(AVG(cpu_user_pct+cpu_kernel_pct),1),
                   ROUND(AVG(rss_kb)/1024.0), MAX(threads),
                   MAX(webkit_datastore_threads), MAX(receive_queue_threads),
-                  COUNT(*)
+                  COUNT(*), {zombie_max}
            FROM samples WHERE ts_ms > ? GROUP BY role
            ORDER BY 4 DESC LIMIT 10""",
         (hi - 300000,),
     ):
         flag = "  ⚠thin" if rounds and r[8] < rounds * 0.5 else ""
         print(f"  {r[0]:14s} total={r[3]:6}%  user={r[1]:6}  kern={r[2]:6}  "
-              f"rss={r[4] or 0:6.0f}MB  thr={r[5]}  wds={r[6]} rq={r[7]}  n={r[8]}{flag}")
+              f"rss={r[4] or 0:6.0f}MB  thr={r[5]}  wds={r[6]} rq={r[7]}  "
+              f"zombies={'?' if r[9] is None else r[9]}  n={r[8]}{flag}")
     s = db.execute("SELECT load1, mem_used_mb, swap_used_mb, temp_max_c, temp_alarm "
                    "FROM system ORDER BY ts_ms DESC LIMIT 1").fetchone()
     if s:
@@ -369,14 +434,101 @@ def status(args):
     return 0
 
 
+def zombies(_args):
+    """The census on its own, now, without a recorder running. Every parent is
+    listed, by pid and command line: a daemon does not have to be named like
+    one, and a leak in somebody else's program slows this machine just as much."""
+    held = zombie_census(process_table())
+    print(f"zombies={sum(held.values())}  parents={len(held)}")
+    for pid, count in sorted(held.items(), key=lambda item: (-item[1], item[0])):
+        print(f"  {count:7d}  pid={pid}  {cmdline(pid).strip()[:120] or '(no command line)'}")
+    return 0
+
+
+def self_test(_args):
+    """Offline checks, plus one real corpse so the field positions are the
+    kernel's and not this file's opinion."""
+    import contextlib
+    import io
+    import subprocess
+    import tempfile
+
+    def line(pid, state, ppid, threads, comm="ssh"):
+        return parse_stat(f"{pid} ({comm}) {state} {ppid} 1 1 0 -1 0 0 0 0 0 "
+                          f"3 4 0 0 20 0 {threads} 0 900 0 0")
+
+    table = {
+        10: line(10, "S", 1, 8, "a (b) c"),
+        11: line(11, "Z", 10, 1),
+        12: line(12, "Z", 10, 1),
+        13: line(13, "S", 10, 1),
+        14: line(14, "Z", 10, 5),  # its first thread exited, the rest run on
+    }
+    assert table[10][0] == "a (b) c"
+    assert zombie_census(table) == {10: 2}
+
+    child = subprocess.Popen(["true"])
+    deadline = time.time() + 10
+    while zombie_census(process_table()).get(os.getpid()) != 1:
+        assert time.time() < deadline, "a real uncollected child was not counted"
+        time.sleep(0.05)
+    child.wait()
+    assert os.getpid() not in zombie_census(process_table())
+
+    # A store from before the column, with the recorder that made it still
+    # writing. Its insert names no columns, so the shape has to stay put.
+    with tempfile.TemporaryDirectory() as scratch:
+        path = Path(scratch) / "old.db"
+
+        def shown():
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                assert status(argparse.Namespace(db=path)) == 0
+            return out.getvalue()
+
+        old = sqlite3.connect(str(path))
+        assert "no samples" in shown()
+        old.executescript(SCHEMA.replace(
+            "receive_queue_threads INTEGER,", "receive_queue_threads INTEGER"
+        ).replace("  zombie_children INTEGER   -- NULL in rows recorded before this was counted\n", ""))
+        old.execute("PRAGMA journal_mode=WAL")
+        old_insert = "INSERT INTO samples VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)"
+        old_row = (1, 2, "c", "r", 0, 1.0, 1.0, 1, 0, 1, 1, 0, 0)
+        old.execute(old_insert, old_row)
+        old.commit()
+        assert "zombies=?" in shown()
+        old.execute(old_insert, old_row)  # looking at the store did not end it
+        old.commit()
+        old.close()
+
+        # Starting the replacement keeps the old rows and gains the column, and
+        # opening it again is not a second migration.
+        for _ in range(2):
+            db = open_db(path)
+            assert db.execute("SELECT pid, zombie_children FROM samples").fetchall() == [(2, None)] * 2
+            db.close()
+        db = open_db(path)
+        db.execute(INSERT_SAMPLE, old_row + (7,))
+        db.commit()
+        assert "zombies=7" in shown()
+        # The next column somebody adds does not end this recorder either.
+        db.execute("ALTER TABLE samples ADD COLUMN later INTEGER")
+        db.execute(INSERT_SAMPLE, old_row + (8,))
+        db.commit()
+        db.close()
+        assert "zombies=8" in shown()
+    print("resource-recorder self-test: ok")
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("cmd", choices=["run", "status"])
+    ap.add_argument("cmd", choices=["run", "status", "zombies", "self-test"])
     ap.add_argument("--db", type=Path, default=DEFAULT_DB)
     ap.add_argument("--interval", type=float, default=10.0)
     ap.add_argument("--max-gb", type=float, default=10.0)
     a = ap.parse_args()
-    return run(a) if a.cmd == "run" else status(a)
+    return {"run": run, "status": status, "zombies": zombies, "self-test": self_test}[a.cmd](a)
 
 
 if __name__ == "__main__":

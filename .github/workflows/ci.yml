@@ -202,6 +202,9 @@ jobs:
       - name: GL A/B analyzer gates must fire
         run: python3 scripts/gl_ab_analyze.py --self-test
 
+      - name: Resource recorder counts uncollected children
+        run: python3 scripts/resource-recorder.py self-test
+
       - name: Validate PowerShell installer syntax
         run: pwsh -NoProfile -Command "[void][scriptblock]::Create((Get-Content 'scripts/install.ps1' -Raw))"
 

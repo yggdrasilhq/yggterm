@@ -31,7 +31,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde_json::json;
 
 use yggterm_core::render_probe::{
-    RenderRole, cpu_ms_from_ticks, parse_proc_stat, user_hz,
+    ProcStat, RenderRole, cpu_ms_from_ticks, read_process_table, user_hz,
+    zombie_children_by_parent,
 };
 
 /// Sampling interval. Slower than the row governor on purpose: this is a
@@ -261,26 +262,17 @@ impl OurCpu {
         Self { user_hz: user_hz(), ..Default::default() }
     }
 
-    pub fn sample(&mut self) -> Option<f64> {
+    /// Fold one walk of the process table into the running delta. The walk
+    /// belongs to the caller, which has other questions for the same table.
+    pub fn sample(&mut self, table: &[ProcStat]) -> Option<f64> {
         let now = Instant::now();
         let mut current: HashMap<i32, u64> = HashMap::new();
-        for entry in std::fs::read_dir("/proc").ok()?.flatten() {
-            let Some(pid) = entry
-                .file_name()
-                .to_str()
-                .and_then(|n| n.parse::<i32>().ok())
-            else {
-                continue;
-            };
-            let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-                continue;
-            };
-            let Some(stat) = parse_proc_stat(&text) else { continue };
+        for stat in table {
             if matches!(
                 RenderRole::classify(&stat.comm),
                 RenderRole::Gui | RenderRole::WebContent | RenderRole::WebNetwork | RenderRole::WebGpu
             ) {
-                current.insert(pid, stat.cpu_ticks());
+                current.insert(stat.pid, stat.cpu_ticks());
             }
         }
         let elapsed_ms = self.last_at.map(|t| now.duration_since(t).as_millis() as f64);
@@ -367,6 +359,90 @@ fn gui_loop_density(home: &Path, window_ms: u128) -> (u64, u64) {
     (restarts, spawns)
 }
 
+// ── uncollected children ────────────────────────────────────────────────────
+
+/// Dead children held by one of our processes before it is worth saying.
+///
+/// A healthy parent holds none, or a couple for the moment between an exit and
+/// its wait. A leak is slow and silent: a corpse costs no CPU and next to no
+/// memory, and the first thing to suffer is everybody else on the host that
+/// lists processes.
+const ZOMBIE_CHILDREN_LIMIT: usize = 64;
+
+/// One yggterm process that is not collecting its children.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ZombieHolder {
+    pid: i32,
+    role: &'static str,
+    zombies: usize,
+}
+
+/// What one of our own processes is, from its command line. `None` for a
+/// stranger's.
+///
+/// ⛔ A daemon is known by its `server daemon` arguments and never by its
+/// binary's name: the same binary runs the window and the daemon, and a census
+/// by name once missed a third of what it was counting.
+fn role_of(args: &[&str]) -> Option<&'static str> {
+    let program = Path::new(args.first()?).file_name()?.to_str()?;
+    if !program.starts_with("yggterm") {
+        return None;
+    }
+    if args.windows(2).any(|pair| pair == ["server", "daemon"]) {
+        return Some("daemon");
+    }
+    Some(if args.contains(&"server") { "client" } else { "gui" })
+}
+
+fn command_line(pid: i32) -> Option<String> {
+    let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The processes of ours that hold at least `limit` uncollected children.
+///
+/// `command_line` is asked only about parents already over the limit, so the
+/// healthy case costs nothing beyond the table the caller has read anyway.
+fn zombie_holders(
+    table: &[ProcStat],
+    limit: usize,
+    command_line: impl Fn(i32) -> Option<String>,
+) -> Vec<ZombieHolder> {
+    zombie_children_by_parent(table)
+        .into_iter()
+        .filter(|(_, zombies)| *zombies >= limit)
+        .filter_map(|(pid, zombies)| {
+            let line = command_line(pid)?;
+            let args: Vec<&str> = line.split('\0').filter(|arg| !arg.is_empty()).collect();
+            Some(ZombieHolder { pid, role: role_of(&args)?, zombies })
+        })
+        .collect()
+}
+
+/// Keep the holders whose count is news: over the limit for the first time, or
+/// doubled since it was last reported.
+///
+/// Corpses only leave when their parent does, so this condition never clears by
+/// itself, and an incident per minute for the rest of a daemon's life would be
+/// an alarm nobody reads. Doubling still says how fast it is growing.
+fn newly_reportable(
+    holders: Vec<ZombieHolder>,
+    reported: &mut HashMap<i32, usize>,
+) -> Vec<ZombieHolder> {
+    // A pid that is no longer a holder may come back as somebody else.
+    reported.retain(|pid, _| holders.iter().any(|holder| holder.pid == *pid));
+    let news: Vec<_> = holders
+        .into_iter()
+        .filter(|holder| {
+            reported
+                .get(&holder.pid)
+                .is_none_or(|last| holder.zombies >= last.saturating_mul(2))
+        })
+        .collect();
+    reported.extend(news.iter().map(|holder| (holder.pid, holder.zombies)));
+    news
+}
+
 // ── the watcher ─────────────────────────────────────────────────────────────
 
 pub struct HostPanicWatcher {
@@ -380,6 +456,8 @@ pub struct HostPanicWatcher {
     last_notify_ms: u128,
     /// Last time the GUI crash-loop detector filed an incident (cooldown).
     last_loop_incident_ms: u128,
+    /// Uncollected children per process of ours, as last reported.
+    reported_zombies: HashMap<i32, usize>,
 }
 
 impl HostPanicWatcher {
@@ -400,6 +478,47 @@ impl HostPanicWatcher {
             elevated_since: None,
             last_notify_ms: 0,
             last_loop_incident_ms: 0,
+            reported_zombies: HashMap::new(),
+        }
+    }
+
+    /// File one incident per process of ours that has stopped collecting its
+    /// children. Independent of host health, like the crash-loop detector: the
+    /// leak is invisible on a machine that is otherwise fine.
+    fn report_zombie_holders(&mut self, holders: Vec<ZombieHolder>) {
+        for holder in newly_reportable(holders, &mut self.reported_zombies) {
+            let ZombieHolder { pid, role, zombies } = holder;
+            let diagnosis = format!(
+                "yggterm {role} pid {pid} holds {zombies} dead child processes it never waited for"
+            );
+            let observed = json!({ "pid": pid, "role": role, "zombie_children": zombies });
+            self.provider.incident("daemon", "heartbeat", "panic", json!({
+                "incident": true,
+                "incident_id": "zombie_children_accumulating",
+                "kind": "health",
+                "severity": "warn",
+                "host": self.host,
+                "diagnosis": diagnosis,
+                "remedy": "start the child through yggterm_platform::child_reaper; the ones already dead clear only when this process is replaced",
+                "observed": observed,
+                "threshold": ZOMBIE_CHILDREN_LIMIT,
+                "suggested_queries": [
+                    "scripts/resource-recorder.py zombies",
+                ],
+            }));
+            yggterm_core::append_trace_event(
+                &self.home,
+                "daemon",
+                "heartbeat",
+                "panic",
+                json!({
+                    "host": self.host,
+                    "incident_id": "zombie_children_accumulating",
+                    "severity": "warn",
+                    "diagnosis": diagnosis,
+                    "observed": observed,
+                }),
+            );
         }
     }
 
@@ -460,6 +579,11 @@ impl HostPanicWatcher {
                 }),
             );
         }
+        let table = read_process_table();
+        if let Some(table) = &table {
+            let holders = zombie_holders(table, ZOMBIE_CHILDREN_LIMIT, command_line);
+            self.report_zombie_holders(holders);
+        }
         let (mem_used_fraction, swap_used_gib) = memory_pressure();
         let (socket_watts, fan_rpm) = power_and_fan();
         let mut sample = ytrace::diagnosis::HostPanicSample {
@@ -467,7 +591,7 @@ impl HostPanicWatcher {
             package_temp_c: package_temp_c(),
             mem_used_fraction,
             swap_used_gib,
-            our_cores: self.cpu.sample(),
+            our_cores: table.as_deref().and_then(|table| self.cpu.sample(table)),
             runtime_tmpfs_bytes: runtime_tmpfs_bytes(),
             ui_blocks_per_min: ui_block_density(&self.ytrace_home, 5 * 60_000),
             sustained_secs: 0,
@@ -727,6 +851,64 @@ mod tests {
         );
     }
 
+    /// A process table entry: only pid, parent, state and threads matter here.
+    fn table_entry(pid: i32, state: char, ppid: i32) -> ProcStat {
+        ProcStat {
+            pid,
+            comm: "ssh".to_string(),
+            state,
+            ppid,
+            utime_ticks: 0,
+            stime_ticks: 0,
+            num_threads: 1,
+        }
+    }
+
+    /// Two of ours leak and are named by what they ARE: one daemon runs under
+    /// the window's binary name, which is how a census by name misses it. A
+    /// stranger that leaks is not our incident, and neither is a parent with a
+    /// corpse or two in flight.
+    #[test]
+    fn the_zombie_census_names_our_leaking_processes_and_only_those() {
+        let mut table = Vec::new();
+        for (parent, zombies) in [(100, 70), (200, 64), (300, 500), (400, 2)] {
+            table.push(table_entry(parent, 'S', 1));
+            table.extend((0..zombies).map(|n| table_entry(parent * 1000 + n, 'Z', parent)));
+        }
+        let lines = |pid: i32| match pid {
+            100 => Some("/opt/example/yggterm\0server\0daemon\0".to_string()),
+            200 => Some("/opt/example/yggterm\0".to_string()),
+            300 => Some("/usr/bin/example-supervisor\0server\0daemon\0".to_string()),
+            400 => Some("/opt/example/yggterm-headless\0server\0daemon\0".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            zombie_holders(&table, ZOMBIE_CHILDREN_LIMIT, lines),
+            [
+                ZombieHolder { pid: 100, role: "daemon", zombies: 70 },
+                ZombieHolder { pid: 200, role: "gui", zombies: 64 },
+            ]
+        );
+    }
+
+    /// The pile never shrinks while its parent lives, so a plain threshold
+    /// would fire every minute until a restart.
+    #[test]
+    fn a_growing_pile_of_zombies_is_reported_on_doubling_not_every_minute() {
+        let mut reported = HashMap::new();
+        let mut tick = |zombies: usize| {
+            let holder = ZombieHolder { pid: 100, role: "daemon", zombies };
+            newly_reportable(vec![holder], &mut reported).len()
+        };
+        assert_eq!(tick(70), 1, "crossing the limit is news");
+        assert_eq!(tick(70), 0);
+        assert_eq!(tick(139), 0);
+        assert_eq!(tick(140), 1, "and so is twice as many");
+        assert_eq!(tick(141), 0);
+        assert!(newly_reportable(Vec::new(), &mut reported).is_empty());
+        assert!(reported.is_empty(), "a pid that left may return as another process");
+    }
+
     #[test]
     fn a_broken_thermometer_is_none_not_zero() {
         // Can't force a bad sensor here, but the contract is checkable: whatever
@@ -742,8 +924,11 @@ mod tests {
         // A delta needs two points. Reporting on the first sample would credit
         // each process's entire lifetime to one interval.
         let mut cpu = OurCpu::new();
-        assert!(cpu.sample().is_none(), "the first sample has no baseline");
-        let second = cpu.sample();
+        let Some(table) = read_process_table() else {
+            return; // no process table on this platform, so nothing to sample
+        };
+        assert!(cpu.sample(&table).is_none(), "the first sample has no baseline");
+        let second = cpu.sample(&read_process_table().expect("it was readable just now"));
         if let Some(cores) = second {
             assert!(cores >= 0.0 && cores < 1024.0, "implausible core count: {cores}");
         }

@@ -2190,17 +2190,32 @@ the path in its own command line, so it reports a stray that is your own probe.
 ## Counting a daemon's zombies, and why zero is not an answer (measured 2026-08-21)
 
 A long-lived process accumulates one permanent process-table entry per child it spawns
-and never waits on. Nothing in the watch plane counts them, so the census is by hand:
+and never waits on. Three places count them, so do not write the `ps | awk` again:
 
-```sh
-# ⛔ Enumerate by the ARGUMENT, never the binary name — a daemon does not have to be
-#    called yggterm-headless, and one launched as `yggterm server daemon` was holding
-#    69 of a 233-zombie fleet total that a name-based sweep reported as 164.
-ps -eo pid,ppid,stat,etimes,args --no-headers |
-  awk '/server daemon/ && !/awk/ {print}'
-# then, per daemon pid:
-ps -eo ppid,stat --no-headers | awk -v P=<pid> '$1==P && $2 ~ /^Z/' | wc -l
-```
+- **Now, by hand:** `scripts/resource-recorder.py zombies` lists every parent that holds
+  any, with its pid and full command line, biggest first.
+- **Over time:** the recorder's `zombie_children` column, printed by `status` beside CPU
+  and memory. `?` means the rows predate the column, not that there were none.
+  `status` only reads, so it is safe beside a recorder of any version. Starting `run`
+  adds the column, which ends an older recorder still writing to the same store: stop
+  that one first, and do not start an older copy of the script on the store afterwards.
+- **Unasked:** the daemon's health watcher files `zombie_children_accumulating` on
+  `daemon/heartbeat/panic` when one of our processes passes 64, and again each time that
+  count doubles. It stays quiet in between, because the pile never shrinks.
+
+⛔ **Read the command line, never the binary name.** A daemon does not have to be called
+`yggterm-headless`: one launched as `yggterm server daemon` was holding 69 of a 233-zombie
+fleet total that a name-based sweep reported as 164.
+
+⚠ **`Z` in a `ps` listing is not enough.** A process whose first thread exited while others
+run on shows `Z` too, and it is alive. A corpse has one thread; all three counts check.
+
+⭐ **Where a pile of `ssh` corpses comes from.** Code that starts a child, writes its stdin
+with `?`, and waits on the next line. An `ssh` that cannot connect exits without reading, the
+write fails, and the wait is never reached: one corpse per retry for as long as the host is
+down. `yggterm_platform::child_reaper::run_fed_child` is that sequence with the wait on every
+path, and the server crate has a lock that refuses a bare spawn outside it. Existing corpses
+clear only when the parent that owes the wait exits.
 
 ⛔⛔ **ZERO ZOMBIES IS NOT A PASS. It is the reading a daemon that never spawned
 anything also gives**, and the fleet reliably has one of those — an older build without

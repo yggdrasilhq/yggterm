@@ -24218,6 +24218,19 @@ impl ShellState {
                 existing.appearance_loaded = false;
                 existing.appearance_attempts = 0;
             }
+            // Two declares for one session can both resolve an endpoint before
+            // either lands here. The later one brings a tunnel nobody will use,
+            // and dropping its handle would leave that ssh running unowned and
+            // then dead and uncollected.
+            if let Some((_, _, Some(unused))) = resolved
+                && let Some(child) = std::sync::Arc::into_inner(unused)
+            {
+                drop(yggterm_platform::child_reaper::ReapedChild::from(
+                    child
+                        .into_inner()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ));
+            }
             // The document surface is non-gating too: the OLD schema stays on
             // screen while the refetch is in flight, so a save that bumps the
             // stamp never blanks the page under the user.

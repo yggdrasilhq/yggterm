@@ -150,9 +150,20 @@ pub struct ProcStat {
     pub utime_ticks: u64,
     /// Field 15, kernel-mode ticks.
     pub stime_ticks: u64,
+    /// Field 20, tasks in the thread group.
+    pub num_threads: i64,
 }
 
 impl ProcStat {
+    /// Dead, and only still in the table because its parent has not waited.
+    ///
+    /// ⚠ `Z` alone does not say that. A process whose first thread has exited
+    /// while others run on also reads `Z`, and it is alive; its thread count
+    /// tells the two apart.
+    pub fn is_uncollected_corpse(&self) -> bool {
+        self.state == 'Z' && self.num_threads <= 1
+    }
+
     pub fn cpu_ticks(&self) -> u64 {
         self.utime_ticks.saturating_add(self.stime_ticks)
     }
@@ -179,6 +190,7 @@ pub fn parse_proc_stat(text: &str) -> Option<ProcStat> {
     let ppid: i32 = rest.get(1)?.parse().ok()?;
     let utime_ticks: u64 = rest.get(11)?.parse().ok()?;
     let stime_ticks: u64 = rest.get(12)?.parse().ok()?;
+    let num_threads: i64 = rest.get(17)?.parse().ok()?;
     Some(ProcStat {
         pid,
         comm,
@@ -186,7 +198,39 @@ pub fn parse_proc_stat(text: &str) -> Option<ProcStat> {
         ppid,
         utime_ticks,
         stime_ticks,
+        num_threads,
     })
+}
+
+/// Every readable `/proc/<pid>/stat` on this machine, or `None` where there is
+/// no `/proc` to read.
+///
+/// One read per process and nothing else, so a caller that has several
+/// questions about the table asks them of ONE of these: on a host with tens of
+/// thousands of entries the walk itself is the cost.
+pub fn read_process_table() -> Option<Vec<ProcStat>> {
+    let table = fs::read_dir("/proc")
+        .ok()?
+        .flatten()
+        .filter_map(|entry| {
+            let pid = entry.file_name().to_str()?.parse::<i32>().ok()?;
+            parse_proc_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+        })
+        .collect();
+    Some(table)
+}
+
+/// How many dead, uncollected children each process holds, by parent pid.
+///
+/// This is the count that [`process_still_running`] and every other liveness
+/// check filters OUT, correctly for their question. A parent that leaks its
+/// children looks healthy to all of them, so somebody has to ask this one.
+pub fn zombie_children_by_parent(table: &[ProcStat]) -> BTreeMap<i32, usize> {
+    let mut held = BTreeMap::new();
+    for stat in table.iter().filter(|stat| stat.is_uncollected_corpse()) {
+        *held.entry(stat.ppid).or_insert(0) += 1;
+    }
+    held
 }
 
 /// Where a [`ProcMemory`] reading came from. Carried in the value rather than implied
@@ -1311,6 +1355,55 @@ mod tests {
     /// The parser bug this guards against: a comm containing spaces AND parentheses
     /// derails positional `split_whitespace`, silently yielding another field's value
     /// as CPU time.
+    /// The census counts the dead by the parent that owes the wait, and leaves
+    /// out the process that merely LOOKS dead: `Z` with threads still running.
+    #[test]
+    fn the_zombie_census_counts_corpses_by_parent_and_nothing_else() {
+        fn entry(pid: i32, state: char, ppid: i32, threads: i64) -> ProcStat {
+            let line = format!(
+                "{pid} (ssh) {state} {ppid} 1 1 0 -1 0 0 0 0 0 3 4 0 0 20 0 {threads} 0 900"
+            );
+            parse_proc_stat(&line).expect("a well-formed stat line")
+        }
+        let table = [
+            entry(10, 'S', 1, 8),
+            entry(11, 'Z', 10, 1),
+            entry(12, 'Z', 10, 1),
+            entry(13, 'S', 10, 1),
+            entry(14, 'Z', 10, 5),
+            entry(20, 'Z', 1, 1),
+        ];
+        let held = zombie_children_by_parent(&table);
+        assert_eq!(held.get(&10), Some(&2));
+        assert_eq!(held.get(&1), Some(&1));
+        assert_eq!(held.len(), 2, "a parent with none is absent, not zero");
+    }
+
+    /// The fold above is only as good as the field it reads, so ask the kernel:
+    /// a real child that has exited and is not waited for must be counted
+    /// against this process, and must be gone once it is collected.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_real_uncollected_child_is_in_the_census_until_it_is_collected() {
+        use std::time::{Duration, Instant};
+        let stat_of = |pid: u32| {
+            let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+            parse_proc_stat(&text)
+        };
+        let mut child = std::process::Command::new("true").spawn().expect("spawn true");
+        let pid = child.id();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !stat_of(pid).is_some_and(|stat| stat.is_uncollected_corpse()) {
+            assert!(Instant::now() < deadline, "pid {pid} never became a zombie");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let corpse = stat_of(pid).expect("a zombie still has a stat line");
+        let held = zombie_children_by_parent(std::slice::from_ref(&corpse));
+        assert_eq!(held.get(&(std::process::id() as i32)), Some(&1));
+        child.wait().expect("collect the child");
+        assert!(stat_of(pid).is_none(), "a collected child leaves the table");
+    }
+
     #[test]
     fn parses_comm_containing_spaces_and_parens() {
         let stat = parse_proc_stat(&stat_line(7, "Web Content (1)", 3, 40, 2)).unwrap();

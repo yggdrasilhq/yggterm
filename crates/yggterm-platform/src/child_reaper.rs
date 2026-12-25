@@ -51,9 +51,41 @@
 //! cannot leak by construction. [`reap_child_in_background`] is the primitive
 //! underneath, for a caller that already holds a `Child` or wants the exit
 //! status reported somewhere.
+//!
+//! ## The second shape: a child the caller MEANS to wait for
+//!
+//! Fire-and-forget was only half of the leak. The larger half looks careful:
+//!
+//! ```text
+//! let mut child = command.spawn()?;
+//! stdin.write_all(script)?;          // <- returns here, `child` is dropped
+//! let output = child.wait_with_output()?;
+//! ```
+//!
+//! The wait is right there, and it is never reached. When `ssh` cannot reach a
+//! host it exits without reading its input, the write comes back `EPIPE`, `?`
+//! returns, and the corpse stays for the life of the parent. One long-lived
+//! daemon accumulated more than forty thousand of them this way, in bursts that
+//! each lasted exactly as long as some remote host was unreachable.
+//!
+//! ⚠ **Whether the write fails depends on the size of the pipe, and the pipe is
+//! not always 64 KiB.** Once a user holds more than
+//! `fs.pipe-user-pages-soft` pages of pipe buffer, every new pipe gets two
+//! pages. A script that always fitted then blocks until `ssh` gives up and
+//! fails every time, so the leak appears on busy hosts and never on a quiet
+//! one, with no change to the code.
+//!
+//! ⇒ [`run_fed_child`] is the whole sequence (feed, drain, bound, wait) with
+//! the wait on every path. [`ReapedChild`] is the guard underneath it, for a
+//! caller that needs its own loop: dropping one kills the child and collects
+//! it.
 
-use std::io;
-use std::process::{Child, Command, ExitStatus};
+use std::io::{self, Read, Write};
+use std::ops::{Deref, DerefMut};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 /// Wait for `child` on a detached thread, handing the outcome to `on_exit`.
 ///
@@ -86,11 +118,369 @@ pub fn spawn_and_reap(command: &mut Command) -> io::Result<u32> {
     Ok(pid)
 }
 
+/// A child that is collected however its owner lets go of it.
+///
+/// A bare [`Child`] is only collected on the path that reaches `wait()`. This
+/// one is collected on every other path too: an early `?`, a `return` from a
+/// timeout arm, a panic. Dropping it kills the child if it is still running and
+/// waits for it on a detached thread, so the drop itself never blocks, even on
+/// a child stuck in an uninterruptible kernel call.
+///
+/// Dereferences to [`Child`], so an owner polls and waits exactly as before.
+/// Waiting first makes the drop a no-op.
+#[derive(Debug)]
+pub struct ReapedChild {
+    child: Option<Child>,
+}
+
+impl ReapedChild {
+    pub fn spawn(command: &mut Command) -> io::Result<Self> {
+        command.spawn().map(Self::from)
+    }
+}
+
+impl From<Child> for ReapedChild {
+    fn from(child: Child) -> Self {
+        Self { child: Some(child) }
+    }
+}
+
+impl Deref for ReapedChild {
+    type Target = Child;
+
+    fn deref(&self) -> &Child {
+        self.child.as_ref().expect("the child is only taken by drop")
+    }
+}
+
+impl DerefMut for ReapedChild {
+    fn deref_mut(&mut self) -> &mut Child {
+        self.child.as_mut().expect("the child is only taken by drop")
+    }
+}
+
+impl Drop for ReapedChild {
+    fn drop(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        // Already collected, or collected by this very call: nothing is owed.
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = child.kill();
+        // The child sits in a shared slot because a failed thread spawn drops
+        // its closure, and a `Child` that went down with it would be the leak
+        // this type exists to rule out.
+        let slot = Arc::new(Mutex::new(Some(child)));
+        let collect = |slot: &Mutex<Option<Child>>| {
+            let child = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+            if let Some(mut child) = child {
+                let _ = child.wait();
+            }
+        };
+        let theirs = Arc::clone(&slot);
+        if std::thread::Builder::new()
+            .name("child-reaper".to_string())
+            .spawn(move || collect(&theirs))
+            .is_err()
+        {
+            collect(&slot);
+        }
+    }
+}
+
+/// How a [`run_fed_child`] call ended. The child has been collected, or handed
+/// to the reaper after a kill, in both cases.
+#[derive(Debug)]
+pub enum FedChildOutcome {
+    /// The child ended by itself.
+    Exited {
+        output: Output,
+        /// Set when the child stopped reading before all of the input was
+        /// written. ⚠ It is a symptom, and usually the less useful one: an
+        /// `ssh` that cannot connect also breaks this pipe, and the reason is
+        /// in `output.stderr`. Report a failed exit status first.
+        input_error: Option<io::Error>,
+    },
+    /// The deadline passed first and the child was killed. Carries whatever it
+    /// had said on stderr by then.
+    TimedOut { stderr: Vec<u8> },
+}
+
+/// Run `command` with `input` on its stdin, and collect it whatever happens.
+///
+/// Input is written on its own thread and both outputs are drained on theirs,
+/// so a child that will not read cannot block the caller and one that talks a
+/// lot cannot block itself. `timeout` covers the whole run, the writing
+/// included; `None` waits for as long as the child takes.
+///
+/// Stdin is always a pipe, closed once `input` is written, so a child waiting
+/// for end-of-file sees one. Stdout and stderr are always captured.
+///
+/// ⚠ A child that exits while a descendant still holds its stdout is not
+/// finished yet, because more output can arrive. With a deadline that ends as
+/// [`FedChildOutcome::TimedOut`]; with `None` it waits, as
+/// `Child::wait_with_output` does.
+pub fn run_fed_child(
+    command: &mut Command,
+    input: Vec<u8>,
+    timeout: Option<Duration>,
+) -> io::Result<FedChildOutcome> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = ReapedChild::spawn(command)?;
+    // An unrepresentable deadline is no deadline.
+    let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+
+    let stdout = Arc::new(Mutex::new(Vec::new()));
+    let stderr = Arc::new(Mutex::new(Vec::new()));
+    let (done, finished) = mpsc::channel::<io::Result<Option<io::Error>>>();
+    let mut outstanding = 0;
+    if let Some(mut pipe) = child.stdin.take() {
+        let done = done.clone();
+        named_thread("child-stdin", move || {
+            let _ = done.send(Ok(pipe.write_all(&input).err()));
+        })?;
+        outstanding += 1;
+    }
+    if let Some(pipe) = child.stdout.take() {
+        drain_on_a_thread("child-stdout", pipe, &stdout, done.clone())?;
+        outstanding += 1;
+    }
+    if let Some(pipe) = child.stderr.take() {
+        drain_on_a_thread("child-stderr", pipe, &stderr, done.clone())?;
+        outstanding += 1;
+    }
+    drop(done);
+
+    let taken = |buffer: &Mutex<Vec<u8>>| {
+        std::mem::take(&mut *buffer.lock().unwrap_or_else(PoisonError::into_inner))
+    };
+    let mut input_error = None;
+    while outstanding > 0 {
+        let message = match deadline {
+            Some(deadline) => {
+                finished.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            }
+            None => finished.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match message {
+            Ok(result) => {
+                input_error = result?.or(input_error);
+                outstanding -= 1;
+            }
+            // ⛔ None of the three threads is joined here: a descendant holding
+            // a pipe open would block the join past the deadline. The kill in
+            // the guard's drop is what normally ends them.
+            Err(RecvTimeoutError::Timeout) => {
+                return Ok(FedChildOutcome::TimedOut { stderr: taken(&stderr) });
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(io::Error::other("a child pipe thread ended without reporting"));
+            }
+        }
+    }
+
+    // Every pipe is closed, which for almost any child means it is exiting now.
+    let status = match deadline {
+        None => child.wait()?,
+        Some(deadline) => loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                return Ok(FedChildOutcome::TimedOut { stderr: taken(&stderr) });
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        },
+    };
+    Ok(FedChildOutcome::Exited {
+        output: Output {
+            status,
+            stdout: taken(&stdout),
+            stderr: taken(&stderr),
+        },
+        input_error,
+    })
+}
+
+fn named_thread(name: &str, body: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name(name.to_string())
+        .spawn(body)
+        .map(|_| ())
+}
+
+/// Append everything `pipe` yields to `buffer`, chunk by chunk, so that a
+/// caller giving up at a deadline still gets what arrived before it.
+fn drain_on_a_thread(
+    name: &str,
+    mut pipe: impl Read + Send + 'static,
+    buffer: &Arc<Mutex<Vec<u8>>>,
+    done: mpsc::Sender<io::Result<Option<io::Error>>>,
+) -> io::Result<()> {
+    let buffer = Arc::clone(buffer);
+    named_thread(name, move || {
+        let mut chunk = [0_u8; 16 * 1024];
+        let result = loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) => break Ok(None),
+                Ok(count) => buffer
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .extend_from_slice(&chunk[..count]),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => break Err(error),
+            }
+        };
+        let _ = done.send(result);
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
-    use std::time::Duration;
+
+    /// The state letter of `pid`, or `None` once it has left the table.
+    #[cfg(target_os = "linux")]
+    fn process_state(pid: u32) -> Option<String> {
+        // `/proc/<pid>/stat` is `pid (comm) state ...` and comm may itself
+        // contain spaces and parentheses, so the state is the first field
+        // after the LAST ')'.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let (_, rest) = stat.rsplit_once(')')?;
+        rest.split_whitespace().next().map(str::to_string)
+    }
+
+    /// Whether `pid` reaches `wanted` within ten seconds.
+    #[cfg(target_os = "linux")]
+    fn reaches_state(pid: u32, wanted: Option<&str>) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if process_state(pid).as_deref() == wanted {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Larger than the largest pipe an unprivileged user gets by default, so a
+    /// child that never reads is certain to break the write.
+    const MORE_THAN_ANY_PIPE: usize = 2 * 1024 * 1024;
+
+    /// ⛔ THE SHAPE THAT LEAKED: the child exits without reading its input.
+    ///
+    /// The first half is the control and runs the sequence the callers used to
+    /// spell out by hand. It has to leave a zombie, or this test could not tell
+    /// a fixed seam from a blind probe.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_child_that_never_reads_its_input_is_still_collected() {
+        let refuse = ["-c", "echo \"pid $$\"; echo unreachable >&2; exit 255"];
+
+        let mut by_hand = Command::new("sh")
+            .args(refuse)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn the control child");
+        let leaked = by_hand.id();
+        let written = by_hand
+            .stdin
+            .take()
+            .expect("stdin is piped")
+            .write_all(&vec![b'x'; MORE_THAN_ANY_PIPE]);
+        assert!(written.is_err(), "the control child must break the write");
+        assert!(
+            reaches_state(leaked, Some("Z")),
+            "the control failed: returning on the write error must leave a zombie"
+        );
+        let _ = by_hand.wait();
+
+        for timeout in [None, Some(Duration::from_secs(30))] {
+            let outcome = run_fed_child(
+                Command::new("sh").args(refuse),
+                vec![b'x'; MORE_THAN_ANY_PIPE],
+                timeout,
+            )
+            .expect("a refused input is an outcome, not a launch failure");
+            let FedChildOutcome::Exited { output, input_error } = outcome else {
+                panic!("the child exits at once, so no deadline can pass");
+            };
+            assert_eq!(output.status.code(), Some(255));
+            assert_eq!(output.stderr, b"unreachable\n", "the child's own reason survives");
+            assert!(input_error.is_some(), "the broken write is reported too");
+            let pid = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .trim_start_matches("pid ")
+                .parse::<u32>()
+                .expect("the child printed its pid");
+            assert_eq!(process_state(pid), None, "pid {pid} was not collected");
+        }
+    }
+
+    #[test]
+    fn a_fed_child_gets_all_of_its_input_and_an_end_of_file() {
+        let input = vec![b'y'; MORE_THAN_ANY_PIPE];
+        let outcome = run_fed_child(
+            &mut Command::new("cat"),
+            input.clone(),
+            Some(Duration::from_secs(60)),
+        )
+        .expect("run cat");
+        let FedChildOutcome::Exited { output, input_error } = outcome else {
+            panic!("cat ends when its input does");
+        };
+        assert!(output.status.success());
+        assert!(input_error.is_none());
+        assert!(output.stdout == input, "every byte comes back");
+    }
+
+    /// The deadline has to cover the WRITE. A child that neither reads nor
+    /// exits used to hold the caller inside `write_all`, before any timeout had
+    /// started counting.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_deadline_covers_a_child_that_neither_reads_nor_exits() {
+        let started = Instant::now();
+        let outcome = run_fed_child(
+            Command::new("sh").args(["-c", "echo $$ >&2; exec sleep 60"]),
+            vec![b'x'; MORE_THAN_ANY_PIPE],
+            Some(Duration::from_secs(2)),
+        )
+        .expect("a timeout is an outcome, not an error");
+        assert!(started.elapsed() < Duration::from_secs(30));
+        let FedChildOutcome::TimedOut { stderr } = outcome else {
+            panic!("a sleeping child cannot have finished");
+        };
+        let pid = String::from_utf8_lossy(&stderr)
+            .trim()
+            .parse::<u32>()
+            .expect("what the child said before the deadline is kept");
+        assert!(reaches_state(pid, None), "pid {pid} was not killed and collected");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_the_guard_collects_a_running_child_and_an_exited_one() {
+        let running = ReapedChild::spawn(Command::new("sleep").arg("60")).expect("spawn sleep");
+        let running_pid = running.id();
+        drop(running);
+        assert!(reaches_state(running_pid, None), "a running child must be killed");
+
+        let exited = ReapedChild::spawn(&mut Command::new("true")).expect("spawn true");
+        let exited_pid = exited.id();
+        assert!(reaches_state(exited_pid, Some("Z")), "the control: it is a zombie until then");
+        drop(exited);
+        assert!(reaches_state(exited_pid, None), "an exited child must be collected");
+    }
 
     /// The primitive reports the status, which is the observable proof that a
     /// `wait()` actually happened — a handle that was merely dropped can never
@@ -127,15 +517,6 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_reaped_child_leaves_no_zombie_and_the_probe_can_see_one() {
-        fn process_state(pid: u32) -> Option<String> {
-            // `/proc/<pid>/stat` is `pid (comm) state ...` and comm may itself
-            // contain spaces and parentheses, so the state is the first field
-            // after the LAST ')'.
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            let (_, rest) = stat.rsplit_once(')')?;
-            rest.split_whitespace().next().map(str::to_string)
-        }
-
         let child = Command::new("sh")
             .args(["-c", "exit 0"])
             .spawn()
