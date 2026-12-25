@@ -141,14 +141,30 @@ done
 # ⚠ Only entries untouched for over a day, and only shapes we can identify: a
 #   live session keeps its scratch warm, and reaping a running agent out from
 #   under itself would trade a memory leak for lost work.
-for m in $(awk "\$3==\"tmpfs\"{print \$2}" /proc/mounts | sort -u); do
+#
+# A directory changes its own mtime only when an entry is added to or removed
+# from it, so an old-looking directory can hold files a live agent wrote a minute
+# ago. Staleness is therefore judged over the whole tree, and a tree that cannot
+# be read in full is kept. YGG_SCRATCH_GUARD_TMPFS names the roots for a test.
+stale_tree() { local fresh; fresh=$(find "$1" -mtime -2 -print -quit 2>/dev/null) && [ -z "$fresh" ]; }
+reap() { # reads NUL-separated directories on stdin
+  local d n=0
+  while IFS= read -r -d "" d; do stale_tree "$d" && rm -rf "$d" 2>/dev/null && n=$((n+1)); done
+  [ "$n" -gt 0 ] && echo "reaped $n stale $1"
+}
+if [ -n "${YGG_SCRATCH_GUARD_TMPFS:-}" ]; then
+  mounts="$YGG_SCRATCH_GUARD_TMPFS"
+else
+  mounts=$(awk "\$3==\"tmpfs\"{print \$2}" /proc/mounts | sort -u | grep -E "^(/tmp|/run/user/.*)$")
+fi
+for m in $mounts; do
   [ -d "$m" ] || continue
-  case "$m" in /run/user/*|/tmp) ;; *) continue ;; esac
-  find "$m" -mindepth 2 -maxdepth 2 -type d -mtime +1 \
-       \( -path "*/claude-*/*" -o -path "*/codex-*/*" \) \
-       -exec rm -rf {} + 2>/dev/null && echo "reaped stale agent scratch under $m"
-  find "$m" -mindepth 1 -maxdepth 1 -type d -mtime +1 -name "codex-litellm-*" \
-       -exec rm -rf {} + 2>/dev/null && echo "reaped stale provisioner dirs under $m"
+  # A provisioner directory is one unit: kept or removed whole, never in parts.
+  find "$m" -mindepth 1 -maxdepth 1 -type d -name "codex-litellm-*" -print0 2>/dev/null \
+    | reap "provisioner dirs under $m"
+  find "$m" -mindepth 2 -maxdepth 2 -type d \( -path "*/claude-*/*" -o -path "*/codex-*/*" \) \
+       ! -path "*/codex-litellm-*" -print0 2>/dev/null \
+    | reap "agent scratch under $m"
 done'
   ENF="$(run "$REAP" 2>/dev/null)"
   [ -n "$ENF" ] && add "$ENF"

@@ -165,10 +165,18 @@ def cmd_tick(a):
         log("clear")
         return 0
 
-    # SPACE breaches self-heal: reaping stale scratch needs no human.
+    # SPACE breaches self-heal: reaping stale scratch needs no human. The reap
+    # runs on the machine that was measured, never on whichever machine happens
+    # to be running this watch, and never under --dry-run.
     if "tmpfs" in str(r.get("panics", "")):
-        rc, _ = run([str(GUARD_SH), "--enforce"], timeout=600)
-        log(f"ran the scratch guard with --enforce (rc={rc})")
+        host = r.get("host")
+        if a.dry_run:
+            log(f"[dry-run] would run the scratch guard on {host or 'an unnamed host'}")
+        elif not host:
+            log("⚠ the measurement names no host — not reaping anywhere")
+        else:
+            rc, _ = run([str(GUARD_SH), "--host", host, "--enforce"], timeout=600)
+            log(f"ran the scratch guard on {host} with --enforce (rc={rc})")
 
     watchers = subs()
     if not watchers:
