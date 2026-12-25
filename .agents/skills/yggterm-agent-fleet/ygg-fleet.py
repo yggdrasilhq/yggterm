@@ -30,9 +30,8 @@ def run(cmd, timeout=30):
 
 def fleet_hosts():
     try:
-        raw = FLEET_HOSTS_FILE.read_text().split()
-        hosts = [x for h in raw if not h.startswith("#") for x in h.split(",") if x.strip()]
-        return hosts or []
+        return [h for line in FLEET_HOSTS_FILE.read_text().splitlines()
+                for h in line.split("#", 1)[0].replace(",", " ").split()]
     except Exception:
         return []
 

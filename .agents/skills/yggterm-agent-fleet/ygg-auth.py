@@ -596,7 +596,9 @@ def ssh_dest_candidates(dest):
 def load_fleet_hosts():
     try:
         with open(FLEET_HOSTS_FILE) as f:
-            hosts = [h.strip() for h in f.read().split(",") if h.strip()]
+            # commas and lines separate; a space inside an entry stays a bad host
+            hosts = [h.strip() for line in f.read().splitlines()
+                     for h in line.split("#", 1)[0].split(",") if h.strip()]
     except OSError:
         return []
     for h in hosts:
@@ -611,7 +613,7 @@ def save_fleet_hosts(hosts):
         require_valid_host(h, "fleet host")
     os.makedirs(STORE_ROOT, exist_ok=True)
     with open(FLEET_HOSTS_FILE, "w") as f:
-        f.write(",".join(hosts))
+        f.write(",".join(hosts) + "\n")
 
 
 def remote_command(argv) -> str:

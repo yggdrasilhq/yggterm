@@ -379,7 +379,8 @@ def fleet_hosts(explicit):
     if explicit:
         return [h.strip() for h in explicit.split(",") if h.strip()]
     if FLEET_HOSTS_FILE.is_file():
-        hosts = [h.strip() for h in FLEET_HOSTS_FILE.read_text().split(",") if h.strip()]
+        hosts = [h.strip() for line in FLEET_HOSTS_FILE.read_text().splitlines()
+                 for h in line.split("#", 1)[0].split(",") if h.strip()]
         if hosts:
             return hosts
     return [hostname()]
