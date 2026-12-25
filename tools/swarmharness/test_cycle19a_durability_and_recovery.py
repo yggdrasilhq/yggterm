@@ -41,6 +41,9 @@ def _discover_k1_modules() -> tuple[str, ...]:
 
 # Cross-part sites owned by the parallel worker; ordinals are within each function.
 K1_EXEMPT_SITES: dict[tuple[str, str, str, int], str] = {
+    ("composer_reader_feed.py", "main", "open", 0): "cross-part a: the feed is installed as a lone file without durable_fs; it syncs file and directory itself",
+    ("composer_reader_feed.py", "main", "write", 0): "cross-part a: the feed is installed as a lone file without durable_fs; it syncs file and directory itself",
+    ("composer_reader_feed.py", "main", "replace", 0): "cross-part a: the feed is installed as a lone file without durable_fs; it syncs file and directory itself",
     ("auth_lease_authority.py", "_flock", "open", 0): "cross-part b: advisory lock",
     ("broker_worker_adapter.py", "_op_lock", "open", 0): "cross-part b: advisory lock",
     ("broker_worker_adapter.py", "_supervise", "open", 0): "cross-part a: child capture streams sealed at exit",
@@ -226,7 +229,7 @@ class Cycle19AK1Tests(unittest.TestCase):
                          "raw filesystem writes must pass through durable_fs")
         cross_part = {"auth_run_lease.py", "auth_lease_authority.py", "auth_run_admission.py",
                       "review_invocation.py", "broker_worker_adapter.py", "composer_managed_assembly.py",
-                      "composer_managed_runner.py", "review_jobs.py"}
+                      "composer_managed_runner.py", "review_jobs.py", "composer_reader_feed.py"}
         for site, reason in K1_EXEMPT_SITES.items():
             self.assertIn(site[0], cross_part)
             self.assertTrue(reason.startswith(("cross-part a:", "cross-part b:")))
