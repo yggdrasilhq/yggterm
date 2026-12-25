@@ -1800,7 +1800,7 @@ Mechanics an agent must know before relying on it:
 - **Applies to NEW invocations.** A running codex/claude session keeps the
   tokens it loaded at start; check running sessions and place accounts between jobs.
 - **Refresh grants never leave their writer host; access tokens move only by
-  pull.** The store is `~/.yggterm/auth/<harness>/` — never in
+  pull.** The store is `~/.ygg/auth/<harness>/` — never in
   `~/.yggterm/memory`, never posted to a board, never synced. A reader receives
   the access + id token over ssh (`access --for-reader`, refuses a terminal) and
   stores it with a sentinel where the refresh token was. No verb prints a token.
@@ -1833,7 +1833,25 @@ piecemeal edit of harness state. Everything else in that law stands.
   the writer, and a reader never refreshes. A grant is presented only when the
   roster is known, every peer answered, and no peer holds a newer grant
   (`_refresh_gate`); a grant the provider refused is not presented again.
+  While a native CLI holds the writer's live file, renewal waits and the current
+  access token is served as long as more than an hour is left on it
+  (`renewal_deferred`; `sync` reports `writer_deferred`). A reader whose own CLI
+  holds the live file cannot install a pulled copy; `sync` reports
+  `local_deferred` and writes nothing. `capture` of a codex
+  login is refused when a peer already writes that account with a newer grant, or
+  is its writer of record for the same one. The refusal records that peer as the
+  writer, and `sync` follows the same rule, so it holds a reader copy instead of
+  claiming the grant. A copy that names another writer is not served: `access`
+  answers `not_writer`, `fetch` and `sync` pull from the named host, and `switch`
+  keeps the declined grant without claiming it. `access` and `refresh` on a copy
+  nobody has claimed do not hold this election.
   `login` is refused while any host refreshed the account within 30 days.
+- **A unit that needs a token while renewal waits must skip, not fail.**
+  `tools/swarmharness/composer_reader_feed.py -- TICK ...` places a reader copy
+  and runs the tick. While a CLI is busy (here or on the writer), or the writer
+  or a peer is asleep, it uses a token with more than an hour left, and without
+  one it exits 0 without the tick and says why. A writer that refuses, or rejects
+  the ssh key, fails the unit and the tick does not run, cached copy or not.
 
 - **Provenance makes single-writer enforceable** (dream ACK-68ce18afa6, built
   2026-09-20): every mutating verb stamps `~/.yggterm/auth/<harness>/.provenance.json`

@@ -624,12 +624,19 @@ def remote_command(argv) -> str:
     return shlex.join(str(a) for a in argv)
 
 
+# A peer receives this script on stdin, so it has no file to read its own bytes back from. A peer
+# verb can still need them: a writer that renews inside `access` asks ITS peers first, and `sync`
+# does the same. The bootstrap keeps the bytes it was handed where _self_bytes() finds them.
+REMOTE_BOOTSTRAP = ("import sys; _YGG_PIPED_SOURCE = sys.stdin.buffer.read(); "
+                    "exec(compile(_YGG_PIPED_SOURCE, '<stdin>', 'exec'))")
+
+
 def ssh_script(host_dest, argv, script_bytes, timeout=40):
     """Run this script on a remote host via stdin (no remote install needed)."""
     if not isinstance(host_dest, str) or host_dest.startswith("-") or not valid_host(host_dest):
         raise AuthError(6, f"invalid ssh destination: {host_dest!r}")
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", host_dest,
-           remote_command(["python3", "-", *argv])]
+           remote_command(["python3", "-c", REMOTE_BOOTSTRAP, *argv])]
     try:
         return subprocess.run(cmd, input=script_bytes, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -805,7 +812,7 @@ def cmd_reconcile(args):
     if getattr(args, 'fleet', False):
         # Each enrolled peer PULLS this writer's stored portable profile.
         # No native activation, no keyrings, no remote refresh, no broad sync.
-        script = open(os.path.abspath(__file__), 'rb').read()
+        script = _self_bytes()
         peers = {}
         hosts = load_fleet_hosts()
         if not hosts:
@@ -836,8 +843,23 @@ def cmd_reconcile(args):
 
 def _capture_locked(harness, record, slug, path, ident):
     atomic_write_json(path, record)
-    stamp_provenance(harness, slug, record=record, writer=HOSTNAME, source="capture",
-                     writer_updated_at=time.time())
+    if is_reader_record(record):
+        # A reader copy holds no grant, so capturing it cannot make this host the writer:
+        # the sentinel in its place names who is.
+        rt = (_claude_oauth(record).get("refreshToken") if "claudeAiOauth" in record
+              else _tokens_of(record).get("refresh_token"))
+        claim = {"writer": rt[len(READER_RT_PREFIX):], "role": "reader"}
+    else:
+        claim = {"writer": HOSTNAME, "role": "writer"}
+        entry = load_provenance(harness).get(slug) or {}
+        declined = entry.get("declined_epoch")
+        if (entry.get("writer") not in (None, HOSTNAME) and declined is not None
+                and (_native_epoch(record) or 0) <= declined):
+            # The grant the election declined, captured again by `switch` or `reconcile`:
+            # the copy is kept and the writer stays the other host. A newer login claims.
+            claim = {}
+    stamp_provenance(harness, slug, record=record, source="capture",
+                     writer_updated_at=time.time(), **claim)
     return {**ident, "slug": slug, "path": path}
 
 
@@ -1786,8 +1808,52 @@ def cmd_list(args):
 
 
 
+def _outranks(row, harness, local_epoch, of_record):
+    """Does this peer keep the lineage rather than us? With a newer grant, always. With the
+    same codex grant, only when the peer is its writer of record and this host is not: two
+    hosts that never claimed it, or a claim held here, are not the peer's to take."""
+    if row.get("host") == HOSTNAME or row.get("kind") != "writer":
+        return False
+    theirs = row.get("last_refresh_epoch") or 0
+    if theirs > local_epoch:
+        return True
+    return (harness == "codex" and theirs == local_epoch and theirs > 0
+            and of_record != HOSTNAME and row.get("of_record") == row.get("host"))
+
+
+def _capture_election(harness, name):
+    """One writer per lineage, decided when a grant is first stored. A peer that outranks
+    this login keeps it: claiming it here too makes two writers, and each rotation then
+    kills the other. The refusal records that peer as the writer, so a later `sync` pulls
+    from it, asleep or not, and does not claim the grant after all. A newer native login
+    here wins. A peer that does not answer does not block the capture."""
+    record = live_record(harness, required=True)
+    slug = identity_of(record, harness)["slug"]
+    if is_reader_record(record) or not (name or slug):
+        return
+    slug = slug_for(name or slug)
+    mine = _native_epoch(record) or 0
+    of_record = get_writer(harness, slug)
+    for row in fleet_evidence(harness, slug, _self_bytes()):
+        if not _outranks(row, harness, mine, of_record):
+            continue
+        with fleet_lock():
+            # A stored copy newer than the peer's keeps its stamp: only the login is declined.
+            stored = local_lineage(harness, slug)[1]
+            if stored is None or _outranks(row, harness, _native_epoch(stored) or 0, of_record):
+                stamp_provenance(harness, slug, writer=row["host"], role="reader", source="election",
+                                 declined_epoch=mine, writer_updated_at=time.time())
+        newer = (row.get("last_refresh_epoch") or 0) > mine
+        raise AuthError(5, f"{slug}: {row['host']} already writes this account with "
+                           f"{'a newer' if newer else 'this same'} grant; not captured here. "
+                           f"Run `ygg auth sync --harness {harness} --slug {slug}` to hold a reader copy.",
+                        {"reason": "writer_elsewhere", "writer": row["host"]})
+
+
 def cmd_capture(args):
     harness = require_capable(require_harness(args.harness), "capture", "capture")
+    if harness == "codex" and not _READ_ONLY[0]:
+        _capture_election(harness, args.name)
     with fleet_lock():
         got = capture(harness, name=args.name, lock_held=True)
     return {"captured": got["slug"], "path": got["path"], "email": got["email"], "plan": got["plan"]}
@@ -2640,8 +2706,10 @@ def fetch_remote(host, harness, slug, activate=False):
     script_bytes = _self_bytes()
     writer = host
     ev = _remote_evidence(host, harness, slug, script_bytes)
-    if ev.get("kind") == "reader" and ev.get("writer") and ev["writer"] != host:
-        writer = ev["writer"]
+    # A reader names its writer; so does a host whose own copy is not the writer's (`orphan`).
+    named = ev.get({"reader": "writer", "orphan": "of_record"}.get(ev.get("kind")))
+    if named and named != host:
+        writer = named
     bundle = pull_access(harness, slug, writer, script_bytes)
     with fleet_lock():
         apply_reader_bundle(harness, slug, bundle, writer, lock_held=True)
@@ -2675,12 +2743,20 @@ READER_RT_PREFIX = "ygg-reader:"
 ACCESS_REFRESH_AHEAD_S = 3 * 86400   # writer refreshes when the access token has < 3 days left
 ACCESS_PULL_AHEAD_S = 2 * 86400      # reader pulls when the access token has < 2 days left
 SIGN_IN_IDLE_FLOOR_S = 30 * 86400    # sign-in only after 30 days with no refresh anywhere
+ACCESS_SERVE_FLOOR_S = 3600          # with less left, a held renewal is an error, not a deferral
 
 
 def _self_bytes():
     """This script's own bytes. Sent over ssh so a peer runs exactly this revision."""
-    with open(os.path.abspath(__file__), "rb") as f:
-        return f.read()
+    piped = globals().get("_YGG_PIPED_SOURCE")   # set by REMOTE_BOOTSTRAP on a peer
+    if piped:
+        return piped
+    try:
+        with open(os.path.abspath(__file__), "rb") as f:
+            return f.read()
+    except (OSError, NameError):
+        raise AuthError(5, "this script was piped to python without its bootstrap and cannot send itself "
+                           "on to a peer; run an installed copy", {"reason": "no_self_source"})
 
 
 def _tokens_of(record):
@@ -2828,10 +2904,30 @@ def _persist_writer(harness, slug, rec, refreshed):
         _restart_codex_for(harness)
 
 
+def _deferred_access(harness, slug, src, rec, exp):
+    """A renewal is due but a native CLI holds the live file. Handing out the token that
+    is already there rotates nothing, so while it has enough life left it is served as it
+    is, with the reason. None: nothing holds the renewal, or too little is left to serve."""
+    live = live_record(harness)
+    if live is None or identity_of(live, harness)["slug"] != slug:
+        return None
+    try:
+        native_writer_hold(harness)
+        return None
+    except AuthError as hold:
+        if exp is None or exp - time.time() <= ACCESS_SERVE_FLOOR_S:
+            return None
+        if src == "live":
+            _persist_writer(harness, slug, rec, refreshed=False)
+        return {**access_bundle(rec, harness, slug), "renewal_deferred": hold.details.get("reason"),
+                "renewal_deferred_note": str(hold)[:200]}
+
+
 def _writer_access(harness, slug):
     """Writer side. Returns (access bundle, refreshed?) for a lineage this host
     refreshes. A READ never rotates: the grant runs only when the access token is
-    near expiry. The refresh token is never in the return value."""
+    near expiry, and waits while a native CLI holds the live file (the bundle then
+    carries `renewal_deferred`). The refresh token is never in the return value."""
     with fleet_lock():
         src, rec = local_lineage(harness, slug)
         if rec is None:
@@ -2840,6 +2936,12 @@ def _writer_access(harness, slug):
             writer = get_writer(harness, slug)
             raise AuthError(6, f"{slug} is a reader copy here; its writer is {writer}",
                             {"reason": "not_writer", "writer": writer})
+        of_record = get_writer(harness, slug)
+        if harness != "claude" and of_record not in (None, HOSTNAME):
+            # A full grant, but the election gave the lineage to another host. Serving it
+            # would stamp this host as the writer again. (claude follows the newest login.)
+            raise AuthError(6, f"{slug}: the writer of record is {of_record}, not this host",
+                            {"reason": "not_writer", "writer": of_record})
         exp = access_expiry(rec)
         ahead = CLAUDE_REFRESH_AHEAD_S if harness == "claude" else ACCESS_REFRESH_AHEAD_S
         if exp is not None and exp - time.time() > ahead:
@@ -2851,10 +2953,16 @@ def _writer_access(harness, slug):
             # adds nothing and repeats the refusal; a new grant changes the hash and re-arms.
             raise AuthError(5, f"{slug}: this grant was refused by the provider and is not presented again",
                             {"reason": "reauth_required"})
+        # Asked before the fleet is: while this holds, nothing is presented, so no peer
+        # (asleep or not) has a say in handing out what is already here.
+        deferred = _deferred_access(harness, slug, src, rec, exp)
+        if deferred is not None:
+            return deferred, False
         why = _refresh_gate(fleet_evidence(harness, slug, _self_bytes()), _native_epoch(rec) or 0,
                             strict=harness != "claude")
         if why:
-            raise AuthError(5, f"refresh held for {slug}: {why}", {"reason": "held_unproven"})
+            raise AuthError(5, f"refresh held for {slug}: {why}",
+                            {"reason": "held_unproven", "waiting_on_peer": why.startswith("a peer is unreachable")})
         live = live_record(harness)
         if live is not None and identity_of(live, harness)["slug"] == slug:
             # A refresh here would end in replacing native auth. Hold before
@@ -2946,28 +3054,53 @@ def apply_reader_bundle(harness, slug, bundle, writer, lock_held=False, supersed
     return {"slug": slug, "writer": writer, "access_expires_at": bundle.get("access_expires_at")}
 
 
+SSH_REJECTIONS = ("Permission denied", "Host key verification failed")
+
+
 def pull_access(harness, slug, writer, script_bytes):
     """Ask the writer for its current access bundle over ssh. The writer runs THIS
     revision from stdin, so no remote install is needed. The bundle is parsed here
     and never printed; the refresh grant is never requested."""
-    last = "no destination tried"
+    last, refusal, unreachable = "no destination tried", {}, True
     for dest in ssh_dest_candidates(writer):
-        proc = peer_script(dest, ["access", "--harness", harness, "--slug", slug, "--for-reader"],
+        proc = peer_script(dest, ["access", "--harness", harness, "--slug", slug, "--for-reader", "--json"],
                            script_bytes, timeout=60)
         if proc is None:
             last = f"ssh {dest} timed out"
             continue
         if proc.returncode != 0:
-            last = f"ssh {dest}: {proc.stderr.decode('utf-8', 'replace').strip()[-200:] or proc.returncode}"
+            try:     # the writer's own refusal, with its reason; anything else is ssh's stderr
+                error = json.loads(proc.stdout.decode("utf-8"))["error"]
+                last = f"ssh {dest}: {str(error['message'])[:200]}"
+                refusal = {"writer_reason": error.get("reason"), "named_writer": error.get("writer"),
+                           "waiting_on_peer": bool(error.get("waiting_on_peer"))}
+                unreachable = False
+            except (ValueError, KeyError, TypeError, AttributeError):
+                said = proc.stderr.decode("utf-8", "replace")
+                last = f"ssh {dest}: {said.strip()[-200:] or proc.returncode}"
+                # 255 is ssh itself failing. A rejected key is a fault to fix, not a sleeping host.
+                if proc.returncode != 255 or any(s in said for s in SSH_REJECTIONS):
+                    unreachable = False
             continue
         try:
             bundle = json.loads(proc.stdout.decode("utf-8"))
         except ValueError:
-            last = f"{dest}: unparseable access bundle"
+            last, unreachable = f"{dest}: unparseable access bundle", False
             continue
         remember_ssh_dest(dest)
         return bundle
-    raise AuthError(5, f"could not pull {slug} access from {writer}: {last}", {"reason": "pull_failed"})
+    raise AuthError(5, f"could not pull {slug} access from {writer}: {last}",
+                    {"reason": "pull_failed", "writer_reason": None, **refusal,
+                     "writer_unreachable": unreachable})
+
+
+def _pull_from(harness, slug, writer, script_bytes, local_epoch):
+    """Become (or stay) a reader of `writer`. A full copy of the very grant the writer holds
+    may be replaced by the reader copy: nothing is lost with it."""
+    bundle = pull_access(harness, slug, writer, script_bytes)
+    same = (harness == "codex" and local_epoch > 0
+            and _native_epoch({"last_refresh": bundle.get("last_refresh")}) == local_epoch)
+    apply_reader_bundle(harness, slug, bundle, writer, supersede=same)
 
 
 def local_evidence(harness, slug):
@@ -3039,6 +3172,18 @@ def _reauth_refused(slug, rows, failure):
     return AuthError(5, msg, {"reason": reason, "failure": str(failure)[:200]})
 
 
+# Reasons a pulled copy cannot be installed that lie with THIS host's live file, not with the grant.
+LOCAL_HOLDS = ("native_cli_running", "native_cli_unverifiable")
+
+
+def _held_here(slug, writer, exc):
+    """The `sync` row for a local hold. A running CLI is a wait; a process table that cannot be
+    read is a fault and is raised as it is."""
+    if exc.details.get("reason") != "native_cli_running":
+        raise exc
+    return {"slug": slug, "state": "local_deferred", "writer": writer, "note": str(exc)[:200]}
+
+
 def recover_lineage(harness, slug, script_bytes, failure, lock_held=False):
     """This host's grant for the lineage is dead. Only a copy NEWER than the dead one can
     be live: any older copy was rotated out before it, and presenting it can make the
@@ -3056,6 +3201,8 @@ def recover_lineage(harness, slug, script_bytes, failure, lock_held=False):
         bundle = pull_access(harness, slug, best["host"], script_bytes)
         apply_reader_bundle(harness, slug, bundle, best["host"], lock_held=lock_held, supersede=True)
     except AuthError as exc:
+        if exc.details.get("reason") in LOCAL_HOLDS:
+            raise          # a newer copy is there; only this host's live file is in the way
         raise _reauth_refused(slug, rows, f"{failure}; {best['host']}: {exc}")
     return {"slug": slug, "state": "lineage_moved", "writer": best["host"]}
 
@@ -3324,14 +3471,35 @@ def sync_lineage(harness, slug, script_bytes, force=False):
         # from its own copy unless its access token is close to expiry, and the reader's
         # copy of last_refresh then tracks the writer's latest refresh (never stale).
         try:
-            bundle = pull_access(harness, slug, writer, script_bytes)
-            apply_reader_bundle(harness, slug, bundle, writer)
+            try:
+                _pull_from(harness, slug, writer, script_bytes, _native_epoch(rec) or 0)
+            except AuthError as exc:
+                named = exc.details.get("named_writer")
+                if exc.details.get("writer_reason") != "not_writer" or named in (None, writer, HOSTNAME):
+                    raise
+                writer = named          # the host asked has handed the lineage on: follow it once
+                _pull_from(harness, slug, writer, script_bytes, _native_epoch(rec) or 0)
             return {"slug": slug, "state": "reader_pulled", "writer": writer}
         except AuthError as exc:
+            if exc.details.get("reason") in LOCAL_HOLDS:
+                return _held_here(slug, writer, exc)
+            deferred = {"slug": slug, "state": "writer_deferred", "writer": writer, "note": str(exc)[:200]}
+            if exc.details.get("writer_reason") == "native_cli_running" or exc.details.get("waiting_on_peer"):
+                # The writer is alive and holding its own renewal: nothing to recover.
+                return deferred
+            unreachable = bool(exc.details.get("writer_unreachable"))
             if not is_reader_record(rec):
                 return {"slug": slug, "state": "orphan_unresolved", "writer": writer,
-                        "note": str(exc)[:160]}
-            return recover_lineage(harness, slug, script_bytes, exc)
+                        "note": str(exc)[:160], "writer_unreachable": unreachable}
+            try:
+                return recover_lineage(harness, slug, script_bytes, exc)
+            except AuthError as failed:
+                if failed.details.get("reason") in LOCAL_HOLDS:
+                    return _held_here(slug, writer, failed)
+                # A writer that does not answer proves nothing about its grant.
+                if not unreachable:
+                    raise
+                return deferred
     # A writer-capable copy that another host holds a NEWER grant for is a rotated-out
     # member of the family. Presenting it can make the provider revoke the whole family,
     # so it is never refreshed here: it is demoted by pulling from the newest writer.
@@ -3340,13 +3508,11 @@ def sync_lineage(harness, slug, script_bytes, force=False):
     # "does someone hold a newer grant" is asked at most every CLAUDE_DISCOVERY_EVERY_S.
     ask_peers = harness != "claude" or _due("peers:" + slug, 0 if force else CLAUDE_DISCOVERY_EVERY_S)
     rows = fleet_evidence(harness, slug, script_bytes) if ask_peers else []
-    newer = [r for r in rows if r.get("host") != HOSTNAME and r.get("kind") == "writer"
-             and (r.get("last_refresh_epoch") or 0) > local_epoch]
+    newer = [r for r in rows if _outranks(r, harness, local_epoch, of_record)]
     if newer:
         best = max(newer, key=lambda r: r["last_refresh_epoch"])
         try:
-            bundle = pull_access(harness, slug, best["host"], script_bytes)
-            apply_reader_bundle(harness, slug, bundle, best["host"])
+            _pull_from(harness, slug, best["host"], script_bytes, local_epoch)
             return {"slug": slug, "state": "superseded_moved", "writer": best["host"]}
         except AuthError as exc:
             return {"slug": slug, "state": "superseded_unresolved", "writer": best["host"],
@@ -3356,6 +3522,8 @@ def sync_lineage(harness, slug, script_bytes, force=False):
     try:
         _bundle, refreshed = _writer_access(harness, slug)
         row = {"slug": slug, "state": "writer_refreshed" if refreshed else "writer_fresh"}
+        if _bundle.get("renewal_deferred"):
+            row.update(state="writer_deferred", note=_bundle["renewal_deferred_note"])
         if harness == "claude":
             fam = claude_family(local_lineage(harness, slug)[1] or {})
             if fam and fam != prev:
@@ -5737,6 +5905,10 @@ def cmd_access(args):
     if not args.slug:
         raise AuthError(6, "access needs --slug")
     bundle, _refreshed = _writer_access(harness, slug_for(args.slug))
+    if bundle.get("renewal_deferred"):
+        left = (bundle.get("access_expires_at") or 0) - time.time()
+        print(f"⚠️  renewal deferred, serving the current access token ({left / 3600:.1f}h left): "
+              f"{bundle['renewal_deferred_note']}", file=sys.stderr)
     peer = _peer_usage(harness, slug_for(args.slug))
     if peer:
         bundle = {**bundle, "usage": peer}
@@ -6138,7 +6310,7 @@ def cmd_fleet(args):
                 save_fleet_hosts(hosts)
         else:
             hosts = load_fleet_hosts() or [HOSTNAME]
-        script_bytes = open(os.path.abspath(__file__), "rb").read()
+        script_bytes = _self_bytes()
         for host in hosts:
             if host == HOSTNAME:
                 rows[host] = cmd_status(type("NS", (), {"harness": harness})())
@@ -6167,7 +6339,7 @@ def cmd_doctor(args):
         if not writer or writer in (HOSTNAME, "unknown", "litellm"):
             continue
         hosts_needed.add(writer)
-    script_bytes = open(os.path.abspath(__file__), "rb").read()
+    script_bytes = _self_bytes()
     remote_prov = {}
     for host in hosts_needed:
         require_valid_host(host, "peer host")
@@ -7979,6 +8151,7 @@ def main(argv=None):
                        help="writer side of a reader pull (machine verb; emits access tokens on stdout only)")
     p.add_argument("--slug", required=True)
     p.add_argument("--for-reader", action="store_true")
+    p.add_argument("--json", action="store_true", help="report a refusal as JSON, with its reason")
     p.set_defaults(func=cmd_access)
 
     p = sub.add_parser("evidence", parents=[sub_parent],
@@ -8193,7 +8366,8 @@ def main(argv=None):
     finally:
         _READ_ONLY[0] = prev_ro
     if args.json:
-        print(json.dumps(out, indent=2))
+        if not out.get("_printed"):     # `access` has written its bundle already
+            print(json.dumps(out, indent=2))
     else:
         if args.verb == "status":
             if args.harness == "all":
