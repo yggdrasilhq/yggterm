@@ -221,7 +221,7 @@ impl LiveDaemonCensus {
         };
         let listening = all
             .into_iter()
-            .filter(|path| path.parent() == Some(home_dir))
+            .filter_map(|path| socket_path_in_home(&path, home_dir))
             .collect();
         Self::from_parts(listening, true).with_rollback_versions(
             Self::installed_rollback_versions(home_dir),
@@ -280,6 +280,29 @@ impl LiveDaemonCensus {
     pub(crate) fn listening_paths(&self) -> &HashSet<PathBuf> {
         &self.listening
     }
+}
+
+/// This socket path as `home_dir` spells it, or `None` when it lives elsewhere.
+///
+/// ⛔ ONE HOME CAN HAVE TWO SPELLINGS. When the home directory is reachable
+/// through a link as well as by its own name, the kernel reports each socket by
+/// whichever spelling its daemon was started with. Comparing the text made a
+/// daemon started under the other spelling invisible: its name read as free to
+/// take, its socket file as litter to remove, and the daemon itself as absent
+/// from every census. The directory is what has to match, not the string.
+pub(crate) fn socket_path_in_home(path: &Path, home_dir: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    if parent == home_dir {
+        return Some(path.to_path_buf());
+    }
+    // Most sockets on a host are nobody's daemon; only a matching name is worth
+    // the two directory lookups.
+    let name = path.file_name()?;
+    if !name.to_str()?.contains("server-") && !name.to_str()?.contains("handoff-") {
+        return None;
+    }
+    (fs::canonicalize(parent).ok()? == fs::canonicalize(home_dir).ok()?)
+        .then(|| home_dir.join(name))
 }
 
 /// Does a LIVE daemon still answer to this NAME?
@@ -1404,5 +1427,32 @@ Num       RefCount Protocol Flags    Type St Inode Path
             "a second sweep inside the interval must not run"
         );
         assert!(run_socket_sweep_if_due(home, None, now + SOCKET_SWEEP_INTERVAL_MS + 1).is_some());
+    }
+
+    /// One directory, two spellings: a daemon started under either is alive.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_daemon_is_seen_through_either_spelling_of_its_home() {
+        let tmp = Scratch::new("two-spellings");
+        let (real, link) = (tmp.path().join("real"), tmp.path().join("link"));
+        fs::create_dir_all(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // Bound through the link, asked about through the real name.
+        let _live = UnixListener::bind(link.join("server-1-2-3.sock")).unwrap();
+        let asked = real.join("server-1-2-3.sock");
+        let census = LiveDaemonCensus::gather(&real);
+        assert!(
+            socket_name_is_a_live_daemons_address(&census, &asked),
+            "a live daemon was invisible, so its name read as free to take"
+        );
+        assert_eq!(
+            classify_socket_entry(&asked, Some(&asked), true, &census, None, Some(1), 9 * DAY_MS),
+            SocketVerdict::Keep(KeepReason::Listening),
+            "and its socket file read as litter"
+        );
+        // Another home's daemon stays another home's.
+        let other = tmp.path().join("other");
+        fs::create_dir_all(&other).unwrap();
+        assert_eq!(LiveDaemonCensus::gather(&other).live_socket_count(), 0);
     }
 }

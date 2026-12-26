@@ -240,6 +240,19 @@ owner reports that runtime key, the daemon records
 evidence only and must not make the current daemon proxy terminal I/O to itself
 through a stale preserved-owner route.
 
+Only the owner can give a session up. When a lookup fails, or the answer "not
+mine" comes from a process other than the recorded owner, and that owner is
+still a live daemon, the record stays and the daemon writes
+`hot_update/preserved_owner_kept_unheard` with `owner_pid` and `answered_by`
+(null when nobody answered). Opening such a row writes
+`terminal_ensure/ensure_waits_for_live_owner` and returns an error the client
+retries, instead of starting a second process for a session that is still
+running. A steady stream of either event for one owner means that owner has no
+working name: compare `versioned_socket_name_reclaimed` and
+`lingering_daemon_socket_bound`, which should follow within about fifteen
+seconds. `tools/e2e/daemon_name_rig.py` drives these states with two real
+daemons in a throwaway home.
+
 For prompt-follow incidents, app-control also reports viewport provenance:
 `public_viewport_y` is xterm.js's public buffer counter, `visual_viewport_y` is
 derived from the DOM viewport scroll position, `viewport_y` is the effective

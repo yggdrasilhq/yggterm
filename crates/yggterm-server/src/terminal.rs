@@ -1298,10 +1298,21 @@ impl TerminalManager {
         results
     }
 
+    /// Is the terminal behind this key the one its row describes?
+    ///
+    /// ⛔ AN ADOPTED TERMINAL ALWAYS IS. It arrived from another daemon while its
+    /// process was running, and the row beside it was rebuilt from saved state,
+    /// which does not keep a command row's command: such a row comes back
+    /// describing a bare shell. Comparing the two then says "mismatch", and the
+    /// first click after the handover replaced a live process with that shell.
+    /// The running process is the fact here; the rebuilt description is the
+    /// guess. An explicit restart of the row still replaces it.
     pub fn session_matches_spec(&self, key: &str, launch_command: &str, cwd: Option<&str>) -> bool {
-        self.sessions
-            .get(key)
-            .is_some_and(|session| session.matches_spec(launch_command, cwd))
+        self.session_is_adopted(key)
+            || self
+                .sessions
+                .get(key)
+                .is_some_and(|session| session.matches_spec(launch_command, cwd))
     }
 
     pub fn session_matches_remote_resume_spec(&self, key: &str, cwd: Option<&str>) -> bool {
@@ -10996,6 +11007,12 @@ line-two on the real screen\r\n\
             "an ADOPTED session must say so — it shares its child with whoever \
              handed it over, and the prune kills that child if it does not know"
         );
+        // Its row was rebuilt from saved state and may describe a bare shell. That
+        // must not read as "wrong terminal", or the next click replaces it.
+        let rebuilt = "exec '/bin/bash' -i";
+        assert!(manager.session_matches_spec(adopted_key, rebuilt, Some("/elsewhere")));
+        assert!(!manager.session_matches_spec(spawned_key, rebuilt, None));
+        assert!(manager.session_matches_spec(spawned_key, "bash --norc -i", None));
 
         let _ = manager.shutdown_all(|_key| None::<String>);
     }

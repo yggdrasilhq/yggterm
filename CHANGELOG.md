@@ -2,6 +2,12 @@
 
 This file tracks user-visible changes in `yggterm`.
 
+## A session survives the moments when its daemon cannot be reached
+
+- **Opening a row during or just after an update no longer ends the session behind it.** The newest daemon used to treat "I could not reach the daemon that holds this session" as "that daemon does not have it", started a second process, and later had the original removed as the duplicate. It now waits for the owner, says so, and the row opens as soon as the owner answers. An owner that gives no answer in two checks in a row, minutes apart, is still given up, so nothing waits for ever.
+- **A plain shell or command row survives an update that keeps the version number.** A quiet host used to take the fast path, which ends every terminal it cannot resume; and a terminal that had been handed over safely was replaced by a bare shell on the first click.
+- **A home directory reached through a link no longer hides a running daemon** from `server daemons` and from the checks that protect its address.
+
 ## [11.215] a split create re-parents a still-live surface instead of re-mounting it
 
 - **A split create no longer re-mounts a still-live terminal surface whose pane element was re-created — the re-parent raise.** The pane embedding re-creates the member's host element while the mount epoch is reused, and the reveal raise refused exactly there (measured: every split-path refusal carried was_ever_ready=false), so both panes paid the full mount pipeline on a live surface (warm eval -> vanish -> cold redo, first paint ~1.05 s behind a ~130 ms DOM stamp). A third raise arm now asks the page: when the xterm host registry still holds a LIVE term for this exact host id whose element is merely outside the re-created node, ONE redraw re-parents the live element into the fresh node and fits — no mount eval, no ensure, and no new lease/owner, so the owning read loop keeps pumping instead of being superseded. A refused probe stands down for the normal bootstrap (key-guarded handoff — the rig caught the first version of this very arm deadlocking both panes unmounted); split-create mount count per create measured 5-9 -> 1 on the rig. Also greened 4 stale-test reds pre-existing on main (warm-eval/version needles, the remove-arm liveness witness, the paint self-test host stub). ([11.215], the ux-speed epoch-reuse-remount-skip lane)
