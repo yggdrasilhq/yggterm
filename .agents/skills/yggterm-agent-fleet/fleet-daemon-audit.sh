@@ -34,6 +34,11 @@ elif [ -f "$HOME/.yggterm/auth/.fleet-hosts" ]; then
 fi
 SELF="$(hostname)"
 report() { printf '%s\n' "$*"; }
+# With no hosts to audit, the headline below would report agreement between none.
+if [ "${#MESH[@]}" -eq 0 ]; then
+  report "fleet-daemon-audit: no fleet roster (env or ~/.yggterm/auth/.fleet-hosts); skipped."
+  exit 0
+fi
 
 # ⛔ REPORT DISAGREEMENT, NOT A VERSION.
 #
